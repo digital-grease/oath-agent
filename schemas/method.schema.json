@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Method",
+  "description": "Every command name the protocol defines.",
+  "oneOf": [
+    {
+      "description": "Negotiate versions and capabilities. Always first on a connection.\n\n**Provisional name.** The design requires that \"every connection negotiates\nprotocol major, protocol minor, client capabilities, server capabilities\",\nbut names no method for it; list begins at `session.create`.\n`connection.hello` was chosen to match `family.verb` shape. Because a rename\nis a breaking protocol change, this should be settled by amending rather\nthan left to drift.",
+      "type": "string",
+      "const": "connection.hello"
+    },
+    {
+      "description": "Create a session.",
+      "type": "string",
+      "const": "session.create"
+    },
+    {
+      "description": "List sessions.",
+      "type": "string",
+      "const": "session.list"
+    },
+    {
+      "description": "Attach to a session, receiving a snapshot and a replay position.",
+      "type": "string",
+      "const": "session.attach"
+    },
+    {
+      "description": "Stop receiving a session's events without affecting the session.",
+      "type": "string",
+      "const": "session.detach"
+    },
+    {
+      "description": "Send a user message and schedule a continuation.",
+      "type": "string",
+      "const": "session.prompt"
+    },
+    {
+      "description": "Stop new continuations without losing state.",
+      "type": "string",
+      "const": "session.pause"
+    },
+    {
+      "description": "Resume a paused session.",
+      "type": "string",
+      "const": "session.resume"
+    },
+    {
+      "description": "Cancel a session's in-flight work.",
+      "type": "string",
+      "const": "session.cancel"
+    },
+    {
+      "description": "Branch a session from a point in its history.",
+      "type": "string",
+      "const": "session.fork"
+    },
+    {
+      "description": "Retain a session but stop scheduling it.",
+      "type": "string",
+      "const": "session.archive"
+    },
+    {
+      "description": "Answer a pending approval.",
+      "type": "string",
+      "const": "approval.resolve"
+    },
+    {
+      "description": "Read a task's state.",
+      "type": "string",
+      "const": "task.inspect"
+    },
+    {
+      "description": "Read an agent's state.",
+      "type": "string",
+      "const": "agent.inspect"
+    },
+    {
+      "description": "Cancel one agent.",
+      "type": "string",
+      "const": "agent.cancel"
+    },
+    {
+      "description": "Fetch an artifact's metadata and a bounded view of its content.",
+      "type": "string",
+      "const": "artifact.get"
+    },
+    {
+      "description": "Search within an artifact.",
+      "type": "string",
+      "const": "artifact.search"
+    },
+    {
+      "description": "Explain what a model invocation was given.",
+      "type": "string",
+      "const": "context.inspect"
+    },
+    {
+      "description": "Explain why a memory was recalled.",
+      "type": "string",
+      "const": "memory.inspect"
+    },
+    {
+      "description": "Read a trace.",
+      "type": "string",
+      "const": "trace.inspect"
+    },
+    {
+      "description": "Read effective configuration with provenance.",
+      "type": "string",
+      "const": "config.inspect"
+    },
+    {
+      "description": "Explain why a policy decision came out the way it did.",
+      "type": "string",
+      "const": "policy.explain"
+    }
+  ]
+}

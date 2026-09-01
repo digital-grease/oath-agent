@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionSnapshot",
+  "description": "What a client receives when it attaches.\n\nAttaching returns a coherent snapshot, replay of events after the client's\ncursor where possible, and a live subscription. The snapshot is therefore\nalways present — it is not an alternative to replay, it is the base the\nreplay applies to.\n\nThe snapshot is a projection, and explicitly **not** the entire event\nhistory.",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The session itself.",
+      "$ref": "#/$defs/SessionSummary"
+    },
+    "root_task": {
+      "description": "The root task, when one exists.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_tasks": {
+      "description": "Tasks currently in flight.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TaskSummary"
+      }
+    },
+    "current_turn_id": {
+      "description": "Turn currently running, if any.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TurnId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "usage": {
+      "description": "Token and cost totals.",
+      "$ref": "#/$defs/UsageSummary"
+    },
+    "cursor": {
+      "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
+      "$ref": "#/$defs/EventCursor"
+    }
+  },
+  "required": [
+    "session",
+    "active_tasks",
+    "usage",
+    "cursor"
+  ],
+  "$defs": {
+    "SessionSummary": {
+      "description": "A session as a client sees it.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "principal_id": {
+          "description": "Whose authority it exercises.",
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "status": {
+          "description": "Lifecycle state.",
+          "$ref": "#/$defs/SessionState"
+        },
+        "forked_from": {
+          "description": "The session this one was forked from.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "description": "When it was created.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "description": "When it last changed.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "session_id",
+        "principal_id",
+        "status",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "SessionId": {
+      "description": "Opaque durable identifier of the form `session_<uuid>`.",
+      "type": "string",
+      "pattern": "^session_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PrincipalId": {
+      "description": "Opaque durable identifier of the form `principal_<uuid>`.",
+      "type": "string",
+      "pattern": "^principal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionState": {
+      "description": "A session's lifecycle, as the wire describes it.\n\nA deliberate copy of [`oath_core::session::SessionStatus`] rather than a\nre-export. A status vocabulary is not an identity value type; it is exactly\nthe semantics this projection exists to insulate. Sharing the domain enum\nwould put every future domain-internal state — a scheduler admission state,\nsay — onto a versioned public contract the moment it was added, and the\nschema drift check would pass, because the regenerated file would be\n\"current\".\n\nThe `From` impl below matches exhaustively, so adding a domain variant is a\ncompile error here and someone has to decide whether clients should see it.",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet started.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Currently able to make progress.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "Deliberately halted; resumable.",
+          "type": "string",
+          "const": "PAUSED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Retained for history, not resumable without explicit revival.",
+          "type": "string",
+          "const": "ARCHIVED"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "UTC instant in RFC 3339 form.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "TaskSummary": {
+      "description": "A task as a client sees it.",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "parent_task_id": {
+          "description": "The parent task, for delegated work.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "objective": {
+          "description": "What the task is for.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Lifecycle state.",
+          "$ref": "#/$defs/TaskState"
+        },
+        "assigned_agent_id": {
+          "description": "The agent currently responsible.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_at": {
+          "description": "When it last changed.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "task_id",
+        "objective",
+        "status",
+        "updated_at"
+      ]
+    },
+    "TaskId": {
+      "description": "Opaque durable identifier of the form `task_<uuid>`.",
+      "type": "string",
+      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TaskState": {
+      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet queued.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Awaiting admission.",
+          "type": "string",
+          "const": "QUEUED"
+        },
+        {
+          "description": "Assigned to an agent but not yet running.",
+          "type": "string",
+          "const": "ASSIGNED"
+        },
+        {
+          "description": "Actively progressing.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting an external result.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Cannot progress until a blocker clears.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        }
+      ]
+    },
+    "AgentId": {
+      "description": "Opaque durable identifier of the form `agent_<uuid>`.",
+      "type": "string",
+      "pattern": "^agent_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "UsageSummary": {
+      "description": "Token and cost totals for a session.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "description": "Total input tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "description": "Total output tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cost_micros": {
+          "description": "Total cost in micro-units of the accounting currency.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "invocations": {
+          "description": "How many model invocations contributed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cost_micros",
+        "invocations"
+      ]
+    },
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

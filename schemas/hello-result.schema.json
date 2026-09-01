@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HelloResult",
+  "description": "The server's answer to [`Hello`].",
+  "type": "object",
+  "properties": {
+    "protocol": {
+      "description": "The version the connection will use.",
+      "$ref": "#/$defs/ProtocolVersion"
+    },
+    "server_name": {
+      "description": "A name for the server, for diagnostics only.",
+      "type": "string"
+    },
+    "capabilities": {
+      "description": "What the server offers.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ServerCapability"
+      }
+    }
+  },
+  "required": [
+    "protocol",
+    "server_name",
+    "capabilities"
+  ],
+  "$defs": {
+    "ProtocolVersion": {
+      "description": "The protocol version a connection speaks.\n\nBreaking changes increment major. A server may support a range of older\nclient minors, unknown optional fields are safely ignorable, and unknown\n*required* semantics cause negotiation failure.",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incremented by a breaking change.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Incremented by a backward-compatible addition.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "ServerCapability": {
+      "description": "Something a server offers.",
+      "oneOf": [
+        {
+          "description": "Durable events can be replayed from a cursor.",
+          "type": "string",
+          "const": "event_replay"
+        },
+        {
+          "description": "Artifact bytes can be fetched over the protocol.",
+          "type": "string",
+          "const": "artifact_fetch"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,678 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Response",
+  "description": "A typed response, matching [`Request`].",
+  "oneOf": [
+    {
+      "description": "See [`HelloResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "connection.hello"
+        },
+        "result": {
+          "$ref": "#/$defs/HelloResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionCreateResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.create"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionCreateResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.list"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionAttachResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.attach"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionAttachResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "Detaching returns nothing; the session is unaffected.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.detach"
+        }
+      },
+      "required": [
+        "method"
+      ]
+    },
+    {
+      "description": "See [`SessionPromptResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.prompt"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionPromptResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "Cancelling returns nothing; the outcome arrives as events.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.cancel"
+        }
+      },
+      "required": [
+        "method"
+      ]
+    },
+    {
+      "description": "See [`TaskInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "task.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/TaskInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ArtifactGetResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "artifact.get"
+        },
+        "result": {
+          "$ref": "#/$defs/ArtifactGetResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    }
+  ],
+  "$defs": {
+    "HelloResult": {
+      "description": "The server's answer to [`Hello`].",
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "description": "The version the connection will use.",
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "server_name": {
+          "description": "A name for the server, for diagnostics only.",
+          "type": "string"
+        },
+        "capabilities": {
+          "description": "What the server offers.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ServerCapability"
+          }
+        }
+      },
+      "required": [
+        "protocol",
+        "server_name",
+        "capabilities"
+      ]
+    },
+    "ProtocolVersion": {
+      "description": "The protocol version a connection speaks.\n\nBreaking changes increment major. A server may support a range of older\nclient minors, unknown optional fields are safely ignorable, and unknown\n*required* semantics cause negotiation failure.",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incremented by a breaking change.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Incremented by a backward-compatible addition.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "ServerCapability": {
+      "description": "Something a server offers.",
+      "oneOf": [
+        {
+          "description": "Durable events can be replayed from a cursor.",
+          "type": "string",
+          "const": "event_replay"
+        },
+        {
+          "description": "Artifact bytes can be fetched over the protocol.",
+          "type": "string",
+          "const": "artifact_fetch"
+        }
+      ]
+    },
+    "SessionCreateResult": {
+      "description": "Result of [`Method::SessionCreate`].",
+      "type": "object",
+      "properties": {
+        "session": {
+          "description": "The new session.",
+          "$ref": "#/$defs/SessionSummary"
+        },
+        "root_task": {
+          "description": "Its root task.",
+          "$ref": "#/$defs/TaskSummary"
+        }
+      },
+      "required": [
+        "session",
+        "root_task"
+      ]
+    },
+    "SessionSummary": {
+      "description": "A session as a client sees it.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "principal_id": {
+          "description": "Whose authority it exercises.",
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "status": {
+          "description": "Lifecycle state.",
+          "$ref": "#/$defs/SessionState"
+        },
+        "forked_from": {
+          "description": "The session this one was forked from.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "description": "When it was created.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "description": "When it last changed.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "session_id",
+        "principal_id",
+        "status",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "SessionId": {
+      "description": "Opaque durable identifier of the form `session_<uuid>`.",
+      "type": "string",
+      "pattern": "^session_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PrincipalId": {
+      "description": "Opaque durable identifier of the form `principal_<uuid>`.",
+      "type": "string",
+      "pattern": "^principal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionState": {
+      "description": "A session's lifecycle, as the wire describes it.\n\nA deliberate copy of [`oath_core::session::SessionStatus`] rather than a\nre-export. A status vocabulary is not an identity value type; it is exactly\nthe semantics this projection exists to insulate. Sharing the domain enum\nwould put every future domain-internal state — a scheduler admission state,\nsay — onto a versioned public contract the moment it was added, and the\nschema drift check would pass, because the regenerated file would be\n\"current\".\n\nThe `From` impl below matches exhaustively, so adding a domain variant is a\ncompile error here and someone has to decide whether clients should see it.",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet started.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Currently able to make progress.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "Deliberately halted; resumable.",
+          "type": "string",
+          "const": "PAUSED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Retained for history, not resumable without explicit revival.",
+          "type": "string",
+          "const": "ARCHIVED"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "UTC instant in RFC 3339 form.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "TaskSummary": {
+      "description": "A task as a client sees it.",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "parent_task_id": {
+          "description": "The parent task, for delegated work.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "objective": {
+          "description": "What the task is for.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Lifecycle state.",
+          "$ref": "#/$defs/TaskState"
+        },
+        "assigned_agent_id": {
+          "description": "The agent currently responsible.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_at": {
+          "description": "When it last changed.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "task_id",
+        "objective",
+        "status",
+        "updated_at"
+      ]
+    },
+    "TaskId": {
+      "description": "Opaque durable identifier of the form `task_<uuid>`.",
+      "type": "string",
+      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TaskState": {
+      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet queued.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Awaiting admission.",
+          "type": "string",
+          "const": "QUEUED"
+        },
+        {
+          "description": "Assigned to an agent but not yet running.",
+          "type": "string",
+          "const": "ASSIGNED"
+        },
+        {
+          "description": "Actively progressing.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting an external result.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Cannot progress until a blocker clears.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        }
+      ]
+    },
+    "AgentId": {
+      "description": "Opaque durable identifier of the form `agent_<uuid>`.",
+      "type": "string",
+      "pattern": "^agent_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionListResult": {
+      "description": "Result of [`Method::SessionList`].",
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "description": "The sessions.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionSummary"
+          }
+        }
+      },
+      "required": [
+        "sessions"
+      ]
+    },
+    "SessionAttachResult": {
+      "description": "Result of [`Method::SessionAttach`].\n\nA snapshot is always present, with replay layered on top where the client's\ncursor allows.",
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "description": "The coherent snapshot to start from.",
+          "$ref": "#/$defs/SessionSnapshot"
+        },
+        "replay_available": {
+          "description": "Whether the server could satisfy the client's cursor.\n\nWhen `false`, the client discards its local view and starts from the\nsnapshot; the server to say so rather than leave a gap.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "snapshot",
+        "replay_available"
+      ]
+    },
+    "SessionSnapshot": {
+      "description": "What a client receives when it attaches.\n\nAttaching returns a coherent snapshot, replay of events after the client's\ncursor where possible, and a live subscription. The snapshot is therefore\nalways present — it is not an alternative to replay, it is the base the\nreplay applies to.\n\nThe snapshot is a projection, and explicitly **not** the entire event\nhistory.",
+      "type": "object",
+      "properties": {
+        "session": {
+          "description": "The session itself.",
+          "$ref": "#/$defs/SessionSummary"
+        },
+        "root_task": {
+          "description": "The root task, when one exists.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "active_tasks": {
+          "description": "Tasks currently in flight.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskSummary"
+          }
+        },
+        "current_turn_id": {
+          "description": "Turn currently running, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "usage": {
+          "description": "Token and cost totals.",
+          "$ref": "#/$defs/UsageSummary"
+        },
+        "cursor": {
+          "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
+          "$ref": "#/$defs/EventCursor"
+        }
+      },
+      "required": [
+        "session",
+        "active_tasks",
+        "usage",
+        "cursor"
+      ]
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "UsageSummary": {
+      "description": "Token and cost totals for a session.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "description": "Total input tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "description": "Total output tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cost_micros": {
+          "description": "Total cost in micro-units of the accounting currency.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "invocations": {
+          "description": "How many model invocations contributed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cost_micros",
+        "invocations"
+      ]
+    },
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "SessionPromptResult": {
+      "description": "Result of [`Method::SessionPrompt`].",
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "description": "The position at which the message was recorded, so a client can\ncorrelate its own submission with the event stream.",
+          "$ref": "#/$defs/EventCursor"
+        }
+      },
+      "required": [
+        "cursor"
+      ]
+    },
+    "TaskInspectResult": {
+      "description": "Result of [`Method::TaskInspect`].",
+      "type": "object",
+      "properties": {
+        "task": {
+          "description": "The task.",
+          "$ref": "#/$defs/TaskSummary"
+        },
+        "children": {
+          "description": "Its children.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskSummary"
+          }
+        },
+        "assigned_agent_id": {
+          "description": "The agent working it, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "task",
+        "children"
+      ]
+    },
+    "ArtifactGetResult": {
+      "description": "Result of [`Method::ArtifactGet`].",
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "description": "The artifact's metadata and preview.",
+          "$ref": "#/$defs/ArtifactSummary"
+        },
+        "lines": {
+          "description": "The requested lines, when a range was asked for.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "artifact",
+        "lines"
+      ]
+    },
+    "ArtifactSummary": {
+      "description": "A reference to bulk content, for clients that want to fetch it.\n\nLarge content is referenced, never inlined, and the summary is what a client\nshows until someone asks for more.",
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "mime_type": {
+          "description": "Media type of the content.",
+          "type": "string"
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "preview": {
+          "description": "A bounded description a client can show without fetching anything.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "mime_type",
+        "size",
+        "preview"
+      ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    }
+  }
+}

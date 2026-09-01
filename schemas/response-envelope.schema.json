@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResponseEnvelope",
+  "description": "A server answer to one [`CommandEnvelope`].",
+  "type": "object",
+  "properties": {
+    "protocol": {
+      "description": "The protocol major version.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "id": {
+      "description": "The request's identifier.",
+      "type": "string"
+    },
+    "result": {
+      "description": "The result, when the command succeeded."
+    },
+    "error": {
+      "description": "The error, when it did not. Exactly one of `result` and `error` is set.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProtocolError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "protocol",
+    "id"
+  ],
+  "$defs": {
+    "ProtocolError": {
+      "description": "A structured protocol error.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "What went wrong.",
+          "$ref": "#/$defs/ProtocolErrorCode"
+        },
+        "message": {
+          "description": "A human-readable description. Clients must not parse this.",
+          "type": "string"
+        },
+        "data": {
+          "description": "Structured detail, when there is any worth sending."
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "ProtocolErrorCode": {
+      "description": "Why a request could not be processed.",
+      "oneOf": [
+        {
+          "description": "The envelope or its parameters were malformed.",
+          "type": "string",
+          "const": "INVALID_REQUEST"
+        },
+        {
+          "description": "The method name is not one this server implements.",
+          "type": "string",
+          "const": "UNKNOWN_METHOD"
+        },
+        {
+          "description": "The client and server cannot agree on a protocol version.",
+          "type": "string",
+          "const": "PROTOCOL_MISMATCH"
+        },
+        {
+          "description": "The referenced object does not exist.",
+          "type": "string",
+          "const": "NOT_FOUND"
+        },
+        {
+          "description": "The request conflicts with the current state.",
+          "type": "string",
+          "const": "CONFLICT"
+        },
+        {
+          "description": "The connecting client is not permitted.\n\nLocal sockets rely on OS user permissions and peer identity; this is what a\nfailure of that check looks like on the wire.",
+          "type": "string",
+          "const": "UNAUTHORIZED_CLIENT"
+        },
+        {
+          "description": "The session exists but cannot currently serve the request.",
+          "type": "string",
+          "const": "SESSION_UNAVAILABLE"
+        },
+        {
+          "description": "The artifact exists but its bytes cannot be served.",
+          "type": "string",
+          "const": "ARTIFACT_UNAVAILABLE"
+        },
+        {
+          "description": "The method is defined by the protocol but not implemented by this build.\n\nThe command vocabulary in [`crate::command::Method`] is fixed at so the wire\nnames are stable; most of them are answered with this until the milestone\nthat implements them lands.",
+          "type": "string",
+          "const": "NOT_IMPLEMENTED"
+        }
+      ]
+    }
+  }
+}

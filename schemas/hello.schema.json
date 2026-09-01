@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hello",
+  "description": "The first message on a connection.",
+  "type": "object",
+  "properties": {
+    "protocol": {
+      "description": "The version the client speaks.",
+      "$ref": "#/$defs/ProtocolVersion"
+    },
+    "client_name": {
+      "description": "A name for the client, for diagnostics only. Never used for authority.",
+      "type": "string"
+    },
+    "capabilities": {
+      "description": "What the client can render.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ClientCapability"
+      }
+    }
+  },
+  "required": [
+    "protocol",
+    "client_name",
+    "capabilities"
+  ],
+  "$defs": {
+    "ProtocolVersion": {
+      "description": "The protocol version a connection speaks.\n\nBreaking changes increment major. A server may support a range of older\nclient minors, unknown optional fields are safely ignorable, and unknown\n*required* semantics cause negotiation failure.",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incremented by a breaking change.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Incremented by a backward-compatible addition.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "ClientCapability": {
+      "description": "Something a client can do that a server may take advantage of.\n\nClients advertise presentation abilities; the server still emits domain\nevents, UI semantics out of them entirely.",
+      "oneOf": [
+        {
+          "description": "The client renders Markdown.",
+          "type": "string",
+          "const": "supports_markdown"
+        },
+        {
+          "description": "The client can display images.",
+          "type": "string",
+          "const": "supports_images"
+        },
+        {
+          "description": "The client can present an approval decision to a person.",
+          "type": "string",
+          "const": "supports_approval_ui"
+        },
+        {
+          "description": "The client can render a diff.",
+          "type": "string",
+          "const": "supports_diff_ui"
+        },
+        {
+          "description": "The client can navigate to a file and line.",
+          "type": "string",
+          "const": "supports_file_navigation"
+        }
+      ]
+    }
+  }
+}

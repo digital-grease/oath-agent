@@ -1,0 +1,439 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Request",
+  "description": "A typed request, for the methods that have a shape at this milestone.",
+  "oneOf": [
+    {
+      "description": "See [`Hello`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "connection.hello"
+        },
+        "params": {
+          "$ref": "#/$defs/Hello"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionCreateParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.create"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionCreateParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.list"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionAttachParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.attach"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionAttachParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionDetachParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.detach"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionDetachParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionPromptParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.prompt"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionPromptParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionCancelParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.cancel"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionCancelParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`TaskInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "task.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/TaskInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ArtifactGetParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "artifact.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ArtifactGetParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    }
+  ],
+  "$defs": {
+    "Hello": {
+      "description": "The first message on a connection.",
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "description": "The version the client speaks.",
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "client_name": {
+          "description": "A name for the client, for diagnostics only. Never used for authority.",
+          "type": "string"
+        },
+        "capabilities": {
+          "description": "What the client can render.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClientCapability"
+          }
+        }
+      },
+      "required": [
+        "protocol",
+        "client_name",
+        "capabilities"
+      ]
+    },
+    "ProtocolVersion": {
+      "description": "The protocol version a connection speaks.\n\nBreaking changes increment major. A server may support a range of older\nclient minors, unknown optional fields are safely ignorable, and unknown\n*required* semantics cause negotiation failure.",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incremented by a breaking change.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Incremented by a backward-compatible addition.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "ClientCapability": {
+      "description": "Something a client can do that a server may take advantage of.\n\nClients advertise presentation abilities; the server still emits domain\nevents, UI semantics out of them entirely.",
+      "oneOf": [
+        {
+          "description": "The client renders Markdown.",
+          "type": "string",
+          "const": "supports_markdown"
+        },
+        {
+          "description": "The client can display images.",
+          "type": "string",
+          "const": "supports_images"
+        },
+        {
+          "description": "The client can present an approval decision to a person.",
+          "type": "string",
+          "const": "supports_approval_ui"
+        },
+        {
+          "description": "The client can render a diff.",
+          "type": "string",
+          "const": "supports_diff_ui"
+        },
+        {
+          "description": "The client can navigate to a file and line.",
+          "type": "string",
+          "const": "supports_file_navigation"
+        }
+      ]
+    },
+    "SessionCreateParams": {
+      "description": "Parameters for [`Method::SessionCreate`].",
+      "type": "object",
+      "properties": {
+        "principal_id": {
+          "description": "Whose authority the session exercises.",
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "objective": {
+          "description": "What the session is for.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal_id",
+        "objective"
+      ]
+    },
+    "PrincipalId": {
+      "description": "Opaque durable identifier of the form `principal_<uuid>`.",
+      "type": "string",
+      "pattern": "^principal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionListParams": {
+      "description": "Parameters for [`Method::SessionList`].",
+      "type": "object",
+      "properties": {
+        "principal_id": {
+          "description": "Restrict to one principal's sessions.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "description": "At most this many, newest first.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionAttachParams": {
+      "description": "Parameters for [`Method::SessionAttach`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "cursor": {
+          "description": "Where the client left off, if it has been here before.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionId": {
+      "description": "Opaque durable identifier of the form `session_<uuid>`.",
+      "type": "string",
+      "pattern": "^session_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "SessionDetachParams": {
+      "description": "Parameters for [`Method::SessionDetach`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionPromptParams": {
+      "description": "Parameters for [`Method::SessionPrompt`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "text": {
+          "description": "What the user said.",
+          "type": "string"
+        },
+        "attachments": {
+          "description": "Files or images the user attached, already in the artifact store.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ArtifactId"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "text",
+        "attachments"
+      ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionCancelParams": {
+      "description": "Parameters for [`Method::SessionCancel`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "reason": {
+          "description": "Why, for the audit record.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "TaskInspectParams": {
+      "description": "Parameters for [`Method::TaskInspect`].",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "Which task.",
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id"
+      ]
+    },
+    "TaskId": {
+      "description": "Opaque durable identifier of the form `task_<uuid>`.",
+      "type": "string",
+      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ArtifactGetParams": {
+      "description": "Parameters for [`Method::ArtifactGet`].",
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "description": "Which artifact.",
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "line_range": {
+          "description": "A one-based inclusive line range, for text artifacts.\n\nBulk content is never returned whole by default; a client asks for the part\nit will show.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "prefixItems": [
+            {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "required": [
+        "artifact_id"
+      ]
+    }
+  }
+}

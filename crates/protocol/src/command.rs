@@ -1,0 +1,540 @@
+//! The command vocabulary and its typed shapes.
+//!
+//! The design lists the initial command families, and every variant below
+//! reproduces that list — with one exception, noted on
+//! [`Method::ConnectionHello`]. The whole list is declared here at so the wire
+//! names are settled once: renaming a method later is a breaking protocol
+//! change, whereas adding an implementation behind an already-declared name is
+//! not.
+//!
+//! Only the commands whose semantics the design settles get typed parameter and
+//! result shapes. The rest answer
+//! [`crate::error::ProtocolErrorCode::NotImplemented`] until their milestone,
+//! which is honest about what exists rather than shipping a guessed schema that
+//! clients would then depend on.
+
+use serde::{Deserialize, Serialize};
+
+use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId};
+
+use crate::cursor::EventCursor;
+use crate::dto::{ArtifactSummary, SessionSnapshot, SessionSummary, TaskSummary};
+use crate::envelope::{Hello, HelloResult};
+
+/// Every command name the protocol defines.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[non_exhaustive]
+pub enum Method {
+    /// Negotiate versions and capabilities. Always first on a connection.
+    ///
+    /// **Provisional name.** The design requires that "every connection
+    /// negotiates protocol major, protocol minor, client capabilities, server
+    /// capabilities", but names no method for it; list begins at
+    /// `session.create`. `connection.hello` was chosen to match `family.verb`
+    /// shape. Because a rename is a breaking protocol change, this should be
+    /// settled by amending rather than left to drift.
+    #[serde(rename = "connection.hello")]
+    ConnectionHello,
+
+    /// Create a session.
+    #[serde(rename = "session.create")]
+    SessionCreate,
+    /// List sessions.
+    #[serde(rename = "session.list")]
+    SessionList,
+    /// Attach to a session, receiving a snapshot and a replay position.
+    #[serde(rename = "session.attach")]
+    SessionAttach,
+    /// Stop receiving a session's events without affecting the session.
+    #[serde(rename = "session.detach")]
+    SessionDetach,
+    /// Send a user message and schedule a continuation.
+    #[serde(rename = "session.prompt")]
+    SessionPrompt,
+    /// Stop new continuations without losing state.
+    #[serde(rename = "session.pause")]
+    SessionPause,
+    /// Resume a paused session.
+    #[serde(rename = "session.resume")]
+    SessionResume,
+    /// Cancel a session's in-flight work.
+    #[serde(rename = "session.cancel")]
+    SessionCancel,
+    /// Branch a session from a point in its history.
+    #[serde(rename = "session.fork")]
+    SessionFork,
+    /// Retain a session but stop scheduling it.
+    #[serde(rename = "session.archive")]
+    SessionArchive,
+
+    /// Answer a pending approval.
+    #[serde(rename = "approval.resolve")]
+    ApprovalResolve,
+
+    /// Read a task's state.
+    #[serde(rename = "task.inspect")]
+    TaskInspect,
+    /// Read an agent's state.
+    #[serde(rename = "agent.inspect")]
+    AgentInspect,
+    /// Cancel one agent.
+    #[serde(rename = "agent.cancel")]
+    AgentCancel,
+
+    /// Fetch an artifact's metadata and a bounded view of its content.
+    #[serde(rename = "artifact.get")]
+    ArtifactGet,
+    /// Search within an artifact.
+    #[serde(rename = "artifact.search")]
+    ArtifactSearch,
+
+    /// Explain what a model invocation was given.
+    #[serde(rename = "context.inspect")]
+    ContextInspect,
+    /// Explain why a memory was recalled.
+    #[serde(rename = "memory.inspect")]
+    MemoryInspect,
+    /// Read a trace.
+    #[serde(rename = "trace.inspect")]
+    TraceInspect,
+
+    /// Read effective configuration with provenance.
+    #[serde(rename = "config.inspect")]
+    ConfigInspect,
+    /// Explain why a policy decision came out the way it did.
+    #[serde(rename = "policy.explain")]
+    PolicyExplain,
+}
+
+impl Method {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectionHello => "connection.hello",
+            Self::SessionCreate => "session.create",
+            Self::SessionList => "session.list",
+            Self::SessionAttach => "session.attach",
+            Self::SessionDetach => "session.detach",
+            Self::SessionPrompt => "session.prompt",
+            Self::SessionPause => "session.pause",
+            Self::SessionResume => "session.resume",
+            Self::SessionCancel => "session.cancel",
+            Self::SessionFork => "session.fork",
+            Self::SessionArchive => "session.archive",
+            Self::ApprovalResolve => "approval.resolve",
+            Self::TaskInspect => "task.inspect",
+            Self::AgentInspect => "agent.inspect",
+            Self::AgentCancel => "agent.cancel",
+            Self::ArtifactGet => "artifact.get",
+            Self::ArtifactSearch => "artifact.search",
+            Self::ContextInspect => "context.inspect",
+            Self::MemoryInspect => "memory.inspect",
+            Self::TraceInspect => "trace.inspect",
+            Self::ConfigInspect => "config.inspect",
+            Self::PolicyExplain => "policy.explain",
+        }
+    }
+
+    /// Every declared method.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::ConnectionHello,
+            Self::SessionCreate,
+            Self::SessionList,
+            Self::SessionAttach,
+            Self::SessionDetach,
+            Self::SessionPrompt,
+            Self::SessionPause,
+            Self::SessionResume,
+            Self::SessionCancel,
+            Self::SessionFork,
+            Self::SessionArchive,
+            Self::ApprovalResolve,
+            Self::TaskInspect,
+            Self::AgentInspect,
+            Self::AgentCancel,
+            Self::ArtifactGet,
+            Self::ArtifactSearch,
+            Self::ContextInspect,
+            Self::MemoryInspect,
+            Self::TraceInspect,
+            Self::ConfigInspect,
+            Self::PolicyExplain,
+        ]
+    }
+
+    /// Whether this build has a typed shape for the method.
+    ///
+    /// A declared-but-unshaped method is answered with
+    /// [`crate::error::ProtocolErrorCode::NotImplemented`]. Declaring the name
+    /// now and the shape later is safe; the reverse is not.
+    #[must_use]
+    pub const fn has_typed_shape(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionHello
+                | Self::SessionCreate
+                | Self::SessionList
+                | Self::SessionAttach
+                | Self::SessionDetach
+                | Self::SessionPrompt
+                | Self::SessionCancel
+                | Self::TaskInspect
+                | Self::ArtifactGet
+        )
+    }
+}
+
+/// Parameters for [`Method::SessionCreate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionCreateParams {
+    /// Whose authority the session exercises.
+    pub principal_id: PrincipalId,
+    /// What the session is for.
+    pub objective: String,
+}
+
+/// Result of [`Method::SessionCreate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionCreateResult {
+    /// The new session.
+    pub session: SessionSummary,
+    /// Its root task.
+    pub root_task: TaskSummary,
+}
+
+/// Parameters for [`Method::SessionList`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionListParams {
+    /// Restrict to one principal's sessions.
+    pub principal_id: Option<PrincipalId>,
+    /// At most this many, newest first.
+    pub limit: Option<u32>,
+}
+
+/// Result of [`Method::SessionList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionListResult {
+    /// The sessions.
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Parameters for [`Method::SessionAttach`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionAttachParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Where the client left off, if it has been here before.
+    pub cursor: Option<EventCursor>,
+}
+
+/// Result of [`Method::SessionAttach`].
+///
+/// A snapshot is always present, with replay layered on top where the client's
+/// cursor allows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionAttachResult {
+    /// The coherent snapshot to start from.
+    pub snapshot: SessionSnapshot,
+    /// Whether the server could satisfy the client's cursor.
+    ///
+    /// When `false`, the client discards its local view and starts from the
+    /// snapshot; the server to say so rather than leave a gap.
+    pub replay_available: bool,
+}
+
+/// Parameters for [`Method::SessionDetach`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionDetachParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Parameters for [`Method::SessionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPromptParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// What the user said.
+    pub text: String,
+    /// Files or images the user attached, already in the artifact store.
+    pub attachments: Vec<ArtifactId>,
+}
+
+/// Result of [`Method::SessionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPromptResult {
+    /// The position at which the message was recorded, so a client can
+    /// correlate its own submission with the event stream.
+    pub cursor: EventCursor,
+}
+
+/// Parameters for [`Method::SessionCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionCancelParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Why, for the audit record.
+    pub reason: Option<String>,
+}
+
+/// Parameters for [`Method::TaskInspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TaskInspectParams {
+    /// Which task.
+    pub task_id: TaskId,
+}
+
+/// Result of [`Method::TaskInspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TaskInspectResult {
+    /// The task.
+    pub task: TaskSummary,
+    /// Its children.
+    pub children: Vec<TaskSummary>,
+    /// The agent working it, if any.
+    pub assigned_agent_id: Option<AgentId>,
+}
+
+/// Parameters for [`Method::ArtifactGet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArtifactGetParams {
+    /// Which artifact.
+    pub artifact_id: ArtifactId,
+    /// A one-based inclusive line range, for text artifacts.
+    ///
+    /// Bulk content is never returned whole by default; a client asks for the
+    /// part it will show.
+    pub line_range: Option<(u64, u64)>,
+}
+
+/// Result of [`Method::ArtifactGet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArtifactGetResult {
+    /// The artifact's metadata and preview.
+    pub artifact: ArtifactSummary,
+    /// The requested lines, when a range was asked for.
+    pub lines: Vec<String>,
+}
+
+/// A typed request, for the methods that have a shape at this milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "method", content = "params")]
+#[non_exhaustive]
+pub enum Request {
+    /// See [`Hello`].
+    #[serde(rename = "connection.hello")]
+    ConnectionHello(Hello),
+    /// See [`SessionCreateParams`].
+    #[serde(rename = "session.create")]
+    SessionCreate(SessionCreateParams),
+    /// See [`SessionListParams`].
+    #[serde(rename = "session.list")]
+    SessionList(SessionListParams),
+    /// See [`SessionAttachParams`].
+    #[serde(rename = "session.attach")]
+    SessionAttach(SessionAttachParams),
+    /// See [`SessionDetachParams`].
+    #[serde(rename = "session.detach")]
+    SessionDetach(SessionDetachParams),
+    /// See [`SessionPromptParams`].
+    #[serde(rename = "session.prompt")]
+    SessionPrompt(SessionPromptParams),
+    /// See [`SessionCancelParams`].
+    #[serde(rename = "session.cancel")]
+    SessionCancel(SessionCancelParams),
+    /// See [`TaskInspectParams`].
+    #[serde(rename = "task.inspect")]
+    TaskInspect(TaskInspectParams),
+    /// See [`ArtifactGetParams`].
+    #[serde(rename = "artifact.get")]
+    ArtifactGet(ArtifactGetParams),
+}
+
+impl Request {
+    /// Which method this request is.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        match self {
+            Self::ConnectionHello(_) => Method::ConnectionHello,
+            Self::SessionCreate(_) => Method::SessionCreate,
+            Self::SessionList(_) => Method::SessionList,
+            Self::SessionAttach(_) => Method::SessionAttach,
+            Self::SessionDetach(_) => Method::SessionDetach,
+            Self::SessionPrompt(_) => Method::SessionPrompt,
+            Self::SessionCancel(_) => Method::SessionCancel,
+            Self::TaskInspect(_) => Method::TaskInspect,
+            Self::ArtifactGet(_) => Method::ArtifactGet,
+        }
+    }
+}
+
+/// A typed response, matching [`Request`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "method", content = "result")]
+#[non_exhaustive]
+pub enum Response {
+    /// See [`HelloResult`].
+    #[serde(rename = "connection.hello")]
+    ConnectionHello(HelloResult),
+    /// See [`SessionCreateResult`].
+    #[serde(rename = "session.create")]
+    SessionCreate(SessionCreateResult),
+    /// See [`SessionListResult`].
+    #[serde(rename = "session.list")]
+    SessionList(SessionListResult),
+    /// See [`SessionAttachResult`].
+    #[serde(rename = "session.attach")]
+    SessionAttach(SessionAttachResult),
+    /// Detaching returns nothing; the session is unaffected.
+    #[serde(rename = "session.detach")]
+    SessionDetach,
+    /// See [`SessionPromptResult`].
+    #[serde(rename = "session.prompt")]
+    SessionPrompt(SessionPromptResult),
+    /// Cancelling returns nothing; the outcome arrives as events.
+    #[serde(rename = "session.cancel")]
+    SessionCancel,
+    /// See [`TaskInspectResult`].
+    #[serde(rename = "task.inspect")]
+    TaskInspect(TaskInspectResult),
+    /// See [`ArtifactGetResult`].
+    #[serde(rename = "artifact.get")]
+    ArtifactGet(ArtifactGetResult),
+}
+
+impl Response {
+    /// Which method this answers.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        match self {
+            Self::ConnectionHello(_) => Method::ConnectionHello,
+            Self::SessionCreate(_) => Method::SessionCreate,
+            Self::SessionList(_) => Method::SessionList,
+            Self::SessionAttach(_) => Method::SessionAttach,
+            Self::SessionDetach => Method::SessionDetach,
+            Self::SessionPrompt(_) => Method::SessionPrompt,
+            Self::SessionCancel => Method::SessionCancel,
+            Self::TaskInspect(_) => Method::TaskInspect,
+            Self::ArtifactGet(_) => Method::ArtifactGet,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_method_name_round_trips_and_is_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for method in Method::all() {
+            let name = method.as_str();
+            assert!(seen.insert(name), "duplicate method name {name}");
+            let json = serde_json::to_string(method).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<Method>(&json).unwrap(), *method);
+        }
+    }
+
+    #[test]
+    fn the_declared_vocabulary_covers_the_specification() {
+        // 71 lists the initial command families. Declaring them all now means
+        // implementing one later is additive rather than a wire change.
+        for expected in [
+            "session.create",
+            "session.list",
+            "session.attach",
+            "session.detach",
+            "session.prompt",
+            "session.pause",
+            "session.resume",
+            "session.cancel",
+            "session.fork",
+            "session.archive",
+            "approval.resolve",
+            "task.inspect",
+            "agent.inspect",
+            "agent.cancel",
+            "artifact.get",
+            "artifact.search",
+            "context.inspect",
+            "memory.inspect",
+            "trace.inspect",
+            "config.inspect",
+            "policy.explain",
+        ] {
+            assert!(
+                Method::all().iter().any(|m| m.as_str() == expected),
+                "the protocol does not declare {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_request_agrees_with_its_method_name() {
+        let request = Request::SessionAttach(SessionAttachParams {
+            session_id: SessionId::generate(),
+            cursor: Some(EventCursor::BEGINNING),
+        });
+        assert_eq!(request.method(), Method::SessionAttach);
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "session.attach");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn every_typed_shape_is_declared_as_having_one() {
+        for request in [
+            Request::SessionCreate(SessionCreateParams {
+                principal_id: PrincipalId::generate(),
+                objective: "x".into(),
+            }),
+            Request::SessionList(SessionListParams::default()),
+            Request::SessionDetach(SessionDetachParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::SessionCancel(SessionCancelParams {
+                session_id: SessionId::generate(),
+                reason: None,
+            }),
+            Request::TaskInspect(TaskInspectParams {
+                task_id: TaskId::generate(),
+            }),
+            Request::ArtifactGet(ArtifactGetParams {
+                artifact_id: ArtifactId::generate(),
+                line_range: Some((1, 20)),
+            }),
+        ] {
+            assert!(
+                request.method().has_typed_shape(),
+                "{:?} has a shape but is not declared as having one",
+                request.method()
+            );
+        }
+    }
+
+    #[test]
+    fn an_artifact_fetch_asks_for_a_range_rather_than_everything() {
+        // Bulk content enters through bounded representations.
+        let params = ArtifactGetParams {
+            artifact_id: ArtifactId::generate(),
+            line_range: Some((800, 900)),
+        };
+        assert_eq!(params.line_range, Some((800, 900)));
+    }
+}

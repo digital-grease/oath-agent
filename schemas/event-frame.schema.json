@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventFrame",
+  "description": "A server-initiated event frame.\n\nToken and output deltas may be transient; authoritative completed items are\ndurable. A frame carrying a durable event has a [`EventFrame::cursor`]; a\ntransient one does not, which is what tells a client whether the frame is\nreplayable.",
+  "type": "object",
+  "properties": {
+    "protocol": {
+      "description": "The protocol major version.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "cursor": {
+      "description": "The client's new position, for durable events only.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EventCursor"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "event": {
+      "description": "The public event name.\n\nAnd event model: public event names map from internal ones but need not\nexpose every internal event.",
+      "type": "string"
+    },
+    "session_id": {
+      "description": "Which session the event concerns, when it concerns one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "data": {
+      "description": "The event's payload."
+    }
+  },
+  "required": [
+    "protocol",
+    "event",
+    "data"
+  ],
+  "$defs": {
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "SessionId": {
+      "description": "Opaque durable identifier of the form `session_<uuid>`.",
+      "type": "string",
+      "pattern": "^session_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    }
+  }
+}
