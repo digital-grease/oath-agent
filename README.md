@@ -1,0 +1,78 @@
+# oath-agent
+
+A model-agnostic persistent agent runtime for development, research, automation,
+and other long-horizon tool-using work.
+
+The system is a typed cognitive runtime around replaceable language models. The
+runtime owns state, authority, memory, context, tools, persistence,
+orchestration, security, and execution; a model provides reasoning within it.
+
+```text
+Events       = what actually happened
+Artifacts    = detailed evidence and bulky data
+Current state= what exists right now
+Memory       = what the system believes it has learned
+Task state   = what the agent is trying to accomplish
+Context      = what deserves model attention now
+Capabilities = what an actor is authorized to affect
+Model        = replaceable reasoning engine
+```
+
+## Status
+
+**Of 14.** The foundation is in place; there is no agent loop yet.
+
+What works today:
+
+- typed domain identities, records, and the event envelope;
+- a SQLite event ledger with WAL, migrations, and transactional current-state
+  updates;
+- a content-addressed artifact store with a catalog, compression, ranges, search,
+  and a collection skeleton;
+- a deterministic scripted model implementing the provider-neutral inference
+  contract;
+- the client protocol schema with deterministic generation and a CI drift check;
+- a `oath` binary with `version`, `schema`, and `store` subcommands.
+
+What deliberately does not exist yet: the agent loop, live providers, persistent
+Python, memory retrieval, sandboxing, subagents, MCP, and routing..
+
+## Building
+
+Requires the toolchain pinned in `rust-toolchain.toml`. Nothing else — no Node,
+no Python, no system SQLite.
+
+```console
+$ cargo build --workspace
+$ cargo test --workspace
+$ cargo run -p oath-cli -- version
+```
+
+`just check` runs everything CI runs.
+
+## Record
+
+What was built, the twenty defects an adversarial review found and fixed, the
+provisional choices, and the twenty document conflicts that need decisions.
+Open it in a browser.
+
+## Layout
+
+The design lives in `docs/` and is the source of truth. The design is
+canonical; `AGENTS.md` at the repository root explains how to work here.
+
+```text
+crates/    core, store, cognition, inference, execution, extensions,
+           runtime, protocol, telemetry
+apps/      cli (the installed `oath` binary), daemon, tui
+python/    runtime SDK, kernel, skill SDK
+sdk/       generated client SDKs                 (+)
+schemas/   generated protocol JSON Schemas
+scripts/   repository checks
+tests/     cross-crate fixtures and suites
+docs/      the architecture and design suite
+```
+
+## Licence
+
+MIT OR Apache-2.0.
