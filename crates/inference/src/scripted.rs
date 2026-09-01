@@ -37,7 +37,7 @@ use oath_core::ids::InvocationId;
 use oath_core::inference::{FinishReason, Modality, ProviderStateRef, ReasoningIntensity, Usage};
 
 use crate::contract::{
-    InferenceRequest, InferenceResponse, InferenceStream, ModelConstraints, OutputItem,
+    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ModelConstraints,
     ProviderAdapter, SemanticContext, StreamEvent, ToolCall,
 };
 use crate::error::{ErrorClass, ProviderError};
@@ -71,7 +71,7 @@ pub enum ScriptedTurn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptedResponse {
     /// The output items, in order.
-    pub items: Vec<OutputItem>,
+    pub items: Vec<InferenceOutputItem>,
     /// Why generation stopped.
     pub finish_reason: FinishReason,
     /// The usage to report. Defaults are filled in from the request when the
@@ -79,6 +79,10 @@ pub struct ScriptedResponse {
     pub usage: Usage,
     /// A continuation handle to hand back, when a test needs one.
     pub provider_state: Option<ProviderStateRef>,
+    /// A provider request identifier to report, for diagnostics tests.
+    pub provider_request_id: Option<String>,
+    /// A provider response identifier to report, likewise.
+    pub provider_response_id: Option<String>,
 }
 
 impl ScriptedResponse {
@@ -86,10 +90,12 @@ impl ScriptedResponse {
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            items: vec![OutputItem::Text { text: text.into() }],
+            items: vec![InferenceOutputItem::AssistantText { text: text.into() }],
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
             provider_state: None,
+            provider_request_id: None,
+            provider_response_id: None,
         }
     }
 
@@ -101,7 +107,7 @@ impl ScriptedResponse {
         arguments: impl Into<String>,
     ) -> Self {
         Self {
-            items: vec![OutputItem::ToolCall(ToolCall {
+            items: vec![InferenceOutputItem::ToolCall(ToolCall {
                 call_id: call_id.into(),
                 name: name.into(),
                 arguments: arguments.into(),
@@ -109,6 +115,8 @@ impl ScriptedResponse {
             finish_reason: FinishReason::ToolCall,
             usage: Usage::default(),
             provider_state: None,
+            provider_request_id: None,
+            provider_response_id: None,
         }
     }
 
@@ -116,10 +124,12 @@ impl ScriptedResponse {
     #[must_use]
     pub fn structured(value: serde_json::Value) -> Self {
         Self {
-            items: vec![OutputItem::StructuredOutput { value }],
+            items: vec![InferenceOutputItem::StructuredOutput { value }],
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
             provider_state: None,
+            provider_request_id: None,
+            provider_response_id: None,
         }
     }
 
@@ -342,7 +352,7 @@ impl ScriptedModel {
         Ok(())
     }
 
-    /// Turn one scripted response into a full [`InferenceResponse`].
+    /// Turn one scripted response into a full [`InferenceResult`].
     ///
     /// Shared by `invoke` and `stream` so the two cannot drift: the same script
     /// must produce the same completion whichever way it is consumed.
@@ -350,16 +360,18 @@ impl ScriptedModel {
         &self,
         request: &InferenceRequest,
         scripted: ScriptedResponse,
-    ) -> Result<InferenceResponse, ProviderError> {
+    ) -> Result<InferenceResult, ProviderError> {
         let mut usage = scripted.usage;
         if usage == Usage::default() {
             let output_chars: usize = scripted
                 .items
                 .iter()
                 .map(|item| match item {
-                    OutputItem::Text { text } | OutputItem::ReasoningSummary { text } => text.len(),
-                    OutputItem::ToolCall(call) => call.arguments.len(),
-                    OutputItem::StructuredOutput { value } => value.to_string().len(),
+                    InferenceOutputItem::AssistantText { text }
+                    | InferenceOutputItem::ReasoningSummary { text }
+                    | InferenceOutputItem::Refusal { message: text } => text.len(),
+                    InferenceOutputItem::ToolCall(call) => call.arguments.len(),
+                    InferenceOutputItem::StructuredOutput { value } => value.to_string().len(),
                 })
                 .sum();
             usage = Usage {
@@ -369,16 +381,18 @@ impl ScriptedModel {
                 ..Usage::default()
             };
         }
-        Ok(InferenceResponse {
+        Ok(InferenceResult {
             invocation_id: request.invocation_id,
             items: scripted.items,
             finish_reason: scripted.finish_reason,
             usage,
+            provider_request_id: scripted.provider_request_id,
+            provider_response_id: scripted.provider_response_id,
             provider_state: scripted.provider_state,
         })
     }
 
-    fn answer(&self, request: &InferenceRequest) -> Result<InferenceResponse, ProviderError> {
+    fn answer(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
         self.record(request);
         self.precheck(request)?;
         match self.next_turn()? {
@@ -417,7 +431,7 @@ impl ProviderAdapter for ScriptedModel {
         Ok(chars as u64 / self.chars_per_token)
     }
 
-    async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResponse, ProviderError> {
+    async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
         self.answer(&request)
     }
 
@@ -438,28 +452,29 @@ impl ProviderAdapter for ScriptedModel {
         let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
         for item in &response.items {
             match item {
-                OutputItem::Text { text } => {
+                InferenceOutputItem::AssistantText { text } => {
                     // Split on a fixed boundary so the delta sequence is stable
                     // across runs; a random split would make snapshots flaky.
                     for chunk in chunk_text(text, 8) {
                         events.push(Ok(StreamEvent::TextDelta { text: chunk }));
                     }
                 }
-                OutputItem::ReasoningSummary { text } => {
+                InferenceOutputItem::ReasoningSummary { text } => {
                     events.push(Ok(StreamEvent::ReasoningSummaryDelta {
                         text: text.clone(),
                     }));
                 }
-                OutputItem::ToolCall(call) => {
+                InferenceOutputItem::ToolCall(call) => {
                     events.push(Ok(StreamEvent::ToolCallDelta {
                         call_id: call.call_id.clone(),
                         arguments: call.arguments.clone(),
                     }));
                     events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
                 }
-                // A structured result has no meaningful delta sequence; it
-                // arrives whole in the completion.
-                OutputItem::StructuredOutput { .. } => {}
+                // Neither a structured result nor a refusal has a meaningful
+                // delta sequence; both arrive whole in the completion.
+                InferenceOutputItem::StructuredOutput { .. }
+                | InferenceOutputItem::Refusal { .. } => {}
             }
         }
 

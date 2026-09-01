@@ -28,7 +28,7 @@ pub mod error;
 pub mod scripted;
 
 pub use contract::{
-    InferenceRequest, InferenceResponse, InferenceStream, ModelConstraints, OutputItem,
+    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ModelConstraints,
     ProviderAdapter, SemanticContext, SemanticMessage, StreamEvent, ToolCall, ToolDescriptor,
 };
 pub use error::{ErrorClass, ProviderError, Retryability};

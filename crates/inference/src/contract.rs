@@ -221,15 +221,22 @@ pub struct ToolCall {
 
 /// One normalized item of model output.
 ///
+/// This is the **provider** vocabulary and nothing more. Harness-semantic items
+/// — `DirectToolCall`, `PythonExecutionRequest`, `AgentDelegationRequest`,
+/// `TaskStateProposal`, `MemoryProposal` — are not provider output: the agent
+/// loop derives them by interpreting a [`ToolCall`]'s tool name. No provider
+/// knows what a memory proposal means, and routing harness actions through named
+/// tool calls keeps them on the capability path them to share.
+///
 /// And provider abstraction: private chain-of-thought is **not** part of the
 /// durable contract. A provider-visible reasoning *summary* may appear as an
 /// ordinary output item under trace policy; the runtime never requires one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
 #[non_exhaustive]
-pub enum OutputItem {
+pub enum InferenceOutputItem {
     /// Text intended for the user or the loop.
-    Text {
+    AssistantText {
         /// The text.
         text: String,
     },
@@ -245,31 +252,45 @@ pub enum OutputItem {
         /// The parsed value.
         value: serde_json::Value,
     },
+    /// The model declined, mid-response, on safety or policy grounds.
+    ///
+    /// Distinct from [`crate::error::ErrorClass::SafetyRefusal`], which is a
+    /// *call* that failed: a provider may decline within a response it still
+    /// returns. Neither is an availability failure.
+    Refusal {
+        /// What the model said about declining, where it said anything.
+        message: String,
+    },
 }
 
 /// A completed invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InferenceResponse {
+pub struct InferenceResult {
     /// The invocation this answers.
     pub invocation_id: InvocationId,
     /// The normalized output.
-    pub items: Vec<OutputItem>,
+    pub items: Vec<InferenceOutputItem>,
     /// Why generation stopped.
     pub finish_reason: FinishReason,
     /// Token and cost accounting.
     pub usage: Usage,
+    /// The provider's own request identifier, for support and diagnostics.
+    /// Never read to reconstruct state.
+    pub provider_request_id: Option<String>,
+    /// The provider's own response identifier, likewise.
+    pub provider_response_id: Option<String>,
     /// A continuation handle for a subsequent call on the same route.
     pub provider_state: Option<ProviderStateRef>,
 }
 
-impl InferenceResponse {
+impl InferenceResult {
     /// The concatenated text output.
     #[must_use]
     pub fn text(&self) -> String {
         self.items
             .iter()
             .filter_map(|item| match item {
-                OutputItem::Text { text } => Some(text.as_str()),
+                InferenceOutputItem::AssistantText { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
@@ -281,7 +302,7 @@ impl InferenceResponse {
         self.items
             .iter()
             .filter_map(|item| match item {
-                OutputItem::ToolCall(call) => Some(call),
+                InferenceOutputItem::ToolCall(call) => Some(call),
                 _ => None,
             })
             .collect()
@@ -319,7 +340,7 @@ pub enum StreamEvent {
     /// Updated token accounting.
     UsageUpdate(Usage),
     /// The invocation finished. Always the last event of a successful stream.
-    Completed(Box<InferenceResponse>),
+    Completed(Box<InferenceResult>),
 }
 
 /// A stream of [`StreamEvent`]s.
@@ -362,7 +383,7 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     async fn invoke(
         &self,
         request: InferenceRequest,
-    ) -> Result<InferenceResponse, crate::error::ProviderError>;
+    ) -> Result<InferenceResult, crate::error::ProviderError>;
 
     /// Run `request`, emitting events as they arrive.
     ///
