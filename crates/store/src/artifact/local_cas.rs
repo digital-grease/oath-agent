@@ -371,6 +371,9 @@ impl ArtifactStore for LocalCasArtifactStore {
             sensitivity: request.sensitivity,
             storage_backend: StorageBackend::LocalCas,
             storage_key,
+            // Encryption at rest is not implemented; the column exists so a
+            // later backend can record it without a schema change (02).
+            encryption: None,
             retention_class: request.retention_class,
             created_by_event_id: request.created_by_event_id,
             created_at: catalog::now_from(self.clock.as_ref()),

@@ -25,7 +25,7 @@ pub mod session;
 pub mod task;
 
 use rusqlite::types::FromSql;
-use rusqlite::{Params, Transaction};
+use rusqlite::{OptionalExtension, Params, Transaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -150,11 +150,26 @@ pub(crate) fn u64_from_sql(
 /// Optimistic concurrency is the mechanism that stops a stale writer from
 /// clobbering a newer state. A caller that loses must retry the whole
 /// event-plus-state commit, not just the state half, because the two are one
-/// transaction.
+/// transaction. How to find and name one optimistically versioned table.
+///
+/// The three travel together — a table's name, its key column, and what to call
+/// its rows in an error — so they are one value rather than three parallel
+/// arguments that a call site could scramble.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VersionedTable {
+    /// What to call one of its rows in an error message.
+    pub entity: &'static str,
+    /// The table's name.
+    pub table: &'static str,
+    /// The column its rows are keyed by.
+    ///
+    /// Not always `id`: `task_state` is keyed `task_id`.
+    pub key_column: &'static str,
+}
+
 pub(crate) fn apply_versioned_update(
     tx: &Transaction<'_>,
-    entity: &'static str,
-    table: &'static str,
+    target: VersionedTable,
     id: &str,
     expected_version: u64,
     sql: &str,
@@ -165,13 +180,28 @@ pub(crate) fn apply_versioned_update(
         return Ok(expected_version + 1);
     }
 
+    let VersionedTable {
+        entity,
+        table,
+        key_column,
+    } = target;
+
+    // The key column is part of the target description because not every
+    // versioned table is keyed `id`. Hardcoding it made this lookup fail with
+    // "no such column", and absorbing that failure reported every genuine
+    // conflict as `NotFound` — the one distinction a retrying caller depends on,
+    // since "someone moved first, re-read and retry" and "this row does not
+    // exist, stop" call for opposite responses.
+    //
+    // The failure is propagated rather than absorbed: if this query cannot run,
+    // that is a bug in the target description, not a missing row.
     let actual: Option<i64> = tx
         .query_row(
-            &format!("SELECT version FROM {table} WHERE id = ?1"),
+            &format!("SELECT version FROM {table} WHERE {key_column} = ?1"),
             [id],
             |row| row.get(0),
         )
-        .ok();
+        .optional()?;
     match actual {
         None => Err(StoreError::NotFound {
             entity,

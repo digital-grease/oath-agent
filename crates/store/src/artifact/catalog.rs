@@ -12,16 +12,16 @@ use oath_core::sensitivity::{RetentionClass, Sensitivity};
 
 use crate::error::{StoreError, StoreResult};
 use crate::repository::{
-    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, opt_id_from_sql,
-    opt_text, timestamp_from_sql, u64_from_sql, u64_to_sql,
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, timestamp_from_sql, u64_from_sql, u64_to_sql,
 };
 
 const TABLE: &str = "artifacts";
 const ENTITY: &str = "artifact";
 
 const COLUMNS: &str = "id, kind, mime_type, size, digest, compression, sensitivity, \
-                       storage_backend, storage_key, retention_class, created_by_event_id, \
-                       created_at";
+                       storage_backend, storage_key, encryption, retention_class, \
+                       created_by_event_id, created_at";
 
 /// An artifact eligible for collection, with the reason it qualified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,9 +107,9 @@ impl SqliteArtifactCatalog {
 pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO artifacts (id, kind, mime_type, size, digest, compression, sensitivity,
-                                storage_backend, storage_key, retention_class,
+                                storage_backend, storage_key, encryption, retention_class,
                                 created_by_event_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             artifact.id.to_string(),
             enum_to_sql(&artifact.kind)?,
@@ -120,6 +120,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<(
             enum_to_sql(&artifact.sensitivity)?,
             enum_to_sql(&artifact.storage_backend)?,
             artifact.storage_key,
+            artifact
+                .encryption
+                .as_ref()
+                .map(|e| json_to_sql(TABLE, "encryption", e))
+                .transpose()?,
             enum_to_sql(&artifact.retention_class)?,
             artifact.created_by_event_id.map(|id| id.to_string()),
             artifact.created_at.to_rfc3339(),
@@ -246,17 +251,20 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Artifact> {
             &column::<String>(row, 7)?,
         )?,
         storage_key: column(row, 8)?,
+        encryption: opt_text(row, 9)?
+            .map(|raw| json_from_sql(TABLE, "encryption", &raw))
+            .transpose()?,
         retention_class: enum_from_sql::<RetentionClass>(
             TABLE,
             "retention_class",
-            &column::<String>(row, 9)?,
+            &column::<String>(row, 10)?,
         )?,
         created_by_event_id: opt_id_from_sql::<EventId>(
             TABLE,
             "created_by_event_id",
-            opt_text(row, 10)?,
+            opt_text(row, 11)?,
         )?,
-        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 11)?)?,
+        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 12)?)?,
     })
 }
 

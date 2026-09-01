@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! BEGIN
-//!   INSERT event  task.state_updated
+//!   INSERT event  task.state.updated
 //!   UPDATE tasks  SET status = 'COMPLETED'
 //! COMMIT
 //!   → publish to live subscribers

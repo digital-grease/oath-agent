@@ -7,13 +7,15 @@
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
+use oath_core::checkpoint::LedgerCursor;
+use oath_core::event::GlobalSeq;
 use oath_core::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
 
 use super::{
-    apply_versioned_update, classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql,
-    opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql, u64_from_sql,
-    u64_to_sql,
+    VersionedTable, apply_versioned_update, classify_insert_error, column, enum_from_sql,
+    enum_to_sql, id_from_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql,
+    timestamp_from_sql, u64_from_sql, u64_to_sql,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -21,8 +23,8 @@ const TABLE: &str = "sessions";
 const ENTITY: &str = "session";
 
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
-                       parent_session_id, fork_event_id, current_task_id, active_worker_id, \
-                       created_at, updated_at, version";
+                       parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
+                       active_worker_id, created_at, updated_at, version";
 
 /// Insert a new session.
 ///
@@ -33,9 +35,10 @@ const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
 pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
-                               parent_session_id, fork_event_id, current_task_id,
-                               active_worker_id, created_at, updated_at, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                               parent_session_id, fork_event_id, fork_global_seq,
+                               current_task_id, active_worker_id, created_at, updated_at,
+                               version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -43,7 +46,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
             enum_to_sql(&session.status)?,
             enum_to_sql(&session.lifecycle)?,
             session.parent_session_id.map(|id| id.to_string()),
-            session.fork_event_id.map(|id| id.to_string()),
+            session.fork_cursor.map(|c| c.event_id.to_string()),
+            session
+                .fork_cursor
+                .map(|c| u64_to_sql(TABLE, "fork_global_seq", c.global_seq.get()))
+                .transpose()?,
             session.current_task_id.map(|id| id.to_string()),
             session.active_worker_id.map(|id| id.to_string()),
             session.created_at.to_rfc3339(),
@@ -73,8 +80,11 @@ pub(crate) fn set_status(
     let id = session_id.to_string();
     apply_versioned_update(
         tx,
-        ENTITY,
-        TABLE,
+        VersionedTable {
+            entity: ENTITY,
+            table: TABLE,
+            key_column: "id",
+        },
         &id,
         expected_version,
         "UPDATE sessions SET status = ?1, updated_at = ?2, version = version + 1
@@ -103,8 +113,11 @@ pub(crate) fn set_root_agent(
     let id = session_id.to_string();
     apply_versioned_update(
         tx,
-        ENTITY,
-        TABLE,
+        VersionedTable {
+            entity: ENTITY,
+            table: TABLE,
+            key_column: "id",
+        },
         &id,
         expected_version,
         "UPDATE sessions SET root_agent_id = ?1, updated_at = ?2, version = version + 1
@@ -193,16 +206,34 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
             "parent_session_id",
             opt_text(row, 5)?,
         )?,
-        fork_event_id: opt_id_from_sql::<EventId>(TABLE, "fork_event_id", opt_text(row, 6)?)?,
-        current_task_id: opt_id_from_sql::<TaskId>(TABLE, "current_task_id", opt_text(row, 7)?)?,
+        // Both halves of the cursor or neither; the table's CHECK makes a
+        // half-set pair unwritable, so seeing one would mean it was dropped.
+        fork_cursor: match (
+            opt_id_from_sql::<EventId>(TABLE, "fork_event_id", opt_text(row, 6)?)?,
+            column::<Option<i64>>(row, 7)?,
+        ) {
+            (Some(event_id), Some(seq)) => Some(LedgerCursor::new(
+                event_id,
+                GlobalSeq::new(u64_from_sql(TABLE, "fork_global_seq", seq)?),
+            )),
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::corrupt(
+                    TABLE,
+                    "fork_cursor",
+                    "exactly one half of the fork cursor is set",
+                ));
+            }
+        },
+        current_task_id: opt_id_from_sql::<TaskId>(TABLE, "current_task_id", opt_text(row, 8)?)?,
         active_worker_id: opt_id_from_sql::<WorkerId>(
             TABLE,
             "active_worker_id",
-            opt_text(row, 8)?,
+            opt_text(row, 9)?,
         )?,
-        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 9)?)?,
-        updated_at: timestamp_from_sql(TABLE, "updated_at", &column::<String>(row, 10)?)?,
-        version: u64_from_sql(TABLE, "version", column::<i64>(row, 11)?)?,
+        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 10)?)?,
+        updated_at: timestamp_from_sql(TABLE, "updated_at", &column::<String>(row, 11)?)?,
+        version: u64_from_sql(TABLE, "version", column::<i64>(row, 12)?)?,
     })
 }
 

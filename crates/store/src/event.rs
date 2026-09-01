@@ -95,8 +95,51 @@ pub enum StateMutation {
         /// How it ended.
         status: oath_core::session::TurnStatus,
     },
-    /// Record a task.
+    /// Record a task contract.
     InsertTask(Box<oath_core::task::Task>),
+    /// Record a task's initial execution state.
+    ///
+    /// Separate from [`StateMutation::InsertTask`] because the two records have
+    /// separate lifetimes and separate versions.
+    InsertTaskState(Box<oath_core::task::TaskState>),
+    /// Amend a task's contract.
+    ///
+    /// Deliberately a distinct mutation from
+    /// [`StateMutation::SetTaskStatus`]: a model-produced task-state proposal
+    /// reaches the status path and cannot reach this one, so it cannot rewrite
+    /// what the work is being judged against.
+    AmendTaskContract {
+        /// Which task.
+        task_id: TaskId,
+        /// The new objective.
+        objective: String,
+        /// The new deliverable.
+        deliverable: Option<String>,
+        /// The new success criteria.
+        success_criteria: Vec<String>,
+        /// The contract version the caller believes is current.
+        expected_contract_version: u64,
+    },
+    /// Assign or reassign a task's agent.
+    ///
+    /// Not a contract amendment: who does the work does not change what was
+    /// asked, so this touches the contract row without moving
+    /// `contract_version`.
+    SetTaskAssignedAgent {
+        /// Which task.
+        task_id: TaskId,
+        /// The agent now responsible, or `None` to unassign.
+        agent_id: Option<AgentId>,
+    },
+    /// Point a task's execution state at a plan version.
+    SetTaskPlanRef {
+        /// Which task.
+        task_id: TaskId,
+        /// The plan version now in force.
+        plan: oath_core::task::TaskPlanRef,
+        /// The state version the caller believes is current.
+        expected_version: u64,
+    },
     /// Move a task to a new status, checking the expected version.
     SetTaskStatus {
         /// Which task.
@@ -460,15 +503,42 @@ fn apply_mutation(
             session::complete_turn(tx, *turn_id, *status, now)?;
         }
         StateMutation::InsertTask(t) => task::insert(tx, t)?,
+        StateMutation::InsertTaskState(st) => task::insert_state(tx, st)?,
+        StateMutation::AmendTaskContract {
+            task_id,
+            objective,
+            deliverable,
+            success_criteria,
+            expected_contract_version,
+        } => {
+            task::amend(
+                tx,
+                *task_id,
+                objective,
+                deliverable.as_deref(),
+                success_criteria,
+                *expected_contract_version,
+                now,
+            )?;
+        }
+        StateMutation::SetTaskAssignedAgent { task_id, agent_id } => {
+            task::set_assigned_agent(tx, *task_id, *agent_id)?;
+        }
+        StateMutation::SetTaskPlanRef {
+            task_id,
+            plan,
+            expected_version,
+        } => {
+            task::set_plan_ref(tx, *task_id, *plan, *expected_version, now)?;
+        }
         StateMutation::SetTaskStatus {
             task_id,
             status,
             expected_version,
         } => {
-            // A terminal status stamps `completed_at`; a non-terminal one leaves
-            // it alone, so a task that reopens does not carry a stale end time.
-            let completed_at = status.is_terminal().then_some(now);
-            task::set_status(tx, *task_id, *status, *expected_version, now, completed_at)?;
+            // Status is execution progress, so this writes `task_state` and never
+            // the contract.
+            task::set_status(tx, *task_id, *status, *expected_version, now)?;
         }
         StateMutation::InsertAgentProfile(p) => agent::insert_profile(tx, p)?,
         StateMutation::InsertAgent(a) => agent::insert_agent(tx, a)?,

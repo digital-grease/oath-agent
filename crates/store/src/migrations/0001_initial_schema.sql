@@ -49,12 +49,17 @@ CREATE TABLE sessions (
     -- Host-owned unless explicitly opted out (session doc).
     lifecycle         TEXT NOT NULL DEFAULT 'HOST_OWNED',
     parent_session_id TEXT REFERENCES sessions(id),
+    -- A LedgerCursor (02): both halves or neither. A per-stream sequence cannot
+    -- express a session-wide historical cut.
     fork_event_id     TEXT,
+    fork_global_seq   INTEGER,
     current_task_id   TEXT,
     active_worker_id  TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
-    version           INTEGER NOT NULL DEFAULT 1
+    version           INTEGER NOT NULL DEFAULT 1,
+
+    CHECK ((fork_event_id IS NULL) = (fork_global_seq IS NULL))
 ) STRICT;
 
 CREATE INDEX sessions_principal_idx ON sessions(principal_id, created_at);
@@ -77,26 +82,55 @@ CREATE INDEX turns_session_idx ON turns(session_id, started_at);
 -- Tasks
 -- ------------------------------------------------------------------------------
 
+-- `tasks` is the durable responsibility *contract* (02): what was assigned and
+-- what counts as done. It carries no lifecycle status — `contract_version`
+-- advances only on a contract amendment, never on progress.
 CREATE TABLE tasks (
-    id                TEXT PRIMARY KEY,
-    session_id        TEXT NOT NULL REFERENCES sessions(id),
-    parent_task_id    TEXT REFERENCES tasks(id),
-    assigned_agent_id TEXT,
-    objective         TEXT NOT NULL,
-    deliverable       TEXT,
-    -- Success criteria are a list of short strings with no independent identity
-    -- or query need, so JSON is appropriate here.
-    success_criteria  TEXT NOT NULL DEFAULT '[]',
-    status            TEXT NOT NULL,
-    created_at        TEXT NOT NULL,
-    updated_at        TEXT NOT NULL,
-    completed_at      TEXT,
-    version           INTEGER NOT NULL DEFAULT 1
+    id                  TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL REFERENCES sessions(id),
+    parent_task_id      TEXT REFERENCES tasks(id),
+    assigned_agent_id   TEXT,
+    objective           TEXT NOT NULL,
+    deliverable         TEXT,
+    -- Short string lists with no independent identity or query need.
+    success_criteria    TEXT NOT NULL DEFAULT '[]',
+    initial_constraints TEXT NOT NULL DEFAULT '[]',
+    budget_id           TEXT,
+    result_schema       TEXT,
+    contract_version    INTEGER NOT NULL DEFAULT 1,
+    created_at          TEXT NOT NULL,
+    amended_at          TEXT
 ) STRICT;
+
+-- `task_state` is mutable execution progress, one row per task (02). Its
+-- `version` is optimistic concurrency for progress and is independent of
+-- `tasks.contract_version`: advancing one must never advance the other, which is
+-- what makes "did the agent move the goalposts?" answerable from the record.
+CREATE TABLE task_state (
+    task_id               TEXT PRIMARY KEY REFERENCES tasks(id),
+    version               INTEGER NOT NULL DEFAULT 1,
+    status                TEXT NOT NULL,
+    current_plan_task_id  TEXT,
+    current_plan_version  INTEGER,
+    active_constraint_ids TEXT NOT NULL DEFAULT '[]',
+    completed             TEXT NOT NULL DEFAULT '[]',
+    current               TEXT NOT NULL DEFAULT '[]',
+    blocked               TEXT NOT NULL DEFAULT '[]',
+    active_files          TEXT NOT NULL DEFAULT '[]',
+    active_symbols        TEXT NOT NULL DEFAULT '[]',
+    active_artifacts      TEXT NOT NULL DEFAULT '[]',
+    unresolved            TEXT NOT NULL DEFAULT '[]',
+    updated_at            TEXT NOT NULL,
+    source_events         TEXT NOT NULL DEFAULT '[]',
+
+    -- A plan reference is (task_id, version) or neither.
+    CHECK ((current_plan_task_id IS NULL) = (current_plan_version IS NULL))
+) STRICT;
+
+CREATE INDEX task_state_status_idx ON task_state(status, updated_at);
 
 CREATE INDEX tasks_session_idx ON tasks(session_id, created_at);
 CREATE INDEX tasks_parent_idx ON tasks(parent_task_id);
-CREATE INDEX tasks_status_idx ON tasks(status, updated_at);
 
 -- ------------------------------------------------------------------------------
 -- Agents
@@ -158,6 +192,8 @@ CREATE TABLE artifacts (
     sensitivity         TEXT NOT NULL,
     storage_backend     TEXT NOT NULL,
     storage_key         TEXT NOT NULL,
+    -- Typed encryption metadata as JSON, never key material.
+    encryption          TEXT,
     retention_class     TEXT NOT NULL,
     created_by_event_id TEXT,
     created_at          TEXT NOT NULL
@@ -338,6 +374,29 @@ CREATE TABLE inference_invocations (
 ) STRICT;
 
 CREATE INDEX inference_invocations_route_idx ON inference_invocations(route_decision_id);
+
+-- ------------------------------------------------------------------------------
+-- Checkpoints
+-- ------------------------------------------------------------------------------
+
+-- Accelerates resume; never authoritative over later events. The LedgerCursor
+-- is stored as its two halves so the pair can be verified on load.
+CREATE TABLE runtime_checkpoints (
+    id                       TEXT PRIMARY KEY,
+    session_id               TEXT NOT NULL REFERENCES sessions(id),
+    at_event_id              TEXT NOT NULL,
+    at_global_seq            INTEGER NOT NULL,
+    task_state_version       INTEGER,
+    context_checkpoint_id    TEXT,
+    workspace_snapshot_ref   TEXT,
+    memory_watermark         INTEGER,
+    child_registry_watermark INTEGER,
+    kernel_snapshot_artifact TEXT,
+    created_at               TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX runtime_checkpoints_session_idx
+    ON runtime_checkpoints(session_id, at_global_seq);
 
 -- ------------------------------------------------------------------------------
 -- Projections
