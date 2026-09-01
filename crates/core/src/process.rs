@@ -1,0 +1,146 @@
+//! Host-supervised processes.
+//!
+//! Long-running processes belong to the execution runtime's process supervisor,
+//! not solely to a Python `subprocess` object.
+//!
+//! And daemon topology: **a stored PID is not a durable process identity.**
+//! [`ProcessLifecycleClass`] therefore has exactly two members, and there is
+//! deliberately no way to construct a `SupervisedDurable` process from a PID
+//! alone.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AgentId, ArtifactId, ProcessId, SandboxId, TaskId, WorkspaceId};
+use crate::time::Timestamp;
+
+/// How durable a registered host process is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessLifecycleClass {
+    /// Survives context compaction, frontend disconnect, and Python-kernel
+    /// restart, but is **not** promised to survive loss of the authoritative
+    /// supervisor.
+    Attached,
+    /// Launched through a durable supervisor backend that can prove process
+    /// identity across a daemon or worker restart.
+    SupervisedDurable,
+}
+
+impl ProcessLifecycleClass {
+    /// Whether this class may be reattached after the supervisor restarts.
+    ///
+    /// Only [`ProcessLifecycleClass::SupervisedDurable`] may, and only via a
+    /// backend that can establish identity — never from a persisted PID.
+    #[must_use]
+    pub const fn may_reattach_across_supervisor_restart(self) -> bool {
+        matches!(self, Self::SupervisedDurable)
+    }
+}
+
+/// How a durable supervisor proves a process is the one it thinks it is.
+///
+/// Deliberately not a PID: PIDs are recycled, so a PID match is not identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SupervisorIdentity {
+    /// Which supervisor backend owns the process.
+    pub backend: String,
+    /// The backend's own durable handle for it.
+    pub handle: String,
+}
+
+/// Lifecycle of a supervised process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessStatus {
+    /// Being launched.
+    Starting,
+    /// Running.
+    Running,
+    /// Alive but idle.
+    Waiting,
+    /// Exited with a status.
+    Exited,
+    /// Failed to run.
+    Failed,
+    /// Terminated by request.
+    Cancelled,
+    /// The supervisor can no longer confirm its state.
+    Lost,
+}
+
+/// A command as an executable plus an argument vector.
+///
+/// The design requires argv-based launch rather than an implicit shell command
+/// string. Shell interpretation is a separate execution path with its own
+/// capability, and is not reachable from this type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CommandLine {
+    /// The executable.
+    pub program: String,
+    /// Arguments, already split. Never re-parsed by a shell.
+    pub args: Vec<String>,
+}
+
+/// A host-supervised execution object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Process {
+    /// Stable identity.
+    pub id: ProcessId,
+    /// The agent that owns it.
+    pub owner_agent_id: Option<AgentId>,
+    /// The task it belongs to.
+    pub task_id: Option<TaskId>,
+    /// The workspace it runs against.
+    pub workspace_id: Option<WorkspaceId>,
+    /// The sandbox confining it.
+    ///
+    /// `None` only the runtime a sandbox to name; once there is one, an
+    /// effectful process without it is a bug, not a default.
+    pub sandbox_id: Option<SandboxId>,
+    /// What was run.
+    pub command: CommandLine,
+    /// How durable it is.
+    pub lifecycle_class: ProcessLifecycleClass,
+    /// How the supervisor identifies it, for durable processes.
+    pub supervisor_identity: Option<SupervisorIdentity>,
+    /// Lifecycle state.
+    pub status: ProcessStatus,
+    /// When it started.
+    pub started_at: Timestamp,
+    /// When it ended.
+    pub ended_at: Option<Timestamp>,
+    /// Captured stdout, as an artifact rather than inline.
+    pub stdout_artifact_id: Option<ArtifactId>,
+    /// Captured stderr, as an artifact rather than inline.
+    pub stderr_artifact_id: Option<ArtifactId>,
+    /// Exit code, once known.
+    pub exit_code: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_durable_processes_may_reattach() {
+        assert!(!ProcessLifecycleClass::Attached.may_reattach_across_supervisor_restart());
+        assert!(ProcessLifecycleClass::SupervisedDurable.may_reattach_across_supervisor_restart());
+    }
+
+    #[test]
+    fn a_command_is_argv_not_a_shell_string() {
+        let cmd = CommandLine {
+            program: "cargo".into(),
+            args: vec!["test".into(), "-p".into(), "oath-core".into()],
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert!(json.contains("\"args\""));
+        // There is no field a shell string could be smuggled through.
+        assert!(!json.contains("shell"));
+    }
+}

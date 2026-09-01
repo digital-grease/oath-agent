@@ -1,0 +1,617 @@
+//! Typed event payloads.
+//!
+//! "Payload is typed per event schema. Avoid generic arbitrary blobs as the
+//! primary schema. Rust domain event enums/typed structures should define
+//! current representation."
+//!
+//! The variants here are the "Initial Event Set" from event model. Security,
+//! workspace, and memory events expand afterward, with the milestones that own
+//! them.
+//!
+//! # Serialization
+//!
+//! [`DomainEvent`] is adjacently tagged: `{"type": "...", "data": {...}}`. The
+//! tag values are exactly the [`EventType`] names stored in the ledger's `type`
+//! column, so the same derive serves both whole-envelope JSONL export
+//! (event model) and split type/payload storage.
+
+use serde::{Deserialize, Serialize};
+
+use super::envelope::{EventType, SchemaVersion};
+use crate::ids::{
+    ArtifactId, ContextDemandId, ContextManifestId, DeploymentId, EventId, InferenceIntentId,
+    InvocationId, ModelId, OperationId, PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId,
+};
+use crate::inference::{FinishReason, ReasoningIntensity, Usage};
+use crate::operation::{OperationStatus, RecoveryStrategy};
+use crate::session::TurnStatus;
+use crate::task::TaskStatus;
+
+/// The largest text an event payload may carry inline.
+///
+/// Large logs, diffs, reports, traces, snapshots and screenshots MUST NOT be
+/// stored inline in event payloads. This bound turns that rule into something a
+/// test can check.
+///
+/// **Provisional.** The design suite fixes the rule but not the number. 8 KiB is
+/// large enough for ordinary chat turns and small enough that a captured build
+/// log cannot slip through. Revisit with real workloads.
+pub const MAX_INLINE_CONTENT_BYTES: usize = 8 * 1024;
+
+/// Text that is either small enough to inline or held as an artifact.
+///
+/// # What is and is not guaranteed
+///
+/// The variants are `#[non_exhaustive]`, so code outside this crate cannot build
+/// one with a struct literal and must go through [`ContentRef::inline`] or
+/// [`ContentRef::artifact`], both of which enforce
+/// [`MAX_INLINE_CONTENT_BYTES`].
+///
+/// Deserialization is deliberately **not** bounded. The ledger is append-only,
+/// and rejecting a payload an older build legitimately wrote would make history
+/// unreadable to fix a write-side problem on the read side. The enforcement
+/// point for what actually reaches the ledger is the event writer's own bound,
+/// which refuses an oversized payload at commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ContentRef {
+    /// Content small enough to live in the payload.
+    #[non_exhaustive]
+    Inline {
+        /// The content.
+        text: String,
+    },
+    /// Content that lives in the artifact store.
+    #[non_exhaustive]
+    Artifact {
+        /// Where the content lives.
+        artifact_id: ArtifactId,
+        /// A bounded observation of it, for readers that will not fetch it.
+        digest_text: String,
+    },
+}
+
+impl ContentRef {
+    /// Inline `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DomainError::TooLarge`] when `text` exceeds
+    /// [`MAX_INLINE_CONTENT_BYTES`]. Put it in the artifact store instead.
+    pub fn inline(text: impl Into<String>) -> crate::DomainResult<Self> {
+        let text = text.into();
+        if text.len() > MAX_INLINE_CONTENT_BYTES {
+            return Err(crate::DomainError::TooLarge {
+                field: "event payload inline content",
+                limit: MAX_INLINE_CONTENT_BYTES as u64,
+                actual: text.len() as u64,
+            });
+        }
+        Ok(Self::Inline { text })
+    }
+
+    /// Reference content held in the artifact store, with a bounded digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DomainError::TooLarge`] when the digest text itself
+    /// exceeds [`MAX_INLINE_CONTENT_BYTES`].
+    pub fn artifact(
+        artifact_id: ArtifactId,
+        digest_text: impl Into<String>,
+    ) -> crate::DomainResult<Self> {
+        let digest_text = digest_text.into();
+        if digest_text.len() > MAX_INLINE_CONTENT_BYTES {
+            return Err(crate::DomainError::TooLarge {
+                field: "event payload artifact digest",
+                limit: MAX_INLINE_CONTENT_BYTES as u64,
+                actual: digest_text.len() as u64,
+            });
+        }
+        Ok(Self::Artifact {
+            artifact_id,
+            digest_text,
+        })
+    }
+
+    /// The artifact holding the full content, when there is one.
+    #[must_use]
+    pub const fn artifact_id(&self) -> Option<ArtifactId> {
+        match self {
+            Self::Inline { .. } => None,
+            Self::Artifact { artifact_id, .. } => Some(*artifact_id),
+        }
+    }
+}
+
+/// A session came into existence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionCreated {
+    /// The new session.
+    pub session_id: SessionId,
+    /// Whose authority it exercises.
+    pub principal_id: PrincipalId,
+    /// The session it was forked from (lineage, not copying).
+    pub parent_session_id: Option<SessionId>,
+    /// The point in the parent's history it diverged at.
+    pub fork_event_id: Option<EventId>,
+}
+
+/// The user said something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct UserMessageReceived {
+    /// What was said.
+    pub content: ContentRef,
+}
+
+/// A continuation cycle began.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnStarted {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// What triggered the continuation.
+    pub trigger_event_id: EventId,
+}
+
+/// The pre-route context demand was estimated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextDemandPlanned {
+    /// The demand record.
+    pub context_demand_id: ContextDemandId,
+    /// Approximate tokens the mandatory material needs.
+    pub estimated_mandatory_tokens: u64,
+    /// Approximate tokens the desired material would additionally use.
+    pub estimated_desired_tokens: u64,
+    /// Tokens the response is expected to need.
+    pub expected_output_tokens: u64,
+}
+
+/// A model and deployment were chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteSelected {
+    /// The decision record, which carries candidates and exclusions.
+    pub route_decision_id: RouteDecisionId,
+    /// The intent being routed.
+    pub inference_intent_id: InferenceIntentId,
+    /// The model chosen.
+    pub selected_model_id: ModelId,
+    /// The deployment chosen.
+    pub selected_deployment_id: DeploymentId,
+    /// The effort requested.
+    pub reasoning_effort: ReasoningIntensity,
+}
+
+/// Final context compilation began, against a known route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextCompilationStarted {
+    /// The demand being satisfied.
+    pub context_demand_id: ContextDemandId,
+    /// The route whose constraints compilation runs against.
+    pub route_decision_id: RouteDecisionId,
+}
+
+/// Final context compilation produced a manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextCompiled {
+    /// The manifest.
+    pub context_manifest_id: ContextManifestId,
+    /// How many fragments were kept.
+    pub selected_fragment_count: u32,
+    /// How many candidates were dropped.
+    pub excluded_candidate_count: u32,
+    /// Tokens allocated to input.
+    pub input_budget: u64,
+    /// Tokens held back for output.
+    pub output_reserve: u64,
+}
+
+/// A model invocation began.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ModelInvocationStarted {
+    /// The invocation.
+    pub invocation_id: InvocationId,
+    /// The route used.
+    pub route_decision_id: RouteDecisionId,
+    /// What the model was given.
+    pub context_manifest_id: ContextManifestId,
+}
+
+/// A model invocation finished.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ModelInvocationCompleted {
+    /// The invocation.
+    pub invocation_id: InvocationId,
+    /// Why it stopped.
+    pub finish_reason: FinishReason,
+    /// Token and cost accounting.
+    pub usage: Usage,
+}
+
+/// The model asked for a tool.
+///
+/// A request is not an effect: the corresponding [`OperationStarted`] and
+/// [`OperationCompleted`] are separate events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ToolCallRequested {
+    /// The operation this request will become.
+    pub operation_id: OperationId,
+    /// Which tool was asked for.
+    pub tool_name: String,
+    /// The arguments, inline when small.
+    pub arguments: ContentRef,
+}
+
+/// An effectful operation started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationStarted {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// What kind of effect it is.
+    pub kind: String,
+    /// How an interruption may be recovered.
+    pub recovery_strategy: RecoveryStrategy,
+}
+
+/// An effectful operation finished successfully.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationCompleted {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// A bounded description of what happened.
+    pub observation: ContentRef,
+}
+
+/// An effectful operation did not succeed.
+///
+/// Carries the resulting [`OperationStatus`] rather than assuming failure, so
+/// that an ambiguous outcome is recorded as [`OperationStatus::Unknown`] instead
+/// of being flattened into "failed".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationFailed {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// How it was left.
+    pub status: OperationStatus,
+    /// A bounded description of the failure.
+    pub error: String,
+}
+
+/// Durable task state changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskStateUpdated {
+    /// The task.
+    pub task_id: TaskId,
+    /// Its new status.
+    pub status: TaskStatus,
+    /// The optimistic-concurrency version after the update.
+    pub version: u64,
+}
+
+/// The assistant produced a complete message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AssistantMessageCompleted {
+    /// The message.
+    pub content: ContentRef,
+}
+
+/// A continuation cycle ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnCompleted {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// How it ended.
+    pub status: TurnStatus,
+}
+
+/// A durable event's typed payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "type", content = "data")]
+#[non_exhaustive]
+pub enum DomainEvent {
+    /// See [`SessionCreated`].
+    #[serde(rename = "session.created")]
+    SessionCreated(SessionCreated),
+    /// See [`UserMessageReceived`].
+    #[serde(rename = "session.user_message_received")]
+    UserMessageReceived(UserMessageReceived),
+    /// See [`TurnStarted`].
+    #[serde(rename = "turn.started")]
+    TurnStarted(TurnStarted),
+    /// See [`ContextDemandPlanned`].
+    #[serde(rename = "context.demand_planned")]
+    ContextDemandPlanned(ContextDemandPlanned),
+    /// See [`RouteSelected`].
+    #[serde(rename = "inference.route_selected")]
+    RouteSelected(RouteSelected),
+    /// See [`ContextCompilationStarted`].
+    #[serde(rename = "context.compilation_started")]
+    ContextCompilationStarted(ContextCompilationStarted),
+    /// See [`ContextCompiled`].
+    #[serde(rename = "context.compiled")]
+    ContextCompiled(ContextCompiled),
+    /// See [`ModelInvocationStarted`].
+    #[serde(rename = "inference.invocation_started")]
+    ModelInvocationStarted(ModelInvocationStarted),
+    /// See [`ModelInvocationCompleted`].
+    #[serde(rename = "inference.invocation_completed")]
+    ModelInvocationCompleted(ModelInvocationCompleted),
+    /// See [`ToolCallRequested`].
+    #[serde(rename = "tool.call_requested")]
+    ToolCallRequested(ToolCallRequested),
+    /// See [`OperationStarted`].
+    #[serde(rename = "operation.started")]
+    OperationStarted(OperationStarted),
+    /// See [`OperationCompleted`].
+    #[serde(rename = "operation.completed")]
+    OperationCompleted(OperationCompleted),
+    /// See [`OperationFailed`].
+    #[serde(rename = "operation.failed")]
+    OperationFailed(OperationFailed),
+    /// See [`TaskStateUpdated`].
+    #[serde(rename = "task.state_updated")]
+    TaskStateUpdated(TaskStateUpdated),
+    /// See [`AssistantMessageCompleted`].
+    #[serde(rename = "session.assistant_message_completed")]
+    AssistantMessageCompleted(AssistantMessageCompleted),
+    /// See [`TurnCompleted`].
+    #[serde(rename = "turn.completed")]
+    TurnCompleted(TurnCompleted),
+}
+
+impl DomainEvent {
+    /// The type name stored in the ledger's `type` column.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: every name below is a compile-time literal that
+    /// satisfies [`EventType::new`], and `event_type_names_are_valid` proves it
+    /// for every variant.
+    #[must_use]
+    pub fn event_type(&self) -> EventType {
+        EventType::new(self.type_name()).expect("built-in event type names are valid")
+    }
+
+    /// The type name as a `&'static str`.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::SessionCreated(_) => "session.created",
+            Self::UserMessageReceived(_) => "session.user_message_received",
+            Self::TurnStarted(_) => "turn.started",
+            Self::ContextDemandPlanned(_) => "context.demand_planned",
+            Self::RouteSelected(_) => "inference.route_selected",
+            Self::ContextCompilationStarted(_) => "context.compilation_started",
+            Self::ContextCompiled(_) => "context.compiled",
+            Self::ModelInvocationStarted(_) => "inference.invocation_started",
+            Self::ModelInvocationCompleted(_) => "inference.invocation_completed",
+            Self::ToolCallRequested(_) => "tool.call_requested",
+            Self::OperationStarted(_) => "operation.started",
+            Self::OperationCompleted(_) => "operation.completed",
+            Self::OperationFailed(_) => "operation.failed",
+            Self::TaskStateUpdated(_) => "task.state_updated",
+            Self::AssistantMessageCompleted(_) => "session.assistant_message_completed",
+            Self::TurnCompleted(_) => "turn.completed",
+        }
+    }
+
+    /// This payload's current schema version.
+    ///
+    /// Versions advance per event type, independently of the database schema.
+    /// Every type is at v1 at.
+    #[must_use]
+    pub const fn schema_version(&self) -> SchemaVersion {
+        SchemaVersion::V1
+    }
+
+    /// The artifacts this payload's content lives in, if any.
+    ///
+    /// Used to check that an event's declared `artifact_refs` cover everything
+    /// its payload points at.
+    #[must_use]
+    pub fn referenced_artifacts(&self) -> Vec<ArtifactId> {
+        let content = match self {
+            Self::UserMessageReceived(e) => Some(&e.content),
+            Self::AssistantMessageCompleted(e) => Some(&e.content),
+            Self::ToolCallRequested(e) => Some(&e.arguments),
+            Self::OperationCompleted(e) => Some(&e.observation),
+            _ => None,
+        };
+        content
+            .and_then(ContentRef::artifact_id)
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_variants() -> Vec<DomainEvent> {
+        vec![
+            DomainEvent::SessionCreated(SessionCreated {
+                session_id: SessionId::generate(),
+                principal_id: PrincipalId::generate(),
+                parent_session_id: None,
+                fork_event_id: None,
+            }),
+            DomainEvent::UserMessageReceived(UserMessageReceived {
+                content: ContentRef::inline("hi").unwrap(),
+            }),
+            DomainEvent::TurnStarted(TurnStarted {
+                turn_id: TurnId::generate(),
+                trigger_event_id: EventId::generate(),
+            }),
+            DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
+                context_demand_id: ContextDemandId::generate(),
+                estimated_mandatory_tokens: 1,
+                estimated_desired_tokens: 2,
+                expected_output_tokens: 3,
+            }),
+            DomainEvent::RouteSelected(RouteSelected {
+                route_decision_id: RouteDecisionId::generate(),
+                inference_intent_id: InferenceIntentId::generate(),
+                selected_model_id: ModelId::generate(),
+                selected_deployment_id: DeploymentId::generate(),
+                reasoning_effort: ReasoningIntensity::Medium,
+            }),
+            DomainEvent::ContextCompilationStarted(ContextCompilationStarted {
+                context_demand_id: ContextDemandId::generate(),
+                route_decision_id: RouteDecisionId::generate(),
+            }),
+            DomainEvent::ContextCompiled(ContextCompiled {
+                context_manifest_id: ContextManifestId::generate(),
+                selected_fragment_count: 4,
+                excluded_candidate_count: 2,
+                input_budget: 1000,
+                output_reserve: 500,
+            }),
+            DomainEvent::ModelInvocationStarted(ModelInvocationStarted {
+                invocation_id: InvocationId::generate(),
+                route_decision_id: RouteDecisionId::generate(),
+                context_manifest_id: ContextManifestId::generate(),
+            }),
+            DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+                invocation_id: InvocationId::generate(),
+                finish_reason: FinishReason::Stop,
+                usage: Usage::default(),
+            }),
+            DomainEvent::ToolCallRequested(ToolCallRequested {
+                operation_id: OperationId::generate(),
+                tool_name: "inspect.file".into(),
+                arguments: ContentRef::inline("{}").unwrap(),
+            }),
+            DomainEvent::OperationStarted(OperationStarted {
+                operation_id: OperationId::generate(),
+                kind: "workspace.read".into(),
+                recovery_strategy: RecoveryStrategy::SafeRetry,
+            }),
+            DomainEvent::OperationCompleted(OperationCompleted {
+                operation_id: OperationId::generate(),
+                observation: ContentRef::inline("ok").unwrap(),
+            }),
+            DomainEvent::OperationFailed(OperationFailed {
+                operation_id: OperationId::generate(),
+                status: OperationStatus::Unknown,
+                error: "connection reset before confirmation".into(),
+            }),
+            DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                task_id: TaskId::generate(),
+                status: TaskStatus::Running,
+                version: 2,
+            }),
+            DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
+                content: ContentRef::inline("done").unwrap(),
+            }),
+            DomainEvent::TurnCompleted(TurnCompleted {
+                turn_id: TurnId::generate(),
+                status: TurnStatus::Completed,
+            }),
+        ]
+    }
+
+    #[test]
+    fn the_initial_event_set_is_complete() {
+        // Event model lists sixteen events as the minimum useful set.
+        assert_eq!(all_variants().len(), 16);
+    }
+
+    #[test]
+    fn event_type_names_are_valid_and_unique() {
+        let mut names = std::collections::BTreeSet::new();
+        for event in all_variants() {
+            let ty = event.event_type();
+            assert!(
+                names.insert(ty.as_str().to_owned()),
+                "duplicate event type {ty}"
+            );
+            // Namespaces come from event model.
+            assert!(
+                matches!(
+                    ty.namespace(),
+                    "session" | "turn" | "task" | "context" | "inference" | "tool" | "operation"
+                ),
+                "unexpected namespace {:?}",
+                ty.namespace()
+            );
+        }
+    }
+
+    #[test]
+    fn every_variant_round_trips_through_its_wire_form() {
+        for event in all_variants() {
+            let json = serde_json::to_string(&event).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                value["type"].as_str().unwrap(),
+                event.type_name(),
+                "the serde tag must equal the stored type name"
+            );
+            assert_eq!(serde_json::from_str::<DomainEvent>(&json).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn oversized_content_cannot_be_inlined() {
+        let big = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
+        let err = ContentRef::inline(&big).unwrap_err();
+        assert!(matches!(err, crate::DomainError::TooLarge { .. }));
+        // The only way to record it is through the artifact store.
+        let artifact = ArtifactId::generate();
+        let reference = ContentRef::artifact(artifact, "8193 bytes of output").unwrap();
+        assert_eq!(reference.artifact_id(), Some(artifact));
+    }
+
+    #[test]
+    fn exactly_at_the_limit_is_allowed() {
+        let exact = "x".repeat(MAX_INLINE_CONTENT_BYTES);
+        assert!(ContentRef::inline(exact).is_ok());
+    }
+
+    #[test]
+    fn payload_artifacts_are_discoverable() {
+        let artifact = ArtifactId::generate();
+        let event = DomainEvent::OperationCompleted(OperationCompleted {
+            operation_id: OperationId::generate(),
+            observation: ContentRef::artifact(artifact, "1200 lines").unwrap(),
+        });
+        assert_eq!(event.referenced_artifacts(), vec![artifact]);
+
+        let inline = DomainEvent::OperationCompleted(OperationCompleted {
+            operation_id: OperationId::generate(),
+            observation: ContentRef::inline("ok").unwrap(),
+        });
+        assert!(inline.referenced_artifacts().is_empty());
+    }
+
+    #[test]
+    fn an_ambiguous_operation_outcome_is_representable() {
+        // `OperationFailed` must be able to say "I do not know", rather than
+        // forcing an ambiguous outcome into a definite failure.
+        let event = DomainEvent::OperationFailed(OperationFailed {
+            operation_id: OperationId::generate(),
+            status: OperationStatus::Unknown,
+            error: "timeout".into(),
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["data"]["status"], "UNKNOWN");
+    }
+}

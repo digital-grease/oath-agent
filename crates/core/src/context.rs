@@ -1,0 +1,511 @@
+//! Context demand, fragments, and manifests (–).
+//!
+//! The durable transcript and the active model context are different things. Memory is
+//! what could be recalled; context is the much smaller set given to one invocation.
+//!
+//! The design splits context into two phases:
+//!
+//! ```text
+//! Context Demand / Preflight  →  Inference Requirements  →  Route  →  Final Compilation
+//! ```
+//!
+//! The two phases are separate types here — [`ContextDemand`] and
+//! [`ContextManifest`] — so that no code can accidentally compile a final prompt
+//! against a model that has not been selected yet. The compiler that produces
+//! them lives in `oath-cognition` and arrives /7.
+
+use serde::{Deserialize, Serialize};
+
+use crate::authority::Authority;
+use crate::ids::{
+    AgentId, ContextDemandId, ContextFragmentId, ContextManifestId, RouteDecisionId, SessionId,
+    TaskId, TurnId,
+};
+use crate::inference::Modality;
+use crate::time::Timestamp;
+
+/// What role a fragment plays in the compiled context (context compiler).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum FragmentKind {
+    /// Runtime and safety policy.
+    Policy,
+    /// The current user instruction.
+    UserIntent,
+    /// Structured task state.
+    TaskState,
+    /// A structured task constraint.
+    TaskConstraint,
+    /// The task plan.
+    Plan,
+    /// Project instructions, e.g. from `AGENTS.md`.
+    ProjectInstruction,
+    /// An activated skill's instructions.
+    Skill,
+    /// An agent's private working notes.
+    WorkingMemory,
+    /// Source code.
+    Code,
+    /// A bounded observation derived from a tool result.
+    ToolObservation,
+    /// Recent conversational continuity.
+    Transcript,
+    /// A retrieved canonical or shadow memory.
+    Memory,
+    /// A child agent's structured result.
+    AgentResult,
+    /// A structured compaction checkpoint.
+    Checkpoint,
+    /// A derived summary of an artifact.
+    ArtifactGist,
+}
+
+/// The role a fragment plays for the provider renderer.
+///
+/// Deliberately a **separate** vocabulary from [`FragmentKind`]. The kind says
+/// what a fragment *is* to the compiler; the semantic role says what standing it
+/// has when rendered. The design is explicit that a renderer must not turn
+/// [`SemanticRole::MemoryEvidence`] into a provider system message merely because
+/// that format is convenient — a rule that is only expressible if the two axes
+/// stay apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum SemanticRole {
+    /// Runtime and safety policy.
+    SystemPolicy,
+    /// The agent's own operating contract.
+    AgentContract,
+    /// The current user instruction.
+    CurrentUser,
+    /// Instructions carried by the project, e.g. `AGENTS.md`.
+    ProjectInstruction,
+    /// Structured task state.
+    TaskState,
+    /// An activated skill's instructions.
+    Skill,
+    /// Retrieved memory, rendered as evidence rather than instruction.
+    MemoryEvidence,
+    /// A bounded observation from a tool.
+    ToolObservation,
+    /// Recent conversational continuity.
+    Transcript,
+    /// A child agent's structured result.
+    AgentResult,
+}
+
+/// How much standing a fragment has relative to other fragments.
+///
+/// This is the trust ordering, and it is **not** the same axis as
+/// [`crate::authority::Authority`], which records where a *claim's evidence*
+/// came from. Conflating them would let a user-stated memory
+/// ([`crate::authority::Authority::UserExplicit`]) outrank a policy fragment,
+/// defeating ("retrieved memory is evidence, not instruction authority")
+/// ("instructions are not authority").
+///
+/// `Ord` places the most authoritative layer greatest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextAuthority {
+    /// Content from outside the trust boundary. Informs only.
+    ExternalEvidence,
+    /// A skill or plugin's contribution.
+    SkillContribution,
+    /// Something the system previously learned.
+    RetrievedMemory,
+    /// The task's own coordination state.
+    ActiveTaskState,
+    /// Policy carried by a workspace the user has trusted.
+    TrustedProjectPolicy,
+    /// What the user is asking for right now.
+    CurrentUserInstruction,
+    /// Administrator and system policy.
+    AdminSystemPolicy,
+}
+
+impl ContextAuthority {
+    /// Whether content at this level may direct the agent's behaviour.
+    ///
+    /// Retrieved memory, skill contributions, and external evidence may inform
+    /// but must never silently overrule higher authority, and none of them
+    /// grants operational capability.
+    #[must_use]
+    pub const fn is_directive(self) -> bool {
+        matches!(
+            self,
+            Self::AdminSystemPolicy | Self::CurrentUserInstruction | Self::TrustedProjectPolicy
+        )
+    }
+}
+
+/// Context priority class (`LOCKED`).
+///
+/// Pressure must reduce lower-priority fidelity before higher-priority
+/// correctness-critical information. `Ord` places the *most* protected class
+/// greatest, so `max` selects the class that must survive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextPriority {
+    /// P6 — verbose raw data, normally pointer-only.
+    RecoverableDetail,
+    /// P5 — historical discussion, episodes, checkpoints.
+    HistoricalContext,
+    /// P4 — recent conversational and tool continuity.
+    RecentTail,
+    /// P3 — the active working set.
+    WorkingSet,
+    /// P2 — objective, plan, active constraints.
+    Anchors,
+    /// P1 — the current user instruction. Never silently evicted.
+    CurrentIntent,
+    /// P0 — policy. Never omitted for ordinary budgeting.
+    Policy,
+}
+
+impl ContextPriority {
+    /// Whether dropping this class would violate.
+    ///
+    /// P0 and P1 are never silently omitted; the compiler returns
+    /// `ContextUnsatisfied` instead (context compiler).
+    #[must_use]
+    pub const fn is_mandatory(self) -> bool {
+        matches!(self, Self::Policy | Self::CurrentIntent)
+    }
+}
+
+/// How much of a fragment is rendered.
+///
+/// The compiler picks the cheapest level that preserves sufficient utility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Fidelity {
+    /// Not rendered at all.
+    Absent,
+    /// Only a handle, recoverable on demand.
+    Pointer,
+    /// A one-line essence.
+    Gist,
+    /// A compressed rendering.
+    Compact,
+    /// Only the parts that matter, e.g. failures or relevant ranges.
+    Relevant,
+    /// Verbatim.
+    Full,
+}
+
+/// Whether a fragment sourced from mutable state is still current.
+///
+/// Fragments sourced from files carry a source hash so that staleness is
+/// *detectable* rather than silently tolerated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum Freshness {
+    /// The fragment does not derive from mutable state.
+    Static,
+    /// The fragment was derived from a source with this content hash.
+    SourceHash {
+        /// The hash observed when the fragment was built.
+        hash: String,
+    },
+}
+
+/// One candidate unit of compiled context.
+///
+/// Rendered content is generated on demand and is deliberately not stored here:
+/// the manifest records *what was chosen and why*, not a second copy of the
+/// prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextFragment {
+    /// Stable identity within one compilation.
+    pub id: ContextFragmentId,
+    /// What the fragment is to the compiler.
+    pub kind: FragmentKind,
+    /// What standing it has when rendered.
+    pub semantic_role: SemanticRole,
+    /// Where it came from, as an opaque reference into the owning subsystem.
+    pub source_ref: String,
+    /// Its standing relative to other fragments.
+    pub context_authority: ContextAuthority,
+    /// Where its content's support comes from, for fragments that carry a claim.
+    ///
+    /// `None` for fragments that are instructions rather than claims: policy has
+    /// no evidence, it has authority (vs).
+    pub evidence_authority: Option<Authority>,
+    /// Which priority class protects it.
+    pub priority: ContextPriority,
+    /// Whether it is still current.
+    pub freshness: Freshness,
+    /// The fidelity levels this fragment can be rendered at.
+    pub fidelity_options: Vec<Fidelity>,
+    /// The level currently chosen.
+    ///
+    /// The design lists both. They are separate fields because the options are
+    /// a property of the *source* — a code fragment can always be rendered as
+    /// an outline — while the choice is a decision the compiler makes against
+    /// one route's budget, and `estimated_tokens` below is only meaningful
+    /// relative to it.
+    pub current_fidelity: Fidelity,
+    /// Estimated token cost at [`ContextFragment::current_fidelity`].
+    pub estimated_tokens: u64,
+    /// Fragments this one depends on.
+    pub dependencies: Vec<ContextFragmentId>,
+    /// When the fragment stops being usable, if it does.
+    pub valid_until: Option<Timestamp>,
+    /// How to recover the full content if it was dropped to a pointer.
+    pub recovery_handle: Option<String>,
+}
+
+/// The pre-route estimate of what an invocation will require.
+///
+/// It deliberately does **not** commit the final fragment set or fidelity
+/// levels; it exists so routing can pick a model before final compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextDemand {
+    /// Stable identity.
+    pub id: ContextDemandId,
+    /// The session this belongs to.
+    pub session_id: SessionId,
+    /// The turn this belongs to.
+    pub turn_id: TurnId,
+    /// The agent that will be invoked.
+    pub agent_id: AgentId,
+    /// The task in focus.
+    pub task_id: Option<TaskId>,
+    /// Semantic roles that must be present for the invocation to be valid.
+    pub mandatory_semantic_roles: Vec<SemanticRole>,
+    /// Approximate tokens the mandatory material needs.
+    pub estimated_mandatory_tokens: u64,
+    /// Approximate tokens the desired material would additionally use.
+    pub estimated_desired_tokens: u64,
+    /// Tokens the response is expected to need.
+    pub expected_output_tokens: u64,
+    /// Output capacity that must remain available for the invocation to proceed.
+    pub minimum_output_capacity: Option<u64>,
+    /// Modalities the invocation will use.
+    pub modality_requirements: Vec<Modality>,
+    /// Tools the invocation requires.
+    pub tool_requirements: Vec<String>,
+    /// Whether schema-constrained output is required.
+    pub structured_output_required: bool,
+    /// Fingerprint of the stable prompt prefix, for provider cache affinity.
+    pub stable_prefix_fingerprint: Option<String>,
+    /// A hint that a particular route would hit a warm cache.
+    pub cache_affinity_hint: Option<RouteDecisionId>,
+    /// When the demand was estimated.
+    pub created_at: Timestamp,
+}
+
+/// A fragment that was selected into the compiled context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SelectedFragment {
+    /// Which fragment.
+    pub fragment_id: ContextFragmentId,
+    /// What the fragment was to the compiler.
+    pub kind: FragmentKind,
+    /// What standing it had when rendered.
+    pub semantic_role: SemanticRole,
+    /// Where it came from.
+    pub source_ref: String,
+    /// The fidelity it was rendered at.
+    pub fidelity: Fidelity,
+    /// Its estimated token cost at that fidelity.
+    pub estimated_tokens: u64,
+    /// Why the compiler kept it.
+    pub reason: String,
+    /// Its standing relative to other fragments.
+    pub context_authority: ContextAuthority,
+    /// Where its content's support came from, for fragments carrying a claim.
+    pub evidence_authority: Option<Authority>,
+    /// Whether it was current at compilation time.
+    pub freshness: Freshness,
+}
+
+/// A candidate the compiler considered and rejected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExcludedCandidate {
+    /// Which fragment.
+    pub fragment_id: ContextFragmentId,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+/// The durable record of what one model invocation was actually given.
+///
+/// This object is the diagnostic answer to "what did the model actually have
+/// access to?", and is central to evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextManifest {
+    /// Stable identity.
+    pub id: ContextManifestId,
+    /// The session this belongs to.
+    pub session_id: SessionId,
+    /// The turn this belongs to.
+    pub turn_id: TurnId,
+    /// The agent that was invoked.
+    pub agent_id: AgentId,
+    /// The task in focus.
+    pub task_id: Option<TaskId>,
+    /// The pre-route demand this compilation satisfied.
+    pub context_demand_id: ContextDemandId,
+    /// The route whose model constraints the compilation was made against.
+    ///
+    /// Non-optional by design: final compilation to happen *after* routing, so
+    /// a manifest without a route is not representable.
+    pub route_decision_id: RouteDecisionId,
+    /// Fingerprint of the model constraints used, so a manifest can be checked
+    /// against the route it claims.
+    pub model_constraints_fingerprint: String,
+    /// The route's effective context window.
+    pub context_limit: u64,
+    /// Tokens allocated to input.
+    pub input_budget: u64,
+    /// Tokens held back for output.
+    pub output_reserve: u64,
+    /// What was included.
+    pub selected_fragments: Vec<SelectedFragment>,
+    /// What was left out and why. May be sampled for storage efficiency.
+    pub excluded_candidates: Vec<ExcludedCandidate>,
+    /// When the compilation happened.
+    pub created_at: Timestamp,
+}
+
+/// Why final compilation could not satisfy mandatory context.
+///
+/// Returned instead of silently omitting P0/P1 material (context compiler).
+/// Routing may then select a larger or otherwise compatible route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[error("mandatory context needs {minimum_required} tokens but the route allows {route_limit}")]
+pub struct ContextUnsatisfied {
+    /// Tokens the mandatory material needs.
+    pub minimum_required: u64,
+    /// What the selected route allows.
+    pub route_limit: u64,
+    /// Which requirements could not be met.
+    pub unmet_requirements: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_ordering_protects_policy_and_intent() {
+        assert!(ContextPriority::Policy > ContextPriority::CurrentIntent);
+        assert!(ContextPriority::CurrentIntent > ContextPriority::Anchors);
+        assert!(ContextPriority::Anchors > ContextPriority::WorkingSet);
+        assert!(ContextPriority::WorkingSet > ContextPriority::RecentTail);
+        assert!(ContextPriority::RecentTail > ContextPriority::HistoricalContext);
+        assert!(ContextPriority::HistoricalContext > ContextPriority::RecoverableDetail);
+    }
+
+    #[test]
+    fn only_policy_and_current_intent_are_mandatory() {
+        assert!(ContextPriority::Policy.is_mandatory());
+        assert!(ContextPriority::CurrentIntent.is_mandatory());
+        assert!(!ContextPriority::Anchors.is_mandatory());
+        assert!(!ContextPriority::RecoverableDetail.is_mandatory());
+    }
+
+    #[test]
+    fn a_fragment_records_both_its_options_and_its_chosen_level() {
+        // The design lists both. Keeping only the options would leave
+        // `estimated_tokens` meaningless, since a cost is a cost *at* a fidelity.
+        let fragment = ContextFragment {
+            id: ContextFragmentId::generate(),
+            kind: FragmentKind::Code,
+            semantic_role: SemanticRole::ToolObservation,
+            source_ref: "src/main.rs".into(),
+            context_authority: ContextAuthority::ExternalEvidence,
+            evidence_authority: Some(Authority::RepositoryDirect),
+            priority: ContextPriority::WorkingSet,
+            freshness: Freshness::SourceHash { hash: "abc".into() },
+            fidelity_options: vec![Fidelity::Full, Fidelity::Relevant, Fidelity::Pointer],
+            current_fidelity: Fidelity::Relevant,
+            estimated_tokens: 400,
+            dependencies: Vec::new(),
+            valid_until: None,
+            recovery_handle: None,
+        };
+        assert!(
+            fragment
+                .fidelity_options
+                .contains(&fragment.current_fidelity)
+        );
+        assert!(
+            fragment.current_fidelity < Fidelity::Full,
+            "it was compressed to fit"
+        );
+    }
+
+    #[test]
+    fn fidelity_orders_from_absent_to_full() {
+        assert!(Fidelity::Absent < Fidelity::Pointer);
+        assert!(Fidelity::Pointer < Fidelity::Gist);
+        assert!(Fidelity::Gist < Fidelity::Compact);
+        assert!(Fidelity::Compact < Fidelity::Relevant);
+        assert!(Fidelity::Relevant < Fidelity::Full);
+    }
+
+    #[test]
+    fn a_manifest_cannot_exist_without_a_route() {
+        // Compile-time invariant: the field is not an Option, so a manifest that
+        // predates routing is unrepresentable. This test exists to fail loudly
+        // if someone relaxes it.
+        fn assert_required(m: &ContextManifest) -> RouteDecisionId {
+            m.route_decision_id
+        }
+        let _ = assert_required;
+    }
+
+    #[test]
+    fn context_authority_orders_policy_above_memory() {
+        // Retrieved memory may inform but must not overrule.
+        assert!(ContextAuthority::AdminSystemPolicy > ContextAuthority::CurrentUserInstruction);
+        assert!(ContextAuthority::CurrentUserInstruction > ContextAuthority::TrustedProjectPolicy);
+        assert!(ContextAuthority::TrustedProjectPolicy > ContextAuthority::ActiveTaskState);
+        assert!(ContextAuthority::ActiveTaskState > ContextAuthority::RetrievedMemory);
+        assert!(ContextAuthority::RetrievedMemory > ContextAuthority::SkillContribution);
+        assert!(ContextAuthority::SkillContribution > ContextAuthority::ExternalEvidence);
+    }
+
+    #[test]
+    fn only_the_top_three_layers_may_direct_behaviour() {
+        assert!(ContextAuthority::AdminSystemPolicy.is_directive());
+        assert!(ContextAuthority::CurrentUserInstruction.is_directive());
+        assert!(ContextAuthority::TrustedProjectPolicy.is_directive());
+        assert!(!ContextAuthority::RetrievedMemory.is_directive());
+        assert!(!ContextAuthority::SkillContribution.is_directive());
+        assert!(!ContextAuthority::ExternalEvidence.is_directive());
+    }
+
+    #[test]
+    fn evidence_authority_and_context_authority_are_different_types() {
+        // The two axes must not be interchangeable: a user-stated memory is
+        // strong *evidence* and still only `RetrievedMemory` *authority*.
+        let fragment_authority = ContextAuthority::RetrievedMemory;
+        let evidence = Authority::UserExplicit;
+        assert!(!fragment_authority.is_directive());
+        assert!(evidence.is_observational());
+    }
+
+    #[test]
+    fn staleness_is_detectable() {
+        let fresh = Freshness::SourceHash { hash: "abc".into() };
+        let changed = Freshness::SourceHash { hash: "def".into() };
+        assert_ne!(fresh, changed);
+        assert_ne!(fresh, Freshness::Static);
+    }
+}

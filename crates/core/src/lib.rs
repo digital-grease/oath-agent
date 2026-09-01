@@ -1,0 +1,53 @@
+//! Core domain semantics for the agent harness.
+//!
+//! # Ownership
+//!
+//! This crate owns provider-, storage-, and UI-independent domain semantics:
+//! typed identities, domain enums, durable domain records, and the event
+//! envelope. It is the bottom of the dependency graph.
+//!
+//! # Forbidden dependencies (`LOCKED`)
+//!
+//! `core` MUST NOT depend on SQLite, provider SDKs, UI libraries, sandbox
+//! backends, or interoperability protocols. `scripts/check_dependency_direction.py`
+//! enforces this in CI.
+//!
+//! # What this crate is not
+//!
+//! * It is not the client protocol. Public protocol DTOs live in `oath-protocol`
+//!   and MUST NOT be reused as the internal domain model.
+//! * It is not persistence. Table layout and migrations live in `oath-store`.
+//! * It does not hold large content. Bulk data is referenced by
+//!   [`ids::ArtifactId`] (`LOCKED`).
+//!
+//! # Milestone status
+//!
+//! This crate is at. Types listed ("Initial Schema Priority") are defined here.
+//! Memory-specific domain records are deliberately deferred; only [`ids::MemoryId`] and
+//! the locked epistemic [`authority::Authority`] ordering exist now.
+
+#![forbid(unsafe_code)]
+
+pub mod agent;
+pub mod artifact;
+pub mod authority;
+pub mod budget;
+pub mod capability;
+pub mod context;
+pub mod error;
+pub mod event;
+pub mod ids;
+pub mod inference;
+pub mod operation;
+pub mod principal;
+pub mod process;
+pub mod sensitivity;
+pub mod session;
+pub mod task;
+pub mod testing;
+pub mod time;
+pub mod workspace;
+
+pub use error::{DomainError, DomainResult};
+pub use ids::*;
+pub use time::{Clock, FixedClock, SystemClock, Timestamp};

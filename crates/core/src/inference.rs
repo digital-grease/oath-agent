@@ -1,0 +1,486 @@
+//! Model, deployment, route, and credential identities (–).
+//!
+//! The design keeps three identities apart:
+//!
+//! ```text
+//! Model      = reasoning system identity
+//! Deployment = where/how it is served
+//! Route      = deployment + endpoint + credentials + service tier for one invocation
+//! ```
+//!
+//! No correctness-critical state may live only inside provider-owned conversation or
+//! reasoning state. Provider continuation handles appear here only as
+//! [`ProviderStateRef`], which is explicitly optional, route-specific, and
+//! non-authoritative.
+//!
+//! The provider-neutral *invocation* contract — request, streaming events,
+//! result, error classification, and the scripted test double — lives in
+//! `oath-inference`. This module holds only the durable identities and the
+//! records the event ledger and current-state tables refer to.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{
+    AgentId, BudgetId, ContextDemandId, ContextManifestId, CredentialBindingId, CredentialPoolId,
+    DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId, RouteDecisionId, TaskId,
+};
+use crate::time::Timestamp;
+
+/// Normalized reasoning effort (`LOCKED`).
+///
+/// Adapters map only to the levels a provider actually supports. Unsupported
+/// levels are **not** silently invented unless policy explicitly permits
+/// approximation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReasoningIntensity {
+    /// No extended reasoning.
+    Off,
+    /// The smallest amount the provider offers.
+    Minimal,
+    /// Low.
+    Low,
+    /// Medium.
+    Medium,
+    /// High.
+    High,
+    /// Above high.
+    Xhigh,
+    /// The most the provider offers.
+    Max,
+}
+
+/// What a model invocation is for (`LOCKED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum WorkloadClass {
+    /// The interactive agent turn.
+    AgentForeground,
+    /// A delegated child agent's work.
+    AgentSubtask,
+    /// Independent verification of a claim.
+    Verification,
+    /// Extracting memory candidates from evidence.
+    MemoryExtraction,
+    /// Deferred memory consolidation.
+    MemoryConsolidation,
+    /// Compacting context into a checkpoint.
+    ContextCompaction,
+    /// Reranking retrieval candidates.
+    RetrievalRerank,
+    /// Analysing images.
+    VisionAnalysis,
+    /// Naming a session or task.
+    TitleGeneration,
+    /// Assigning a label from a fixed set.
+    Classification,
+    /// Producing embeddings.
+    Embedding,
+}
+
+/// An input or output modality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum Modality {
+    /// Plain text.
+    Text,
+    /// Raster images.
+    Image,
+    /// Audio.
+    Audio,
+    /// Paged documents such as PDF.
+    Document,
+}
+
+/// How much a capability claim can be trusted (`LOCKED`).
+///
+/// A deployment advertises [`CapabilityClaimSource::Verified`] only after the
+/// mandatory provider contract suite passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CapabilityClaimSource {
+    /// Asserted by documentation or configuration.
+    Declared,
+    /// Observed by probing the endpoint.
+    Discovered,
+    /// Proven by the contract test suite.
+    Verified,
+}
+
+/// What an agent profile needs from a model, expressed without naming one.
+///
+/// Profiles express requirements, not model names. Users may still pin a model
+/// explicitly, but that is a routing input, not a profile field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceRequirements {
+    /// Smallest usable context window in tokens.
+    pub min_context_tokens: Option<u64>,
+    /// Output capacity that must remain available.
+    pub min_output_tokens: Option<u64>,
+    /// Modalities the invocation will actually use.
+    pub required_modalities: Vec<Modality>,
+    /// Whether tool calling is mandatory.
+    pub requires_tools: bool,
+    /// Whether schema-constrained output is mandatory.
+    pub requires_structured_output: bool,
+    /// The reasoning effort the profile prefers.
+    pub desired_reasoning: Option<ReasoningIntensity>,
+}
+
+/// A reasoning system identity, independent of where it is served.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ModelDescriptor {
+    /// Stable identity.
+    pub id: ModelId,
+    /// Model family, e.g. a vendor's line of models.
+    pub family: String,
+    /// Version within the family.
+    pub version: String,
+    /// Supported modalities.
+    pub modalities: Vec<Modality>,
+    /// Advertised context window in tokens.
+    pub context_limit: u64,
+    /// Advertised maximum output tokens.
+    pub output_limit: u64,
+    /// How well the capability claims are established.
+    pub capability_claim_source: CapabilityClaimSource,
+}
+
+/// Where and how a model is served.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct DeploymentDescriptor {
+    /// Stable identity.
+    pub id: DeploymentId,
+    /// Which model this serves.
+    pub model_id: ModelId,
+    /// Provider label. A protocol/family property, never a trust guarantee.
+    pub provider: String,
+    /// Endpoint the adapter talks to.
+    pub endpoint: String,
+    /// Serving region, where it matters for data residency.
+    pub region: Option<String>,
+    /// Which credentials may be used.
+    pub credential_pool_id: Option<CredentialPoolId>,
+    /// Provider-specific service tier.
+    pub service_tier: Option<String>,
+    /// Policy labels used by privacy and residency rules.
+    pub policy_tags: Vec<String>,
+    /// How well the capability claims are established.
+    pub capability_claim_source: CapabilityClaimSource,
+    // Domain model also gives a deployment `pricing` and `health`. Health is
+    // continuously measured live state rather than a descriptor field, and
+    // pricing feeds a cost model that does not exist until routing does. Both
+    // arrive.
+}
+
+/// A stable host-side reference to one credential or identity source.
+///
+/// (both `LOCKED`): the actual secret material stays out of ordinary config and
+/// session state. This record holds only a reference to where the host
+/// credential subsystem keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CredentialBinding {
+    /// Stable identity.
+    pub id: CredentialBindingId,
+    /// What kind of credential this is.
+    pub credential_type: CredentialType,
+    /// Which provider or integration it authenticates to.
+    pub provider_or_integration: String,
+    /// Whose credential it is.
+    pub principal_id: PrincipalId,
+    /// Opaque handle into the host credential store. **Never** the secret itself.
+    pub storage_ref: String,
+    /// Policy labels used by privacy and residency rules.
+    pub policy_tags: Vec<String>,
+    /// Whether it may currently be used.
+    pub status: CredentialStatus,
+}
+
+/// What kind of credential a binding refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum CredentialType {
+    /// A long-lived API key.
+    ApiKey,
+    /// An OAuth token pair requiring refresh.
+    OAuth,
+    /// A cloud provider's ambient identity.
+    CloudIdentity,
+    /// No credential required.
+    None,
+}
+
+/// Whether a credential may currently be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CredentialStatus {
+    /// Usable.
+    Active,
+    /// Temporarily unusable, e.g. quota exhausted.
+    Suspended,
+    /// Permanently unusable.
+    Revoked,
+}
+
+/// A group of compatible credential bindings for a deployment.
+///
+/// Rotation is attempted *within* an eligible pool before cross-provider
+/// fallback, where policy permits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CredentialPool {
+    /// Stable identity.
+    pub id: CredentialPoolId,
+    /// The deployment this pool serves.
+    pub deployment_id: DeploymentId,
+    /// The bindings in the pool, in preference order.
+    ///
+    /// Order *is* the rotation policy at: rotation is attempted down this list
+    /// before cross-provider fallback. Domain model a separate `rotation_policy`
+    /// and `quota_policy`; both wait on, where deployment health and quota
+    /// tracking give them something to consult.
+    pub binding_ids: Vec<CredentialBindingId>,
+    /// Whether the pool may currently be used.
+    pub status: CredentialStatus,
+}
+
+/// Why the runtime needs a model invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceIntent {
+    /// Stable identity.
+    pub id: InferenceIntentId,
+    /// What the invocation is for.
+    pub workload_class: WorkloadClass,
+    /// Which agent needs it.
+    pub agent_id: Option<AgentId>,
+    /// Which task it serves.
+    pub task_id: Option<TaskId>,
+    /// The budget it must fit inside.
+    pub budget_id: Option<BudgetId>,
+    /// The pre-route demand that shaped the requirements.
+    pub context_demand_id: Option<ContextDemandId>,
+    /// What the invocation needs from a model.
+    pub requirements: InferenceRequirements,
+    /// The effort the caller asked for.
+    pub desired_reasoning: Option<ReasoningIntensity>,
+    /// When the intent was formed.
+    pub created_at: Timestamp,
+}
+
+/// One candidate considered during routing, with its score or exclusion reason.
+///
+/// Each route decision records excluded candidates *and why*, so routing is
+/// inspectable rather than opaque.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteCandidate {
+    /// The model considered.
+    pub model_id: ModelId,
+    /// The deployment considered.
+    pub deployment_id: DeploymentId,
+    /// The score, when the candidate survived hard filtering.
+    pub score: Option<f64>,
+    /// Why the candidate was excluded, when it was.
+    pub exclusion_reason: Option<String>,
+}
+
+/// The audited outcome of routing one inference.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteDecision {
+    /// Stable identity.
+    pub id: RouteDecisionId,
+    /// The intent being routed.
+    pub inference_intent_id: InferenceIntentId,
+    /// The model chosen.
+    pub selected_model_id: ModelId,
+    /// The deployment chosen.
+    pub selected_deployment_id: DeploymentId,
+    /// The credential chosen, making credential selection auditable.
+    pub selected_credential_binding_id: Option<CredentialBindingId>,
+    /// Everything considered, scored or excluded.
+    pub candidates: Vec<RouteCandidate>,
+    /// The effort actually requested of the provider.
+    pub reasoning_effort: ReasoningIntensity,
+    /// The policy version in force when the decision was made.
+    pub policy_version: String,
+    /// When the decision was made.
+    pub created_at: Timestamp,
+}
+
+/// An opaque provider continuation handle.
+///
+/// Provider thread IDs and reasoning continuation state may be stored, but they
+/// are **not** canonical session state. Losing one costs a context
+/// recompilation, never a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProviderStateRef {
+    /// The route this handle is valid for. A handle is meaningless elsewhere.
+    pub route_decision_id: RouteDecisionId,
+    /// The provider's opaque token.
+    pub handle: String,
+}
+
+/// Normalized token and cost accounting for one invocation.
+///
+/// Provider-reported and host-estimated figures are kept separately so that a
+/// provider that reports nothing is distinguishable from one that reports zero
+/// (provider abstraction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Usage {
+    /// Tokens sent.
+    pub input_tokens: u64,
+    /// Tokens generated.
+    pub output_tokens: u64,
+    /// Reasoning tokens, where the provider bills them separately.
+    pub reasoning_tokens: Option<u64>,
+    /// Input tokens served from provider cache.
+    pub cached_input_tokens: Option<u64>,
+    /// Tokens written to provider cache.
+    pub cache_write_tokens: Option<u64>,
+    /// Cost in micro-units of the accounting currency.
+    pub cost_micros: Option<u64>,
+    /// Whether the provider reported these figures or the host estimated them.
+    pub provider_reported: bool,
+}
+
+/// Why a model invocation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum FinishReason {
+    /// The model finished its output.
+    Stop,
+    /// The output length limit was reached.
+    Length,
+    /// The model requested one or more tools.
+    ToolCall,
+    /// The model declined on safety or policy grounds. Distinct from an
+    /// availability failure: it must not trigger model cycling to obtain a
+    /// different answer.
+    Refusal,
+    /// The runtime cancelled the invocation.
+    Cancelled,
+    /// The provider failed.
+    Error,
+}
+
+/// Lifecycle of a model invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InvocationStatus {
+    /// In flight.
+    Started,
+    /// Finished.
+    Completed,
+    /// The provider failed.
+    Failed,
+    /// Stopped by request. Partial output is not treated as final
+    /// (provider abstraction).
+    Cancelled,
+}
+
+/// One model invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceInvocation {
+    /// Stable identity.
+    pub id: InvocationId,
+    /// The route used.
+    pub route_decision_id: RouteDecisionId,
+    /// What the model was actually given.
+    pub context_manifest_id: ContextManifestId,
+    /// Lifecycle state.
+    pub status: InvocationStatus,
+    /// When it started.
+    pub started_at: Timestamp,
+    /// When it finished, if it has.
+    pub completed_at: Option<Timestamp>,
+    /// Token and cost accounting.
+    pub usage: Usage,
+    /// Why it stopped, if it has.
+    pub finish_reason: Option<FinishReason>,
+    /// The provider's own identifier for the request, for support and
+    /// diagnostics. Never read to reconstruct state.
+    pub provider_request_id: Option<String>,
+    /// The provider's own identifier for the response, likewise.
+    pub provider_response_id: Option<String>,
+    /// Optional, non-authoritative provider continuation handle.
+    pub provider_state_ref: Option<ProviderStateRef>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_levels_are_ordered_as_the_baseline_lists_them() {
+        assert!(ReasoningIntensity::Off < ReasoningIntensity::Minimal);
+        assert!(ReasoningIntensity::Minimal < ReasoningIntensity::Low);
+        assert!(ReasoningIntensity::High < ReasoningIntensity::Xhigh);
+        assert!(ReasoningIntensity::Xhigh < ReasoningIntensity::Max);
+    }
+
+    #[test]
+    fn capability_claims_strengthen_toward_verified() {
+        assert!(CapabilityClaimSource::Declared < CapabilityClaimSource::Discovered);
+        assert!(CapabilityClaimSource::Discovered < CapabilityClaimSource::Verified);
+    }
+
+    #[test]
+    fn provider_state_is_bound_to_one_route() {
+        // A continuation handle from another route is meaningless, so the type
+        // carries the route rather than floating free on the session.
+        let route = RouteDecisionId::generate();
+        let state = ProviderStateRef {
+            route_decision_id: route,
+            handle: "resp_123".into(),
+        };
+        assert_eq!(state.route_decision_id, route);
+    }
+
+    #[test]
+    fn requirements_name_no_model() {
+        let requirements = InferenceRequirements {
+            min_context_tokens: Some(128_000),
+            requires_tools: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&requirements).unwrap();
+        assert!(!json.contains("model_id"));
+    }
+
+    #[test]
+    fn usage_distinguishes_reported_from_estimated() {
+        let estimated = Usage {
+            input_tokens: 10,
+            provider_reported: false,
+            ..Default::default()
+        };
+        let reported = Usage {
+            input_tokens: 10,
+            provider_reported: true,
+            ..Default::default()
+        };
+        assert_ne!(estimated, reported);
+        assert_eq!(estimated.reasoning_tokens, None, "absent is not zero");
+    }
+}

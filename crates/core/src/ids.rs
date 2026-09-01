@@ -1,0 +1,361 @@
+//! Typed durable identifiers.
+//!
+//! The design requires identifiers that are globally unique, sortable where
+//! practical, non-semantic, safe to log, and stable across process restart, and
+//! names `UUIDv7` as the default candidate.
+//!
+//! Every durable object gets its own Rust type so that an [`AgentId`] can never
+//! be passed where a [`TaskId`] is expected. The canonical textual form is
+//! `<prefix>_<uuid>`; the prefix encodes the object *kind*, which is immutable,
+//! and never encodes a mutable field such as a task title or model name.
+//!
+//! Parsing splits on the **last** underscore, so multi-word prefixes such as
+//! `credential_pool` are unambiguous (a hyphenated UUID contains no `_`).
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
+use crate::error::IdParseError;
+
+/// Implemented by every typed identifier in this module.
+pub trait TypedId: Sized + Copy + fmt::Display + FromStr<Err = IdParseError> {
+    /// The immutable kind prefix used in the canonical textual form.
+    const PREFIX: &'static str;
+
+    /// The underlying UUID.
+    fn as_uuid(&self) -> Uuid;
+
+    /// Wrap an existing UUID. Used by storage decode paths and deterministic tests.
+    fn from_uuid(uuid: Uuid) -> Self;
+
+    /// Mint a fresh time-ordered identifier from the system clock.
+    fn generate() -> Self {
+        Self::from_uuid(Uuid::now_v7())
+    }
+}
+
+pub(crate) fn parse_prefixed(prefix: &'static str, s: &str) -> Result<Uuid, IdParseError> {
+    let Some((got_prefix, uuid_part)) = s.rsplit_once('_') else {
+        return Err(IdParseError::WrongPrefix {
+            expected: prefix,
+            got: s.to_owned(),
+        });
+    };
+    if got_prefix != prefix {
+        return Err(IdParseError::WrongPrefix {
+            expected: prefix,
+            got: s.to_owned(),
+        });
+    }
+    Uuid::parse_str(uuid_part).map_err(|_| IdParseError::MalformedUuid {
+        expected: prefix,
+        got: s.to_owned(),
+    })
+}
+
+macro_rules! define_id {
+    ($(#[$doc:meta])* $name:ident => $prefix:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            /// The immutable kind prefix used in the canonical textual form.
+            pub const PREFIX: &'static str = $prefix;
+
+            /// Wrap an existing UUID.
+            #[must_use]
+            pub const fn from_uuid(uuid: Uuid) -> Self {
+                Self(uuid)
+            }
+
+            /// The underlying UUID.
+            #[must_use]
+            pub const fn as_uuid(&self) -> Uuid {
+                self.0
+            }
+
+            /// Mint a fresh time-ordered identifier from the system clock.
+            #[must_use]
+            pub fn generate() -> Self {
+                Self(Uuid::now_v7())
+            }
+
+            /// The canonical textual form, `<prefix>_<uuid>`.
+            #[must_use]
+            pub fn to_canonical_string(&self) -> String {
+                format!("{}_{}", $prefix, self.0)
+            }
+        }
+
+        impl $crate::ids::TypedId for $name {
+            const PREFIX: &'static str = $prefix;
+            fn as_uuid(&self) -> Uuid { self.0 }
+            fn from_uuid(uuid: Uuid) -> Self { Self(uuid) }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}_{}", $prefix, self.0)
+            }
+        }
+
+        // Debug renders the canonical form so log lines and assertion failures
+        // stay readable and unambiguous about which id kind they refer to.
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({}_{})", stringify!($name), $prefix, self.0)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = IdParseError;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                $crate::ids::parse_prefixed($prefix, s).map(Self)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&self.to_canonical_string())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(d)?;
+                raw.parse().map_err(serde::de::Error::custom)
+            }
+        }
+
+        #[cfg(feature = "schemars")]
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                std::borrow::Cow::Borrowed(stringify!($name))
+            }
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "description": concat!(
+                        "Opaque durable identifier of the form `",
+                        $prefix,
+                        "_<uuid>`."
+                    ),
+                    "pattern": concat!(
+                        "^",
+                        $prefix,
+                        "_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-",
+                        "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                    ),
+                })
+            }
+        }
+    };
+}
+
+define_id!(
+    /// The authority owner on whose behalf work is performed.
+    PrincipalId => "principal"
+);
+define_id!(
+    /// Durable continuity for a root-agent execution tree.
+    SessionId => "session"
+);
+define_id!(
+    /// One user-visible agent continuation cycle.
+    TurnId => "turn"
+);
+define_id!(
+    /// A durable responsibility contract.
+    TaskId => "task"
+);
+define_id!(
+    /// A structured task restriction that must survive compaction.
+    TaskConstraintId => "constraint"
+);
+define_id!(
+    /// A concrete reasoning worker.
+    AgentId => "agent"
+);
+define_id!(
+    /// A reusable, versioned agent behavioural definition.
+    AgentProfileId => "profile"
+);
+define_id!(
+    /// A hierarchical resource allocation.
+    BudgetId => "budget"
+);
+define_id!(
+    /// Concrete runtime authority.
+    GrantId => "grant"
+);
+define_id!(
+    /// A rule governing grant issuance.
+    PolicyRuleId => "policy"
+);
+define_id!(
+    /// A pending authority escalation decision.
+    ApprovalRequestId => "approval"
+);
+define_id!(
+    /// A runtime view of files and source-control state.
+    WorkspaceId => "workspace"
+);
+define_id!(
+    /// A reviewable set of mutations from an isolated workspace.
+    ChangeSetId => "changeset"
+);
+define_id!(
+    /// A host-supervised execution object.
+    ProcessId => "process"
+);
+define_id!(
+    /// One effectful host action with explicit lifecycle.
+    OperationId => "operation"
+);
+define_id!(
+    /// Immutable evidence that something happened.
+    EventId => "event"
+);
+define_id!(
+    /// Groups a broader activity across many events (event model).
+    CorrelationId => "correlation"
+);
+define_id!(
+    /// Large or detailed data referenced by identity.
+    ///
+    /// Deliberately independent of the content digest so the digest algorithm can
+    /// change without rewriting references (artifact store).
+    ArtifactId => "artifact"
+);
+define_id!(
+    /// A structured derived knowledge object.
+    ///
+    /// Memory records themselves arrive; the identity exists now so the event
+    /// ledger can carry `MEMORY` streams.
+    MemoryId => "memory"
+);
+define_id!(
+    /// Pre-route estimate of an invocation's attention requirements.
+    ContextDemandId => "demand"
+);
+define_id!(
+    /// Durable record of what a model invocation was actually given.
+    ContextManifestId => "manifest"
+);
+define_id!(
+    /// One candidate unit of compiled context.
+    ContextFragmentId => "fragment"
+);
+define_id!(
+    /// Why the runtime needs a model invocation.
+    InferenceIntentId => "intent"
+);
+define_id!(
+    /// A reasoning system identity, distinct from where it is served.
+    ModelId => "model"
+);
+define_id!(
+    /// Where and how a model is served.
+    DeploymentId => "deployment"
+);
+define_id!(
+    /// A stable host-side reference to one credential source.
+    CredentialBindingId => "credential"
+);
+define_id!(
+    /// A group of compatible credential bindings for a deployment.
+    CredentialPoolId => "credential_pool"
+);
+define_id!(
+    /// The audited outcome of routing one inference.
+    RouteDecisionId => "route"
+);
+define_id!(
+    /// One model invocation.
+    InvocationId => "invocation"
+);
+define_id!(
+    /// A persisted reusable search/retrieval result set.
+    ResultSetId => "result_set"
+);
+define_id!(
+    /// Structured communication between agents.
+    AgentMessageId => "message"
+);
+define_id!(
+    /// A typed child-agent deliverable.
+    AgentResultId => "result"
+);
+define_id!(
+    /// A session worker instance (daemon topology).
+    WorkerId => "worker"
+);
+define_id!(
+    /// One OS-level confinement applied to a process.
+    SandboxId => "sandbox"
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_form_round_trips() {
+        let id = SessionId::generate();
+        let text = id.to_string();
+        assert!(text.starts_with("session_"));
+        assert_eq!(text.parse::<SessionId>().unwrap(), id);
+    }
+
+    #[test]
+    fn multi_word_prefix_round_trips() {
+        let id = CredentialPoolId::generate();
+        let text = id.to_string();
+        assert!(text.starts_with("credential_pool_"));
+        assert_eq!(text.parse::<CredentialPoolId>().unwrap(), id);
+    }
+
+    #[test]
+    fn wrong_prefix_is_rejected() {
+        let task = TaskId::generate().to_string();
+        assert!(task.parse::<SessionId>().is_err());
+        assert!("session_not-a-uuid".parse::<SessionId>().is_err());
+        assert!("nounderscore".parse::<SessionId>().is_err());
+    }
+
+    #[test]
+    fn serde_uses_the_canonical_string() {
+        let id = TaskId::from_uuid(Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_0000_0001));
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, "\"task_01920000-0000-7000-8000-000000000001\"");
+        assert_eq!(serde_json::from_str::<TaskId>(&json).unwrap(), id);
+    }
+
+    #[test]
+    fn deserialising_a_foreign_prefix_fails() {
+        let err =
+            serde_json::from_str::<TaskId>("\"session_01920000-0000-7000-8000-000000000001\"");
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn v7_ids_sort_by_creation_order() {
+        let mut ids: Vec<EventId> = (0..64).map(|_| EventId::generate()).collect();
+        let ordered = ids.clone();
+        ids.sort();
+        assert_eq!(ids, ordered, "UUIDv7 identifiers must sort in mint order");
+    }
+
+    #[test]
+    fn debug_is_safe_to_log_and_names_the_kind() {
+        let id = AgentId::from_uuid(Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_0000_00ff));
+        assert_eq!(
+            format!("{id:?}"),
+            "AgentId(agent_01920000-0000-7000-8000-0000000000ff)"
+        );
+    }
+}

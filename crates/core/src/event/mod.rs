@@ -1,0 +1,31 @@
+//! The immutable causal event ledger's domain types.
+//!
+//! The architecture is **not** pure event sourcing. It pairs an immutable
+//! ledger for causality and audit with materialized current-state tables. This
+//! module owns the ledger half; the current-state half is a set of ordinary
+//! domain records elsewhere in this crate, and the transactional pairing of the
+//! two lives in `oath-store`.
+//!
+//! Core rule:
+//!
+//! > Events record what happened. Commands request what should happen.
+//! > Current-state tables represent what is true now.
+
+mod envelope;
+mod payload;
+mod stream;
+mod upcast;
+
+pub use envelope::{
+    EventEnvelope, EventType, EventTypeParseError, GlobalSeq, NewEvent, NewEventBuilder,
+    SchemaVersion, StreamSeq,
+};
+pub use payload::{
+    AssistantMessageCompleted, ContentRef, ContextCompilationStarted, ContextCompiled,
+    ContextDemandPlanned, DomainEvent, MAX_INLINE_CONTENT_BYTES, ModelInvocationCompleted,
+    ModelInvocationStarted, OperationCompleted, OperationFailed, OperationStarted, RouteSelected,
+    SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
+    UserMessageReceived,
+};
+pub use stream::{StreamId, StreamKind, StreamRef};
+pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};
