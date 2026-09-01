@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps test schema-check doc
+check: fmt-check lint deps conformance test schema-check doc
 
 # Build every crate.
 build:
@@ -40,6 +40,10 @@ test-deterministic:
 deps:
     python3 scripts/check_dependency_direction.py --self-test
     python3 scripts/check_dependency_direction.py
+
+# Check the code against the canonical specification.
+conformance:
+    python3 scripts/check_specification_conformance.py
 
 # Regenerate the protocol schemas.
 schema:
