@@ -22,8 +22,8 @@ pub use envelope::{
 };
 pub use payload::{
     AssistantMessageCompleted, ContentRef, ContextCompilationStarted, ContextCompiled,
-    ContextDemandPlanned, DomainEvent, MAX_INLINE_CONTENT_BYTES, ModelInvocationCompleted,
-    ModelInvocationStarted, OperationCompleted, OperationFailed, OperationStarted, RouteSelected,
+    ContextDemandPlanned, DomainEvent, InferenceInvocationCompleted, InferenceInvocationStarted,
+    MAX_INLINE_CONTENT_BYTES, OperationCompleted, OperationFailed, OperationStarted, RouteSelected,
     SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
     UserMessageReceived,
 };

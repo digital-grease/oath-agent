@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkpoint::LedgerCursor;
 use crate::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId};
 use crate::time::Timestamp;
 
@@ -66,7 +67,11 @@ pub struct Session {
     /// Forking stores lineage rather than physically duplicating history.
     pub parent_session_id: Option<SessionId>,
     /// The point in the parent's history this fork diverged at.
-    pub fork_event_id: Option<EventId>,
+    ///
+    /// A [`LedgerCursor`] rather than a bare event id or a per-stream sequence:
+    /// a session's history spans several primary stream kinds, so only a ledger
+    /// position can express a complete historical cut.
+    pub fork_cursor: Option<LedgerCursor>,
     /// The task currently in focus, if any.
     pub current_task_id: Option<TaskId>,
     /// The worker currently hosting this session, if any. Non-authoritative:
@@ -82,17 +87,16 @@ pub struct Session {
 
 /// Lifecycle of a turn.
 ///
-/// **Provisional.** No design document enumerates `Turn.status`; these variants
-/// mirror the session and task lifecycles so that a turn can be cancelled
-/// independently of its task, which implies (a turn may end while its task
-/// waits). Recorded here rather than decided silently; settle it with an ADR
-/// when the agent loop lands.
+/// this list is closed. A turn has no pre-start state: a turn exists because a
+/// continuation was scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TurnStatus {
     /// Running.
-    Active,
+    Running,
+    /// Awaiting an external result.
+    Waiting,
     /// Finished successfully.
     Completed,
     /// Finished unsuccessfully.

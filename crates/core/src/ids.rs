@@ -298,6 +298,10 @@ define_id!(
     /// One OS-level confinement applied to a process.
     SandboxId => "sandbox"
 );
+define_id!(
+    /// A runtime checkpoint that accelerates resume.
+    CheckpointId => "checkpoint"
+);
 
 #[cfg(test)]
 mod tests {

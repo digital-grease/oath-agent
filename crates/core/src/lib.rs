@@ -33,6 +33,7 @@ pub mod artifact;
 pub mod authority;
 pub mod budget;
 pub mod capability;
+pub mod checkpoint;
 pub mod context;
 pub mod error;
 pub mod event;
@@ -48,6 +49,7 @@ pub mod testing;
 pub mod time;
 pub mod workspace;
 
+pub use checkpoint::{LedgerCursor, RuntimeCheckpoint};
 pub use error::{DomainError, DomainResult};
 pub use ids::*;
 pub use time::{Clock, FixedClock, SystemClock, Timestamp};

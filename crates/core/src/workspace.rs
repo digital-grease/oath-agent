@@ -47,12 +47,24 @@ impl WorkspaceMode {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkspaceStatus {
-    /// Usable.
+    /// Recorded but not yet materialized.
+    Created,
+    /// Materialized and available.
+    Ready,
+    /// In use.
     Active,
-    /// Finished; retained for reference.
-    Closed,
+    /// Changes are being written to a target.
+    Publishing,
+    /// Changes have been written.
+    Published,
     /// Discarded.
     Discarded,
+    /// Could not be materialized or published.
+    Failed,
+    /// The backend can no longer confirm its state.
+    Lost,
+    /// Present but not trustworthy.
+    Corrupt,
 }
 
 /// A runtime view of files and related source-control state.

@@ -222,6 +222,21 @@ pub enum ArtifactKind {
     Blob,
 }
 
+/// How an artifact's bytes are protected at rest.
+///
+/// A typed reference rather than a Boolean, so it can carry a scheme and a key
+/// binding. Raw key material never belongs in the artifact record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ArtifactEncryption {
+    /// Which scheme protects the bytes.
+    pub scheme: String,
+    /// The host credential binding that holds the key.
+    pub key_binding_ref: String,
+    /// Backend-specific metadata, where a backend needs any.
+    pub backend_metadata: Option<String>,
+}
+
 /// Catalog metadata for one immutable artifact.
 ///
 /// Once finalized an artifact is immutable; new content produces a new
@@ -248,6 +263,8 @@ pub struct Artifact {
     /// Backend-private location. Never derived from an untrusted display name
     /// (artifact store).
     pub storage_key: String,
+    /// How the bytes are protected at rest, when they are.
+    pub encryption: Option<ArtifactEncryption>,
     /// Retention policy class.
     pub retention_class: RetentionClass,
     /// The event that created this artifact, when there is one.
@@ -350,6 +367,7 @@ mod tests {
             sensitivity: Sensitivity::Normal,
             storage_backend: StorageBackend::LocalCas,
             storage_key: "ab/abab".into(),
+            encryption: None,
             retention_class: RetentionClass::Standard,
             created_by_event_id: None,
             created_at: Timestamp::UNIX_EPOCH,
@@ -366,6 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn encryption_metadata_is_a_reference_not_a_flag() {
+        // Raw key material never enters the artifact record. A Boolean could
+        // not carry the binding a decryptor actually needs.
+        let encryption = ArtifactEncryption {
+            scheme: "aes-256-gcm".into(),
+            key_binding_ref: "credential_0192...".into(),
+            backend_metadata: None,
+        };
+        let json = serde_json::to_string(&encryption).unwrap();
+        assert!(
+            !json.contains("key\":\"") || !json.contains("BEGIN"),
+            "no key material"
+        );
+        assert_eq!(
+            serde_json::from_str::<ArtifactEncryption>(&json).unwrap(),
+            encryption
+        );
+    }
+
+    #[test]
     fn artifact_metadata_round_trips() {
         let a = Artifact {
             id: ArtifactId::generate(),
@@ -377,6 +415,7 @@ mod tests {
             sensitivity: Sensitivity::Sensitive,
             storage_backend: StorageBackend::LocalCas,
             storage_key: "ab/abababab".into(),
+            encryption: None,
             retention_class: RetentionClass::Standard,
             created_by_event_id: Some(crate::ids::EventId::generate()),
             created_at: Timestamp::UNIX_EPOCH,

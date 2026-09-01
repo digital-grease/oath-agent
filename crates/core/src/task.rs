@@ -1,21 +1,95 @@
-//! Tasks, constraints, and plans (–).
+//! Tasks, task state, constraints, and plans (–).
 //!
-//! (both `LOCKED`): `TaskState` is the shared, durable coordination truth. An
-//! agent must not reconstruct operational state from natural-language
-//! transcript, and agent working memory must never become a second
-//! authoritative source for coordination truth.
+//! (`LOCKED`, amended by `adr/ -task-contract-and-execution-state.md`) keeps three things
+//! apart:
 //!
-//! Plans and constraints with operational significance have structured
-//! representation **outside** raw chat history, so that compaction cannot
-//! destroy them.
+//! * [`Task`] — the durable responsibility **contract**: what was assigned and
+//!   what counts as done;
+//! * [`TaskState`] — mutable **execution progress** against that contract;
+//! * agent working memory — private, volatile cognition, which lives elsewhere
+//!   and may reference but never override either.
+//!
+//! The split follows the lifetimes. A contract changes rarely, deliberately, and
+//! with authority behind it; execution state changes constantly and
+//! mechanically. Merging them would make "did the agent move the goalposts?"
+//! unanswerable from the record.
+//!
+//! Plans and constraints with operational significance have structured representation
+//! **outside** raw chat history, so compaction cannot destroy them.
 
 use serde::{Deserialize, Serialize};
 
 use crate::authority::Authority;
-use crate::ids::{AgentId, EventId, SessionId, TaskConstraintId, TaskId};
+use crate::ids::{AgentId, ArtifactId, BudgetId, EventId, SessionId, TaskConstraintId, TaskId};
 use crate::time::Timestamp;
 
-/// Lifecycle of a task.
+/// A durable responsibility contract.
+///
+/// Tasks form a tree independent from the transcript, and a child task may
+/// outlive the model invocation that created it.
+///
+/// `Task` carries **no lifecycle status**. Status lives in [`TaskState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Task {
+    /// Stable identity.
+    pub id: TaskId,
+    /// The session this task belongs to.
+    pub session_id: SessionId,
+    /// The parent task, for delegated work.
+    pub parent_task_id: Option<TaskId>,
+    /// The agent currently responsible.
+    pub assigned_agent_id: Option<AgentId>,
+
+    /// What the task is for.
+    pub objective: String,
+    /// What the task must produce.
+    pub deliverable: Option<String>,
+    /// How completion is judged.
+    pub success_criteria: Vec<String>,
+    /// Contractual restrictions present at assignment or amendment.
+    ///
+    /// Distinct from [`TaskConstraint`], which is discovered at runtime: a
+    /// capability denial adds a constraint, it does not rewrite the contract.
+    pub initial_constraints: Vec<String>,
+
+    /// The resource allocation the contract carries.
+    pub budget_id: Option<BudgetId>,
+    /// The schema a deliverable must satisfy, as JSON Schema.
+    pub result_schema: Option<serde_json::Value>,
+
+    /// Incremented by a contract amendment, never by a state update.
+    pub contract_version: u64,
+    /// When the task was created.
+    pub created_at: Timestamp,
+    /// When the contract was last amended.
+    pub amended_at: Option<Timestamp>,
+    // Domain model also lists `context_spec`, `capability_request`, and
+    // `workspace_spec`. Those name types the suite does not yet define — there
+    // is no `ContextSpec`, `CapabilityRequest`, or `WorkspaceSpec` anywhere —
+    // so they are absent rather than stubbed with a guess. They arrive with the
+    // delegation contract.
+}
+
+impl Task {
+    /// Whether `other` differs from this task in a way that requires a contract
+    /// amendment rather than an ordinary update.
+    ///
+    /// Domain model: a material change to the objective, deliverable, or
+    /// success criteria increments `contract_version` and stamps `amended_at`.
+    /// A model-produced task-state proposal cannot perform one.
+    #[must_use]
+    pub fn is_contract_change(&self, other: &Self) -> bool {
+        self.objective != other.objective
+            || self.deliverable != other.deliverable
+            || self.success_criteria != other.success_criteria
+            || self.initial_constraints != other.initial_constraints
+    }
+}
+
+/// Lifecycle of a task's execution.
+///
+/// this list is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -46,44 +120,108 @@ impl TaskStatus {
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
+
+    /// Every status, for exhaustive storage-vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Created,
+            Self::Queued,
+            Self::Assigned,
+            Self::Running,
+            Self::Waiting,
+            Self::Blocked,
+            Self::Completed,
+            Self::Failed,
+            Self::Cancelled,
+        ]
+    }
 }
 
-/// A durable responsibility contract.
+/// Shared, durable coordination truth for one task's execution progress.
 ///
-/// Tasks form a tree that is independent from the transcript, and a child task
-/// may outlive the model invocation that created it.
+/// Exactly one per [`Task`], keyed by `task_id`. Its `version` is optimistic
+/// concurrency for this record and is independent of
+/// [`Task::contract_version`].
+///
+/// It must not duplicate the objective, the deliverable, the full plan, or
+/// contractual constraint text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct Task {
-    /// Stable identity.
-    pub id: TaskId,
-    /// The session this task belongs to.
-    pub session_id: SessionId,
-    /// The parent task, for delegated work.
-    pub parent_task_id: Option<TaskId>,
-    /// The agent currently responsible.
-    pub assigned_agent_id: Option<AgentId>,
-    /// What the task is for.
-    pub objective: String,
-    /// What the task must produce.
-    pub deliverable: Option<String>,
-    /// How completion is judged.
-    pub success_criteria: Vec<String>,
-    /// Lifecycle state.
-    pub status: TaskStatus,
-    /// When the task was created.
-    pub created_at: Timestamp,
-    /// When the task last changed.
-    pub updated_at: Timestamp,
-    /// When the task finished, if it has.
-    pub completed_at: Option<Timestamp>,
+pub struct TaskState {
+    /// The task this is the state of.
+    pub task_id: TaskId,
     /// Optimistic concurrency version.
     pub version: u64,
-    // Domain model also gives a task a `context_spec`, `capability_request`,
-    // `workspace_spec`, `budget`, and `result_schema`. Those are the delegation
-    // contract — what a *parent* hands a child — and none of them has a settled
-    // shape. They are absent rather than stubbed so that nothing starts
-    // depending on a guess.
+    /// Where execution has reached.
+    pub status: TaskStatus,
+
+    /// The plan currently in force, by identity rather than embedded.
+    ///
+    /// Domain model [`TaskPlan`] a standalone versioned object; a second
+    /// independently shaped plan here is exactly the drift exists to prevent.
+    pub current_plan_ref: Option<TaskPlanRef>,
+    /// Runtime constraints currently binding.
+    pub active_constraint_ids: Vec<TaskConstraintId>,
+
+    /// Work finished.
+    pub completed: Vec<String>,
+    /// Work in progress.
+    pub current: Vec<String>,
+    /// Work that cannot proceed.
+    pub blocked: Vec<String>,
+
+    /// Files the task is working against.
+    pub active_files: Vec<String>,
+    /// Symbols the task is working against.
+    pub active_symbols: Vec<String>,
+    /// Artifacts the task is working against.
+    pub active_artifacts: Vec<ArtifactId>,
+
+    /// Questions that affect the task and are not yet answered.
+    pub unresolved: Vec<String>,
+
+    /// When the state last changed.
+    pub updated_at: Timestamp,
+    /// The events that produced this state.
+    pub source_events: Vec<EventId>,
+    // Domain model also lists `shared_hypotheses`, `decisions`, and
+    // `verification_state`, and says explicitly that their shapes are defined by
+    // the milestones that consume them. They are absent rather than stubbed so
+    // nothing starts depending on a guess.
+}
+
+impl TaskState {
+    /// The state a task starts in.
+    #[must_use]
+    pub fn initial(task_id: TaskId, now: Timestamp) -> Self {
+        Self {
+            task_id,
+            version: 1,
+            status: TaskStatus::Created,
+            current_plan_ref: None,
+            active_constraint_ids: Vec::new(),
+            completed: Vec::new(),
+            current: Vec::new(),
+            blocked: Vec::new(),
+            active_files: Vec::new(),
+            active_symbols: Vec::new(),
+            active_artifacts: Vec::new(),
+            unresolved: Vec::new(),
+            updated_at: now,
+            source_events: Vec::new(),
+        }
+    }
+}
+
+/// A reference to one version of a task's plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskPlanRef {
+    /// Which task's plan.
+    pub task_id: TaskId,
+    /// Which version of it.
+    pub version: u64,
 }
 
 /// What kind of restriction a constraint expresses.
@@ -117,11 +255,12 @@ pub enum TaskConstraintStatus {
     Expired,
 }
 
-/// A structured restriction that must survive context compaction.
+/// A structured runtime-discovered or policy-derived restriction.
 ///
-/// Constraints are not merely prose notes: each carries the event that
-/// established it and the [`Authority`] behind it, so the runtime can tell a
-/// user instruction from a model's inference.
+/// Distinct from [`Task::initial_constraints`], which is contractual. A
+/// capability denial, an unavailable resource, or a newly discovered invariant
+/// creates one of these and activates it in
+/// [`TaskState::active_constraint_ids`] — it does **not** rewrite the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TaskConstraint {
@@ -178,11 +317,16 @@ pub struct PlanStep {
     pub status: PlanStepStatus,
     /// Steps that must complete first.
     pub dependencies: Vec<String>,
+    /// Which agent holds this step, once it has been delegated.
+    pub owner_agent_id: Option<AgentId>,
     /// How the step is verified, when it is.
     pub verification: Option<String>,
 }
 
 /// Structured operational intent for a task.
+///
+/// A standalone versioned object with one home. [`TaskState`] references it by
+/// [`TaskState::current_plan_ref`] rather than embedding it.
 ///
 /// Plan state must survive compaction without relying on transcript summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,9 +346,38 @@ pub struct TaskPlan {
     pub updated_at: Timestamp,
 }
 
+impl TaskPlan {
+    /// A reference to this plan version.
+    #[must_use]
+    pub const fn reference(&self) -> TaskPlanRef {
+        TaskPlanRef {
+            task_id: self.task_id,
+            version: self.version,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contract() -> Task {
+        Task {
+            id: TaskId::generate(),
+            session_id: SessionId::generate(),
+            parent_task_id: None,
+            assigned_agent_id: None,
+            objective: "make the tests pass".into(),
+            deliverable: Some("a green suite".into()),
+            success_criteria: vec!["cargo test exits 0".into()],
+            initial_constraints: vec!["do not modify generated files".into()],
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: Timestamp::UNIX_EPOCH,
+            amended_at: None,
+        }
+    }
 
     #[test]
     fn terminal_states_are_exactly_the_finished_ones() {
@@ -213,5 +386,103 @@ mod tests {
         assert!(TaskStatus::Cancelled.is_terminal());
         assert!(!TaskStatus::Running.is_terminal());
         assert!(!TaskStatus::Blocked.is_terminal());
+    }
+
+    #[test]
+    fn the_contract_carries_no_lifecycle_status() {
+        // Status is execution progress, and lives in TaskState. If this ever
+        // fails, the two records have started merging again.
+        let json = serde_json::to_value(contract()).unwrap();
+        let object = json.as_object().unwrap();
+        assert!(!object.contains_key("status"));
+        assert!(!object.contains_key("completed_at"));
+        assert!(object.contains_key("contract_version"));
+    }
+
+    #[test]
+    fn a_material_change_is_a_contract_amendment() {
+        let original = contract();
+
+        let mut moved_goalposts = original.clone();
+        moved_goalposts.success_criteria = vec!["cargo test mostly exits 0".into()];
+        assert!(
+            original.is_contract_change(&moved_goalposts),
+            "changing the success criteria is an amendment, not an update"
+        );
+
+        let mut reassigned = original.clone();
+        reassigned.assigned_agent_id = Some(AgentId::generate());
+        assert!(
+            !original.is_contract_change(&reassigned),
+            "handing the task to another agent does not change what was asked"
+        );
+    }
+
+    #[test]
+    fn execution_state_is_separate_and_separately_versioned() {
+        let task = contract();
+        let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+        assert_eq!(state.task_id, task.id);
+        assert_eq!(state.status, TaskStatus::Created);
+        // Two independent versions: amending the contract does not advance
+        // execution, and progressing does not amend the contract.
+        assert_eq!(state.version, 1);
+        assert_eq!(task.contract_version, 1);
+
+        let json = serde_json::to_value(&state).unwrap();
+        let object = json.as_object().unwrap();
+        for contractual in [
+            "objective",
+            "deliverable",
+            "success_criteria",
+            "initial_constraints",
+        ] {
+            assert!(
+                !object.contains_key(contractual),
+                "TaskState must not carry {contractual}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_is_referenced_rather_than_embedded() {
+        let plan = TaskPlan {
+            task_id: TaskId::generate(),
+            version: 3,
+            steps: vec![PlanStep {
+                id: "s1".into(),
+                description: "read the failing test".into(),
+                status: PlanStepStatus::Active,
+                dependencies: Vec::new(),
+                owner_agent_id: Some(AgentId::generate()),
+                verification: None,
+            }],
+            current_step: Some("s1".into()),
+            source_event_id: EventId::generate(),
+            updated_at: Timestamp::UNIX_EPOCH,
+        };
+
+        let mut state = TaskState::initial(plan.task_id, Timestamp::UNIX_EPOCH);
+        state.current_plan_ref = Some(plan.reference());
+
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(
+            json.as_object().unwrap().get("steps").is_none(),
+            "no second plan shape"
+        );
+        assert_eq!(state.current_plan_ref.unwrap().version, 3);
+    }
+
+    #[test]
+    fn every_status_round_trips() {
+        for status in TaskStatus::all() {
+            let json = serde_json::to_string(status).unwrap();
+            assert_eq!(&serde_json::from_str::<TaskStatus>(&json).unwrap(), status);
+        }
+        assert_eq!(
+            TaskStatus::all().len(),
+            9,
+            "this list is closed"
+        );
     }
 }

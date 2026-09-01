@@ -284,14 +284,14 @@ mod tests {
     }
 
     /// A stand-in for a real future schema change: v1 of
-    /// `session.user_message_received` had no `content.kind` discriminant and
+    /// `session.user_message.received` had no `content.kind` discriminant and
     /// stored a bare string.
     #[derive(Debug)]
     struct MessageV1ToV2;
 
     impl Upcaster for MessageV1ToV2 {
         fn event_type(&self) -> EventType {
-            EventType::new("session.user_message_received").unwrap()
+            EventType::new("session.user_message.received").unwrap()
         }
         fn reads_version(&self) -> SchemaVersion {
             SchemaVersion::new(1)
@@ -313,7 +313,7 @@ mod tests {
         let mut registry = UpcasterRegistry::builtin();
         registry.register(Box::new(MessageV1ToV2));
 
-        let event_type = EventType::new("session.user_message_received").unwrap();
+        let event_type = EventType::new("session.user_message.received").unwrap();
         assert_eq!(registry.current_version(&event_type), SchemaVersion::new(2));
 
         // Bytes as they would have been written by an older build.

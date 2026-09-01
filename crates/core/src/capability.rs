@@ -479,6 +479,27 @@ impl ApprovalResolution {
     }
 }
 
+/// How much is at stake in an approval.
+///
+/// this list is closed. Risk is explanatory and policy input **only**: it does
+/// not mint authority and does not replace capability or policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalRisk {
+    /// Little consequence if wrong.
+    Low,
+    /// Ordinary consequence.
+    Medium,
+    /// Serious or hard-to-reverse consequence.
+    High,
+    /// Irreversible, or reaching outside the workspace in a way that cannot be
+    /// undone.
+    Critical,
+    /// Not classified. Never treated as low.
+    Unknown,
+}
+
 /// A request to escalate authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -499,6 +520,8 @@ pub struct ApprovalRequest {
     pub resource_scope: ResourceScope,
     /// Why it is being requested.
     pub reason: String,
+    /// How much is at stake, for presentation and policy.
+    pub risk: ApprovalRisk,
     /// The decision, once made.
     pub resolution: Option<ApprovalResolution>,
     /// When it was raised.

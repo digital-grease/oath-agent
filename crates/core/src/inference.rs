@@ -376,10 +376,20 @@ pub enum FinishReason {
     /// availability failure: it must not trigger model cycling to obtain a
     /// different answer.
     Refusal,
+    /// The request violated the provider's content policy.
+    ///
+    /// Distinct from [`FinishReason::Refusal`]: the model declined versus the
+    /// provider blocked. Neither is an availability failure.
+    ContentFilter,
     /// The runtime cancelled the invocation.
     Cancelled,
     /// The provider failed.
     Error,
+    /// The provider reported a reason this build does not recognise.
+    ///
+    /// Required so a newly introduced provider value cannot make historical
+    /// rows impossible to deserialize.
+    Unknown,
 }
 
 /// Lifecycle of a model invocation.
@@ -396,6 +406,12 @@ pub enum InvocationStatus {
     /// Stopped by request. Partial output is not treated as final
     /// (provider abstraction).
     Cancelled,
+    /// The runtime cannot determine whether the invocation completed.
+    ///
+    /// Narrower than [`crate::operation::OperationStatus::Unknown`]: a model
+    /// invocation is not an arbitrary non-idempotent external effect, but after
+    /// transport or process loss it is also not always resolvable.
+    Unknown,
 }
 
 /// One model invocation.

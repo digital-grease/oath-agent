@@ -470,7 +470,7 @@ mod tests {
         .session(session)
         .build();
 
-        assert_eq!(event.event_type().as_str(), "session.user_message_received");
+        assert_eq!(event.event_type().as_str(), "session.user_message.received");
         assert_eq!(event.schema_version(), SchemaVersion::V1);
         assert!(event.expected_stream_seq.is_none());
     }

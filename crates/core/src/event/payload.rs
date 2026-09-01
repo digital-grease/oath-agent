@@ -1,12 +1,12 @@
 //! Typed event payloads.
 //!
-//! "Payload is typed per event schema. Avoid generic arbitrary blobs as the
-//! primary schema. Rust domain event enums/typed structures should define
-//! current representation."
+//! "Payload is typed per event schema. Avoid generic arbitrary blobs as the primary schema. Rust
+//! domain event enums/typed structures should define current representation."
 //!
-//! The variants here are the "Initial Event Set" from event model. Security,
-//! workspace, and memory events expand afterward, with the milestones that own
-//! them.
+//! The variants here are catalog from event model, which owns the single event catalog. The
+//! `#[serde(rename)]` on each variant is the durable identifier written to the ledger; the Rust
+//! variant name is a display form that maps to it (`adr/ -durable-event-identifiers.md`). Security,
+//! workspace, and memory events expand afterward, with the milestones that own them.
 //!
 //! # Serialization
 //!
@@ -136,7 +136,7 @@ pub struct SessionCreated {
     /// The session it was forked from (lineage, not copying).
     pub parent_session_id: Option<SessionId>,
     /// The point in the parent's history it diverged at.
-    pub fork_event_id: Option<EventId>,
+    pub fork_cursor: Option<crate::checkpoint::LedgerCursor>,
 }
 
 /// The user said something.
@@ -216,7 +216,7 @@ pub struct ContextCompiled {
 /// A model invocation began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct ModelInvocationStarted {
+pub struct InferenceInvocationStarted {
     /// The invocation.
     pub invocation_id: InvocationId,
     /// The route used.
@@ -228,7 +228,7 @@ pub struct ModelInvocationStarted {
 /// A model invocation finished.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct ModelInvocationCompleted {
+pub struct InferenceInvocationCompleted {
     /// The invocation.
     pub invocation_id: InvocationId,
     /// Why it stopped.
@@ -330,31 +330,31 @@ pub enum DomainEvent {
     #[serde(rename = "session.created")]
     SessionCreated(SessionCreated),
     /// See [`UserMessageReceived`].
-    #[serde(rename = "session.user_message_received")]
+    #[serde(rename = "session.user_message.received")]
     UserMessageReceived(UserMessageReceived),
     /// See [`TurnStarted`].
     #[serde(rename = "turn.started")]
     TurnStarted(TurnStarted),
     /// See [`ContextDemandPlanned`].
-    #[serde(rename = "context.demand_planned")]
+    #[serde(rename = "context.demand.planned")]
     ContextDemandPlanned(ContextDemandPlanned),
     /// See [`RouteSelected`].
-    #[serde(rename = "inference.route_selected")]
+    #[serde(rename = "inference.route.selected")]
     RouteSelected(RouteSelected),
     /// See [`ContextCompilationStarted`].
-    #[serde(rename = "context.compilation_started")]
+    #[serde(rename = "context.compilation.started")]
     ContextCompilationStarted(ContextCompilationStarted),
     /// See [`ContextCompiled`].
     #[serde(rename = "context.compiled")]
     ContextCompiled(ContextCompiled),
-    /// See [`ModelInvocationStarted`].
-    #[serde(rename = "inference.invocation_started")]
-    ModelInvocationStarted(ModelInvocationStarted),
-    /// See [`ModelInvocationCompleted`].
-    #[serde(rename = "inference.invocation_completed")]
-    ModelInvocationCompleted(ModelInvocationCompleted),
+    /// See [`InferenceInvocationStarted`].
+    #[serde(rename = "inference.invocation.started")]
+    InferenceInvocationStarted(InferenceInvocationStarted),
+    /// See [`InferenceInvocationCompleted`].
+    #[serde(rename = "inference.invocation.completed")]
+    InferenceInvocationCompleted(InferenceInvocationCompleted),
     /// See [`ToolCallRequested`].
-    #[serde(rename = "tool.call_requested")]
+    #[serde(rename = "tool.call.requested")]
     ToolCallRequested(ToolCallRequested),
     /// See [`OperationStarted`].
     #[serde(rename = "operation.started")]
@@ -366,10 +366,10 @@ pub enum DomainEvent {
     #[serde(rename = "operation.failed")]
     OperationFailed(OperationFailed),
     /// See [`TaskStateUpdated`].
-    #[serde(rename = "task.state_updated")]
+    #[serde(rename = "task.state.updated")]
     TaskStateUpdated(TaskStateUpdated),
     /// See [`AssistantMessageCompleted`].
-    #[serde(rename = "session.assistant_message_completed")]
+    #[serde(rename = "session.assistant_message.completed")]
     AssistantMessageCompleted(AssistantMessageCompleted),
     /// See [`TurnCompleted`].
     #[serde(rename = "turn.completed")]
@@ -394,20 +394,20 @@ impl DomainEvent {
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::SessionCreated(_) => "session.created",
-            Self::UserMessageReceived(_) => "session.user_message_received",
+            Self::UserMessageReceived(_) => "session.user_message.received",
             Self::TurnStarted(_) => "turn.started",
-            Self::ContextDemandPlanned(_) => "context.demand_planned",
-            Self::RouteSelected(_) => "inference.route_selected",
-            Self::ContextCompilationStarted(_) => "context.compilation_started",
+            Self::ContextDemandPlanned(_) => "context.demand.planned",
+            Self::RouteSelected(_) => "inference.route.selected",
+            Self::ContextCompilationStarted(_) => "context.compilation.started",
             Self::ContextCompiled(_) => "context.compiled",
-            Self::ModelInvocationStarted(_) => "inference.invocation_started",
-            Self::ModelInvocationCompleted(_) => "inference.invocation_completed",
-            Self::ToolCallRequested(_) => "tool.call_requested",
+            Self::InferenceInvocationStarted(_) => "inference.invocation.started",
+            Self::InferenceInvocationCompleted(_) => "inference.invocation.completed",
+            Self::ToolCallRequested(_) => "tool.call.requested",
             Self::OperationStarted(_) => "operation.started",
             Self::OperationCompleted(_) => "operation.completed",
             Self::OperationFailed(_) => "operation.failed",
-            Self::TaskStateUpdated(_) => "task.state_updated",
-            Self::AssistantMessageCompleted(_) => "session.assistant_message_completed",
+            Self::TaskStateUpdated(_) => "task.state.updated",
+            Self::AssistantMessageCompleted(_) => "session.assistant_message.completed",
             Self::TurnCompleted(_) => "turn.completed",
         }
     }
@@ -451,7 +451,7 @@ mod tests {
                 session_id: SessionId::generate(),
                 principal_id: PrincipalId::generate(),
                 parent_session_id: None,
-                fork_event_id: None,
+                fork_cursor: None,
             }),
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 content: ContentRef::inline("hi").unwrap(),
@@ -484,12 +484,12 @@ mod tests {
                 input_budget: 1000,
                 output_reserve: 500,
             }),
-            DomainEvent::ModelInvocationStarted(ModelInvocationStarted {
+            DomainEvent::InferenceInvocationStarted(InferenceInvocationStarted {
                 invocation_id: InvocationId::generate(),
                 route_decision_id: RouteDecisionId::generate(),
                 context_manifest_id: ContextManifestId::generate(),
             }),
-            DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+            DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
                 invocation_id: InvocationId::generate(),
                 finish_reason: FinishReason::Stop,
                 usage: Usage::default(),
@@ -532,6 +532,54 @@ mod tests {
     fn the_initial_event_set_is_complete() {
         // Event model lists sixteen events as the minimum useful set.
         assert_eq!(all_variants().len(), 16);
+    }
+
+    #[test]
+    fn every_durable_identifier_matches_the_naming_rule() {
+        // Event model: `family.subject.verb`, lowercase, dot-separated. The
+        // catalog is normative, so a typo here is a permanent ledger value.
+        fn well_formed(name: &str) -> bool {
+            let segments: Vec<&str> = name.split('.').collect();
+            segments.len() >= 2
+                && segments.iter().all(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
+        }
+        for event in all_variants() {
+            let name = event.type_name();
+            assert!(well_formed(name), "{name} does not match the name form");
+        }
+    }
+
+    #[test]
+    fn the_catalog_matches_the_specification_exactly() {
+        // Event model closes set. These sixteen strings are the durable `type`
+        // column values; changing one is a ledger migration, not a rename.
+        let mut names: Vec<&str> = all_variants().iter().map(DomainEvent::type_name).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "context.compilation.started",
+                "context.compiled",
+                "context.demand.planned",
+                "inference.invocation.completed",
+                "inference.invocation.started",
+                "inference.route.selected",
+                "operation.completed",
+                "operation.failed",
+                "operation.started",
+                "session.assistant_message.completed",
+                "session.created",
+                "session.user_message.received",
+                "task.state.updated",
+                "tool.call.requested",
+                "turn.completed",
+                "turn.started",
+            ]
+        );
     }
 
     #[test]
