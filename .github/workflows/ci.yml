@@ -1,0 +1,65 @@
+# Continuous integration.
+#
+# Every step runs the same command the corresponding `just` recipe runs, so a
+# contributor can reproduce a failure locally without installing `just` and CI
+# does not depend on it either.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: build, lint, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain is pinned in rust-toolchain.toml; rustup honours it.
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Dependency direction
+        run: |
+          python3 scripts/check_dependency_direction.py --self-test
+          python3 scripts/check_dependency_direction.py
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      - name: Test
+        run: cargo test --workspace
+
+      # Repository layout: generated artifacts are deterministic and CI checks
+      # that the checked-in copies match.
+      - name: Protocol schema drift
+        run: cargo run -q -p oath-cli -- schema check --dir schemas
+
+      - name: Documentation
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  supply-chain:
+    name: licences and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

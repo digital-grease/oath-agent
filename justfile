@@ -1,0 +1,58 @@
+# Cross-language task runner.
+#
+# Every recipe is a thin wrapper around a command CI runs directly, so CI does
+# not depend on `just` being installed and a contributor without it can read
+# this file to find the underlying command.
+
+default: check
+
+# Everything CI runs, in the order CI runs it.
+check: fmt-check lint deps test schema-check doc
+
+# Build every crate.
+build:
+    cargo build --workspace --all-targets
+
+# Format the workspace.
+fmt:
+    cargo fmt --all
+
+# Fail if anything is unformatted.
+fmt-check:
+    cargo fmt --all -- --check
+
+# Lint with warnings as errors.
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Run every test.
+test:
+    cargo test --workspace
+
+# The deterministic subset: no network, no live model, no wall clock.
+#
+# Every test in this workspace is deterministic today; the recipe exists so the
+# distinction stays visible once live-provider tests land.
+test-deterministic:
+    cargo test --workspace
+
+# Enforce the dependency graph.
+deps:
+    python3 scripts/check_dependency_direction.py --self-test
+    python3 scripts/check_dependency_direction.py
+
+# Regenerate the protocol schemas.
+schema:
+    cargo run -q -p oath-cli -- schema emit --out schemas
+
+# Fail if the checked-in schemas are stale.
+schema-check:
+    cargo run -q -p oath-cli -- schema check --dir schemas
+
+# Dependency licence and advisory policy. Needs `cargo install cargo-deny`.
+audit:
+    cargo deny check
+
+# Documentation, with broken intra-doc links treated as errors.
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
