@@ -22,6 +22,10 @@ Model        = replaceable reasoning engine
 
 **Of 14.** The foundation is in place; there is no agent loop yet.
 
+A milestone is complete only after two sweeps: an adversarial review whose
+findings survive independent refutation, and a documentation adherence check —
+`just conformance` for the mechanical half, reading for the judgment half..
+
 What works today:
 
 - typed domain identities, records, and the event envelope;
