@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId, TurnId};
 use oath_core::session::Session;
-use oath_core::task::Task;
+use oath_core::task::{Task, TaskState as DomainTaskState};
 use oath_core::time::Timestamp;
 
 use crate::cursor::EventCursor;
@@ -65,7 +65,10 @@ impl From<oath_core::session::SessionStatus> for SessionState {
 
 /// A task's lifecycle, as the wire describes it.
 ///
-/// A deliberate copy, for the reason given on [`SessionState`].
+/// A deliberate copy, for the reason given on [`SessionState`]. Note that the
+/// domain type it copies is `oath_core::task::TaskStatus`, which lives on
+/// `TaskState` rather than on `Task`; the name collision with the domain's own
+/// `TaskState` is why that import is aliased above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TaskState {
@@ -160,16 +163,20 @@ pub struct TaskSummary {
 }
 
 impl TaskSummary {
-    /// Project a domain [`Task`] for a client.
+    /// Project a domain [`Task`] and its [`TaskState`] for a client.
+    ///
+    /// Takes both because the split is a host concern: a client asking "what is
+    /// this task and how is it going?" should not have to know that the answer
+    /// lives in two records.
     #[must_use]
-    pub fn from_domain(task: &Task) -> Self {
+    pub fn from_domain(task: &Task, state: &DomainTaskState) -> Self {
         Self {
             task_id: task.id,
             parent_task_id: task.parent_task_id,
             objective: task.objective.clone(),
-            status: task.status.into(),
+            status: state.status.into(),
             assigned_agent_id: task.assigned_agent_id,
-            updated_at: task.updated_at,
+            updated_at: state.updated_at,
         }
     }
 }
@@ -246,7 +253,7 @@ mod tests {
             status: oath_core::session::SessionStatus::Active,
             lifecycle: SessionLifecycle::HostOwned,
             parent_session_id: None,
-            fork_event_id: None,
+            fork_cursor: None,
             current_task_id: None,
             active_worker_id: Some(oath_core::ids::WorkerId::generate()),
             created_at: Timestamp::UNIX_EPOCH,

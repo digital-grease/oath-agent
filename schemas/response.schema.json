@@ -386,7 +386,7 @@
       "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "TaskState": {
-      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Note that the\ndomain type it copies is `oath_core::task::TaskStatus`, which lives on\n`TaskState` rather than on `Task`; the name collision with the domain's own\n`TaskState` is why that import is aliased above.",
       "oneOf": [
         {
           "description": "Recorded but not yet queued.",
