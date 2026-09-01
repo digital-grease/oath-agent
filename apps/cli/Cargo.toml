@@ -1,0 +1,28 @@
+[package]
+name = "oath-cli"
+description = "The single installed executable and its subcommands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# One core installed executable with subcommands, rather than several unrelated
+# user-facing programs. The name comes.
+[[bin]]
+name = "oath"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+oath-core = { workspace = true }
+oath-protocol = { workspace = true }
+oath-store = { workspace = true }
+oath-telemetry = { workspace = true }
+
+clap = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

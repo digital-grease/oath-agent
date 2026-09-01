@@ -1,0 +1,75 @@
+# Workspace manifest.
+#
+# Crate boundaries follow and baseline decision. Dependency direction is
+# enforced by `scripts/check_dependency_direction.py` (`LOCKED`).
+#
+# Package names use the `oath-` prefix. Nothing here is published.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/store",
+    "crates/cognition",
+    "crates/inference",
+    "crates/execution",
+    "crates/extensions",
+    "crates/runtime",
+    "crates/protocol",
+    "crates/telemetry",
+    "apps/daemon",
+    "apps/cli",
+    "apps/tui",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+repository = "https://github.com/digital-grease/oath-agent"
+
+[workspace.dependencies]
+# --- internal crates (single declaration point; on naming) ---
+oath-core = { path = "crates/core" }
+oath-store = { path = "crates/store" }
+oath-cognition = { path = "crates/cognition" }
+oath-inference = { path = "crates/inference" }
+oath-execution = { path = "crates/execution" }
+oath-extensions = { path = "crates/extensions" }
+oath-runtime = { path = "crates/runtime" }
+oath-protocol = { path = "crates/protocol" }
+oath-telemetry = { path = "crates/telemetry" }
+
+# --- external ---
+async-trait = "0.1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+zstd = "0.13"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

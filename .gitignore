@@ -1,0 +1,18 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# local runtime state produced by tests/dev runs
+/.oath/
+/tmp/
+*.db
+*.db-wal
+*.db-shm
+
+# python tooling
+__pycache__/
+.venv/
+*.pyc
+
+# editors / OS
+.DS_Store
