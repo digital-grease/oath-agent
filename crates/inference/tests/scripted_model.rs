@@ -10,7 +10,7 @@ use oath_core::context::{ContextAuthority, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId, RouteDecisionId};
 use oath_core::inference::{FinishReason, Modality, ProviderStateRef, ReasoningIntensity, Usage};
 use oath_inference::contract::{
-    InferenceRequest, ModelConstraints, OutputItem, ProviderAdapter, SemanticContext,
+    InferenceOutputItem, InferenceRequest, ModelConstraints, ProviderAdapter, SemanticContext,
     SemanticMessage, StreamEvent, ToolDescriptor,
 };
 use oath_inference::error::{ErrorClass, ProviderError, Retryability};
@@ -29,6 +29,24 @@ fn request(text: &str) -> InferenceRequest {
         ),
         ReasoningIntensity::Medium,
     )
+}
+
+/// A response in which the model declines *inside* output it still returns.
+///
+/// Spelled out rather than built from a constructor because `ScriptedResponse`
+/// offers none: `Refusal` is the variant added, and a test that has to name
+/// every field is a test that notices when the shape changes again.
+fn declines_in_response(message: &str) -> ScriptedResponse {
+    ScriptedResponse {
+        items: vec![InferenceOutputItem::Refusal {
+            message: message.to_owned(),
+        }],
+        finish_reason: FinishReason::Refusal,
+        usage: Usage::default(),
+        provider_state: None,
+        provider_request_id: None,
+        provider_response_id: None,
+    }
 }
 
 #[tokio::test]
@@ -113,6 +131,103 @@ async fn a_refusal_is_terminal_rather_than_an_availability_failure() {
     assert!(err.class.is_refusal());
     assert_eq!(err.retryability(), Retryability::Terminal);
     assert_ne!(err.retryability(), Retryability::TryAnotherDeployment);
+}
+
+#[tokio::test]
+async fn a_refusal_inside_a_response_is_not_a_refused_call() {
+    // A provider may decline *within* a response it still returns. That
+    // declining is an `InferenceOutputItem::Refusal` on a successful call, not
+    // an `ErrorClass::SafetyRefusal` failure, and the loop must be able to tell
+    // them apart: one is a result with a finish reason and usage to record, the
+    // other is a call that produced nothing at all. Both are refusals, so
+    // neither may be routed around.
+    let in_response = ScriptedModel::new(vec![
+        declines_in_response("I can't help with that").into_turn(),
+    ]);
+    let response = in_response
+        .invoke(request("do something disallowed"))
+        .await
+        .expect("declining inside a response is still a response, not a failed call");
+
+    assert_eq!(response.finish_reason, FinishReason::Refusal);
+    assert!(matches!(
+        response.items[0],
+        InferenceOutputItem::Refusal { .. }
+    ));
+    assert_eq!(
+        response.text(),
+        "",
+        "a refusal is not assistant text the loop may act on"
+    );
+    assert!(
+        response.tool_calls().is_empty(),
+        "a declining model asked for nothing"
+    );
+    assert!(
+        response.usage.output_tokens > 0,
+        "a declined response is still generated output the budget must account for"
+    );
+
+    // The same verdict expressed as a failed call: a class, and nothing to
+    // record against the invocation.
+    let refused_call = ScriptedModel::new(vec![ScriptedTurn::Fail(ProviderError::new(
+        ErrorClass::SafetyRefusal,
+        "declined",
+    ))]);
+    let err = refused_call
+        .invoke(request("do something disallowed"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.class, ErrorClass::SafetyRefusal);
+
+    // The two agree on the one thing — a refusal is an answer, not an outage —
+    // and disagree on everything else.
+    assert!(err.class.is_refusal());
+    assert_eq!(err.retryability(), Retryability::Terminal);
+    assert_ne!(response.finish_reason, FinishReason::Error);
+}
+
+#[tokio::test]
+async fn a_streamed_refusal_completes_where_a_refused_call_never_opens() {
+    // The same distinction on the streaming path. A refusal has no delta
+    // sequence, but it still ends in a completion: a stream that ended in an
+    // error instead would tell the loop the call failed, which is a different
+    // fact about the world and drives different handling.
+    let in_response = ScriptedModel::new(vec![
+        declines_in_response("policy forbids that").into_turn(),
+    ]);
+    let mut events = in_response.stream(request("go")).await.unwrap();
+    let mut deltas = 0;
+    let mut completion = None;
+    let mut errored = false;
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(StreamEvent::TextDelta { .. }) => deltas += 1,
+            Ok(StreamEvent::Completed(response)) => completion = Some(*response),
+            Ok(_) => {}
+            Err(_) => errored = true,
+        }
+    }
+    assert_eq!(deltas, 0, "a refusal is not text to render as it arrives");
+    assert!(!errored, "declining is not a stream failure");
+    let completion = completion.expect("a declined response is still a completion");
+    assert!(matches!(
+        completion.items[0],
+        InferenceOutputItem::Refusal { .. }
+    ));
+    assert_eq!(completion.finish_reason, FinishReason::Refusal);
+
+    // A refused *call* never yields a stream to read at all.
+    let refused_call = ScriptedModel::new(vec![ScriptedTurn::Fail(ProviderError::new(
+        ErrorClass::SafetyRefusal,
+        "declined",
+    ))]);
+    // (`InferenceStream` is not `Debug`, so the error is matched out rather
+    // than unwrapped.)
+    let Err(err) = refused_call.stream(request("go")).await else {
+        panic!("a refused call must not hand back a stream to read");
+    };
+    assert_eq!(err.class, ErrorClass::SafetyRefusal);
 }
 
 #[tokio::test]
@@ -337,6 +452,36 @@ async fn continuation_state_is_optional_in_both_directions() {
 }
 
 #[tokio::test]
+async fn provider_identifiers_are_reported_without_being_relied_on() {
+    // Gave `InferenceResult` the provider's own request and response ids, for
+    // support and diagnostics only. Like continuation state they are optional in
+    // both directions: present when the provider supplies them, absent when it
+    // does not, and never something the answer depends on.
+    let reported = ScriptedModel::new(vec![
+        ScriptedResponse {
+            provider_request_id: Some("req_abc".to_owned()),
+            provider_response_id: Some("resp_abc".to_owned()),
+            ..ScriptedResponse::text("same answer either way")
+        }
+        .into_turn(),
+    ]);
+    let with_ids = reported.invoke(request("go")).await.unwrap();
+    assert_eq!(with_ids.provider_request_id.as_deref(), Some("req_abc"));
+    assert_eq!(with_ids.provider_response_id.as_deref(), Some("resp_abc"));
+
+    let silent = ScriptedModel::answering("same answer either way");
+    let without_ids = silent.invoke(request("go")).await.unwrap();
+    assert!(without_ids.provider_request_id.is_none());
+    assert!(without_ids.provider_response_id.is_none());
+    assert_eq!(
+        without_ids.text(),
+        with_ids.text(),
+        "the answer does not depend on the provider's own identifiers"
+    );
+    assert_eq!(without_ids.usage, with_ids.usage);
+}
+
+#[tokio::test]
 async fn cancellation_is_recorded() {
     let model = ScriptedModel::answering("unused");
     let invocation = InvocationId::generate();
@@ -369,7 +514,7 @@ async fn structured_output_round_trips() {
         .await
         .unwrap();
     match &response.items[0] {
-        OutputItem::StructuredOutput { value } => assert_eq!(value["count"], 3),
+        InferenceOutputItem::StructuredOutput { value } => assert_eq!(value["count"], 3),
         other => panic!("expected structured output, got {other:?}"),
     }
 }

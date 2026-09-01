@@ -19,7 +19,7 @@ use oath_core::ids::{AgentId, AgentProfileId, PrincipalId, SessionId, TaskId, Tu
 use oath_core::inference::InferenceRequirements;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus};
-use oath_core::task::{Task, TaskStatus};
+use oath_core::task::{Task, TaskState};
 use oath_core::testing::DeterministicWorld;
 use oath_core::time::{Clock, FixedClock, Timestamp};
 
@@ -96,7 +96,7 @@ impl Harness {
             status: SessionStatus::Created,
             lifecycle: SessionLifecycle::HostOwned,
             parent_session_id: None,
-            fork_event_id: None,
+            fork_cursor: None,
             current_task_id: Some(task_id),
             active_worker_id: None,
             created_at: now,
@@ -111,12 +111,14 @@ impl Harness {
             objective: "prove the ledger works".into(),
             deliverable: None,
             success_criteria: vec!["tests pass".into()],
-            status: TaskStatus::Created,
+            initial_constraints: Vec::new(),
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
             created_at: now,
-            updated_at: now,
-            completed_at: None,
-            version: 1,
+            amended_at: None,
         };
+        let task_state = TaskState::initial(task_id, now);
         let profile = AgentProfile {
             id: profile_id,
             name: "root".into(),
@@ -152,7 +154,7 @@ impl Harness {
                         session_id,
                         principal_id,
                         parent_session_id: None,
-                        fork_event_id: None,
+                        fork_cursor: None,
                     }),
                 )
                 .id(self.world.next_id())
@@ -163,6 +165,7 @@ impl Harness {
                     StateMutation::InsertPrincipal(Box::new(principal)),
                     StateMutation::InsertSession(Box::new(session)),
                     StateMutation::InsertTask(Box::new(task)),
+                    StateMutation::InsertTaskState(Box::new(task_state)),
                     StateMutation::InsertAgentProfile(Box::new(profile)),
                     StateMutation::InsertAgent(Box::new(agent)),
                 ],

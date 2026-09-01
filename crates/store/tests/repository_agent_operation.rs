@@ -6,6 +6,11 @@
 //! into three indexable columns. The operation side is the recovery contract:
 //! (a request is not proof of an effect), (`UNKNOWN` is neither success nor
 //! failure), (startup scans what was left unsettled).
+//!
+//! One of the agent's dimensions is the task, which split into a durable
+//! contract and a separate execution-state record. An instance references the
+//! contract, so moving the work forward has to leave both the contract and the
+//! instance exactly as they were.
 
 mod common;
 
@@ -22,7 +27,8 @@ use oath_core::inference::{InferenceRequirements, Modality, ReasoningIntensity};
 use oath_core::operation::{
     IdempotencyKey, Operation, OperationStatus, RecoveryAction, RecoveryStrategy,
 };
-use oath_store::repository::{agent, operation};
+use oath_core::task::TaskStatus;
+use oath_store::repository::{agent, operation, task};
 use oath_store::{EventStore, SqliteEventStore, StateMutation, StoreError};
 
 // --------------------------------------------------------------------------------
@@ -520,6 +526,104 @@ fn an_agent_instance_round_trips_every_field() {
 }
 
 #[test]
+fn moving_a_task_forward_leaves_the_contract_and_its_agents_untouched() {
+    // Split the task in two: `tasks` is the durable responsibility contract and
+    // `task_state` is execution progress, each versioned on its own. The design
+    // makes the task one of an agent instance's identity dimensions, and
+    // `agents.task_id REFERENCES tasks(id)` — the contract, not the progress.
+    // So reporting progress is a write to `task_state` alone. Were it to reach
+    // the contract, an agent could move the goalposts by claiming to have
+    // advanced towards them, and "was the work judged against what was
+    // assigned?" would stop being answerable from the record. Before the split
+    // both lived in one row, so none of this was separable.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let root = root_agent(&h, b);
+
+    let worker = child_agent(&h, b, &root);
+    commit(
+        &h,
+        b,
+        "spawn a worker on the task",
+        vec![StateMutation::InsertAgent(Box::new(worker.clone()))],
+    )
+    .expect("insert the worker");
+
+    // An effect performed under the same contract. This row is the record of
+    // how far the effect got, which nothing about the task's progress may
+    // rewrite either.
+    let effect = operation(&h, b, "workspace.publish", OperationStatus::Started);
+    insert_operation(&h, b, &effect).expect("insert the operation");
+
+    let reader = h.db.reader().expect("open a reader");
+    let contract_before = task::get(&reader, b.task_id)
+        .expect("read the task contract")
+        .expect("bootstrap committed a contract");
+    let agents_before = agent::list_for_session(&reader, b.session_id).expect("list the session");
+    let operation_before = operation::get(&reader, effect.id)
+        .expect("read the operation")
+        .expect("the operation was just inserted");
+
+    commit(
+        &h,
+        b,
+        "the worker reports progress",
+        vec![StateMutation::SetTaskStatus {
+            task_id: b.task_id,
+            status: TaskStatus::Running,
+            expected_version: 1,
+        }],
+    )
+    .expect("move the task's execution state");
+
+    let state = task::get_state(&reader, b.task_id)
+        .expect("read the task state")
+        .expect("bootstrap committed an initial state");
+    assert_eq!(state.status, TaskStatus::Running, "the work did move");
+    assert_eq!(
+        state.version, 2,
+        "and it is the progress record's own version that advanced"
+    );
+
+    let contract_after = task::get(&reader, b.task_id)
+        .expect("read the task contract")
+        .expect("the contract is still there");
+    assert_eq!(
+        contract_after, contract_before,
+        "a status move rewrites nothing about what was assigned"
+    );
+    assert_eq!(
+        contract_after.contract_version, 1,
+        "the contract version answers to amendments, never to progress"
+    );
+    assert_eq!(
+        contract_after.amended_at, None,
+        "and an unamended contract carries no amendment instant"
+    );
+
+    assert_eq!(
+        agent::list_for_session(&reader, b.session_id).expect("list the session"),
+        agents_before,
+        "every agent bound to the contract is unchanged, dimensions and all"
+    );
+    assert_eq!(
+        agent::get_agent(&reader, worker.id)
+            .expect("read the worker")
+            .expect("the worker is still there")
+            .task_id,
+        b.task_id,
+        "the worker still names the contract it was spawned against"
+    );
+    assert_eq!(
+        operation::get(&reader, effect.id)
+            .expect("read the operation")
+            .expect("the operation is still there"),
+        operation_before,
+        "and the claim about how far the effect got is untouched"
+    );
+}
+
+#[test]
 fn list_children_returns_direct_children_only_oldest_first() {
     // Domain model: lineage drives capability attenuation, budget inheritance,
     // and cancellation, so parentage is read from the stored relation and never
@@ -765,10 +869,9 @@ fn an_agent_cannot_reference_a_profile_that_was_never_recorded() {
     let mut orphan = child_agent(&h, b, &root);
     orphan.profile_id = h.world.next_id();
 
-    // The assertion is on the outcome rather than the error label: SQLite
-    // reports a foreign-key violation with the same primary error code as a
-    // uniqueness violation, so the repository currently reports it as
-    // `AlreadyExists`. See the ignored test below.
+    // The assertion here is on the outcome rather than the error label: what
+    // this test protects is that nothing lands and nothing is journalled.
+    // Which error a dangling reference carries is pinned by the next test.
     commit(
         &h,
         b,

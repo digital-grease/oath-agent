@@ -7,7 +7,7 @@
 mod common;
 
 use common::Harness;
-use oath_core::artifact::{ArtifactKind, Compression};
+use oath_core::artifact::{Artifact, ArtifactEncryption, ArtifactKind, Compression};
 use oath_core::ids::ArtifactId;
 use oath_core::sensitivity::{RetentionClass, Sensitivity};
 use oath_store::StoreError;
@@ -351,6 +351,107 @@ fn the_catalog_records_the_metadata_the_schema_requires() {
     assert_eq!(stored.sensitivity, Sensitivity::Sensitive);
     assert_eq!(stored.retention_class, RetentionClass::Durable);
     assert_eq!(catalog.references_to_blob(&stored.storage_key).unwrap(), 1);
+}
+
+#[test]
+fn encryption_metadata_is_absent_until_a_backend_sets_it() {
+    // Domain model and artifact store: `encryption` is nullable typed metadata,
+    // and the local CAS backend does not encrypt at rest. It must therefore
+    // round-trip as `None` — a stored NULL, not an invented default and not a
+    // Boolean standing in for the reference.
+    let h = Harness::new();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+    let artifact = h
+        .artifacts
+        .put(
+            b"clear bytes",
+            text(ArtifactKind::Blob).with_id(h.world.next_id()),
+        )
+        .unwrap();
+
+    assert_eq!(artifact.encryption, None);
+    assert_eq!(
+        catalog.get(artifact.id).unwrap().unwrap().encryption,
+        None,
+        "the catalog reports what the backend recorded"
+    );
+
+    let connection = h.db.reader().unwrap();
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT encryption FROM artifacts WHERE id = ?1",
+            [artifact.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        raw, None,
+        "nullable storage is reserved for the reference, not filled with a flag"
+    );
+}
+
+#[test]
+fn encryption_metadata_names_the_key_without_carrying_it() {
+    // `encryption` is a typed reference. It may say which scheme protects the
+    // bytes and which host credential binding holds the key, and nothing more —
+    // raw key material never enters the artifact record, so a compromised
+    // catalog cannot decrypt anything.
+    //
+    // The local CAS backend does not encrypt, so the catalog is exercised
+    // directly: it is the contract an encrypting backend has to satisfy.
+    let h = Harness::new();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+    let plain = h
+        .artifacts
+        .put(
+            b"bytes another backend would encrypt",
+            text(ArtifactKind::Blob).with_id(h.world.next_id()),
+        )
+        .unwrap();
+
+    let encrypted = Artifact {
+        id: h.world.next_id(),
+        encryption: Some(ArtifactEncryption {
+            scheme: "aes-256-gcm".into(),
+            key_binding_ref: "host-keyring:oath/artifacts".into(),
+            backend_metadata: Some("{\"nonce\":\"per-blob\"}".into()),
+        }),
+        ..plain
+    };
+    catalog.record(&encrypted).unwrap();
+
+    let read_back = catalog.get(encrypted.id).unwrap().unwrap();
+    assert_eq!(
+        read_back, encrypted,
+        "the reference survives the round trip"
+    );
+    let reference = read_back.encryption.unwrap();
+    assert_eq!(reference.scheme, "aes-256-gcm");
+    assert_eq!(
+        reference.key_binding_ref, "host-keyring:oath/artifacts",
+        "the record points at the key rather than holding it"
+    );
+
+    // What lands in the row must be exactly the reference. A field able to
+    // carry key material shows up here, at the point it is introduced, rather
+    // than in a later incident.
+    let connection = h.db.reader().unwrap();
+    let raw: String = connection
+        .query_row(
+            "SELECT encryption FROM artifacts WHERE id = ?1",
+            [encrypted.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let mut fields: Vec<&str> = json
+        .as_object()
+        .expect("encryption metadata is stored as a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["backend_metadata", "key_binding_ref", "scheme"]);
 }
 
 #[test]

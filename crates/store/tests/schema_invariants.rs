@@ -36,6 +36,19 @@ fn columns_of(connection: &Connection, table: &str) -> Vec<(String, String, bool
         .unwrap()
 }
 
+fn column_names(connection: &Connection, table: &str) -> Vec<String> {
+    columns_of(connection, table)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect()
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> bool {
+    column_names(connection, table)
+        .iter()
+        .any(|name| name == column)
+}
+
 #[test]
 fn the_transcript_is_not_a_table() {
     // The transcript is a projection over events, never a stored blob and never
@@ -60,7 +73,7 @@ fn the_transcript_is_not_a_table() {
     }
 
     // Nor may a current-state row carry one.
-    for table in ["sessions", "turns", "tasks", "agents"] {
+    for table in ["sessions", "turns", "tasks", "task_state", "agents"] {
         for (column, _, _) in columns_of(&connection, table) {
             let lowered = column.to_lowercase();
             for needle in FORBIDDEN {
@@ -135,18 +148,176 @@ fn provider_continuation_state_is_optional_everywhere() {
 #[test]
 fn versioned_current_state_tables_carry_a_version() {
     // Storage schema: mutable current-state rows carry `version` for
-    // stale-update prevention.
+    // stale-update prevention. The mutable task row is `task_state`, not
+    // `tasks`: the contract is not a current-state row and is versioned by
+    // `contract_version`, a counter that moves only on an amendment. The two
+    // counters are independent, which is what lets the record answer "did
+    // progress move, or did the goalposts?".
     let h = Harness::new();
     let connection = h.db.reader().unwrap();
-    for table in ["sessions", "tasks"] {
-        let has_version = columns_of(&connection, table)
-            .into_iter()
-            .any(|(name, _, _)| name == "version");
+    for table in ["sessions", "task_state"] {
         assert!(
-            has_version,
+            has_column(&connection, table, "version"),
             "{table} needs an optimistic-concurrency version column"
         );
     }
+
+    assert!(
+        has_column(&connection, "tasks", "contract_version"),
+        "tasks needs contract_version, the contract's own counter"
+    );
+}
+
+#[test]
+fn no_status_column_reappears_on_the_task_contract() {
+    // As amended: `tasks` is the durable responsibility contract and holds no
+    // execution state at all. A `status` column here is precisely the
+    // regression the split exists to prevent — it would give "where has this
+    // task reached?" two possible answers again, and it would let an ordinary
+    // progress write touch the row that defines what done means. Storage schema
+    // the same removed set.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+
+    // Anchor the negative assertions to a table that is really there: an empty
+    // column list would otherwise satisfy every one of them.
+    assert!(
+        has_column(&connection, "tasks", "objective"),
+        "tasks holds the contract's objective"
+    );
+
+    for forbidden in ["status", "version", "updated_at", "completed_at"] {
+        assert!(
+            !has_column(&connection, "tasks", forbidden),
+            "tasks.{forbidden} describes execution rather than the contract and belongs to \
+             task_state"
+        );
+    }
+
+    // The half that did move must actually be there to receive it, or the
+    // absence above would just be a lost column rather than a relocated one.
+    assert!(
+        has_column(&connection, "task_state", "status"),
+        "task_state owns the task's lifecycle status"
+    );
+}
+
+#[test]
+fn execution_state_keeps_no_second_copy_of_the_contract() {
+    // The other direction of the same invariant: `TaskState` must not duplicate
+    // the objective, the deliverable, the full plan, or contractual constraint
+    // text. A copy here could drift from the contract, and then neither row is
+    // authoritative.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    for forbidden in [
+        "objective",
+        "deliverable",
+        "success_criteria",
+        "initial_constraints",
+        "result_schema",
+        "contract_version",
+    ] {
+        assert!(
+            !has_column(&connection, "task_state", forbidden),
+            "task_state.{forbidden} duplicates the task contract, which `tasks` owns"
+        );
+    }
+
+    // The plan is reached by reference, not embedded a second time: the
+    // reference is a plan's (task_id, version) pair (02).
+    for expected in ["current_plan_task_id", "current_plan_version"] {
+        assert!(
+            has_column(&connection, "task_state", expected),
+            "task_state.{expected} is half of current_plan_ref; the plan is referenced, not \
+             embedded"
+        );
+    }
+}
+
+#[test]
+fn a_persisted_ledger_cursor_keeps_both_of_its_halves() {
+    // A historical position is a `LedgerCursor` — (event_id, global_seq) — and
+    // is persisted as its two halves wherever it appears, so a load can check
+    // them against each other. A per-stream `stream_seq` cannot express a
+    // session-wide cut, and one packed column would make a mismatch —
+    // corruption, not a recoverable condition — invisible.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+
+    // `runtime_checkpoints` is the reserved name for `RuntimeCheckpoint`.
+    // Reserving it in the initial schema is what stops later work inventing a
+    // second, differently named checkpoint table; a checkpoint accelerates
+    // resume and is never authoritative over later events.
+    assert!(
+        schema_sql(&connection)
+            .iter()
+            .any(|(kind, name, _)| kind == "table" && name == "runtime_checkpoints"),
+        "runtime_checkpoints must exist under its reserved name"
+    );
+
+    for (table, event_id, global_seq) in [
+        ("runtime_checkpoints", "at_event_id", "at_global_seq"),
+        ("sessions", "fork_event_id", "fork_global_seq"),
+    ] {
+        let columns = columns_of(&connection, table);
+        let find = |wanted: &str| {
+            columns
+                .iter()
+                .find(|(name, _, _)| name == wanted)
+                .cloned()
+                .unwrap_or_else(|| panic!("{table}.{wanted} exists"))
+        };
+        assert_eq!(
+            find(event_id).1,
+            "TEXT",
+            "{table}.{event_id} holds an EventId"
+        );
+        assert_eq!(
+            find(global_seq).1,
+            "INTEGER",
+            "{table}.{global_seq} holds a GlobalSeq"
+        );
+        assert!(
+            !columns.iter().any(|(name, _, _)| name.ends_with("_cursor")),
+            "{table} stores a cursor as two columns, not one packed value"
+        );
+    }
+
+    // A checkpoint always has a position, so both halves are mandatory there.
+    for column in ["at_event_id", "at_global_seq"] {
+        let notnull = columns_of(&connection, "runtime_checkpoints")
+            .into_iter()
+            .find(|(name, _, _)| name == column)
+            .expect("column exists")
+            .2;
+        assert!(
+            notnull,
+            "runtime_checkpoints.{column} must be NOT NULL: a checkpoint without a cursor is \
+             not a checkpoint"
+        );
+    }
+
+    // A fork point is optional, but never half present: an unforked session has
+    // neither half and a forked one has both.
+    let sessions_sql = schema_sql(&connection)
+        .into_iter()
+        .find(|(kind, name, _)| kind == "table" && name == "sessions")
+        .map(|(_, _, sql)| sql)
+        .expect("sessions table exists");
+    let normalized = sessions_sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase();
+    let (_, guarded) = normalized
+        .split_once("CHECK")
+        .expect("sessions constrains its fork cursor");
+    assert!(
+        guarded.contains("FORK_EVENT_ID IS NULL") && guarded.contains("FORK_GLOBAL_SEQ IS NULL"),
+        "sessions needs a CHECK tying the fork cursor's halves together, so a half-written \
+         cursor cannot be stored"
+    );
 }
 
 #[test]

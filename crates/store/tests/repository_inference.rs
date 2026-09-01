@@ -18,7 +18,7 @@ use oath_core::context::{
 };
 use oath_core::event::{
     ContextCompiled, ContextDemandPlanned, DomainEvent, EventEnvelope, GlobalSeq,
-    ModelInvocationCompleted, ModelInvocationStarted, NewEvent, RouteSelected, StreamRef,
+    InferenceInvocationCompleted, InferenceInvocationStarted, NewEvent, RouteSelected, StreamRef,
 };
 use oath_core::ids::{DeploymentId, InvocationId, ModelId, RouteDecisionId, TurnId};
 use oath_core::inference::{
@@ -271,7 +271,7 @@ fn commit_invocation(
         NewEvent::builder(
             StreamRef::inference(invocation.id),
             h.now(),
-            DomainEvent::ModelInvocationStarted(ModelInvocationStarted {
+            DomainEvent::InferenceInvocationStarted(InferenceInvocationStarted {
                 invocation_id: invocation.id,
                 route_decision_id: invocation.route_decision_id,
                 context_manifest_id: invocation.context_manifest_id,
@@ -284,6 +284,40 @@ fn commit_invocation(
         vec![StateMutation::InsertInferenceInvocation(Box::new(
             invocation.clone(),
         ))],
+    )
+}
+
+/// Close one invocation with a given outcome.
+///
+/// Completion is the only path that writes a status after the row exists, so it
+/// is also the only path through which a widened vocabulary can be exercised.
+fn commit_completion(
+    h: &Harness,
+    b: &Bootstrap,
+    invocation_id: InvocationId,
+    status: InvocationStatus,
+    finish_reason: FinishReason,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::inference(invocation_id),
+            h.now(),
+            DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                invocation_id,
+                finish_reason,
+                usage: Usage::default(),
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::CompleteInferenceInvocation {
+            invocation_id,
+            status,
+            usage: Usage::default(),
+            finish_reason: Some(finish_reason),
+        }],
     )
 }
 
@@ -798,7 +832,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
             NewEvent::builder(
                 StreamRef::inference(pass.invocation.id),
                 h.now(),
-                DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+                DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
                     invocation_id: pass.invocation.id,
                     finish_reason: FinishReason::ToolCall,
                     usage,
@@ -851,6 +885,177 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
 }
 
 #[test]
+fn every_finish_reason_in_the_closed_list_survives_a_round_trip() {
+    // Domain model closes the `finish_reason` list, and the two members this
+    // build gained are the reason the closure is safe: `CONTENT_FILTER` gives a
+    // provider block somewhere to land, and `UNKNOWN` gives an unrecognised
+    // provider value somewhere to land. Without them a provider that reports
+    // something new would be written as a value no reader can decode, so a
+    // single unfamiliar response would make history unreadable rather than
+    // merely imprecise.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+    let route = a_route(&h);
+    commit_route(&h, &b, turn_id, &route).expect("commit the route decision");
+    let manifest = a_manifest(&h, &b, turn_id, &demand, &route);
+    commit_manifest(&h, &b, &manifest).expect("commit the context manifest");
+
+    // `FinishReason` is `#[non_exhaustive]`, so a `match` cannot be made to fail
+    // when a member is added; this list is the closed set and is maintained
+    // alongside it.
+    let closed_list = [
+        FinishReason::Stop,
+        FinishReason::Length,
+        FinishReason::ToolCall,
+        FinishReason::Refusal,
+        FinishReason::ContentFilter,
+        FinishReason::Cancelled,
+        FinishReason::Error,
+        FinishReason::Unknown,
+    ];
+
+    for reason in closed_list {
+        let invocation = an_invocation(&h, &route, &manifest, None);
+        commit_invocation(&h, &b, &invocation).expect("commit the inference invocation");
+        commit_completion(&h, &b, invocation.id, InvocationStatus::Completed, reason)
+            .expect("commit the completion");
+
+        let reader = h.db.reader().expect("open a reader");
+        let stored = inference::get_invocation(&reader, invocation.id)
+            .expect("read the invocation back")
+            .expect("the invocation was committed");
+        assert_eq!(
+            stored.finish_reason,
+            Some(reason),
+            "{reason:?} must read back as itself, not as a decode failure"
+        );
+    }
+}
+
+#[test]
+fn a_content_filtered_stop_stays_distinct_from_a_refusal_and_from_an_error() {
+    // A provider block and a model refusal are different facts, and neither is
+    // an availability failure that may be retried against another model.
+    // Storing them as one value would let a recovery path read a policy outcome
+    // as a transport outcome and cycle models to obtain a different answer, so
+    // the distinction has to outlive the write.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let filtered = commit_pass(&h, &b, turn_id, None);
+    commit_completion(
+        &h,
+        &b,
+        filtered.invocation.id,
+        InvocationStatus::Completed,
+        FinishReason::ContentFilter,
+    )
+    .expect("commit the filtered completion");
+
+    let refused = commit_pass(&h, &b, turn_id, None);
+    commit_completion(
+        &h,
+        &b,
+        refused.invocation.id,
+        InvocationStatus::Completed,
+        FinishReason::Refusal,
+    )
+    .expect("commit the refused completion");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored_filtered = inference::get_invocation(&reader, filtered.invocation.id)
+        .expect("read the filtered invocation back")
+        .expect("it was committed");
+    let stored_refused = inference::get_invocation(&reader, refused.invocation.id)
+        .expect("read the refused invocation back")
+        .expect("it was committed");
+
+    assert_eq!(
+        stored_filtered.finish_reason,
+        Some(FinishReason::ContentFilter),
+        "the provider blocked the request"
+    );
+    assert_eq!(
+        stored_refused.finish_reason,
+        Some(FinishReason::Refusal),
+        "the model declined"
+    );
+    assert_ne!(
+        stored_filtered.finish_reason, stored_refused.finish_reason,
+        "a provider block and a model refusal must not collapse into one value"
+    );
+    assert_ne!(
+        stored_filtered.finish_reason,
+        Some(FinishReason::Error),
+        "neither is an availability failure"
+    );
+    assert_eq!(
+        stored_filtered.status,
+        InvocationStatus::Completed,
+        "a filtered answer is still an answer the provider returned"
+    );
+}
+
+#[test]
+fn an_invocation_the_runtime_cannot_resolve_stores_as_unknown() {
+    // Domain model closes the invocation status list and keeps `UNKNOWN` in it
+    // for the case where transport or process loss leaves the runtime unable to
+    // say whether the provider ran the request. It is narrower than an
+    // operation's `UNKNOWN`, but it is still a fact the store has to be able to
+    // hold: written as `FAILED` it would invite a retry the runtime has no right
+    // to make, and written as a value no reader decodes it would make the row
+    // unreadable.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let pass = commit_pass(&h, &b, turn_id, Some("resp_01HQ"));
+
+    commit_completion(
+        &h,
+        &b,
+        pass.invocation.id,
+        InvocationStatus::Unknown,
+        FinishReason::Unknown,
+    )
+    .expect("commit the unresolvable outcome");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read the invocation back")
+        .expect("the invocation was committed");
+
+    assert_eq!(
+        stored.status,
+        InvocationStatus::Unknown,
+        "an unresolvable outcome reads back as unresolved"
+    );
+    assert_ne!(
+        stored.status,
+        InvocationStatus::Failed,
+        "not knowing is not the same as knowing it failed"
+    );
+    assert_ne!(
+        stored.status,
+        InvocationStatus::Completed,
+        "nor the same as knowing it succeeded"
+    );
+    assert_eq!(
+        stored.finish_reason,
+        Some(FinishReason::Unknown),
+        "the reason is unknown too, and that is a value rather than a decode failure"
+    );
+    assert_eq!(
+        stored.provider_state_ref, pass.invocation.provider_state_ref,
+        "an unresolved outcome still leaves the non-authoritative handle alone"
+    );
+}
+
+#[test]
 fn completing_an_invocation_that_was_never_started_is_not_found() {
     let h = Harness::new();
     let b = h.bootstrap();
@@ -862,7 +1067,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
             NewEvent::builder(
                 StreamRef::inference(missing),
                 h.now(),
-                DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+                DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
                     invocation_id: missing,
                     finish_reason: FinishReason::Stop,
                     usage: Usage::default(),

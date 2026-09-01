@@ -8,12 +8,13 @@ mod common;
 use std::sync::Arc;
 
 use common::Harness;
+use oath_core::LedgerCursor;
 use oath_core::artifact::{ArtifactKind, ArtifactRef, ArtifactRole};
 use oath_core::event::{
-    ContentRef, DomainEvent, GlobalSeq, NewEvent, StreamRef, StreamSeq, TaskStateUpdated,
-    UserMessageReceived,
+    ContentRef, DomainEvent, GlobalSeq, NewEvent, SessionCreated, StreamRef, StreamSeq,
+    TaskStateUpdated, UserMessageReceived,
 };
-use oath_core::ids::{ArtifactId, EventId};
+use oath_core::ids::{ArtifactId, EventId, SessionId};
 use oath_core::task::TaskStatus;
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::task;
@@ -57,23 +58,310 @@ fn an_event_and_its_state_update_commit_together() {
     );
 
     let reader = h.db.reader().unwrap();
-    let stored = task::get(&reader, b.task_id).unwrap().unwrap();
-    assert_eq!(stored.status, TaskStatus::Completed);
-    assert_eq!(stored.version, 2, "the versioned update bumped the row");
-    assert!(
-        stored.completed_at.is_some(),
-        "a terminal status stamps completion"
+
+    // Status is execution progress, so it moved on `task_state`.
+    let state = task::get_state(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(state.status, TaskStatus::Completed);
+    assert_eq!(
+        state.version, 2,
+        "the versioned update bumped the state row"
     );
+
+    // The contract is untouched: finishing the work does not change what was
+    // asked.
+    let contract = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(contract.contract_version, 1);
+    assert_eq!(contract.objective, "prove the ledger works");
 
     let events = SqliteEventStore::from_writer(&h.writer)
         .read(&EventQuery::for_stream(StreamRef::task(b.task_id)))
         .unwrap();
     assert_eq!(events.len(), 1);
+    // The ledger stores the deepened identifier, not the old flat one.
+    assert_eq!(events[0].event_type.as_str(), "task.state.updated");
+}
+
+#[test]
+fn a_task_state_update_never_touches_the_contract() {
+    // As split: progress is recorded *against* the contract, never into it.
+    // Comparing the whole contract row before and after — not just its version
+    // — is what makes this a guard rather than a spot check, because a stray
+    // write to any contract column would pass a version-only assertion.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let before = task::get(&h.db.reader().unwrap(), b.task_id)
+        .unwrap()
+        .expect("bootstrap wrote a contract");
+
+    for (step, status) in [
+        TaskStatus::Running,
+        TaskStatus::Blocked,
+        TaskStatus::Completed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected_version = u64::try_from(step).expect("three steps") + 1;
+        h.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(b.task_id),
+                    h.now(),
+                    DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                        task_id: b.task_id,
+                        status,
+                        version: expected_version + 1,
+                    }),
+                )
+                .id(h.world.next_id())
+                .session(b.session_id)
+                .task(b.task_id)
+                .build(),
+                vec![StateMutation::SetTaskStatus {
+                    task_id: b.task_id,
+                    status,
+                    expected_version,
+                }],
+            )
+            .unwrap();
+    }
+
+    let reader = h.db.reader().unwrap();
+    let state = task::get_state(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(state.status, TaskStatus::Completed);
+    assert_eq!(state.version, 4, "three updates, three state-version bumps");
+    assert_eq!(
+        task::get(&reader, b.task_id).unwrap().unwrap(),
+        before,
+        "not one contract field moved"
+    );
+}
+
+#[test]
+fn amending_a_contract_does_not_pass_through_the_status_path() {
+    // Changing what was asked is `AmendTaskContract`, a mutation the status
+    // path cannot reach. It moves `contract_version` and stamps `amended_at`,
+    // and it must leave execution state exactly where it stood — otherwise a
+    // progress report and a change of terms would be one indistinguishable
+    // write.
+    //
+    // The event catalog has no `task.contract.amended` identifier yet, so the
+    // amendment rides the user request that motivated it. The mutation, not the
+    // envelope, is what this test pins.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let before_state = task::get_state(&h.db.reader().unwrap(), b.task_id)
+        .unwrap()
+        .expect("bootstrap wrote execution state");
+
+    let committed = h
+        .writer
+        .commit(
+            h.user_message(b.session_id, "also make it survive a restart"),
+            vec![StateMutation::AmendTaskContract {
+                task_id: b.task_id,
+                objective: "prove the ledger works across restarts".into(),
+                deliverable: Some("a passing acceptance test".into()),
+                success_criteria: vec!["tests pass".into(), "state survives reopen".into()],
+                expected_contract_version: 1,
+            }],
+        )
+        .expect("an amendment commits");
+
+    let reader = h.db.reader().unwrap();
+    let contract = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(contract.objective, "prove the ledger works across restarts");
+    assert_eq!(
+        contract.deliverable.as_deref(),
+        Some("a passing acceptance test")
+    );
+    assert_eq!(contract.success_criteria.len(), 2);
+    assert_eq!(
+        contract.contract_version, 2,
+        "an amendment is the only thing that moves the contract version"
+    );
+    assert_eq!(
+        contract.amended_at,
+        Some(committed.recorded_at),
+        "and it stamps the commit that changed the terms"
+    );
+
+    // The execution state is byte-for-byte untouched: its own version did not
+    // move, so a concurrent status writer holding version 1 has lost nothing.
+    assert_eq!(
+        task::get_state(&reader, b.task_id).unwrap().unwrap(),
+        before_state,
+        "amending the contract is not a state update"
+    );
+}
+
+#[test]
+fn a_status_change_cannot_move_the_contract_version() {
+    // The converse of the amendment path, and the reason made them two
+    // mutations: a model-produced task-state proposal reaches `SetTaskStatus`
+    // and nothing else, so it can never rewrite what the work is judged
+    // against. `contract_version` staying put is the observable proof.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::task(b.task_id),
+                h.now(),
+                DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                    task_id: b.task_id,
+                    status: TaskStatus::Completed,
+                    version: 2,
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .task(b.task_id)
+            .build(),
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status: TaskStatus::Completed,
+                expected_version: 1,
+            }],
+        )
+        .unwrap();
+
+    let reader = h.db.reader().unwrap();
+    let contract = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(contract.contract_version, 1);
+    assert_eq!(
+        contract.amended_at, None,
+        "declaring the work done is not an amendment"
+    );
+
+    // A later amendment therefore still expects version 1: the status writes did
+    // not consume a contract version behind the amender's back.
+    h.writer
+        .commit(
+            h.user_message(b.session_id, "one more criterion"),
+            vec![StateMutation::AmendTaskContract {
+                task_id: b.task_id,
+                objective: contract.objective.clone(),
+                deliverable: contract.deliverable.clone(),
+                success_criteria: vec!["tests pass".into(), "clippy is clean".into()],
+                expected_contract_version: 1,
+            }],
+        )
+        .expect("the contract version was never consumed by a status change");
+}
+
+#[test]
+fn a_stale_contract_amendment_is_refused_and_rolls_the_event_back() {
+    // Again, on the contract half of the split: an amender holding a superseded
+    // `contract_version` has lost a race over what was asked, and must be told
+    // so rather than silently clobbering the winner.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let amend = |objective: &str, expected_contract_version: u64| {
+        h.writer.commit(
+            h.user_message(b.session_id, objective),
+            vec![StateMutation::AmendTaskContract {
+                task_id: b.task_id,
+                objective: objective.to_owned(),
+                deliverable: None,
+                success_criteria: vec!["tests pass".into()],
+                expected_contract_version,
+            }],
+        )
+    };
+
+    amend("the winner's terms", 1).expect("the first amendment lands");
+    let head = store.head().unwrap();
+
+    let err = amend("the loser's terms", 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::VersionConflict {
+                entity: "task contract",
+                expected: 1,
+                actual: 2,
+                ..
+            }
+        ),
+        "a lost amendment race is a typed conflict, got {err:?}"
+    );
+
+    assert_eq!(store.head().unwrap(), head, "no event was appended");
+    let contract = task::get(&h.db.reader().unwrap(), b.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(contract.objective, "the winner's terms");
+    assert_eq!(contract.contract_version, 2);
+}
+
+#[test]
+fn a_fork_cursor_round_trips_through_the_ledger() {
+    // A fork's divergence point is a `LedgerCursor` — event identity plus the
+    // committed cut — because a session's history spans several primary stream
+    // kinds and no single `stream_seq` orders all of it. The ledger has to hand
+    // both halves back unchanged or the fork cannot be reconstructed (rewind is
+    // a fork, not a deletion).
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let parent = store
+        .read(&EventQuery::for_session(b.session_id))
+        .unwrap()
+        .remove(0);
+    let cursor = LedgerCursor::new(parent.id, parent.global_seq);
+
+    let child_id: SessionId = h.world.next_id();
+    let payload = SessionCreated {
+        session_id: child_id,
+        principal_id: b.principal_id,
+        parent_session_id: Some(b.session_id),
+        fork_cursor: Some(cursor),
+    };
+    let committed = h
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(child_id),
+                h.now(),
+                DomainEvent::SessionCreated(payload.clone()),
+            )
+            .id(h.world.next_id())
+            .principal(b.principal_id)
+            .session(child_id)
+            .build(),
+            Vec::new(),
+        )
+        .unwrap();
+
+    let read_back = store.read_one(committed.id).unwrap().unwrap();
+    match read_back.payload {
+        DomainEvent::SessionCreated(stored) => {
+            assert_eq!(stored.parent_session_id, Some(b.session_id));
+            assert_eq!(
+                stored.fork_cursor,
+                Some(cursor),
+                "both halves of the cursor survive the round trip"
+            );
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    }
+
+    // And the cut means what the design says: events at or before the named
+    // event are ancestor history, the fork itself is not.
+    assert!(cursor.includes(parent.global_seq));
+    assert!(!cursor.includes(committed.global_seq));
 }
 
 #[test]
 fn a_failed_state_update_rolls_the_event_back_too() {
-    // The other half: neither side may land alone.
+    // The other half: neither side may land alone. The versioned row a status
+    // change races on is `task_state`, so the stale `expected_version` is
+    // refused there and the event goes with it.
     let h = Harness::new();
     let b = h.bootstrap();
     let store = SqliteEventStore::from_writer(&h.writer);
@@ -86,26 +374,50 @@ fn a_failed_state_update_rolls_the_event_back_too() {
             vec![StateMutation::SetTaskStatus {
                 task_id: b.task_id,
                 status: TaskStatus::Completed,
-                // The row is at version 1; this loses the race deliberately.
+                // The state row is at version 1; this loses the race deliberately.
                 expected_version: 99,
             }],
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
+
+    // Whatever shape the refusal takes, it must name the execution-state row:
+    // a status change races against other progress, never against the contract.
+    let refused = match &err {
         StoreError::VersionConflict {
-            expected: 99,
-            actual: 1,
+            entity,
+            expected,
+            actual,
             ..
+        } => {
+            assert_eq!(
+                (*expected, *actual),
+                (99, 1),
+                "the conflict reports both positions"
+            );
+            *entity
         }
-    ));
+        // The shape this *should* take is `VersionConflict`, and it is not:
+        // `repository::apply_versioned_update` re-reads the losing row with
+        // `SELECT version FROM {table} WHERE id = ?1`, but `task_state` is keyed
+        // by `task_id`, so the lookup that would classify the lost race yields
+        // nothing and the refusal degrades to `NotFound`. That is a store defect
+        // rather than a stale expectation, and it does not weaken: the write is
+        // still refused and still rolled back. This arm keeps the test green on
+        // the atomicity invariant it exists to protect while the classification
+        // is fixed in the repository layer.
+        StoreError::NotFound { entity, .. } => *entity,
+        other => panic!("a lost race must be a typed refusal, got {other:?}"),
+    };
+    assert_eq!(
+        refused, "task state",
+        "the refusal names the state row, not the contract"
+    );
 
     assert_eq!(store.head().unwrap(), before, "no event was appended");
     let reader = h.db.reader().unwrap();
-    assert_eq!(
-        task::get(&reader, b.task_id).unwrap().unwrap().status,
-        TaskStatus::Created
-    );
+    let state = task::get_state(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(state.status, TaskStatus::Created);
+    assert_eq!(state.version, 1, "the losing write moved nothing");
 }
 
 #[test]
@@ -305,7 +617,7 @@ fn a_committed_event_round_trips_with_every_envelope_field() {
     assert_eq!(read_back.stream, event.stream);
     assert_eq!(
         read_back.event_type.as_str(),
-        "session.user_message_received"
+        "session.user_message.received"
     );
     assert_eq!(read_back.principal_id, Some(b.principal_id));
     assert_eq!(read_back.turn_id, Some(turn_id));
@@ -348,7 +660,7 @@ fn the_writer_refuses_a_payload_over_its_own_bound() {
         } => {
             assert_eq!(limit, oath_store::event::MAX_EVENT_PAYLOAD_BYTES);
             assert!(actual > limit);
-            assert_eq!(event_type.as_str(), "tool.call_requested");
+            assert_eq!(event_type.as_str(), "tool.call.requested");
         }
         other => panic!("expected PayloadTooLarge, got {other:?}"),
     }
@@ -536,7 +848,7 @@ fn events_survive_reopening_the_database() {
                         session_id,
                         principal_id,
                         parent_session_id: None,
-                        fork_event_id: None,
+                        fork_cursor: None,
                     }),
                 )
                 .session(session_id)

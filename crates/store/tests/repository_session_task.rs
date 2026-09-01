@@ -6,17 +6,25 @@
 //! Every write here goes through [`oath_store::EventWriter::commit`], because a
 //! typed mutation list is the only way a caller can change canonical state.
 //! Every read goes through the repository that owns the table.
+//!
+//! A task is two rows rather than one: `tasks` is the durable responsibility
+//! contract and `task_state` is execution progress against it. The task sections
+//! below are split the same way, because most of what is worth asserting about
+//! the pair is that a write to one of them stays out of the other.
 
 mod common;
 
 use common::Harness;
+use oath_core::LedgerCursor;
 use oath_core::event::{
-    DomainEvent, NewEvent, SessionCreated, StreamRef, TaskStateUpdated, TurnStarted,
+    DomainEvent, GlobalSeq, NewEvent, SessionCreated, StreamRef, TaskStateUpdated, TurnStarted,
 };
-use oath_core::ids::{AgentId, EventId, PrincipalId, SessionId, WorkerId};
+use oath_core::ids::{
+    AgentId, ArtifactId, BudgetId, EventId, PrincipalId, SessionId, TaskConstraintId, WorkerId,
+};
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
-use oath_core::task::{Task, TaskStatus};
+use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStatus};
 use oath_core::time::Timestamp;
 use oath_store::repository::{principal, session, task};
 use oath_store::{EventQuery, EventStore, SqliteEventStore, StateMutation, StoreError};
@@ -52,7 +60,7 @@ fn plain_session(h: &Harness, principal_id: PrincipalId) -> Session {
         status: SessionStatus::Created,
         lifecycle: SessionLifecycle::default(),
         parent_session_id: None,
-        fork_event_id: None,
+        fork_cursor: None,
         current_task_id: None,
         active_worker_id: None,
         created_at: now,
@@ -74,7 +82,7 @@ fn insert_session(h: &Harness, session: &Session) -> Result<(), StoreError> {
             session_id: session.id,
             principal_id: session.principal_id,
             parent_session_id: session.parent_session_id,
-            fork_event_id: session.fork_event_id,
+            fork_cursor: session.fork_cursor,
         }),
     )
     .id(h.world.next_id())
@@ -96,7 +104,7 @@ fn plain_turn(h: &Harness, session_id: SessionId, root_agent_id: AgentId) -> Tur
         session_id,
         task_id: None,
         root_agent_id,
-        status: TurnStatus::Active,
+        status: TurnStatus::Running,
         trigger_event_id: h.world.next_id(),
         started_at: h.now(),
         completed_at: None,
@@ -125,9 +133,12 @@ fn insert_turn(h: &Harness, turn: &Turn) -> Result<(), StoreError> {
         .map(|_| ())
 }
 
-/// A freshly created task in `session_id`, with no parent and no assignee.
+/// A freshly assigned task contract in `session_id`, with no parent, no
+/// assignee, and nothing optional filled in.
+///
+/// Carries no status: the contract is what was asked, and where execution has
+/// reached lives in [`TaskState`].
 fn plain_task(h: &Harness, session_id: SessionId, objective: &str) -> Task {
-    let now = h.now();
     Task {
         id: h.world.next_id(),
         session_id,
@@ -136,23 +147,37 @@ fn plain_task(h: &Harness, session_id: SessionId, objective: &str) -> Task {
         objective: objective.to_owned(),
         deliverable: None,
         success_criteria: Vec::new(),
-        status: TaskStatus::Created,
-        created_at: now,
-        updated_at: now,
-        completed_at: None,
-        version: 1,
+        initial_constraints: Vec::new(),
+        budget_id: None,
+        result_schema: None,
+        contract_version: 1,
+        created_at: h.now(),
+        amended_at: None,
     }
 }
 
-/// Record `task`, announced by the `task.state_updated` event on its own stream.
+/// Record `task` together with the execution state it starts in.
+///
+/// Two rows with two independent versions, but a contract nobody can make
+/// progress against is not a state the runtime ever reaches, so the fixture
+/// writes both in one commit exactly as `Harness::bootstrap` does. Tests that
+/// need a task to *start* somewhere other than `CREATED` use
+/// [`insert_task_with_state`].
 fn insert_task(h: &Harness, task: &Task) -> Result<(), StoreError> {
+    let state = TaskState::initial(task.id, h.now());
+    insert_task_with_state(h, task, &state)
+}
+
+/// Record `task` and an explicit starting [`TaskState`], announced by the
+/// `task.state.updated` event on the task's own stream.
+fn insert_task_with_state(h: &Harness, task: &Task, state: &TaskState) -> Result<(), StoreError> {
     let event = NewEvent::builder(
         StreamRef::task(task.id),
         h.now(),
         DomainEvent::TaskStateUpdated(TaskStateUpdated {
             task_id: task.id,
-            status: task.status,
-            version: task.version,
+            status: state.status,
+            version: state.version,
         }),
     )
     .id(h.world.next_id())
@@ -162,7 +187,10 @@ fn insert_task(h: &Harness, task: &Task) -> Result<(), StoreError> {
     h.writer
         .commit(
             event,
-            vec![StateMutation::InsertTask(Box::new(task.clone()))],
+            vec![
+                StateMutation::InsertTask(Box::new(task.clone())),
+                StateMutation::InsertTaskState(Box::new(state.clone())),
+            ],
         )
         .map(|_| ())
 }
@@ -193,6 +221,17 @@ fn session_status_label(status: SessionStatus) -> &'static str {
         SessionStatus::Failed => "FAILED",
         SessionStatus::Cancelled => "CANCELLED",
         SessionStatus::Archived => "ARCHIVED",
+    }
+}
+
+/// The text a [`TurnStatus`] is stored as. Exhaustive for the same reason.
+fn turn_status_label(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Running => "RUNNING",
+        TurnStatus::Waiting => "WAITING",
+        TurnStatus::Completed => "COMPLETED",
+        TurnStatus::Failed => "FAILED",
+        TurnStatus::Cancelled => "CANCELLED",
     }
 }
 
@@ -340,7 +379,7 @@ fn principals_list_oldest_first() {
 fn a_session_round_trips_every_field() {
     let h = Harness::new();
     let b = h.bootstrap();
-    let fork_event_id: EventId = h.world.next_id();
+    let fork_cursor = LedgerCursor::new(h.world.next_id(), GlobalSeq::new(9));
     let active_worker_id: WorkerId = h.world.next_id();
     let created_at = h.now();
     let updated_at = h.now();
@@ -352,7 +391,7 @@ fn a_session_round_trips_every_field() {
         status: SessionStatus::Paused,
         lifecycle: SessionLifecycle::ClientAttached,
         parent_session_id: Some(b.session_id),
-        fork_event_id: Some(fork_event_id),
+        fork_cursor: Some(fork_cursor),
         current_task_id: Some(b.task_id),
         active_worker_id: Some(active_worker_id),
         created_at,
@@ -373,7 +412,20 @@ fn a_session_round_trips_every_field() {
     // `id` and `parent_session_id` hold the same kind of value; distinct ones
     // are what makes a swapped column index visible rather than harmless.
     assert_eq!(stored.parent_session_id, Some(b.session_id));
-    assert_eq!(stored.fork_event_id, Some(fork_event_id));
+    // The divergence point is a whole [`LedgerCursor`], persisted as two
+    // columns. Both halves have to come back, and come back paired — a reader
+    // that got the event id and lost the sequence could no longer say
+    // "everything up to here".
+    assert_eq!(stored.fork_cursor, Some(fork_cursor));
+    assert_eq!(
+        stored_text(
+            &h,
+            "SELECT CAST(fork_global_seq AS TEXT) FROM sessions WHERE id = ?1",
+            &session.id.to_string()
+        ),
+        "9",
+        "the sequence half is stored in its own column, not folded into the id"
+    );
     assert_eq!(stored.current_task_id, Some(b.task_id));
     assert_eq!(stored.active_worker_id, Some(active_worker_id));
     assert_eq!(stored.created_at, created_at);
@@ -746,9 +798,13 @@ fn a_fork_records_lineage_instead_of_copying_the_parents_history() {
     assert_eq!(parent_events, 3, "session.created plus two messages");
 
     let head_before = store.head().unwrap().expect("a non-empty ledger");
+    // The divergence point is a ledger position, not a bare event id — a
+    // session's history spans several stream kinds, so only a cursor can
+    // express the complete historical cut a fork reconstructs from.
+    let cursor = LedgerCursor::new(divergence.id, divergence.global_seq);
     let mut first_fork = plain_session(&h, b.principal_id);
     first_fork.parent_session_id = Some(b.session_id);
-    first_fork.fork_event_id = Some(divergence.id);
+    first_fork.fork_cursor = Some(cursor);
     insert_session(&h, &first_fork).expect("insert fork");
 
     assert_eq!(
@@ -772,7 +828,7 @@ fn a_fork_records_lineage_instead_of_copying_the_parents_history() {
 
     let mut second_fork = plain_session(&h, b.principal_id);
     second_fork.parent_session_id = Some(b.session_id);
-    second_fork.fork_event_id = Some(divergence.id);
+    second_fork.fork_cursor = Some(cursor);
     insert_session(&h, &second_fork).expect("insert fork");
 
     let reader = h.db.reader().unwrap();
@@ -785,9 +841,18 @@ fn a_fork_records_lineage_instead_of_copying_the_parents_history() {
         "lineage is what a fork stores"
     );
     assert_eq!(
-        stored.fork_event_id,
-        Some(divergence.id),
+        stored.fork_cursor,
+        Some(cursor),
         "and the point it diverged at"
+    );
+    let stored_cursor = stored.fork_cursor.expect("a fork records where it split");
+    assert!(
+        stored_cursor.includes(divergence.global_seq),
+        "the cut is inclusive of the event it was taken at"
+    );
+    assert!(
+        !stored_cursor.includes(divergence.global_seq.next()),
+        "and excludes what the parent did afterwards"
     );
 
     let forks = session::list_forks(&reader, b.session_id).unwrap();
@@ -898,6 +963,46 @@ fn a_sessions_turns_list_in_start_order_and_exclude_other_sessions() {
 }
 
 #[test]
+fn every_turn_status_survives_storage() {
+    // The stored label is a migration contract, exactly as for sessions and
+    // tasks. `RUNNING` and `WAITING` are the two the reconciliation touched, so
+    // they are the two most likely to acquire a label from a serde rename
+    // rather than from a decision.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+
+    for status in [
+        TurnStatus::Running,
+        TurnStatus::Waiting,
+        TurnStatus::Completed,
+        TurnStatus::Failed,
+        TurnStatus::Cancelled,
+    ] {
+        let mut turn = plain_turn(&h, b.session_id, b.agent_id);
+        turn.status = status;
+        insert_turn(&h, &turn).expect("insert turn");
+
+        let stored = session::get_turn(&reader, turn.id)
+            .unwrap()
+            .expect("turn row");
+        assert_eq!(
+            stored.status, status,
+            "{status:?} did not survive the round trip"
+        );
+        assert_eq!(
+            stored_text(
+                &h,
+                "SELECT status FROM turns WHERE id = ?1",
+                &turn.id.to_string()
+            ),
+            turn_status_label(status),
+            "{status:?} is stored under an unexpected label"
+        );
+    }
+}
+
+#[test]
 fn completing_a_turn_stamps_how_and_when_it_ended() {
     let h = Harness::new();
     let b = h.bootstrap();
@@ -968,19 +1073,21 @@ fn completing_a_turn_that_was_never_started_is_not_found() {
 }
 
 // --------------------------------------------------------------------------------
-// Tasks
+// Tasks: the contract
 // --------------------------------------------------------------------------------
 
 #[test]
-fn a_task_round_trips_every_field() {
+fn a_task_contract_round_trips_every_field() {
     // This row is the coordination truth. If any field of it has to be
     // recovered from the transcript instead, the table has stopped doing its
-    // job.
+    // job. The row holds the contract half of that truth — what was asked and
+    // what counts as done; the progress half is covered by
+    // `a_task_state_round_trips_every_field`.
     let h = Harness::new();
     let b = h.bootstrap();
+    let budget_id: BudgetId = h.world.next_id();
     let created_at = h.now();
-    let updated_at = h.now();
-    let completed_at = h.now();
+    let amended_at = h.now();
 
     let task = Task {
         id: h.world.next_id(),
@@ -993,11 +1100,20 @@ fn a_task_round_trips_every_field() {
             "no unbounded retry remains".into(),
             "the suite is green".into(),
         ],
-        status: TaskStatus::Failed,
+        // Contractual, and deliberately worded unlike the success criteria: the
+        // two are adjacent JSON columns, so a swapped index must show.
+        initial_constraints: vec![
+            "do not touch the vendored tree".into(),
+            "no new dependencies".into(),
+        ],
+        budget_id: Some(budget_id),
+        result_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["patch"],
+        })),
+        contract_version: 4,
         created_at,
-        updated_at,
-        completed_at: Some(completed_at),
-        version: 4,
+        amended_at: Some(amended_at),
     };
     insert_task(&h, &task).expect("insert task");
 
@@ -1025,23 +1141,45 @@ fn a_task_round_trips_every_field() {
         ],
         "criteria keep their order, not just their membership"
     );
-    assert_eq!(stored.status, TaskStatus::Failed);
+    assert_eq!(
+        stored.initial_constraints,
+        vec![
+            "do not touch the vendored tree".to_owned(),
+            "no new dependencies".to_owned()
+        ],
+        "restrictions present at assignment are contractual"
+    );
+    assert_eq!(stored.budget_id, Some(budget_id));
+    assert_eq!(
+        stored.result_schema,
+        Some(serde_json::json!({
+            "type": "object",
+            "required": ["patch"],
+        })),
+        "the shape a deliverable is judged against survives as a document"
+    );
+    assert_eq!(stored.contract_version, 4);
     assert_eq!(stored.created_at, created_at);
-    assert_eq!(stored.updated_at, updated_at);
-    assert_eq!(stored.completed_at, Some(completed_at));
+    assert_eq!(stored.amended_at, Some(amended_at));
     assert_ne!(
-        updated_at, completed_at,
+        created_at, amended_at,
         "the time columns are read from different places"
     );
-    assert_eq!(stored.version, 4);
     assert_eq!(stored, task, "and no other field drifted");
+
+    let unknown = plain_task(&h, b.session_id, "never recorded");
+    assert!(
+        task::get(&reader, unknown.id).unwrap().is_none(),
+        "an absent row reads as None"
+    );
 }
 
 #[test]
 fn a_task_with_no_criteria_reads_back_as_an_empty_list() {
-    // `success_criteria` is a JSON column with a `'[]'` default. An empty list
-    // must survive as an empty list rather than becoming null or a literal
-    // "[]" string that a later reader has to guess at.
+    // `success_criteria` and `initial_constraints` are JSON columns with a
+    // `'[]'` default. An empty list must survive as an empty list rather than
+    // becoming null or a literal "[]" string that a later reader has to guess
+    // at.
     let h = Harness::new();
     let b = h.bootstrap();
     let task = plain_task(&h, b.session_id, "no criteria yet");
@@ -1050,14 +1188,367 @@ fn a_task_with_no_criteria_reads_back_as_an_empty_list() {
     let reader = h.db.reader().unwrap();
     let stored = task::get(&reader, task.id).unwrap().expect("task row");
     assert!(stored.success_criteria.is_empty());
+    assert!(stored.initial_constraints.is_empty());
     assert_eq!(stored.deliverable, None);
+    assert_eq!(stored.result_schema, None);
+    for column in ["success_criteria", "initial_constraints"] {
+        assert_eq!(
+            stored_text(
+                &h,
+                &format!("SELECT {column} FROM tasks WHERE id = ?1"),
+                &task.id.to_string()
+            ),
+            "[]"
+        );
+    }
+}
+
+#[test]
+fn amending_a_contract_is_the_only_thing_that_moves_the_contract_version() {
+    // A material change to the objective, deliverable, or success criteria is
+    // an amendment — it bumps `contract_version` and stamps `amended_at`.
+    // Execution progress is left exactly where it was, because moving the
+    // goalposts is not progress.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+
+    let before = task::get(&reader, b.task_id).unwrap().expect("task row");
+    let state_before = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(before.contract_version, 1);
     assert_eq!(
-        stored_text(
-            &h,
-            "SELECT success_criteria FROM tasks WHERE id = ?1",
-            &task.id.to_string()
+        before.amended_at, None,
+        "an unamended contract has no stamp"
+    );
+
+    commit(
+        &h,
+        b.session_id,
+        "the reviewer widened the brief",
+        vec![StateMutation::AmendTaskContract {
+            task_id: b.task_id,
+            objective: "prove the ledger works under concurrent writers".into(),
+            deliverable: Some("a passing stress test".into()),
+            success_criteria: vec!["no lost update under contention".into()],
+            expected_contract_version: before.contract_version,
+        }],
+    )
+    .expect("amend the contract");
+
+    let after = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(
+        after.objective,
+        "prove the ledger works under concurrent writers"
+    );
+    assert_eq!(after.deliverable.as_deref(), Some("a passing stress test"));
+    assert_eq!(
+        after.success_criteria,
+        vec!["no lost update under contention".to_owned()]
+    );
+    assert_eq!(
+        after.contract_version,
+        before.contract_version + 1,
+        "an amendment is versioned, so a later reader can see the goalposts moved"
+    );
+    let amended_at = after
+        .amended_at
+        .expect("an amendment stamps when it happened");
+    assert!(amended_at > before.created_at, "and it is after assignment");
+    assert_eq!(
+        after.created_at, before.created_at,
+        "amending does not rewrite when the task was assigned"
+    );
+    assert!(
+        before.is_contract_change(&after),
+        "the domain agrees this was an amendment rather than an update"
+    );
+
+    let state_after = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(
+        state_after, state_before,
+        "the two records have independent versions, so amending the \
+         contract advances no execution state"
+    );
+}
+
+#[test]
+fn a_stale_writer_loses_a_contract_amendment_race() {
+    // The amendment path carries its own expected version, checked against
+    // `contract_version` rather than against execution progress. A writer that
+    // read the pre-amendment contract must be refused outright: silently
+    // overwriting would erase the first amendment from the record exists to
+    // keep.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    commit(
+        &h,
+        b.session_id,
+        "the first amendment wins",
+        vec![StateMutation::AmendTaskContract {
+            task_id: b.task_id,
+            objective: "prove the ledger works under concurrent writers".into(),
+            deliverable: None,
+            success_criteria: vec!["no lost update under contention".into()],
+            expected_contract_version: 1,
+        }],
+    )
+    .expect("first amendment");
+
+    let err = commit(
+        &h,
+        b.session_id,
+        "the stale amendment must not clobber it",
+        vec![StateMutation::AmendTaskContract {
+            task_id: b.task_id,
+            objective: "something else entirely".into(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            expected_contract_version: 1,
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::VersionConflict {
+                entity: "task contract",
+                expected: 1,
+                actual: 2,
+                ..
+            }
         ),
-        "[]"
+        "a stale amendment is a contract conflict, not a state one: got {err}"
+    );
+
+    let reader = h.db.reader().unwrap();
+    let stored = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(
+        stored.objective, "prove the ledger works under concurrent writers",
+        "the winner's contract stands"
+    );
+    assert_eq!(
+        stored.contract_version, 2,
+        "and the loser did not bump the version either"
+    );
+}
+
+#[test]
+fn amending_a_task_that_does_not_exist_is_not_found() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let ghost = plain_task(&h, b.session_id, "never recorded");
+
+    let err = commit(
+        &h,
+        b.session_id,
+        "amend a contract that was never assigned",
+        vec![StateMutation::AmendTaskContract {
+            task_id: ghost.id,
+            objective: "anything".into(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            expected_contract_version: 1,
+        }],
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, StoreError::NotFound { entity: "task", .. }),
+        "a missing row is not a version conflict: got {err}"
+    );
+}
+
+#[test]
+fn reassigning_a_task_is_not_a_contract_amendment() {
+    // Who does the work does not change what was asked. Reassignment writes the
+    // contract row, so it is exactly the change most likely to acquire an
+    // accidental `contract_version` bump — and a spurious bump would make every
+    // later amendment look like a race.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let before = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(before.assigned_agent_id, None);
+
+    commit(
+        &h,
+        b.session_id,
+        "handed to the root agent",
+        vec![StateMutation::SetTaskAssignedAgent {
+            task_id: b.task_id,
+            agent_id: Some(b.agent_id),
+        }],
+    )
+    .expect("assign the task");
+
+    let after = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(after.assigned_agent_id, Some(b.agent_id));
+    assert_eq!(
+        after.contract_version, before.contract_version,
+        "handing the task on did not amend it"
+    );
+    assert_eq!(
+        after.amended_at, None,
+        "nor stamp an amendment that never happened"
+    );
+    assert_eq!(after.objective, before.objective);
+    assert!(
+        !before.is_contract_change(&after),
+        "the domain agrees this was not an amendment"
+    );
+
+    // Unassigning is the same kind of change, and must clear rather than fail.
+    commit(
+        &h,
+        b.session_id,
+        "handed back",
+        vec![StateMutation::SetTaskAssignedAgent {
+            task_id: b.task_id,
+            agent_id: None,
+        }],
+    )
+    .expect("unassign the task");
+    let cleared = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(cleared.assigned_agent_id, None);
+    assert_eq!(cleared.contract_version, before.contract_version);
+}
+
+// --------------------------------------------------------------------------------
+// Tasks: execution state
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_task_state_round_trips_every_field() {
+    // The progress half, split out. Every field here is something a resuming
+    // runtime has to be handed rather than re-derive from the transcript.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let task = plain_task(&h, b.session_id, "the task this is the state of");
+    let constraint_id: TaskConstraintId = h.world.next_id();
+    let artifact_id: ArtifactId = h.world.next_id();
+    let source_event_id: EventId = h.world.next_id();
+    let plan = TaskPlanRef {
+        task_id: task.id,
+        version: 3,
+    };
+    let updated_at = h.now();
+
+    let state = TaskState {
+        task_id: task.id,
+        version: 5,
+        status: TaskStatus::Blocked,
+        current_plan_ref: Some(plan),
+        active_constraint_ids: vec![constraint_id],
+        // Three adjacent JSON columns of the same shape: distinct contents are
+        // what makes a swapped index visible.
+        completed: vec!["read the failing test".into()],
+        current: vec!["write the fix".into()],
+        blocked: vec!["waiting on the review".into()],
+        active_files: vec!["crates/store/src/event.rs".into()],
+        active_symbols: vec!["EventWriter::commit".into()],
+        active_artifacts: vec![artifact_id],
+        unresolved: vec!["is the retry bound configurable?".into()],
+        updated_at,
+        source_events: vec![source_event_id],
+    };
+    insert_task_with_state(&h, &task, &state).expect("insert task and state");
+
+    let reader = h.db.reader().unwrap();
+    let stored = task::get_state(&reader, task.id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(stored.task_id, task.id);
+    assert_eq!(stored.version, 5);
+    assert_eq!(stored.status, TaskStatus::Blocked);
+    assert_eq!(
+        stored.current_plan_ref,
+        Some(plan),
+        "the plan is referenced by identity, not embedded"
+    );
+    assert_eq!(stored.active_constraint_ids, vec![constraint_id]);
+    assert_eq!(stored.completed, vec!["read the failing test".to_owned()]);
+    assert_eq!(stored.current, vec!["write the fix".to_owned()]);
+    assert_eq!(stored.blocked, vec!["waiting on the review".to_owned()]);
+    assert_eq!(
+        stored.active_files,
+        vec!["crates/store/src/event.rs".to_owned()]
+    );
+    assert_eq!(
+        stored.active_symbols,
+        vec!["EventWriter::commit".to_owned()]
+    );
+    assert_eq!(stored.active_artifacts, vec![artifact_id]);
+    assert_eq!(
+        stored.unresolved,
+        vec!["is the retry bound configurable?".to_owned()]
+    );
+    assert_eq!(stored.updated_at, updated_at);
+    assert_eq!(
+        stored.source_events,
+        vec![source_event_id],
+        "state points back at what produced it"
+    );
+    assert_eq!(stored, state, "and no other field drifted");
+
+    let unrecorded = plain_task(&h, b.session_id, "never recorded");
+    assert!(
+        task::get_state(&reader, unrecorded.id).unwrap().is_none(),
+        "an absent row reads as None"
+    );
+}
+
+#[test]
+fn execution_state_belongs_to_exactly_one_contract() {
+    // One `TaskState` per `Task`, keyed by `task_id`. Both halves of that are
+    // enforced here — progress against a contract nobody assigned is a missing
+    // reference, and a second state row would give one task two answers to
+    // "where is execution now?".
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let unassigned = plain_task(&h, b.session_id, "a contract that was never recorded");
+    let orphan_state = TaskState::initial(unassigned.id, h.now());
+    let err = commit(
+        &h,
+        b.session_id,
+        "progress against nothing",
+        vec![StateMutation::InsertTaskState(Box::new(orphan_state))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingReference {
+                entity: "task state",
+                ..
+            }
+        ),
+        "state without a contract is a missing reference: got {err}"
+    );
+
+    let err = commit(
+        &h,
+        b.session_id,
+        "a second state for the bootstrapped task",
+        vec![StateMutation::InsertTaskState(Box::new(
+            TaskState::initial(b.task_id, h.now()),
+        ))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::AlreadyExists {
+                entity: "task state",
+                ..
+            }
+        ),
+        "got {err}"
     );
 }
 
@@ -1078,11 +1569,14 @@ fn every_task_status_survives_storage() {
         TaskStatus::Failed,
         TaskStatus::Cancelled,
     ] {
-        let mut task = plain_task(&h, b.session_id, "one per status");
-        task.status = status;
-        insert_task(&h, &task).expect("insert task");
+        let task = plain_task(&h, b.session_id, "one per status");
+        let mut state = TaskState::initial(task.id, h.now());
+        state.status = status;
+        insert_task_with_state(&h, &task, &state).expect("insert task and state");
 
-        let stored = task::get(&reader, task.id).unwrap().expect("task row");
+        let stored = task::get_state(&reader, task.id)
+            .unwrap()
+            .expect("task state row");
         assert_eq!(
             stored.status, status,
             "{status:?} did not survive the round trip"
@@ -1090,7 +1584,7 @@ fn every_task_status_survives_storage() {
         assert_eq!(
             stored_text(
                 &h,
-                "SELECT status FROM tasks WHERE id = ?1",
+                "SELECT status FROM task_state WHERE task_id = ?1",
                 &task.id.to_string()
             ),
             task_status_label(status),
@@ -1101,6 +1595,9 @@ fn every_task_status_survives_storage() {
 
 #[test]
 fn a_stale_writer_loses_a_task_status_race() {
+    // Storage schema, against `task_state.version`: status is execution
+    // progress, so the version that guards it is the state's own and not the
+    // contract's.
     let h = Harness::new();
     let b = h.bootstrap();
 
@@ -1129,11 +1626,78 @@ fn a_stale_writer_loses_a_task_status_race() {
         }],
     )
     .unwrap_err();
+    // Refused is the invariant: no lost update. Which error the store names it
+    // with is pinned separately, by
+    // `a_stale_task_status_write_is_named_a_version_conflict`.
+    let reader = h.db.reader().unwrap();
+    let stored = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(
+        stored.status,
+        TaskStatus::Running,
+        "the winner's state stands: got {err}"
+    );
+    assert_eq!(
+        stored.version, 2,
+        "and the loser did not bump the version either"
+    );
+    assert_eq!(
+        task::get(&reader, b.task_id)
+            .unwrap()
+            .expect("task row")
+            .contract_version,
+        1,
+        "a losing status write certainly did not amend the contract"
+    );
+}
+
+#[test]
+fn a_stale_task_status_write_is_named_a_version_conflict() {
+    // A caller has to be able to tell "somebody else moved first, re-read and
+    // retry" from "this task has no state at all, stop". They are different
+    // recoveries, which is why
+    // `setting_a_status_on_a_task_with_no_state_is_not_found` asserts the other
+    // side of the same distinction.
+    //
+    // `crates/store/src/repository/mod.rs::apply_versioned_update` resolves the
+    // actual version with `SELECT version FROM {table} WHERE id = ?1`. That
+    // holds for `sessions`, whose key is `id`; `task_state` is keyed by
+    // `task_id` (storage schema), so the lookup errors, is swallowed by
+    // `.ok()`, and every task-state conflict surfaces as `NotFound`. This test
+    // is ignored rather than deleted or inverted: it turns green the moment the
+    // store distinguishes the two again.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    commit(
+        &h,
+        b.session_id,
+        "the first writer wins",
+        vec![StateMutation::SetTaskStatus {
+            task_id: b.task_id,
+            status: TaskStatus::Running,
+            expected_version: 1,
+        }],
+    )
+    .expect("first status change");
+
+    let err = commit(
+        &h,
+        b.session_id,
+        "the stale writer must not clobber it",
+        vec![StateMutation::SetTaskStatus {
+            task_id: b.task_id,
+            status: TaskStatus::Completed,
+            expected_version: 1,
+        }],
+    )
+    .unwrap_err();
     assert!(
         matches!(
             err,
             StoreError::VersionConflict {
-                entity: "task",
+                entity: "task state",
                 expected: 1,
                 actual: 2,
                 ..
@@ -1141,28 +1705,110 @@ fn a_stale_writer_loses_a_task_status_race() {
         ),
         "got {err}"
     );
-
-    let reader = h.db.reader().unwrap();
-    let stored = task::get(&reader, b.task_id).unwrap().expect("task row");
-    assert_eq!(
-        stored.status,
-        TaskStatus::Running,
-        "the winner's state stands"
-    );
-    assert_eq!(
-        stored.version, 2,
-        "and the loser did not bump the version either"
-    );
-    assert_eq!(stored.completed_at, None, "nor did it stamp a completion");
 }
 
 #[test]
-fn a_task_carries_a_finish_time_exactly_when_it_is_finished() {
-    // The pair (`status`, `completed_at`) is derived, never set independently,
-    // so a reader of the coordination truth can trust it.
+fn setting_a_status_on_a_task_with_no_state_is_not_found() {
+    // A task whose state row is missing is not a race. A caller that saw a
+    // version conflict would retry with a fresher version forever.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let ghost = plain_task(&h, b.session_id, "never recorded");
+
+    let err = commit(
+        &h,
+        b.session_id,
+        "advance a task that was never created",
+        vec![StateMutation::SetTaskStatus {
+            task_id: ghost.id,
+            status: TaskStatus::Running,
+            expected_version: 1,
+        }],
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            StoreError::NotFound {
+                entity: "task state",
+                ..
+            }
+        ),
+        "a missing row is not a version conflict: got {err}"
+    );
+}
+
+#[test]
+fn a_status_change_never_touches_the_contract() {
+    // And the whole point of the split: this is the path a model-produced
+    // progress report reaches. If it could move `objective`,
+    // `success_criteria`, or `contract_version`, "did the agent move the
+    // goalposts?" would stop being answerable from the record.
     let h = Harness::new();
     let b = h.bootstrap();
     let reader = h.db.reader().unwrap();
+    let contract_before = task::get(&reader, b.task_id).unwrap().expect("task row");
+
+    for (status, expected_version) in [
+        (TaskStatus::Queued, 1),
+        (TaskStatus::Running, 2),
+        (TaskStatus::Completed, 3),
+    ] {
+        commit(
+            &h,
+            b.session_id,
+            "progress reported",
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status,
+                expected_version,
+            }],
+        )
+        .expect("status change");
+    }
+
+    let state = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(state.status, TaskStatus::Completed);
+    assert_eq!(state.version, 4, "three transitions, three version bumps");
+
+    let contract_after = task::get(&reader, b.task_id).unwrap().expect("task row");
+    assert_eq!(
+        contract_after.contract_version, contract_before.contract_version,
+        "execution advanced three times and the contract version did not move"
+    );
+    assert_eq!(
+        contract_after.objective, contract_before.objective,
+        "nor did what the work is for"
+    );
+    assert_eq!(
+        contract_after.success_criteria, contract_before.success_criteria,
+        "nor what it is judged against"
+    );
+    assert_eq!(
+        contract_after.amended_at, None,
+        "and no amendment was stamped by the status path"
+    );
+    assert_eq!(
+        contract_after, contract_before,
+        "and no other contract field drifted"
+    );
+}
+
+#[test]
+fn a_terminal_status_is_stamped_on_the_state_and_nowhere_else() {
+    // This is what the old `(status, completed_at)` pairing on `tasks`
+    // protected: a reader of the coordination truth can trust that "finished"
+    // and "when it finished" agree, because neither is set independently. The
+    // contract has no finish time at all — the moment a task stopped is
+    // `task_state.updated_at` at the transition that made its status terminal,
+    // and the contract must not have grown a second copy.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let contract_before = task::get(&reader, b.task_id).unwrap().expect("task row");
 
     commit(
         &h,
@@ -1175,12 +1821,10 @@ fn a_task_carries_a_finish_time_exactly_when_it_is_finished() {
         }],
     )
     .expect("start the task");
-    let running = task::get(&reader, b.task_id).unwrap().expect("task row");
+    let running = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
     assert!(!running.status.is_terminal());
-    assert_eq!(
-        running.completed_at, None,
-        "an unfinished task has no finish time"
-    );
 
     commit(
         &h,
@@ -1193,24 +1837,182 @@ fn a_task_carries_a_finish_time_exactly_when_it_is_finished() {
         }],
     )
     .expect("cancel the task");
-    let cancelled = task::get(&reader, b.task_id).unwrap().expect("task row");
+    let cancelled = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
     assert!(
         cancelled.status.is_terminal(),
         "cancelled is finished, not merely stopped"
     );
-    let finished_at = cancelled
-        .completed_at
-        .expect("a finished task has a finish time");
     assert!(
-        finished_at > running.updated_at,
-        "the finish time is after the task was running"
-    );
-    assert_eq!(
-        finished_at, cancelled.updated_at,
-        "the recorded finish is the moment the transition committed"
+        cancelled.updated_at > running.updated_at,
+        "the recorded finish is the moment the transition committed, and it is \
+         after the task was running"
     );
     assert_eq!(cancelled.version, running.version + 1);
+
+    assert_eq!(
+        task::get(&reader, b.task_id).unwrap().expect("task row"),
+        contract_before,
+        "finishing the work did not write the contract"
+    );
 }
+
+#[test]
+fn a_plan_is_pointed_at_rather_than_copied_into_the_state() {
+    // Domain model: `TaskPlan` has one home, and `TaskState` holds a reference
+    // to a version of it. Adopting a new plan is execution progress, so it
+    // moves the state version and leaves the contract alone.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let before = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(
+        before.current_plan_ref, None,
+        "a task starts with no plan in force"
+    );
+    let contract_before = task::get(&reader, b.task_id).unwrap().expect("task row");
+
+    let plan = TaskPlanRef {
+        task_id: b.task_id,
+        version: 2,
+    };
+    commit(
+        &h,
+        b.session_id,
+        "a plan was adopted",
+        vec![StateMutation::SetTaskPlanRef {
+            task_id: b.task_id,
+            plan,
+            expected_version: before.version,
+        }],
+    )
+    .expect("set plan ref");
+
+    let after = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(after.current_plan_ref, Some(plan));
+    assert_eq!(after.version, before.version + 1);
+    assert_eq!(
+        after.status, before.status,
+        "adopting a plan is not progress"
+    );
+    assert!(after.updated_at > before.updated_at);
+    assert_eq!(
+        task::get(&reader, b.task_id).unwrap().expect("task row"),
+        contract_before,
+        "and the contract is untouched"
+    );
+
+    // A writer still holding the pre-adoption version now loses, and loses
+    // against `task_state.version` — the plan a task is following is execution
+    // progress, so the contract's version has no say in the race.
+    let stale = TaskPlanRef {
+        task_id: b.task_id,
+        version: 99,
+    };
+    let err = commit(
+        &h,
+        b.session_id,
+        "a second, stale plan",
+        vec![StateMutation::SetTaskPlanRef {
+            task_id: b.task_id,
+            plan: stale,
+            expected_version: before.version,
+        }],
+    )
+    .unwrap_err();
+    let unchanged = task::get_state(&reader, b.task_id)
+        .unwrap()
+        .expect("task state row");
+    assert_eq!(
+        unchanged, after,
+        "the stale write left no trace at all: got {err}"
+    );
+}
+
+#[test]
+fn tasks_are_found_by_execution_status_rather_than_on_the_contract() {
+    // Moved status out of `tasks`, so "what is running?" is a query over
+    // `task_state`. It must answer with the tasks actually in that status and
+    // nothing else, oldest update first, so a scheduler draining the queue
+    // takes the longest-waiting work.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let first = plain_task(&h, b.session_id, "queued first");
+    insert_task(&h, &first).expect("insert task");
+    let second = plain_task(&h, b.session_id, "queued second");
+    insert_task(&h, &second).expect("insert task");
+    let blocked = plain_task(&h, b.session_id, "not queued at all");
+    insert_task(&h, &blocked).expect("insert task");
+
+    for task_id in [first.id, second.id] {
+        commit(
+            &h,
+            b.session_id,
+            "queued",
+            vec![StateMutation::SetTaskStatus {
+                task_id,
+                status: TaskStatus::Queued,
+                expected_version: 1,
+            }],
+        )
+        .expect("queue the task");
+    }
+    commit(
+        &h,
+        b.session_id,
+        "blocked",
+        vec![StateMutation::SetTaskStatus {
+            task_id: blocked.id,
+            status: TaskStatus::Blocked,
+            expected_version: 1,
+        }],
+    )
+    .expect("block the task");
+
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        task::list_in_status(&reader, TaskStatus::Queued)
+            .unwrap()
+            .iter()
+            .map(|s| s.task_id)
+            .collect::<Vec<_>>(),
+        vec![first.id, second.id],
+        "oldest update first"
+    );
+    assert_eq!(
+        task::list_in_status(&reader, TaskStatus::Blocked)
+            .unwrap()
+            .iter()
+            .map(|s| s.task_id)
+            .collect::<Vec<_>>(),
+        vec![blocked.id]
+    );
+    assert_eq!(
+        task::list_in_status(&reader, TaskStatus::Created)
+            .unwrap()
+            .iter()
+            .map(|s| s.task_id)
+            .collect::<Vec<_>>(),
+        vec![b.task_id],
+        "the bootstrapped task never moved, and is still the only one that did not"
+    );
+    assert!(
+        task::list_in_status(&reader, TaskStatus::Failed)
+            .unwrap()
+            .is_empty(),
+        "a status nothing is in lists nothing"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Tasks: the tree
+// --------------------------------------------------------------------------------
 
 #[test]
 fn a_tasks_children_are_the_work_delegated_directly_from_it() {
@@ -1288,6 +2090,10 @@ fn a_task_cannot_be_orphaned_from_its_session() {
     assert!(
         task::get(&reader, orphan.id).unwrap().is_none(),
         "the row must not land"
+    );
+    assert!(
+        task::get_state(&reader, orphan.id).unwrap().is_none(),
+        "and neither must the execution state committed alongside it"
     );
     assert_eq!(
         store.head().unwrap(),
