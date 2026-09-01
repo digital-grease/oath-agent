@@ -1,0 +1,520 @@
+//! A deterministic scripted model.
+//!
+//! > The test suite MUST support a provider-neutral scripted/fake model for
+//! > deterministic agent-loop testing.
+//!
+//! The design distinguishes sealed replay — reusing captured outcomes to test
+//! runtime logic deterministically — from live reenactment. This is the
+//! machinery for the first: a [`ScriptedModel`] answers from a fixed script, so
+//! a test asserts on the runtime's behaviour and never on a model's mood.
+//!
+//! # What it is deliberately not
+//!
+//! It is not a mock that records calls and returns `Default`. It implements the
+//! real [`ProviderAdapter`] contract, because the point of a test double at this
+//! boundary is to exercise the paths a live provider will exercise — including
+//! the unhappy ones that are hard to provoke on demand (provider abstraction):
+//!
+//! * every normalized error class, scripted in one line;
+//! * reasoning levels and modalities the model does not support, rejected before
+//!   the script is consulted;
+//! * a stream that ends in an error rather than a completion
+//!   ([`ScriptedTurn::PartialThenFail`]), which is what provider abstraction
+//!   turns on — partial output is not final;
+//! * cancellation that actually truncates a stream, so a cancelled stream is
+//!   distinguishable from a completed one.
+//!
+//! It also records the [`SemanticContext`] of every invocation, because the
+//! agent loop's one non-trivial job is putting a tool result back into the next
+//! request with its role and authority intact, and that assertion cannot be
+//! written against a message count.
+
+use std::sync::{Arc, Mutex};
+
+use futures_util::stream;
+
+use oath_core::ids::InvocationId;
+use oath_core::inference::{FinishReason, Modality, ProviderStateRef, ReasoningIntensity, Usage};
+
+use crate::contract::{
+    InferenceRequest, InferenceResponse, InferenceStream, ModelConstraints, OutputItem,
+    ProviderAdapter, SemanticContext, StreamEvent, ToolCall,
+};
+use crate::error::{ErrorClass, ProviderError};
+
+/// What the scripted model does for one invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptedTurn {
+    /// Produce output and finish.
+    Respond(Box<ScriptedResponse>),
+    /// Fail with a normalized error class.
+    ///
+    /// Provoking a `RATE_LIMIT` or a `SAFETY_REFUSAL` against a live provider is
+    /// unreliable; here it is one line, which is what makes the fallback paths
+    /// testable at all.
+    Fail(ProviderError),
+    /// Stream part of an answer, then fail.
+    ///
+    /// A stream that ends in an error rather than a completion is the case
+    /// both turn on: partial output must not be treated as final. It is
+    /// unscriptable with [`ScriptedTurn::Fail`], which fails before the first
+    /// delta.
+    PartialThenFail {
+        /// What to emit before failing.
+        partial: Box<ScriptedResponse>,
+        /// How the stream ends.
+        error: ProviderError,
+    },
+}
+
+/// A scripted successful answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedResponse {
+    /// The output items, in order.
+    pub items: Vec<OutputItem>,
+    /// Why generation stopped.
+    pub finish_reason: FinishReason,
+    /// The usage to report. Defaults are filled in from the request when the
+    /// script leaves them at zero, so simple scripts stay short.
+    pub usage: Usage,
+    /// A continuation handle to hand back, when a test needs one.
+    pub provider_state: Option<ProviderStateRef>,
+}
+
+impl ScriptedResponse {
+    /// A plain text answer.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            items: vec![OutputItem::Text { text: text.into() }],
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            provider_state: None,
+        }
+    }
+
+    /// A single tool call.
+    #[must_use]
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            items: vec![OutputItem::ToolCall(ToolCall {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            })],
+            finish_reason: FinishReason::ToolCall,
+            usage: Usage::default(),
+            provider_state: None,
+        }
+    }
+
+    /// A schema-constrained answer.
+    #[must_use]
+    pub fn structured(value: serde_json::Value) -> Self {
+        Self {
+            items: vec![OutputItem::StructuredOutput { value }],
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            provider_state: None,
+        }
+    }
+
+    /// Report this usage instead of the estimate.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Hand back a continuation handle.
+    #[must_use]
+    pub fn with_provider_state(mut self, state: ProviderStateRef) -> Self {
+        self.provider_state = Some(state);
+        self
+    }
+
+    /// Turn this into a scripted turn.
+    #[must_use]
+    pub fn into_turn(self) -> ScriptedTurn {
+        ScriptedTurn::Respond(Box::new(self))
+    }
+
+    /// Emit this much, then fail the stream.
+    #[must_use]
+    pub fn then_fail(self, error: ProviderError) -> ScriptedTurn {
+        ScriptedTurn::PartialThenFail {
+            partial: Box::new(self),
+            error,
+        }
+    }
+}
+
+/// What the model was asked, recorded for assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedInvocation {
+    /// Which invocation.
+    pub invocation_id: InvocationId,
+    /// The reasoning level requested.
+    pub reasoning: ReasoningIntensity,
+    /// The context the model was actually given.
+    ///
+    /// Kept whole, because the agent loop's one non-trivial job is putting a
+    /// tool result back into the next request with its role and authority
+    /// intact, promoting a tool observation into a directive role. A message
+    /// count cannot express that assertion; the messages can.
+    pub context: SemanticContext,
+    /// The tools offered.
+    pub tool_names: Vec<String>,
+    /// Whether the caller supplied a continuation handle.
+    pub had_provider_state: bool,
+    /// Whether a schema was required.
+    pub required_structured_output: bool,
+}
+
+/// A provider adapter that answers from a fixed script.
+#[derive(Debug)]
+pub struct ScriptedModel {
+    name: String,
+    constraints: ModelConstraints,
+    script: Mutex<std::collections::VecDeque<ScriptedTurn>>,
+    recorded: Mutex<Vec<RecordedInvocation>>,
+    cancelled: Arc<Mutex<Vec<InvocationId>>>,
+    /// How many characters count as one token in this model's accounting.
+    ///
+    /// A fixed divisor rather than a real tokenizer: the point is a *stable*
+    /// number a budgeting test can assert on, not a realistic one.
+    chars_per_token: u64,
+}
+
+impl ScriptedModel {
+    /// A model that will answer with `script`, in order.
+    #[must_use]
+    pub fn new(script: Vec<ScriptedTurn>) -> Self {
+        Self {
+            name: "scripted".to_owned(),
+            constraints: ModelConstraints {
+                context_limit: 128_000,
+                output_limit: 8_192,
+                supported_modalities: vec![Modality::Text],
+                supported_reasoning: vec![
+                    ReasoningIntensity::Off,
+                    ReasoningIntensity::Low,
+                    ReasoningIntensity::Medium,
+                    ReasoningIntensity::High,
+                ],
+                supports_tools: true,
+                supports_structured_output: true,
+            },
+            script: Mutex::new(script.into()),
+            recorded: Mutex::new(Vec::new()),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
+            chars_per_token: 4,
+        }
+    }
+
+    /// A model that answers `text` once.
+    #[must_use]
+    pub fn answering(text: impl Into<String>) -> Self {
+        Self::new(vec![ScriptedResponse::text(text).into_turn()])
+    }
+
+    /// Give the model a different name, as recorded on route decisions.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Narrow what the model claims to support.
+    ///
+    /// Used to test that the runtime respects and does not send a reasoning
+    /// level the model never advertised.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: ModelConstraints) -> Self {
+        self.constraints = constraints;
+        self
+    }
+
+    /// Everything the model was asked, in order.
+    #[must_use]
+    pub fn invocations(&self) -> Vec<RecordedInvocation> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The invocations `cancel` was called for.
+    #[must_use]
+    pub fn cancellations(&self) -> Vec<InvocationId> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// How many scripted turns are still unused.
+    ///
+    /// A test that expected three model calls and left two turns unused has a
+    /// bug the assertion on the final answer would not have caught.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.script.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn record(&self, request: &InferenceRequest) {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RecordedInvocation {
+                invocation_id: request.invocation_id,
+                reasoning: request.reasoning,
+                context: request.context.clone(),
+                tool_names: request.tools.iter().map(|t| t.name.clone()).collect(),
+                had_provider_state: request.provider_state.is_some(),
+                required_structured_output: request.output_schema.is_some(),
+            });
+    }
+
+    fn next_turn(&self) -> Result<ScriptedTurn, ProviderError> {
+        self.script.lock().unwrap_or_else(|e| e.into_inner()).pop_front().ok_or_else(|| {
+            // An exhausted script means the runtime made an unplanned call. That
+            // is a test failure, so it must be loud rather than a default answer.
+            ProviderError::new(
+                ErrorClass::InvalidRequest,
+                "the scripted model ran out of turns: the runtime made more model calls than the \
+                 test scripted",
+            )
+        })
+    }
+
+    /// Validate a request the way a real adapter would, before answering.
+    fn precheck(&self, request: &InferenceRequest) -> Result<(), ProviderError> {
+        if !self.constraints.supports_reasoning(request.reasoning) {
+            return Err(ProviderError::new(
+                ErrorClass::UnsupportedParameter,
+                format!(
+                    "this model does not support reasoning level {:?}",
+                    request.reasoning
+                ),
+            ));
+        }
+        if request.output_schema.is_some() && !self.constraints.supports_structured_output {
+            return Err(ProviderError::new(
+                ErrorClass::UnsupportedParameter,
+                "this model does not support structured output",
+            ));
+        }
+        if !request.tools.is_empty() && !self.constraints.supports_tools {
+            return Err(ProviderError::new(
+                ErrorClass::InvalidToolSchema,
+                "this model does not support tools",
+            ));
+        }
+        let estimated = self.estimate_input_tokens(request)?;
+        if estimated > self.constraints.context_limit {
+            return Err(ProviderError::new(
+                ErrorClass::ContextOverflow,
+                format!(
+                    "{estimated} estimated input tokens exceed the {} token limit",
+                    self.constraints.context_limit
+                ),
+            ));
+        }
+        for message in &request.context.messages {
+            for attachment in &message.attachments {
+                if !self
+                    .constraints
+                    .supported_modalities
+                    .contains(&attachment.modality)
+                {
+                    return Err(ProviderError::new(
+                        ErrorClass::UnsupportedParameter,
+                        format!("this model does not accept {:?} input", attachment.modality),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turn one scripted response into a full [`InferenceResponse`].
+    ///
+    /// Shared by `invoke` and `stream` so the two cannot drift: the same script
+    /// must produce the same completion whichever way it is consumed.
+    fn finish(
+        &self,
+        request: &InferenceRequest,
+        scripted: ScriptedResponse,
+    ) -> Result<InferenceResponse, ProviderError> {
+        let mut usage = scripted.usage;
+        if usage == Usage::default() {
+            let output_chars: usize = scripted
+                .items
+                .iter()
+                .map(|item| match item {
+                    OutputItem::Text { text } | OutputItem::ReasoningSummary { text } => text.len(),
+                    OutputItem::ToolCall(call) => call.arguments.len(),
+                    OutputItem::StructuredOutput { value } => value.to_string().len(),
+                })
+                .sum();
+            usage = Usage {
+                input_tokens: self.estimate_input_tokens(request)?,
+                output_tokens: output_chars as u64 / self.chars_per_token,
+                provider_reported: true,
+                ..Usage::default()
+            };
+        }
+        Ok(InferenceResponse {
+            invocation_id: request.invocation_id,
+            items: scripted.items,
+            finish_reason: scripted.finish_reason,
+            usage,
+            provider_state: scripted.provider_state,
+        })
+    }
+
+    fn answer(&self, request: &InferenceRequest) -> Result<InferenceResponse, ProviderError> {
+        self.record(request);
+        self.precheck(request)?;
+        match self.next_turn()? {
+            ScriptedTurn::Fail(error) => Err(error),
+            // A partial-then-fail turn has no non-streaming meaning: there is no
+            // way to return both an answer and an error.
+            ScriptedTurn::PartialThenFail { error, .. } => Err(error),
+            ScriptedTurn::Respond(scripted) => self.finish(request, *scripted),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for ScriptedModel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn constraints(&self) -> ModelConstraints {
+        self.constraints.clone()
+    }
+
+    fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
+        let chars: usize = request
+            .context
+            .messages
+            .iter()
+            .map(|m| m.content.len())
+            .chain(
+                request
+                    .tools
+                    .iter()
+                    .map(|t| t.description.len() + t.name.len()),
+            )
+            .sum();
+        Ok(chars as u64 / self.chars_per_token)
+    }
+
+    async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResponse, ProviderError> {
+        self.answer(&request)
+    }
+
+    async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        self.record(&request);
+        self.precheck(&request)?;
+
+        // Streaming and non-streaming must agree on the same script, so a test
+        // can switch between them freely.
+        let (response, trailing_error) = match self.next_turn()? {
+            ScriptedTurn::Fail(error) => return Err(error),
+            ScriptedTurn::Respond(scripted) => (self.finish(&request, *scripted)?, None),
+            ScriptedTurn::PartialThenFail { partial, error } => {
+                (self.finish(&request, *partial)?, Some(error))
+            }
+        };
+
+        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+        for item in &response.items {
+            match item {
+                OutputItem::Text { text } => {
+                    // Split on a fixed boundary so the delta sequence is stable
+                    // across runs; a random split would make snapshots flaky.
+                    for chunk in chunk_text(text, 8) {
+                        events.push(Ok(StreamEvent::TextDelta { text: chunk }));
+                    }
+                }
+                OutputItem::ReasoningSummary { text } => {
+                    events.push(Ok(StreamEvent::ReasoningSummaryDelta {
+                        text: text.clone(),
+                    }));
+                }
+                OutputItem::ToolCall(call) => {
+                    events.push(Ok(StreamEvent::ToolCallDelta {
+                        call_id: call.call_id.clone(),
+                        arguments: call.arguments.clone(),
+                    }));
+                    events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
+                }
+                // A structured result has no meaningful delta sequence; it
+                // arrives whole in the completion.
+                OutputItem::StructuredOutput { .. } => {}
+            }
+        }
+
+        match trailing_error {
+            // A stream that ends in an error rather than a completion is the
+            // case provider abstraction turns on: partial output is not final.
+            Some(error) => events.push(Err(error)),
+            None => {
+                events.push(Ok(StreamEvent::UsageUpdate(response.usage)));
+                events.push(Ok(StreamEvent::Completed(Box::new(response))));
+            }
+        }
+
+        // The stream is produced lazily and checks for cancellation between
+        // events. Materialising it eagerly would make a cancelled stream
+        // indistinguishable from a completed one, rule — partial output is not
+        // treated as final — would be untestable.
+        let cancelled = Arc::clone(&self.cancelled);
+        let invocation_id = request.invocation_id;
+        let mut remaining = events.into_iter();
+        Ok(Box::pin(stream::poll_fn(move |_| {
+            let stopped = cancelled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&invocation_id);
+            if stopped {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::Poll::Ready(remaining.next())
+        })))
+    }
+
+    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(invocation_id);
+        Ok(())
+    }
+}
+
+fn chunk_text(text: &str, size: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        current.push(ch);
+        if current.chars().count() >= size {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}

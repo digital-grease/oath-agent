@@ -1,0 +1,225 @@
+//! Normalized provider errors.
+//!
+//! The design fixes the class list, is emphatic that these are not
+//! interchangeable: rate limits, overload, auth failure, context overflow,
+//! unsupported parameters, invalid tool schema, refusals, and network failure
+//! all mean different things and drive different fallback behaviour.
+
+use serde::{Deserialize, Serialize};
+
+/// Why a provider call did not produce a usable result.
+///
+/// Adapters map their vendor's errors onto exactly these classes. The router
+/// then decides what to do; the adapter does not decide for it (an adapter
+/// "should expose retryability classification but not independently perform
+/// opaque unlimited retries").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum ErrorClass {
+    /// The caller is over its request or token rate.
+    RateLimit,
+    /// The provider is at capacity.
+    Overloaded,
+    /// The credential was rejected.
+    Authentication,
+    /// The credential is valid but not permitted to do this.
+    Authorization,
+    /// The request exceeded the model's context window.
+    ContextOverflow,
+    /// The provider does not support a parameter that was sent.
+    UnsupportedParameter,
+    /// The request was malformed.
+    InvalidRequest,
+    /// A tool schema was rejected.
+    InvalidToolSchema,
+    /// The provider failed internally.
+    ProviderInternal,
+    /// The call did not reach the provider.
+    Network,
+    /// The call reached the provider but did not return in time.
+    Timeout,
+    /// The runtime cancelled the call.
+    Cancelled,
+    /// The model declined on safety grounds.
+    ///
+    /// And provider abstraction: a safety refusal is **semantically distinct**
+    /// from an availability failure, and the router MUST NOT cycle through
+    /// models to evade it.
+    SafetyRefusal,
+    /// The request violated the provider's content policy.
+    ContentPolicy,
+    /// The failure could not be classified.
+    Unknown,
+}
+
+/// Whether retrying the same call could plausibly succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Retryability {
+    /// Retrying the same route may work, usually after a delay.
+    RetrySameRoute,
+    /// The route is the problem; another deployment of the same model may work.
+    TryAnotherDeployment,
+    /// Nothing about routing will help; the request itself must change.
+    ChangeTheRequest,
+    /// The result is final and must be surfaced, not routed around.
+    Terminal,
+}
+
+impl ErrorClass {
+    /// What the router may do about this class.
+    ///
+    /// The design fixes the fallback preference order, treating a refusal as an
+    /// availability failure. Encoding the mapping here means a future router
+    /// cannot quietly get it wrong.
+    #[must_use]
+    pub const fn retryability(self) -> Retryability {
+        match self {
+            // The design treats overload and 5xx as one case — "retry with bounded
+            // backoff, then failover" — so a provider's internal error belongs
+            // here beside `Overloaded`, not two steps further down. A transient
+            // 500 is the most common reason a live call fails; abandoning the
+            // route on the first one is the unnecessary fallback to be measured.
+            Self::RateLimit
+            | Self::Overloaded
+            | Self::ProviderInternal
+            | Self::Network
+            | Self::Timeout => Retryability::RetrySameRoute,
+            // A credential problem is specific to the route's deployment, so
+            // retrying the same route cannot help.
+            Self::Authentication | Self::Authorization => Retryability::TryAnotherDeployment,
+            Self::ContextOverflow
+            | Self::UnsupportedParameter
+            | Self::InvalidRequest
+            | Self::InvalidToolSchema => Retryability::ChangeTheRequest,
+            // A refusal and a policy block are answers, not outages. Routing
+            // around them would be model-shopping for a different verdict.
+            Self::SafetyRefusal | Self::ContentPolicy => Retryability::Terminal,
+            // The runtime asked for this one; retrying would undo the decision.
+            Self::Cancelled => Retryability::Terminal,
+            // An unclassifiable failure gets the same treatment as an ambiguous
+            // operation outcome: when the outcome is not understood, do not act
+            // as if it were.
+            Self::Unknown => Retryability::Terminal,
+        }
+    }
+
+    /// Whether this class means the model declined rather than failed.
+    #[must_use]
+    pub const fn is_refusal(self) -> bool {
+        matches!(self, Self::SafetyRefusal | Self::ContentPolicy)
+    }
+
+    /// Whether the context compiler should be consulted before changing routes.
+    ///
+    /// If safe compaction can satisfy the current model, prefer that over
+    /// switching models purely because of context size.
+    #[must_use]
+    pub const fn prefers_compaction_over_rerouting(self) -> bool {
+        matches!(self, Self::ContextOverflow)
+    }
+}
+
+/// A normalized provider failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{class:?}: {message}")]
+pub struct ProviderError {
+    /// The normalized class.
+    pub class: ErrorClass,
+    /// A human-readable description. Never parsed for control flow.
+    pub message: String,
+    /// The provider's own error code, kept for diagnostics only.
+    pub provider_code: Option<String>,
+    /// How long the provider asked the caller to wait, in milliseconds.
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ProviderError {
+    /// Build an error of `class`.
+    #[must_use]
+    pub fn new(class: ErrorClass, message: impl Into<String>) -> Self {
+        Self {
+            class,
+            message: message.into(),
+            provider_code: None,
+            retry_after_ms: None,
+        }
+    }
+
+    /// Attach the provider's own error code.
+    #[must_use]
+    pub fn with_provider_code(mut self, code: impl Into<String>) -> Self {
+        self.provider_code = Some(code.into());
+        self
+    }
+
+    /// Attach a retry delay hint.
+    #[must_use]
+    pub fn with_retry_after_ms(mut self, ms: u64) -> Self {
+        self.retry_after_ms = Some(ms);
+        self
+    }
+
+    /// What the router may do about this failure.
+    #[must_use]
+    pub const fn retryability(&self) -> Retryability {
+        self.class.retryability()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_safety_refusal_is_never_routed_around() {
+        // A model safety refusal MUST NOT automatically trigger model cycling
+        // to obtain a different answer.
+        assert_eq!(
+            ErrorClass::SafetyRefusal.retryability(),
+            Retryability::Terminal
+        );
+        assert_eq!(
+            ErrorClass::ContentPolicy.retryability(),
+            Retryability::Terminal
+        );
+        assert!(ErrorClass::SafetyRefusal.is_refusal());
+        assert!(!ErrorClass::Overloaded.is_refusal());
+    }
+
+    #[test]
+    fn availability_failures_retry_before_they_reroute() {
+        // The design prefers retrying the same route before changing anything.
+        for class in [
+            ErrorClass::RateLimit,
+            ErrorClass::Overloaded,
+            ErrorClass::Network,
+        ] {
+            assert_eq!(class.retryability(), Retryability::RetrySameRoute);
+        }
+    }
+
+    #[test]
+    fn context_overflow_consults_the_compiler_first() {
+        assert!(ErrorClass::ContextOverflow.prefers_compaction_over_rerouting());
+        assert_eq!(
+            ErrorClass::ContextOverflow.retryability(),
+            Retryability::ChangeTheRequest
+        );
+        assert!(!ErrorClass::RateLimit.prefers_compaction_over_rerouting());
+    }
+
+    #[test]
+    fn an_unclassifiable_failure_is_terminal_rather_than_retried() {
+        // Mirrors: when the outcome is not understood, do not act as if it
+        // were.
+        assert_eq!(ErrorClass::Unknown.retryability(), Retryability::Terminal);
+    }
+
+    #[test]
+    fn the_class_list_matches_the_specification() {
+        let json = serde_json::to_string(&ErrorClass::InvalidToolSchema).unwrap();
+        assert_eq!(json, "\"INVALID_TOOL_SCHEMA\"");
+    }
+}
