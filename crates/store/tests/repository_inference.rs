@@ -1,0 +1,1109 @@
+//! Integration tests for the inference pipeline's current-state tables and for
+//! the projection watermarks that sit beside them.
+//!
+//! The four inference tables record one pass in the only order permits — demand,
+//! route, manifest, invocation — so most of these tests drive a whole pass and
+//! then ask the repository what it can still answer afterwards: what the router
+//! considered, what the model was actually given, and how little the provider
+//! handle was worth .
+
+mod common;
+
+use common::{Bootstrap, Harness};
+
+use oath_core::authority::Authority;
+use oath_core::context::{
+    ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate, Fidelity, FragmentKind,
+    Freshness, SelectedFragment, SemanticRole,
+};
+use oath_core::event::{
+    ContextCompiled, ContextDemandPlanned, DomainEvent, EventEnvelope, GlobalSeq,
+    ModelInvocationCompleted, ModelInvocationStarted, NewEvent, RouteSelected, StreamRef,
+};
+use oath_core::ids::{DeploymentId, InvocationId, ModelId, RouteDecisionId, TurnId};
+use oath_core::inference::{
+    FinishReason, InferenceInvocation, InvocationStatus, Modality, ProviderStateRef,
+    ReasoningIntensity, RouteCandidate, RouteDecision, Usage,
+};
+use oath_store::repository::{inference, projection};
+use oath_store::{EventStore, SqliteEventStore, StateMutation, StoreError, StoreResult};
+
+// --------------------------------------------------------------------------------
+// Fixtures
+// --------------------------------------------------------------------------------
+
+/// One complete pass through the pipeline, as it was written.
+#[derive(Debug)]
+struct Pass {
+    demand: ContextDemand,
+    route: RouteDecision,
+    manifest: ContextManifest,
+    invocation: InferenceInvocation,
+}
+
+/// A demand with every optional field populated, so a round trip has something
+/// to lose.
+fn a_demand(h: &Harness, b: &Bootstrap, turn_id: TurnId) -> ContextDemand {
+    // A warm route from an earlier turn. The column carries no foreign key: a
+    // cache hint is a hint, and the route it names may have been pruned.
+    let warm_route: RouteDecisionId = h.world.next_id();
+    ContextDemand {
+        id: h.world.next_id(),
+        session_id: b.session_id,
+        turn_id,
+        agent_id: b.agent_id,
+        task_id: Some(b.task_id),
+        mandatory_semantic_roles: vec![
+            SemanticRole::SystemPolicy,
+            SemanticRole::CurrentUser,
+            SemanticRole::TaskState,
+        ],
+        estimated_mandatory_tokens: 4_096,
+        estimated_desired_tokens: 32_768,
+        expected_output_tokens: 2_048,
+        minimum_output_capacity: Some(1_024),
+        modality_requirements: vec![Modality::Text, Modality::Image],
+        tool_requirements: vec!["fs.read".into(), "process.run".into()],
+        structured_output_required: true,
+        stable_prefix_fingerprint: Some("blake3:0f1e2d3c".into()),
+        cache_affinity_hint: Some(warm_route),
+        created_at: h.now(),
+    }
+}
+
+/// A route that kept one candidate and threw one away.
+fn a_route(h: &Harness) -> RouteDecision {
+    let chosen_model: ModelId = h.world.next_id();
+    let chosen_deployment: DeploymentId = h.world.next_id();
+    let rejected_model: ModelId = h.world.next_id();
+    let rejected_deployment: DeploymentId = h.world.next_id();
+    RouteDecision {
+        id: h.world.next_id(),
+        inference_intent_id: h.world.next_id(),
+        selected_model_id: chosen_model,
+        selected_deployment_id: chosen_deployment,
+        selected_credential_binding_id: Some(h.world.next_id()),
+        candidates: vec![
+            RouteCandidate {
+                model_id: chosen_model,
+                deployment_id: chosen_deployment,
+                score: Some(0.87),
+                exclusion_reason: None,
+            },
+            RouteCandidate {
+                model_id: rejected_model,
+                deployment_id: rejected_deployment,
+                score: None,
+                exclusion_reason: Some("deployment does not serve the image modality".into()),
+            },
+        ],
+        reasoning_effort: ReasoningIntensity::High,
+        policy_version: "routing/2026-02-01".into(),
+        created_at: h.now(),
+    }
+}
+
+/// A manifest naming both what survived compilation and what did not.
+fn a_manifest(
+    h: &Harness,
+    b: &Bootstrap,
+    turn_id: TurnId,
+    demand: &ContextDemand,
+    route: &RouteDecision,
+) -> ContextManifest {
+    ContextManifest {
+        id: h.world.next_id(),
+        session_id: b.session_id,
+        turn_id,
+        agent_id: b.agent_id,
+        task_id: Some(b.task_id),
+        context_demand_id: demand.id,
+        route_decision_id: route.id,
+        model_constraints_fingerprint: "blake3:constraints-v4".into(),
+        context_limit: 200_000,
+        input_budget: 180_000,
+        output_reserve: 20_000,
+        selected_fragments: vec![
+            SelectedFragment {
+                fragment_id: h.world.next_id(),
+                kind: FragmentKind::Policy,
+                semantic_role: SemanticRole::SystemPolicy,
+                source_ref: "policy://runtime/base".into(),
+                fidelity: Fidelity::Full,
+                estimated_tokens: 900,
+                reason: "P0 policy is never evicted".into(),
+                context_authority: ContextAuthority::AdminSystemPolicy,
+                evidence_authority: None,
+                freshness: Freshness::Static,
+            },
+            SelectedFragment {
+                fragment_id: h.world.next_id(),
+                kind: FragmentKind::Memory,
+                semantic_role: SemanticRole::MemoryEvidence,
+                source_ref: "memory://canonical/42".into(),
+                fidelity: Fidelity::Gist,
+                estimated_tokens: 120,
+                reason: "recalled for the current objective, compressed to fit".into(),
+                context_authority: ContextAuthority::RetrievedMemory,
+                evidence_authority: Some(Authority::UserExplicit),
+                freshness: Freshness::SourceHash {
+                    hash: "blake3:aa".into(),
+                },
+            },
+        ],
+        excluded_candidates: vec![ExcludedCandidate {
+            fragment_id: h.world.next_id(),
+            reason: "below the input budget cut line at P5".into(),
+        }],
+        created_at: h.now(),
+    }
+}
+
+/// An invocation as it starts: no completion, no usage worth reporting yet.
+fn an_invocation(
+    h: &Harness,
+    route: &RouteDecision,
+    manifest: &ContextManifest,
+    provider_handle: Option<&str>,
+) -> InferenceInvocation {
+    InferenceInvocation {
+        id: h.world.next_id(),
+        route_decision_id: route.id,
+        context_manifest_id: manifest.id,
+        status: InvocationStatus::Started,
+        started_at: h.now(),
+        completed_at: None,
+        usage: Usage::default(),
+        finish_reason: None,
+        // Diagnostic-only identifiers, deliberately independent of the
+        // continuation handle so a test can vary one without the other.
+        provider_request_id: None,
+        provider_response_id: None,
+        provider_state_ref: provider_handle.map(|handle| ProviderStateRef {
+            route_decision_id: route.id,
+            handle: handle.to_owned(),
+        }),
+    }
+}
+
+fn commit_demand(h: &Harness, b: &Bootstrap, demand: &ContextDemand) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::turn(demand.turn_id),
+            h.now(),
+            DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
+                context_demand_id: demand.id,
+                estimated_mandatory_tokens: demand.estimated_mandatory_tokens,
+                estimated_desired_tokens: demand.estimated_desired_tokens,
+                expected_output_tokens: demand.expected_output_tokens,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .turn(demand.turn_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
+    )
+}
+
+fn commit_route(
+    h: &Harness,
+    b: &Bootstrap,
+    turn_id: TurnId,
+    route: &RouteDecision,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::turn(turn_id),
+            h.now(),
+            DomainEvent::RouteSelected(RouteSelected {
+                route_decision_id: route.id,
+                inference_intent_id: route.inference_intent_id,
+                selected_model_id: route.selected_model_id,
+                selected_deployment_id: route.selected_deployment_id,
+                reasoning_effort: route.reasoning_effort,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .turn(turn_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+    )
+}
+
+fn commit_manifest(
+    h: &Harness,
+    b: &Bootstrap,
+    manifest: &ContextManifest,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::turn(manifest.turn_id),
+            h.now(),
+            DomainEvent::ContextCompiled(ContextCompiled {
+                context_manifest_id: manifest.id,
+                selected_fragment_count: manifest.selected_fragments.len() as u32,
+                excluded_candidate_count: manifest.excluded_candidates.len() as u32,
+                input_budget: manifest.input_budget,
+                output_reserve: manifest.output_reserve,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .turn(manifest.turn_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::InsertContextManifest(Box::new(
+            manifest.clone(),
+        ))],
+    )
+}
+
+fn commit_invocation(
+    h: &Harness,
+    b: &Bootstrap,
+    invocation: &InferenceInvocation,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::inference(invocation.id),
+            h.now(),
+            DomainEvent::ModelInvocationStarted(ModelInvocationStarted {
+                invocation_id: invocation.id,
+                route_decision_id: invocation.route_decision_id,
+                context_manifest_id: invocation.context_manifest_id,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::InsertInferenceInvocation(Box::new(
+            invocation.clone(),
+        ))],
+    )
+}
+
+/// Demand, route, manifest, invocation — committed in the order.
+fn commit_pass(h: &Harness, b: &Bootstrap, turn_id: TurnId, provider_handle: Option<&str>) -> Pass {
+    let demand = a_demand(h, b, turn_id);
+    commit_demand(h, b, &demand).expect("commit the context demand");
+    let route = a_route(h);
+    commit_route(h, b, turn_id, &route).expect("commit the route decision");
+    let manifest = a_manifest(h, b, turn_id, &demand, &route);
+    commit_manifest(h, b, &manifest).expect("commit the context manifest");
+    let invocation = an_invocation(h, &route, &manifest, provider_handle);
+    commit_invocation(h, b, &invocation).expect("commit the inference invocation");
+    Pass {
+        demand,
+        route,
+        manifest,
+        invocation,
+    }
+}
+
+/// Advance one projector's watermark. Current state is only ever written
+/// alongside an event, so the advance rides on an ordinary session event.
+fn advance_offset(h: &Harness, b: &Bootstrap, projector: &str, position: GlobalSeq) {
+    h.writer
+        .commit(
+            h.user_message(b.session_id, "an event the projector consumed"),
+            vec![StateMutation::SetProjectionOffset {
+                projector: projector.to_owned(),
+                last_global_seq: position,
+            }],
+        )
+        .expect("commit the projection watermark");
+}
+
+/// Drop one projector's watermark.
+///
+/// Dropping a projection is an operator action on derived data rather than a
+/// domain event, so it has no [`StateMutation`] — but it is still a write, so it
+/// goes through the writer that owns the write connection rather than a
+/// connection of the test's own.
+fn reset_offset(h: &Harness, projector: &str) -> bool {
+    h.writer
+        .reset_projection(projector)
+        .expect("reset the watermark")
+}
+
+// --------------------------------------------------------------------------------
+// Context demands
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_context_demand_round_trips_every_requirement_it_records() {
+    // The demand is the pre-route estimate routing is fed, so every requirement
+    // in it has to survive storage intact — a lost modality or a lost tool would
+    // route the next turn to a model that cannot serve it.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_demand(&reader, demand.id)
+        .expect("read the demand back")
+        .expect("the demand was committed");
+
+    assert_eq!(stored, demand, "every field of the demand round trips");
+    assert_eq!(
+        stored.mandatory_semantic_roles,
+        vec![
+            SemanticRole::SystemPolicy,
+            SemanticRole::CurrentUser,
+            SemanticRole::TaskState
+        ],
+        "the roles that must be present survive in order"
+    );
+    assert_eq!(
+        stored.modality_requirements,
+        vec![Modality::Text, Modality::Image]
+    );
+    assert_eq!(
+        stored.tool_requirements,
+        vec!["fs.read".to_owned(), "process.run".to_owned()]
+    );
+    assert!(
+        stored.structured_output_required,
+        "the 0/1 column decodes back to a bool"
+    );
+    assert_eq!(stored.minimum_output_capacity, Some(1_024));
+    assert_eq!(stored.cache_affinity_hint, demand.cache_affinity_hint);
+}
+
+#[test]
+fn a_demand_with_no_optional_requirements_reads_back_absent_rather_than_zero() {
+    // An absent minimum output capacity means "no floor", not "a floor of zero";
+    // collapsing the two would let routing pick a model with no room to answer.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = ContextDemand {
+        task_id: None,
+        minimum_output_capacity: None,
+        stable_prefix_fingerprint: None,
+        cache_affinity_hint: None,
+        mandatory_semantic_roles: Vec::new(),
+        modality_requirements: Vec::new(),
+        tool_requirements: Vec::new(),
+        structured_output_required: false,
+        ..a_demand(&h, &b, turn_id)
+    };
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_demand(&reader, demand.id)
+        .expect("read the demand back")
+        .expect("the demand was committed");
+
+    assert_eq!(stored, demand);
+    assert_eq!(stored.minimum_output_capacity, None, "absent is not zero");
+    assert_eq!(stored.task_id, None);
+    assert!(stored.mandatory_semantic_roles.is_empty());
+    assert!(!stored.structured_output_required);
+}
+
+#[test]
+fn the_same_context_demand_cannot_be_recorded_twice() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+    let err = commit_demand(&h, &b, &demand).expect_err("a demand id is claimed once");
+
+    assert!(
+        matches!(
+            err,
+            StoreError::AlreadyExists {
+                entity: "context demand",
+                ..
+            }
+        ),
+        "expected a duplicate demand, got {err}"
+    );
+}
+
+#[test]
+fn an_unknown_context_demand_is_not_found() {
+    let h = Harness::new();
+    let reader = h.db.reader().expect("open a reader");
+    let missing = inference::get_demand(&reader, h.world.next_id()).expect("query the table");
+    assert!(
+        missing.is_none(),
+        "a demand that was never written must not be invented"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Route decisions
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_route_decision_keeps_the_candidate_it_chose_and_the_one_it_excluded() {
+    // A routing outcome must be auditable, which means the score of what won
+    // and the reason what lost was dropped both outlive the decision. A route
+    // that stored only its winner could not be reviewed.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let route = a_route(&h);
+    commit_route(&h, &b, turn_id, &route).expect("commit the route decision");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_route(&reader, route.id)
+        .expect("read the route back")
+        .expect("the route was committed");
+
+    assert_eq!(stored, route, "every field of the decision round trips");
+    assert_eq!(
+        stored.candidates.len(),
+        2,
+        "the audit list holds both candidates"
+    );
+
+    let scored = &stored.candidates[0];
+    assert_eq!(
+        scored.model_id, stored.selected_model_id,
+        "the winner is in the audit list"
+    );
+    assert_eq!(
+        scored.score,
+        Some(0.87),
+        "its score survives as a number, not a rounding"
+    );
+    assert_eq!(scored.exclusion_reason, None);
+
+    let excluded = &stored.candidates[1];
+    assert_eq!(
+        excluded.score, None,
+        "an excluded candidate never got a score"
+    );
+    assert_eq!(
+        excluded.exclusion_reason.as_deref(),
+        Some("deployment does not serve the image modality"),
+        "why it lost is what makes the decision auditable"
+    );
+    assert_ne!(excluded.deployment_id, stored.selected_deployment_id);
+    assert_eq!(
+        stored.selected_credential_binding_id, route.selected_credential_binding_id,
+        "credential selection is audited too"
+    );
+    assert_eq!(stored.reasoning_effort, ReasoningIntensity::High);
+    assert_eq!(stored.policy_version, "routing/2026-02-01");
+}
+
+#[test]
+fn the_same_route_decision_cannot_be_recorded_twice() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let route = a_route(&h);
+    commit_route(&h, &b, turn_id, &route).expect("commit the route decision");
+    let err = commit_route(&h, &b, turn_id, &route).expect_err("a route id is claimed once");
+
+    assert!(
+        matches!(
+            err,
+            StoreError::AlreadyExists {
+                entity: "route decision",
+                ..
+            }
+        ),
+        "expected a duplicate route, got {err}"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Context manifests
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_context_manifest_round_trips_what_was_kept_and_what_was_dropped() {
+    // The manifest is the durable answer to "what did the model actually have
+    // access to?". Both halves matter — the fragment that was included at a
+    // given fidelity, and the candidate that was not.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let pass = commit_pass(&h, &b, turn_id, None);
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_manifest(&reader, pass.manifest.id)
+        .expect("read the manifest back")
+        .expect("the manifest was committed");
+
+    assert_eq!(
+        stored, pass.manifest,
+        "every field of the manifest round trips"
+    );
+    assert_eq!(
+        stored.context_demand_id, pass.demand.id,
+        "it names the demand it satisfied"
+    );
+    assert_eq!(
+        stored.route_decision_id, pass.route.id,
+        "and the route it compiled against"
+    );
+    assert_eq!(stored.context_limit, 200_000);
+    assert_eq!(stored.input_budget, 180_000);
+    assert_eq!(
+        stored.output_reserve, 20_000,
+        "the output reserve is part of the record"
+    );
+
+    let policy = &stored.selected_fragments[0];
+    assert_eq!(policy.semantic_role, SemanticRole::SystemPolicy);
+    assert_eq!(policy.fidelity, Fidelity::Full);
+    assert_eq!(
+        policy.context_authority,
+        ContextAuthority::AdminSystemPolicy
+    );
+    assert_eq!(
+        policy.evidence_authority, None,
+        "policy has authority, not evidence"
+    );
+    assert_eq!(policy.freshness, Freshness::Static);
+
+    let memory = &stored.selected_fragments[1];
+    assert_eq!(memory.kind, FragmentKind::Memory);
+    assert_eq!(
+        memory.fidelity,
+        Fidelity::Gist,
+        "the fidelity it was rendered at survives"
+    );
+    assert_eq!(memory.context_authority, ContextAuthority::RetrievedMemory);
+    assert_eq!(
+        memory.evidence_authority,
+        Some(Authority::UserExplicit),
+        "the two authority axes stay apart across storage"
+    );
+    assert_eq!(
+        memory.freshness,
+        Freshness::SourceHash {
+            hash: "blake3:aa".into()
+        },
+        "the source hash is what makes staleness detectable later"
+    );
+
+    assert_eq!(stored.excluded_candidates.len(), 1);
+    assert_eq!(
+        stored.excluded_candidates[0].reason, "below the input budget cut line at P5",
+        "why a candidate was dropped is kept, not just that it was"
+    );
+}
+
+#[test]
+fn a_manifest_whose_route_is_missing_is_refused_until_the_route_exists() {
+    // Final compilation happens *after* routing, so a manifest cannot predate
+    // its route. The foreign key enforces it rather than trusting callers to
+    // write the two in order.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+    // Built, deliberately not committed: routing has not happened yet.
+    let route = a_route(&h);
+    let manifest = a_manifest(&h, &b, turn_id, &demand, &route);
+
+    let head_before = store.head().expect("read the ledger head");
+    commit_manifest(&h, &b, &manifest).expect_err("a manifest may not predate its route");
+
+    {
+        let reader = h.db.reader().expect("open a reader");
+        assert!(
+            inference::get_manifest(&reader, manifest.id)
+                .expect("query the table")
+                .is_none(),
+            "the rejected manifest left no row behind"
+        );
+    }
+    assert_eq!(
+        store.head().expect("read the ledger head"),
+        head_before,
+        "the compilation event rolled back with the rejected row"
+    );
+
+    // The very same manifest is accepted once the route it names is stored,
+    // which is what makes this the foreign key and not some other objection.
+    commit_route(&h, &b, turn_id, &route).expect("commit the route decision");
+    commit_manifest(&h, &b, &manifest).expect("commit the context manifest");
+
+    let reader = h.db.reader().expect("open a reader");
+    assert_eq!(
+        inference::get_manifest(&reader, manifest.id).expect("read the manifest back"),
+        Some(manifest),
+        "with its route in place the identical manifest stores"
+    );
+}
+
+#[test]
+fn a_manifest_refused_for_a_missing_route_is_not_reported_as_a_duplicate() {
+    // A foreign-key failure carries the same primary error code a duplicate key
+    // does, so conflating them would report a manifest whose route does not
+    // exist as `AlreadyExists` — telling a caller to stop retrying when what it
+    // should do is write the route first.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+    let route = a_route(&h);
+    let manifest = a_manifest(&h, &b, turn_id, &demand, &route);
+
+    let err = commit_manifest(&h, &b, &manifest).expect_err("a manifest may not predate its route");
+    assert!(
+        matches!(err, StoreError::MissingReference { .. }),
+        "a missing route is a missing reference, not a duplicate manifest id: {err}"
+    );
+}
+
+#[test]
+fn list_manifests_for_turn_returns_that_turns_compilations_oldest_first() {
+    // A turn may invoke a model several times and each invocation compiles its
+    // own context, so the per-turn list is the diagnostic view. It is ordered
+    // by when compilation happened, not by the order rows happened to be
+    // written.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let other_turn = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the context demand");
+    let route = a_route(&h);
+    commit_route(&h, &b, turn_id, &route).expect("commit the route decision");
+
+    // Built oldest first, then written newest first, so insert order and
+    // compilation order disagree.
+    let earlier = a_manifest(&h, &b, turn_id, &demand, &route);
+    let later = a_manifest(&h, &b, turn_id, &demand, &route);
+    let elsewhere = a_manifest(&h, &b, other_turn, &demand, &route);
+    assert!(
+        earlier.created_at < later.created_at,
+        "the fixture clock advanced"
+    );
+    commit_manifest(&h, &b, &later).expect("commit the second compilation");
+    commit_manifest(&h, &b, &earlier).expect("commit the first compilation");
+    commit_manifest(&h, &b, &elsewhere).expect("commit another turn's compilation");
+
+    let reader = h.db.reader().expect("open a reader");
+    let listed = inference::list_manifests_for_turn(&reader, turn_id).expect("list the turn");
+
+    assert_eq!(
+        listed.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![earlier.id, later.id],
+        "oldest compilation first, regardless of write order"
+    );
+    assert!(
+        !listed.iter().any(|m| m.id == elsewhere.id),
+        "another turn's compilation must not leak into this turn's record"
+    );
+    assert_eq!(
+        inference::list_manifests_for_turn(&reader, other_turn)
+            .expect("list the other turn")
+            .len(),
+        1,
+        "the other turn keeps its own single compilation"
+    );
+    assert!(
+        inference::list_manifests_for_turn(&reader, common::turn_id(&h.world))
+            .expect("list a turn that never ran")
+            .is_empty(),
+        "a turn that never compiled anything lists nothing"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Inference invocations
+// --------------------------------------------------------------------------------
+
+#[test]
+fn an_inference_invocation_round_trips_while_it_is_still_in_flight() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let pass = commit_pass(&h, &b, turn_id, Some("resp_01HQ"));
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read the invocation back")
+        .expect("the invocation was committed");
+
+    assert_eq!(
+        stored, pass.invocation,
+        "every field of the invocation round trips"
+    );
+    assert_eq!(stored.status, InvocationStatus::Started);
+    assert_eq!(
+        stored.completed_at, None,
+        "an invocation in flight has no end"
+    );
+    assert_eq!(stored.finish_reason, None);
+    assert_eq!(
+        stored.usage,
+        Usage::default(),
+        "nothing is reported before it finishes"
+    );
+    assert_eq!(stored.route_decision_id, pass.route.id);
+    assert_eq!(
+        stored.context_manifest_id, pass.manifest.id,
+        "it names what it was given"
+    );
+    assert_eq!(
+        stored.provider_state_ref,
+        Some(ProviderStateRef {
+            route_decision_id: pass.route.id,
+            handle: "resp_01HQ".into()
+        }),
+        "a continuation handle is bound to the route it came from"
+    );
+}
+
+#[test]
+fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let pass = commit_pass(&h, &b, turn_id, Some("resp_01HQ"));
+
+    let usage = Usage {
+        input_tokens: 12_345,
+        output_tokens: 678,
+        reasoning_tokens: Some(910),
+        cached_input_tokens: Some(8_192),
+        cache_write_tokens: None,
+        cost_micros: Some(4_200),
+        provider_reported: true,
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(pass.invocation.id),
+                h.now(),
+                DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+                    invocation_id: pass.invocation.id,
+                    finish_reason: FinishReason::ToolCall,
+                    usage,
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .agent(b.agent_id)
+            .build(),
+            vec![StateMutation::CompleteInferenceInvocation {
+                invocation_id: pass.invocation.id,
+                status: InvocationStatus::Completed,
+                usage,
+                finish_reason: Some(FinishReason::ToolCall),
+            }],
+        )
+        .expect("commit the completion");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read the invocation back")
+        .expect("the invocation was committed");
+
+    assert_eq!(stored.status, InvocationStatus::Completed);
+    assert_eq!(
+        stored.finish_reason,
+        Some(FinishReason::ToolCall),
+        "a tool call is not a stop"
+    );
+    assert_eq!(stored.usage, usage, "every accounting field is recorded");
+    assert_eq!(
+        stored.usage.cache_write_tokens, None,
+        "an unreported figure stays absent"
+    );
+    assert!(
+        stored.usage.provider_reported,
+        "reported figures stay distinguishable from estimates"
+    );
+    let completed_at = stored
+        .completed_at
+        .expect("a finished invocation is stamped");
+    assert!(
+        completed_at > stored.started_at,
+        "it finished after it started"
+    );
+    assert_eq!(
+        stored.provider_state_ref, pass.invocation.provider_state_ref,
+        "completing an invocation leaves the non-authoritative handle alone"
+    );
+}
+
+#[test]
+fn completing_an_invocation_that_was_never_started_is_not_found() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let missing: InvocationId = h.world.next_id();
+
+    let err = h
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(missing),
+                h.now(),
+                DomainEvent::ModelInvocationCompleted(ModelInvocationCompleted {
+                    invocation_id: missing,
+                    finish_reason: FinishReason::Stop,
+                    usage: Usage::default(),
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .build(),
+            vec![StateMutation::CompleteInferenceInvocation {
+                invocation_id: missing,
+                status: InvocationStatus::Completed,
+                usage: Usage::default(),
+                finish_reason: Some(FinishReason::Stop),
+            }],
+        )
+        .expect_err("there is nothing to complete");
+
+    assert!(
+        matches!(
+            err,
+            StoreError::NotFound {
+                entity: "inference invocation",
+                ..
+            }
+        ),
+        "expected a missing invocation, got {err}"
+    );
+}
+
+/// Run one pass on a fresh database and read the invocation back.
+///
+/// Everything it writes comes from the harness's seeded id source and fixed
+/// clock, so two runs with the same seed must produce the same record.
+fn replayed_invocation(seed: u64, provider_handle: Option<&str>) -> InferenceInvocation {
+    let h = Harness::with_seed(seed);
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let pass = commit_pass(&h, &b, turn_id, provider_handle);
+
+    let reader = h.db.reader().expect("open a reader");
+    inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read the invocation back")
+        .expect("the invocation was committed")
+}
+
+#[test]
+fn an_invocation_without_provider_state_replays_to_identical_state() {
+    // A provider continuation handle is cached optimization state, not session
+    // state. An invocation that never had one persists and replays exactly like
+    // one that did, and losing a handle costs a context recompilation rather
+    // than a fact.
+    let first = replayed_invocation(11, None);
+    let second = replayed_invocation(11, None);
+
+    assert_eq!(
+        first.provider_state_ref, None,
+        "a missing handle is ordinary, not damage"
+    );
+    assert_eq!(
+        second, first,
+        "the same pass on the same seed replays to identical state"
+    );
+
+    let with_handle = replayed_invocation(11, Some("resp_01HQ"));
+    assert!(
+        with_handle.provider_state_ref.is_some(),
+        "this pass did cache a handle"
+    );
+    assert_eq!(
+        InferenceInvocation {
+            provider_state_ref: None,
+            ..with_handle
+        },
+        first,
+        "discarding the handle leaves the authoritative record identical"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Projection watermarks
+// --------------------------------------------------------------------------------
+
+#[test]
+fn setting_an_offset_upserts_the_projectors_single_row() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    advance_offset(&h, &b, "search-index", GlobalSeq::new(4));
+    let reader = h.db.reader().expect("open a reader");
+    let first = projection::get_offset(&reader, "search-index")
+        .expect("read the watermark")
+        .expect("the watermark was committed");
+    assert_eq!(first.projector, "search-index");
+    assert_eq!(first.last_global_seq, GlobalSeq::new(4));
+    assert!(
+        projection::get_offset(&reader, "vector-index")
+            .expect("query the table")
+            .is_none(),
+        "a projector that has never run has no watermark"
+    );
+    drop(reader);
+
+    advance_offset(&h, &b, "search-index", GlobalSeq::new(9));
+    let reader = h.db.reader().expect("open a reader");
+    let second = projection::get_offset(&reader, "search-index")
+        .expect("read the watermark")
+        .expect("the watermark is still there");
+
+    assert_eq!(
+        second.last_global_seq,
+        GlobalSeq::new(9),
+        "the upsert moved the watermark"
+    );
+    assert!(
+        second.updated_at > first.updated_at,
+        "and stamped when it moved"
+    );
+    assert_eq!(
+        projection::list_offsets(&reader)
+            .expect("list the watermarks")
+            .len(),
+        1,
+        "an upsert must not leave a second row for the same projector"
+    );
+}
+
+#[test]
+fn list_offsets_returns_every_projector_by_name() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    advance_offset(&h, &b, "vector-index", GlobalSeq::new(3));
+    advance_offset(&h, &b, "analytics", GlobalSeq::new(5));
+    advance_offset(&h, &b, "search-index", GlobalSeq::new(7));
+
+    let reader = h.db.reader().expect("open a reader");
+    let listed = projection::list_offsets(&reader).expect("list the watermarks");
+
+    assert_eq!(
+        listed
+            .iter()
+            .map(|o| o.projector.as_str())
+            .collect::<Vec<_>>(),
+        vec!["analytics", "search-index", "vector-index"],
+        "listed by projector name, not by write order"
+    );
+    assert_eq!(
+        listed.iter().map(|o| o.last_global_seq).collect::<Vec<_>>(),
+        vec![GlobalSeq::new(5), GlobalSeq::new(7), GlobalSeq::new(3)],
+        "each projector keeps its own position"
+    );
+}
+
+#[test]
+fn resetting_an_offset_makes_the_projector_rebuild_from_the_beginning() {
+    // Projections are derived and safe to drop. Dropping one projector's
+    // watermark sends it back to the start of the ledger, leaves every other
+    // projector alone, and costs no canonical fact.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    advance_offset(&h, &b, "search-index", GlobalSeq::new(12));
+    advance_offset(&h, &b, "vector-index", GlobalSeq::new(12));
+
+    assert!(
+        reset_offset(&h, "search-index"),
+        "a recorded watermark was removed"
+    );
+
+    {
+        let reader = h.db.reader().expect("open a reader");
+        assert!(
+            projection::get_offset(&reader, "search-index")
+                .expect("query the table")
+                .is_none(),
+            "a reset projector is back at the beginning of the ledger"
+        );
+        assert_eq!(
+            projection::get_offset(&reader, "vector-index")
+                .expect("query the table")
+                .expect("the other projector is untouched")
+                .last_global_seq,
+            GlobalSeq::new(12),
+            "resetting one projection must not disturb another"
+        );
+    }
+
+    assert!(
+        !reset_offset(&h, "search-index"),
+        "resetting a projector with no row is a no-op, so a rebuild is safe to re-run"
+    );
+
+    // The rebuild then writes a *lower* watermark than the one it had, which the
+    // upsert accepts as a normal advance rather than a conflict.
+    advance_offset(&h, &b, "search-index", GlobalSeq::FIRST);
+    let reader = h.db.reader().expect("open a reader");
+    assert_eq!(
+        projection::get_offset(&reader, "search-index")
+            .expect("read the watermark")
+            .expect("the rebuild recorded progress")
+            .last_global_seq,
+        GlobalSeq::FIRST,
+        "a rebuilding projector may rewind its watermark"
+    );
+}
+
+#[test]
+fn the_provider_diagnostic_identifiers_round_trip_and_stay_optional() {
+    // Domain model an invocation `provider_request_id` and
+    // `provider_response_id`. They exist for support and diagnostics; nothing
+    // reads them to reconstruct state, so they must round-trip when a provider
+    // supplies them and be entirely ordinary when it does not.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+
+    let demand = a_demand(&h, &b, turn_id);
+    commit_demand(&h, &b, &demand).expect("commit the demand");
+    let route = a_route(&h);
+    commit_route(&h, &b, turn_id, &route).expect("commit the route");
+    let manifest = a_manifest(&h, &b, turn_id, &demand, &route);
+    commit_manifest(&h, &b, &manifest).expect("commit the manifest");
+
+    let mut invocation = an_invocation(&h, &route, &manifest, None);
+    invocation.provider_request_id = Some("req_abc123".into());
+    invocation.provider_response_id = Some("resp_def456".into());
+    commit_invocation(&h, &b, &invocation).expect("commit the invocation");
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_invocation(&reader, invocation.id)
+        .expect("read it back")
+        .expect("it was committed");
+    assert_eq!(stored.provider_request_id.as_deref(), Some("req_abc123"));
+    assert_eq!(stored.provider_response_id.as_deref(), Some("resp_def456"));
+    assert_eq!(stored, invocation, "every field round trips");
+
+    // A provider that reports neither is not a degraded case.
+    let plain = an_invocation(&h, &route, &manifest, None);
+    commit_invocation(&h, &b, &plain).expect("commit an invocation with no provider ids");
+    let stored_plain = inference::get_invocation(&reader, plain.id)
+        .expect("read it back")
+        .expect("it was committed");
+    assert_eq!(stored_plain.provider_request_id, None);
+    assert_eq!(stored_plain.provider_response_id, None);
+}

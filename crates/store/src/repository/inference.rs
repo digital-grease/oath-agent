@@ -1,0 +1,602 @@
+//! The context and inference stores.
+//!
+//! Four tables hold the current state of one pass through the inference
+//! pipeline, in the only order that pass may run:
+//!
+//! ```text
+//! ContextDemand → RouteDecision → ContextManifest → InferenceInvocation
+//! ```
+//!
+//! The design is what fixes that order. A demand is the pre-route estimate;
+//! final compilation happens *after* a model has been chosen, which is why
+//! `context_manifests.route_decision_id` is `NOT NULL` and why `insert_manifest`
+//! can never be the first write of a pass.
+//!
+//! The manifest is the durable record of what a model was actually given. It
+//! holds the chosen fragments and the budget they were chosen against — not a
+//! second copy of the rendered prompt — so "what did the model actually have
+//! access to?" stays answerable long after the invocation.
+//!
+//! A route decision keeps every candidate's score and every exclusion reason, so
+//! a routing outcome can be audited rather than merely observed. That set is
+//! read whole and never joined against, which is why it lives in one column.
+//!
+//! `provider_state_ref` is non-authoritative cached optimization state. It may
+//! be discarded freely — losing one costs a context recompilation, never session
+//! state — so nothing here reads it back to reconstruct anything.
+
+use rusqlite::{Connection, Transaction, params};
+
+use oath_core::Timestamp;
+use oath_core::context::{ContextDemand, ContextManifest};
+use oath_core::ids::{
+    AgentId, ContextDemandId, ContextManifestId, CredentialBindingId, DeploymentId,
+    InferenceIntentId, InvocationId, ModelId, RouteDecisionId, SessionId, TaskId, TurnId,
+};
+use oath_core::inference::{
+    FinishReason, InferenceInvocation, InvocationStatus, RouteDecision, Usage,
+};
+
+use super::{
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
+    u64_from_sql, u64_to_sql,
+};
+use crate::error::{StoreError, StoreResult};
+
+// --------------------------------------------------------------------------------
+// Context demands
+// --------------------------------------------------------------------------------
+
+const DEMAND_TABLE: &str = "context_demands";
+const DEMAND_ENTITY: &str = "context demand";
+
+const DEMAND_COLUMNS: &str = "id, session_id, turn_id, agent_id, task_id, \
+                              estimated_mandatory_tokens, estimated_desired_tokens, \
+                              expected_output_tokens, minimum_output_capacity, \
+                              structured_output_required, stable_prefix_fingerprint, \
+                              cache_affinity_hint, mandatory_semantic_roles, \
+                              modality_requirements, tool_requirements, created_at";
+
+/// Insert a pre-route context demand.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the demand is already recorded, and
+/// [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert_demand(tx: &Transaction<'_>, demand: &ContextDemand) -> StoreResult<()> {
+    let mandatory_tokens = u64_to_sql(
+        DEMAND_TABLE,
+        "estimated_mandatory_tokens",
+        demand.estimated_mandatory_tokens,
+    )?;
+    let desired_tokens = u64_to_sql(
+        DEMAND_TABLE,
+        "estimated_desired_tokens",
+        demand.estimated_desired_tokens,
+    )?;
+    let output_tokens = u64_to_sql(
+        DEMAND_TABLE,
+        "expected_output_tokens",
+        demand.expected_output_tokens,
+    )?;
+    let minimum_output_capacity = demand
+        .minimum_output_capacity
+        .map(|tokens| u64_to_sql(DEMAND_TABLE, "minimum_output_capacity", tokens))
+        .transpose()?;
+    let mandatory_roles = json_to_sql(
+        DEMAND_TABLE,
+        "mandatory_semantic_roles",
+        &demand.mandatory_semantic_roles,
+    )?;
+    let result = tx.execute(
+        "INSERT INTO context_demands (id, session_id, turn_id, agent_id, task_id,
+                                      estimated_mandatory_tokens, estimated_desired_tokens,
+                                      expected_output_tokens, minimum_output_capacity,
+                                      structured_output_required, stable_prefix_fingerprint,
+                                      cache_affinity_hint, mandatory_semantic_roles,
+                                      modality_requirements, tool_requirements, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            demand.id.to_string(),
+            demand.session_id.to_string(),
+            demand.turn_id.to_string(),
+            demand.agent_id.to_string(),
+            demand.task_id.map(|id| id.to_string()),
+            mandatory_tokens,
+            desired_tokens,
+            output_tokens,
+            minimum_output_capacity,
+            // SQLite has no boolean type; rusqlite renders `bool` as the 0/1
+            // INTEGER the STRICT column insists on.
+            demand.structured_output_required,
+            demand.stable_prefix_fingerprint.as_deref(),
+            demand.cache_affinity_hint.map(|id| id.to_string()),
+            mandatory_roles,
+            json_to_sql(
+                DEMAND_TABLE,
+                "modality_requirements",
+                &demand.modality_requirements
+            )?,
+            json_to_sql(DEMAND_TABLE, "tool_requirements", &demand.tool_requirements)?,
+            demand.created_at.to_rfc3339(),
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(
+            DEMAND_ENTITY,
+            demand.id.to_string(),
+            e,
+        )),
+    }
+}
+
+/// Read one context demand.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_demand(
+    connection: &Connection,
+    demand_id: ContextDemandId,
+) -> StoreResult<Option<ContextDemand>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {DEMAND_COLUMNS} FROM context_demands WHERE id = ?1"
+    ))?;
+    let mut rows = statement.query([demand_id.to_string()])?;
+    rows.next()?.map(demand_from_row).transpose()
+}
+
+fn demand_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextDemand> {
+    let minimum_output_capacity = column::<Option<i64>>(row, 8)?
+        .map(|tokens| u64_from_sql(DEMAND_TABLE, "minimum_output_capacity", tokens))
+        .transpose()?;
+    Ok(ContextDemand {
+        id: id_from_sql::<ContextDemandId>(DEMAND_TABLE, "id", &column::<String>(row, 0)?)?,
+        session_id: id_from_sql::<SessionId>(
+            DEMAND_TABLE,
+            "session_id",
+            &column::<String>(row, 1)?,
+        )?,
+        turn_id: id_from_sql::<TurnId>(DEMAND_TABLE, "turn_id", &column::<String>(row, 2)?)?,
+        agent_id: id_from_sql::<AgentId>(DEMAND_TABLE, "agent_id", &column::<String>(row, 3)?)?,
+        task_id: opt_id_from_sql::<TaskId>(DEMAND_TABLE, "task_id", opt_text(row, 4)?)?,
+        estimated_mandatory_tokens: u64_from_sql(
+            DEMAND_TABLE,
+            "estimated_mandatory_tokens",
+            column::<i64>(row, 5)?,
+        )?,
+        estimated_desired_tokens: u64_from_sql(
+            DEMAND_TABLE,
+            "estimated_desired_tokens",
+            column::<i64>(row, 6)?,
+        )?,
+        expected_output_tokens: u64_from_sql(
+            DEMAND_TABLE,
+            "expected_output_tokens",
+            column::<i64>(row, 7)?,
+        )?,
+        minimum_output_capacity,
+        structured_output_required: column::<bool>(row, 9)?,
+        stable_prefix_fingerprint: opt_text(row, 10)?,
+        cache_affinity_hint: opt_id_from_sql::<RouteDecisionId>(
+            DEMAND_TABLE,
+            "cache_affinity_hint",
+            opt_text(row, 11)?,
+        )?,
+        mandatory_semantic_roles: json_from_sql(
+            DEMAND_TABLE,
+            "mandatory_semantic_roles",
+            &column::<String>(row, 12)?,
+        )?,
+        modality_requirements: json_from_sql(
+            DEMAND_TABLE,
+            "modality_requirements",
+            &column::<String>(row, 13)?,
+        )?,
+        tool_requirements: json_from_sql(
+            DEMAND_TABLE,
+            "tool_requirements",
+            &column::<String>(row, 14)?,
+        )?,
+        created_at: timestamp_from_sql(DEMAND_TABLE, "created_at", &column::<String>(row, 15)?)?,
+    })
+}
+
+// --------------------------------------------------------------------------------
+// Route decisions
+// --------------------------------------------------------------------------------
+
+const ROUTE_TABLE: &str = "route_decisions";
+const ROUTE_ENTITY: &str = "route decision";
+
+const ROUTE_COLUMNS: &str = "id, inference_intent_id, selected_model_id, \
+                             selected_deployment_id, selected_credential_binding_id, \
+                             candidates, reasoning_effort, policy_version, created_at";
+
+/// Insert a route decision.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the decision is already recorded,
+/// and [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> StoreResult<()> {
+    let credential_binding_id = route
+        .selected_credential_binding_id
+        .map(|id| id.to_string());
+    let result = tx.execute(
+        "INSERT INTO route_decisions (id, inference_intent_id, selected_model_id,
+                                      selected_deployment_id, selected_credential_binding_id,
+                                      candidates, reasoning_effort, policy_version, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            route.id.to_string(),
+            route.inference_intent_id.to_string(),
+            route.selected_model_id.to_string(),
+            route.selected_deployment_id.to_string(),
+            credential_binding_id,
+            // The rejected candidates and their reasons are written alongside
+            // the winner, because a decision that records only its outcome
+            // cannot be audited afterwards.
+            json_to_sql(ROUTE_TABLE, "candidates", &route.candidates)?,
+            enum_to_sql(&route.reasoning_effort)?,
+            route.policy_version.as_str(),
+            route.created_at.to_rfc3339(),
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(ROUTE_ENTITY, route.id.to_string(), e)),
+    }
+}
+
+/// Read one route decision.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_route(
+    connection: &Connection,
+    route_decision_id: RouteDecisionId,
+) -> StoreResult<Option<RouteDecision>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {ROUTE_COLUMNS} FROM route_decisions WHERE id = ?1"
+    ))?;
+    let mut rows = statement.query([route_decision_id.to_string()])?;
+    rows.next()?.map(route_from_row).transpose()
+}
+
+fn route_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RouteDecision> {
+    Ok(RouteDecision {
+        id: id_from_sql::<RouteDecisionId>(ROUTE_TABLE, "id", &column::<String>(row, 0)?)?,
+        inference_intent_id: id_from_sql::<InferenceIntentId>(
+            ROUTE_TABLE,
+            "inference_intent_id",
+            &column::<String>(row, 1)?,
+        )?,
+        selected_model_id: id_from_sql::<ModelId>(
+            ROUTE_TABLE,
+            "selected_model_id",
+            &column::<String>(row, 2)?,
+        )?,
+        selected_deployment_id: id_from_sql::<DeploymentId>(
+            ROUTE_TABLE,
+            "selected_deployment_id",
+            &column::<String>(row, 3)?,
+        )?,
+        selected_credential_binding_id: opt_id_from_sql::<CredentialBindingId>(
+            ROUTE_TABLE,
+            "selected_credential_binding_id",
+            opt_text(row, 4)?,
+        )?,
+        candidates: json_from_sql(ROUTE_TABLE, "candidates", &column::<String>(row, 5)?)?,
+        reasoning_effort: enum_from_sql(
+            ROUTE_TABLE,
+            "reasoning_effort",
+            &column::<String>(row, 6)?,
+        )?,
+        policy_version: column::<String>(row, 7)?,
+        created_at: timestamp_from_sql(ROUTE_TABLE, "created_at", &column::<String>(row, 8)?)?,
+    })
+}
+
+// --------------------------------------------------------------------------------
+// Context manifests
+// --------------------------------------------------------------------------------
+
+const MANIFEST_TABLE: &str = "context_manifests";
+const MANIFEST_ENTITY: &str = "context manifest";
+
+const MANIFEST_COLUMNS: &str = "id, session_id, turn_id, agent_id, task_id, \
+                                context_demand_id, route_decision_id, \
+                                model_constraints_fingerprint, context_limit, input_budget, \
+                                output_reserve, selected_fragments, excluded_candidates, \
+                                created_at";
+
+/// Insert a context manifest.
+///
+/// A manifest names the route it was compiled against, so the route decision it
+/// points at must already be stored.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the manifest is already recorded,
+/// and [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) -> StoreResult<()> {
+    let result = tx.execute(
+        "INSERT INTO context_manifests (id, session_id, turn_id, agent_id, task_id,
+                                        context_demand_id, route_decision_id,
+                                        model_constraints_fingerprint, context_limit,
+                                        input_budget, output_reserve, selected_fragments,
+                                        excluded_candidates, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            manifest.id.to_string(),
+            manifest.session_id.to_string(),
+            manifest.turn_id.to_string(),
+            manifest.agent_id.to_string(),
+            manifest.task_id.map(|id| id.to_string()),
+            manifest.context_demand_id.to_string(),
+            manifest.route_decision_id.to_string(),
+            manifest.model_constraints_fingerprint.as_str(),
+            u64_to_sql(MANIFEST_TABLE, "context_limit", manifest.context_limit)?,
+            u64_to_sql(MANIFEST_TABLE, "input_budget", manifest.input_budget)?,
+            u64_to_sql(MANIFEST_TABLE, "output_reserve", manifest.output_reserve)?,
+            // What was kept and what was dropped are both part of the record.
+            // The compiler may sample the excluded set, but it is stored as it
+            // was given rather than trimmed here.
+            json_to_sql(
+                MANIFEST_TABLE,
+                "selected_fragments",
+                &manifest.selected_fragments
+            )?,
+            json_to_sql(
+                MANIFEST_TABLE,
+                "excluded_candidates",
+                &manifest.excluded_candidates
+            )?,
+            manifest.created_at.to_rfc3339(),
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(
+            MANIFEST_ENTITY,
+            manifest.id.to_string(),
+            e,
+        )),
+    }
+}
+
+/// Read one context manifest.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_manifest(
+    connection: &Connection,
+    manifest_id: ContextManifestId,
+) -> StoreResult<Option<ContextManifest>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {MANIFEST_COLUMNS} FROM context_manifests WHERE id = ?1"
+    ))?;
+    let mut rows = statement.query([manifest_id.to_string()])?;
+    rows.next()?.map(manifest_from_row).transpose()
+}
+
+/// Every manifest compiled during one turn, oldest first.
+///
+/// A turn may invoke a model many times and each invocation compiles its own
+/// context, so this is the per-turn answer to what the models were given.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_manifests_for_turn(
+    connection: &Connection,
+    turn_id: TurnId,
+) -> StoreResult<Vec<ContextManifest>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {MANIFEST_COLUMNS} FROM context_manifests WHERE turn_id = ?1
+         ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([turn_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(manifest_from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn manifest_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextManifest> {
+    Ok(ContextManifest {
+        id: id_from_sql::<ContextManifestId>(MANIFEST_TABLE, "id", &column::<String>(row, 0)?)?,
+        session_id: id_from_sql::<SessionId>(
+            MANIFEST_TABLE,
+            "session_id",
+            &column::<String>(row, 1)?,
+        )?,
+        turn_id: id_from_sql::<TurnId>(MANIFEST_TABLE, "turn_id", &column::<String>(row, 2)?)?,
+        agent_id: id_from_sql::<AgentId>(MANIFEST_TABLE, "agent_id", &column::<String>(row, 3)?)?,
+        task_id: opt_id_from_sql::<TaskId>(MANIFEST_TABLE, "task_id", opt_text(row, 4)?)?,
+        context_demand_id: id_from_sql::<ContextDemandId>(
+            MANIFEST_TABLE,
+            "context_demand_id",
+            &column::<String>(row, 5)?,
+        )?,
+        // Never optional. A manifest that predates routing is unrepresentable
+        // in the domain type as well as in the column.
+        route_decision_id: id_from_sql::<RouteDecisionId>(
+            MANIFEST_TABLE,
+            "route_decision_id",
+            &column::<String>(row, 6)?,
+        )?,
+        model_constraints_fingerprint: column::<String>(row, 7)?,
+        context_limit: u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 8)?)?,
+        input_budget: u64_from_sql(MANIFEST_TABLE, "input_budget", column::<i64>(row, 9)?)?,
+        output_reserve: u64_from_sql(MANIFEST_TABLE, "output_reserve", column::<i64>(row, 10)?)?,
+        selected_fragments: json_from_sql(
+            MANIFEST_TABLE,
+            "selected_fragments",
+            &column::<String>(row, 11)?,
+        )?,
+        excluded_candidates: json_from_sql(
+            MANIFEST_TABLE,
+            "excluded_candidates",
+            &column::<String>(row, 12)?,
+        )?,
+        created_at: timestamp_from_sql(MANIFEST_TABLE, "created_at", &column::<String>(row, 13)?)?,
+    })
+}
+
+// --------------------------------------------------------------------------------
+// Inference invocations
+// --------------------------------------------------------------------------------
+
+const INVOCATION_TABLE: &str = "inference_invocations";
+const INVOCATION_ENTITY: &str = "inference invocation";
+
+const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, status, \
+                                  started_at, completed_at, usage, finish_reason, \
+                                  provider_request_id, provider_response_id, \
+                                  provider_state_ref";
+
+/// Insert an invocation as it starts.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the invocation is already recorded,
+/// and [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert_invocation(
+    tx: &Transaction<'_>,
+    invocation: &InferenceInvocation,
+) -> StoreResult<()> {
+    let finish_reason = invocation
+        .finish_reason
+        .map(|r| enum_to_sql(&r))
+        .transpose()?;
+    let provider_state_ref = invocation
+        .provider_state_ref
+        .as_ref()
+        .map(|state| json_to_sql(INVOCATION_TABLE, "provider_state_ref", state))
+        .transpose()?;
+    let result = tx.execute(
+        "INSERT INTO inference_invocations (id, route_decision_id, context_manifest_id, status,
+                                            started_at, completed_at, usage, finish_reason,
+                                            provider_request_id, provider_response_id,
+                                            provider_state_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            invocation.id.to_string(),
+            invocation.route_decision_id.to_string(),
+            invocation.context_manifest_id.to_string(),
+            enum_to_sql(&invocation.status)?,
+            invocation.started_at.to_rfc3339(),
+            invocation.completed_at.map(|t| t.to_rfc3339()),
+            json_to_sql(INVOCATION_TABLE, "usage", &invocation.usage)?,
+            finish_reason,
+            invocation.provider_request_id.as_deref(),
+            invocation.provider_response_id.as_deref(),
+            provider_state_ref,
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(
+            INVOCATION_ENTITY,
+            invocation.id.to_string(),
+            e,
+        )),
+    }
+}
+
+/// Record an invocation's terminal state.
+///
+/// The `inference_invocations` table carries no `version` column — an invocation
+/// is finished once, by the caller that started it — so this uses rows-affected
+/// rather than an optimistic version check.
+///
+/// `provider_state_ref` is deliberately left alone. Cached provider continuation
+/// state is not part of the outcome, and a caller that has already discarded it
+/// must not have that discard undone here.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] if the invocation does not exist.
+pub(crate) fn complete_invocation(
+    tx: &Transaction<'_>,
+    invocation_id: InvocationId,
+    status: InvocationStatus,
+    completed_at: Timestamp,
+    usage: Usage,
+    finish_reason: Option<FinishReason>,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE inference_invocations
+         SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4
+         WHERE id = ?5",
+        params![
+            enum_to_sql(&status)?,
+            completed_at.to_rfc3339(),
+            json_to_sql(INVOCATION_TABLE, "usage", &usage)?,
+            finish_reason.map(|r| enum_to_sql(&r)).transpose()?,
+            invocation_id.to_string(),
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound {
+            entity: INVOCATION_ENTITY,
+            id: invocation_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Read one invocation.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_invocation(
+    connection: &Connection,
+    invocation_id: InvocationId,
+) -> StoreResult<Option<InferenceInvocation>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {INVOCATION_COLUMNS} FROM inference_invocations WHERE id = ?1"
+    ))?;
+    let mut rows = statement.query([invocation_id.to_string()])?;
+    rows.next()?.map(invocation_from_row).transpose()
+}
+
+fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocation> {
+    let finish_reason = opt_text(row, 7)?
+        .map(|raw| enum_from_sql(INVOCATION_TABLE, "finish_reason", &raw))
+        .transpose()?;
+    // A missing handle is ordinary, not damage. It is read back only so a live
+    // route can reuse it, never to rebuild session state.
+    let provider_state_ref = opt_text(row, 10)?
+        .map(|raw| json_from_sql(INVOCATION_TABLE, "provider_state_ref", &raw))
+        .transpose()?;
+    Ok(InferenceInvocation {
+        id: id_from_sql::<InvocationId>(INVOCATION_TABLE, "id", &column::<String>(row, 0)?)?,
+        route_decision_id: id_from_sql::<RouteDecisionId>(
+            INVOCATION_TABLE,
+            "route_decision_id",
+            &column::<String>(row, 1)?,
+        )?,
+        context_manifest_id: id_from_sql::<ContextManifestId>(
+            INVOCATION_TABLE,
+            "context_manifest_id",
+            &column::<String>(row, 2)?,
+        )?,
+        status: enum_from_sql(INVOCATION_TABLE, "status", &column::<String>(row, 3)?)?,
+        started_at: timestamp_from_sql(INVOCATION_TABLE, "started_at", &column::<String>(row, 4)?)?,
+        completed_at: opt_timestamp_from_sql(INVOCATION_TABLE, "completed_at", opt_text(row, 5)?)?,
+        usage: json_from_sql(INVOCATION_TABLE, "usage", &column::<String>(row, 6)?)?,
+        finish_reason,
+        provider_request_id: opt_text(row, 8)?,
+        provider_response_id: opt_text(row, 9)?,
+        provider_state_ref,
+    })
+}

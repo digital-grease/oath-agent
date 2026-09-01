@@ -1,0 +1,792 @@
+//! The event ledger and the single authoritative writer.
+//!
+//! # Why there is exactly one writer
+//!
+//! The host funnels authoritative writes through one writer. That is not only a
+//! SQLite constraint — it is what makes `global_seq` a meaningful total order
+//! and what lets an event and its current-state update share a transaction.
+//!
+//! # Why callers cannot pass SQL
+//!
+//! [`EventWriter::commit`] takes typed [`StateMutation`] values rather than a
+//! transaction or a closure. The design says session workers should submit
+//! mutations through host persistence APIs rather than opening unrestricted
+//! write connections; a typed mutation list is how that is enforced here rather
+//! than merely recommended.
+//!
+//! # Ordering is not causality
+//!
+//! `global_seq` records committed storage order and nothing more. Why one event
+//! led to another is carried separately by `causation_id`, which the writer
+//! copies through untouched.
+
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::broadcast;
+
+use oath_core::Timestamp;
+use oath_core::artifact::{ArtifactRef, ArtifactRole};
+use oath_core::event::{
+    DomainEvent, EventEnvelope, EventType, GlobalSeq, NewEvent, SchemaVersion, StreamKind,
+    StreamRef, StreamSeq, UpcasterRegistry,
+};
+use oath_core::ids::{
+    AgentId, ArtifactId, CorrelationId, EventId, PrincipalId, SessionId, TaskId, TurnId,
+    WorkspaceId,
+};
+use oath_core::sensitivity::Sensitivity;
+use oath_core::time::Clock;
+
+use crate::db::Database;
+use crate::error::{StoreError, StoreResult};
+use crate::repository::{
+    self, column, enum_from_sql, enum_to_sql, id_from_sql, opt_id_from_sql, opt_text,
+    timestamp_from_sql, u64_from_sql, u64_to_sql,
+};
+
+/// The largest serialized event payload the ledger accepts.
+///
+/// Large logs, diffs, reports, traces, snapshots and screenshots MUST NOT be
+/// stored inline in event payloads. The writer refuses an oversized payload
+/// rather than accepting it and hoping callers behave, so the invariant holds
+/// even for code that has not read the baseline.
+///
+/// **Provisional.** The design fixes the rule, not the number. 64 KiB leaves
+/// room for a payload carrying several bounded observations while staying far
+/// below anything that would be a captured log.
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// A durable current-state change, applied in the same transaction as its event.
+///
+/// This is deliberately a closed set. A caller cannot express "run this SQL";
+/// it can only express changes the store knows how to make and audit.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StateMutation {
+    /// Record a principal.
+    InsertPrincipal(Box<oath_core::principal::Principal>),
+    /// Record a session.
+    InsertSession(Box<oath_core::session::Session>),
+    /// Move a session to a new status, checking the expected version.
+    SetSessionStatus {
+        /// Which session.
+        session_id: SessionId,
+        /// The new status.
+        status: oath_core::session::SessionStatus,
+        /// The version the caller believes the row is at.
+        expected_version: u64,
+    },
+    /// Point a session at its root agent.
+    SetSessionRootAgent {
+        /// Which session.
+        session_id: SessionId,
+        /// The root agent.
+        root_agent_id: AgentId,
+        /// The version the caller believes the row is at.
+        expected_version: u64,
+    },
+    /// Record a turn.
+    InsertTurn(Box<oath_core::session::Turn>),
+    /// Close a turn.
+    CompleteTurn {
+        /// Which turn.
+        turn_id: TurnId,
+        /// How it ended.
+        status: oath_core::session::TurnStatus,
+    },
+    /// Record a task.
+    InsertTask(Box<oath_core::task::Task>),
+    /// Move a task to a new status, checking the expected version.
+    SetTaskStatus {
+        /// Which task.
+        task_id: TaskId,
+        /// The new status.
+        status: oath_core::task::TaskStatus,
+        /// The version the caller believes the row is at.
+        expected_version: u64,
+    },
+    /// Record an agent profile version.
+    InsertAgentProfile(Box<oath_core::agent::AgentProfile>),
+    /// Record an agent instance.
+    InsertAgent(Box<oath_core::agent::AgentInstance>),
+    /// Move an agent to a new status.
+    SetAgentStatus {
+        /// Which agent.
+        agent_id: AgentId,
+        /// The new status.
+        status: oath_core::agent::AgentStatus,
+    },
+    /// Record an operation.
+    InsertOperation(Box<oath_core::operation::Operation>),
+    /// Move an operation to a new status.
+    SetOperationStatus {
+        /// Which operation.
+        operation_id: oath_core::ids::OperationId,
+        /// The new status. May be [`oath_core::operation::OperationStatus::Unknown`].
+        status: oath_core::operation::OperationStatus,
+        /// A bounded description of what went wrong, if anything.
+        error: Option<String>,
+    },
+    /// Record a pre-route context demand.
+    InsertContextDemand(Box<oath_core::context::ContextDemand>),
+    /// Record a route decision.
+    InsertRouteDecision(Box<oath_core::inference::RouteDecision>),
+    /// Record a compiled context manifest.
+    InsertContextManifest(Box<oath_core::context::ContextManifest>),
+    /// Record a model invocation.
+    InsertInferenceInvocation(Box<oath_core::inference::InferenceInvocation>),
+    /// Close a model invocation.
+    CompleteInferenceInvocation {
+        /// Which invocation.
+        invocation_id: oath_core::ids::InvocationId,
+        /// How it ended.
+        status: oath_core::inference::InvocationStatus,
+        /// Token and cost accounting.
+        usage: oath_core::inference::Usage,
+        /// Why it stopped.
+        finish_reason: Option<oath_core::inference::FinishReason>,
+    },
+    /// Advance a projection's watermark.
+    SetProjectionOffset {
+        /// Which projector.
+        projector: String,
+        /// How far it has consumed.
+        last_global_seq: GlobalSeq,
+    },
+}
+
+/// A committed event as delivered to live subscribers.
+pub type CommittedEvent = Arc<EventEnvelope>;
+
+/// The single authoritative writer.
+#[derive(Debug)]
+pub struct EventWriter {
+    db: Arc<Database>,
+    clock: Arc<dyn Clock>,
+    upcasters: Arc<UpcasterRegistry>,
+    bus: broadcast::Sender<CommittedEvent>,
+}
+
+impl EventWriter {
+    /// Build a writer over `db`.
+    ///
+    /// `live_buffer` bounds how far a slow subscriber may lag before it starts
+    /// missing events. And client protocol: a slow client must not block the
+    /// runtime, and durable replay is how it catches up — so dropping live
+    /// frames for a lagging subscriber is correct, not a defect.
+    #[must_use]
+    pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, live_buffer: usize) -> Self {
+        let (bus, _) = broadcast::channel(live_buffer);
+        Self {
+            db,
+            clock,
+            upcasters: Arc::new(UpcasterRegistry::builtin()),
+            bus,
+        }
+    }
+
+    /// Subscribe to events as they commit.
+    ///
+    /// A subscriber only ever sees committed events: publication happens after
+    /// the transaction commits, so a rolled-back write is invisible
+    /// (event model).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
+        self.bus.subscribe()
+    }
+
+    /// The database this writer owns.
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    /// The upcaster registry used when reading events back.
+    #[must_use]
+    pub fn upcasters(&self) -> &Arc<UpcasterRegistry> {
+        &self.upcasters
+    }
+
+    /// Drop one projector's watermark so it rebuilds from the beginning.
+    ///
+    /// Not a [`StateMutation`], because a projection is derived data rather than
+    /// canonical state: makes projections rebuildable by design, so resetting
+    /// one is an operator action and not a domain event.
+    ///
+    /// It lives on the writer regardless, because the writer owns the single
+    /// write connection. Without this, a caller wanting to rebuild a projection
+    /// would have to open its own connection to the database file — which is
+    /// exactly the bypass that keeping the repository write functions
+    /// crate-private exists to prevent.
+    ///
+    /// Returns whether a watermark was actually removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if the delete fails.
+    pub fn reset_projection(&self, projector: &str) -> StoreResult<bool> {
+        let mut connection = self.db.writer();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = repository::projection::reset_offset(&tx, projector)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Append one event and apply its current-state changes atomically.
+    ///
+    /// # Errors
+    ///
+    /// * [`StoreError::PayloadTooLarge`] if the payload exceeds
+    ///   [`MAX_EVENT_PAYLOAD_BYTES`] — put the content in the artifact store.
+    /// * [`StoreError::StreamSeqConflict`] if another writer advanced the stream
+    ///   past the caller's `expected_stream_seq`.
+    /// * [`StoreError::VersionConflict`] if a versioned state row moved first.
+    /// * [`StoreError::NotFound`] if a mutation targets a row that is not there,
+    ///   or if the event references an artifact the catalog does not hold.
+    ///
+    /// On any error the transaction is rolled back, so neither the event nor any
+    /// part of the state change is applied and nothing is published.
+    pub fn commit(
+        &self,
+        event: NewEvent,
+        mutations: Vec<StateMutation>,
+    ) -> StoreResult<EventEnvelope> {
+        let recorded_at = self.clock.now();
+        let event_type = event.event_type();
+        let schema_version = event.schema_version();
+
+        let payload = UpcasterRegistry::encode(&event.payload)?;
+        let payload_text = serde_json::to_string(&payload)
+            .map_err(|e| StoreError::corrupt("events", "payload", e))?;
+        if payload_text.len() > MAX_EVENT_PAYLOAD_BYTES {
+            return Err(StoreError::PayloadTooLarge {
+                event_type,
+                actual: payload_text.len(),
+                limit: MAX_EVENT_PAYLOAD_BYTES,
+            });
+        }
+
+        let mut connection = self.db.writer();
+        // IMMEDIATE, not the DEFERRED default. `commit` reads the stream's
+        // position before it writes, and a DEFERRED transaction that upgrades
+        // from a read to a write against a snapshot another connection has since
+        // moved is refused with `SQLITE_BUSY_SNAPSHOT` — which SQLite does *not*
+        // route through the busy handler, so `busy_timeout` never sees it.
+        // Taking the write lock up front means a second writer waits for the
+        // configured timeout instead of failing instantly.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let stream_seq = next_stream_seq(&tx, &event.stream)?;
+        if let Some(expected) = event.expected_stream_seq
+            && expected != stream_seq
+        {
+            return Err(StoreError::StreamSeqConflict {
+                expected,
+                actual: stream_seq,
+            });
+        }
+
+        let inserted = tx.execute(
+            "INSERT INTO events (id, stream_kind, stream_id, stream_seq, type, schema_version,
+                                 occurred_at, recorded_at, principal_id, session_id, turn_id,
+                                 task_id, agent_id, workspace_id, causation_id, correlation_id,
+                                 payload, sensitivity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18)",
+            params![
+                event.id.to_string(),
+                event.stream.kind().label(),
+                event.stream.id().as_str(),
+                u64_to_sql("events", "stream_seq", stream_seq.get())?,
+                event_type.as_str(),
+                i64::from(schema_version.get()),
+                event.occurred_at.to_rfc3339(),
+                recorded_at.to_rfc3339(),
+                event.principal_id.map(|id| id.to_string()),
+                event.session_id.map(|id| id.to_string()),
+                event.turn_id.map(|id| id.to_string()),
+                event.task_id.map(|id| id.to_string()),
+                event.agent_id.map(|id| id.to_string()),
+                event.workspace_id.map(|id| id.to_string()),
+                event.causation_id.map(|id| id.to_string()),
+                event.correlation_id.map(|id| id.to_string()),
+                payload_text,
+                enum_to_sql(&event.sensitivity)?,
+            ],
+        );
+        // The in-process mutex serializes writers sharing one `Database`, but a
+        // second process holding its own handle is not covered by it. The
+        // `UNIQUE (stream_kind, stream_id, stream_seq)` constraint is what
+        // actually makes the append safe there, so its failure is translated
+        // into the same conflict a caller already knows how to retry.
+        if let Err(rusqlite::Error::SqliteFailure(failure, _)) = &inserted
+            && failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        {
+            let duplicate_id: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE id = ?1",
+                [event.id.to_string()],
+                |row| row.get(0),
+            )?;
+            return if duplicate_id > 0 {
+                Err(StoreError::AlreadyExists {
+                    entity: "event",
+                    id: event.id.to_string(),
+                })
+            } else {
+                Err(StoreError::StreamSeqConflict {
+                    expected: stream_seq,
+                    actual: next_stream_seq(&tx, &event.stream)?,
+                })
+            };
+        }
+        inserted?;
+        let global_seq = GlobalSeq::new(u64_from_sql(
+            "events",
+            "global_seq",
+            tx.last_insert_rowid(),
+        )?);
+
+        // The payload may name artifacts the caller forgot to declare. Recording
+        // the union means garbage collection cannot reclaim a blob an event
+        // still points at (artifact store).
+        let mut refs = event.artifact_refs.clone();
+        for artifact_id in event.payload.referenced_artifacts() {
+            if !refs.iter().any(|r| r.artifact_id == artifact_id) {
+                refs.push(ArtifactRef::new(artifact_id, ArtifactRole::FullReport));
+            }
+        }
+        for reference in &refs {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO event_artifact_refs (event_global_seq, artifact_id, role)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    u64_to_sql("event_artifact_refs", "event_global_seq", global_seq.get())?,
+                    reference.artifact_id.to_string(),
+                    enum_to_sql(&reference.role)?,
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+                {
+                    // `INSERT OR IGNORE` already absorbs a duplicate reference, so
+                    // the only constraint that can fire here is the foreign key to
+                    // `artifacts`. Matching the extended code rather than the
+                    // primary one keeps that reasoning true if the table gains
+                    // another constraint later.
+                    return Err(StoreError::NotFound {
+                        entity: "artifact",
+                        id: reference.artifact_id.to_string(),
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        for mutation in &mutations {
+            apply_mutation(&tx, mutation, recorded_at)?;
+        }
+
+        tx.commit()?;
+        drop(connection);
+
+        let envelope = EventEnvelope {
+            id: event.id,
+            global_seq,
+            stream: event.stream,
+            stream_seq,
+            event_type,
+            schema_version,
+            occurred_at: event.occurred_at,
+            recorded_at,
+            principal_id: event.principal_id,
+            session_id: event.session_id,
+            turn_id: event.turn_id,
+            task_id: event.task_id,
+            agent_id: event.agent_id,
+            workspace_id: event.workspace_id,
+            causation_id: event.causation_id,
+            correlation_id: event.correlation_id,
+            payload: event.payload,
+            artifact_refs: refs,
+            sensitivity: event.sensitivity,
+        };
+
+        // Publication is deliberately after the commit and outside the writer
+        // lock. `send` fails only when nobody is listening, which is not an error.
+        let _ = self.bus.send(Arc::new(envelope.clone()));
+
+        Ok(envelope)
+    }
+}
+
+fn next_stream_seq(tx: &rusqlite::Transaction<'_>, stream: &StreamRef) -> StoreResult<StreamSeq> {
+    let highest: Option<i64> = tx.query_row(
+        "SELECT MAX(stream_seq) FROM events WHERE stream_kind = ?1 AND stream_id = ?2",
+        params![stream.kind().label(), stream.id().as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(StreamSeq::new(highest.map_or(0, |h| h.max(0) as u64) + 1))
+}
+
+fn apply_mutation(
+    tx: &rusqlite::Transaction<'_>,
+    mutation: &StateMutation,
+    now: Timestamp,
+) -> StoreResult<()> {
+    use repository::{agent, inference, operation, principal, projection, session, task};
+
+    match mutation {
+        StateMutation::InsertPrincipal(p) => principal::insert(tx, p)?,
+        StateMutation::InsertSession(s) => session::insert(tx, s)?,
+        StateMutation::SetSessionStatus {
+            session_id,
+            status,
+            expected_version,
+        } => {
+            session::set_status(tx, *session_id, *status, *expected_version, now)?;
+        }
+        StateMutation::SetSessionRootAgent {
+            session_id,
+            root_agent_id,
+            expected_version,
+        } => {
+            session::set_root_agent(tx, *session_id, *root_agent_id, *expected_version, now)?;
+        }
+        StateMutation::InsertTurn(t) => session::insert_turn(tx, t)?,
+        StateMutation::CompleteTurn { turn_id, status } => {
+            session::complete_turn(tx, *turn_id, *status, now)?;
+        }
+        StateMutation::InsertTask(t) => task::insert(tx, t)?,
+        StateMutation::SetTaskStatus {
+            task_id,
+            status,
+            expected_version,
+        } => {
+            // A terminal status stamps `completed_at`; a non-terminal one leaves
+            // it alone, so a task that reopens does not carry a stale end time.
+            let completed_at = status.is_terminal().then_some(now);
+            task::set_status(tx, *task_id, *status, *expected_version, now, completed_at)?;
+        }
+        StateMutation::InsertAgentProfile(p) => agent::insert_profile(tx, p)?,
+        StateMutation::InsertAgent(a) => agent::insert_agent(tx, a)?,
+        StateMutation::SetAgentStatus { agent_id, status } => {
+            let completed_at = status.is_terminal().then_some(now);
+            agent::set_agent_status(tx, *agent_id, *status, now, completed_at)?;
+        }
+        StateMutation::InsertOperation(o) => operation::insert(tx, o)?,
+        StateMutation::SetOperationStatus {
+            operation_id,
+            status,
+            error,
+        } => {
+            if *status == oath_core::operation::OperationStatus::Started {
+                // Moving to STARTED stamps `started_at` in the same commit.
+                // Operation journal: without that stamp, an operation
+                // interrupted mid-effect is indistinguishable from one that was
+                // never attempted, and recovery cannot tell them apart.
+                operation::set_started(tx, *operation_id, now)?;
+            } else {
+                // `UNKNOWN` is not settled, so it must not be stamped with a
+                // finish time that would make it look resolved.
+                let finished_at = status.is_settled().then_some(now);
+                operation::set_status(tx, *operation_id, *status, error.as_deref(), finished_at)?;
+            }
+        }
+        StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
+        StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
+        StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,
+        StateMutation::InsertInferenceInvocation(i) => inference::insert_invocation(tx, i)?,
+        StateMutation::CompleteInferenceInvocation {
+            invocation_id,
+            status,
+            usage,
+            finish_reason,
+        } => {
+            inference::complete_invocation(
+                tx,
+                *invocation_id,
+                *status,
+                now,
+                *usage,
+                *finish_reason,
+            )?;
+        }
+        StateMutation::SetProjectionOffset {
+            projector,
+            last_global_seq,
+        } => {
+            projection::set_offset(
+                tx,
+                &projection::ProjectionOffset {
+                    projector: projector.clone(),
+                    last_global_seq: *last_global_seq,
+                    updated_at: now,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// What slice of the ledger to read.
+#[derive(Debug, Clone, Default)]
+pub struct EventQuery {
+    /// Only events after this position. Replay uses the client's last cursor
+    /// (client protocol).
+    pub after_global_seq: Option<GlobalSeq>,
+    /// Only events on this stream.
+    pub stream: Option<StreamRef>,
+    /// Only events attached to this session.
+    pub session_id: Option<SessionId>,
+    /// Only events attached to this task.
+    pub task_id: Option<TaskId>,
+    /// Only events of this type.
+    pub event_type: Option<EventType>,
+    /// At most this many events.
+    pub limit: Option<u32>,
+}
+
+impl EventQuery {
+    /// Everything after `cursor`, in committed order.
+    #[must_use]
+    pub fn after(cursor: GlobalSeq) -> Self {
+        Self {
+            after_global_seq: Some(cursor),
+            ..Self::default()
+        }
+    }
+
+    /// Everything on one stream.
+    #[must_use]
+    pub fn for_stream(stream: StreamRef) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Everything attached to one session.
+    #[must_use]
+    pub fn for_session(session_id: SessionId) -> Self {
+        Self {
+            session_id: Some(session_id),
+            ..Self::default()
+        }
+    }
+
+    /// Cap the number of events returned.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// Reading the ledger back.
+///
+/// Kept as a trait so that a later backend — Postgres, a remote event service —
+/// can be substituted without the rest of the runtime noticing.
+pub trait EventStore {
+    /// Read events matching `query`, in committed order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::EventDecode`] if a stored payload cannot be read
+    /// forward into the current representation.
+    fn read(&self, query: &EventQuery) -> StoreResult<Vec<EventEnvelope>>;
+
+    /// Read one event by identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::EventDecode`] as above.
+    fn read_one(&self, id: EventId) -> StoreResult<Option<EventEnvelope>>;
+
+    /// The highest committed position, or `None` for an empty ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if the query fails.
+    fn head(&self) -> StoreResult<Option<GlobalSeq>>;
+}
+
+/// The SQLite-backed [`EventStore`].
+///
+/// # Known costs
+///
+/// Each read opens a fresh connection and fetches artifact references with one
+/// query per event. Both are fine while a read is a handful of rows for a
+/// diagnostic or a client attach, and both are the obvious things to fix when
+/// starts measuring replay: a pooled reader and a single joined query. Recorded
+/// here so neither is mistaken for an oversight.
+#[derive(Debug)]
+pub struct SqliteEventStore {
+    db: Arc<Database>,
+    upcasters: Arc<UpcasterRegistry>,
+}
+
+impl SqliteEventStore {
+    /// Build a reader over `db`.
+    #[must_use]
+    pub fn new(db: Arc<Database>, upcasters: Arc<UpcasterRegistry>) -> Self {
+        Self { db, upcasters }
+    }
+
+    /// Build a reader sharing a writer's database and upcasters.
+    #[must_use]
+    pub fn from_writer(writer: &EventWriter) -> Self {
+        Self::new(
+            Arc::clone(writer.database()),
+            Arc::clone(writer.upcasters()),
+        )
+    }
+}
+
+const EVENT_COLUMNS: &str = "global_seq, id, stream_kind, stream_id, stream_seq, type, \
+                             schema_version, occurred_at, recorded_at, principal_id, session_id, \
+                             turn_id, task_id, agent_id, workspace_id, causation_id, \
+                             correlation_id, payload, sensitivity";
+
+impl EventStore for SqliteEventStore {
+    fn read(&self, query: &EventQuery) -> StoreResult<Vec<EventEnvelope>> {
+        let connection = self.db.reader()?;
+        let mut sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE 1 = 1");
+        let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(after) = query.after_global_seq {
+            sql.push_str(" AND global_seq > ?");
+            binds.push(Box::new(u64_to_sql("events", "global_seq", after.get())?));
+        }
+        if let Some(stream) = &query.stream {
+            sql.push_str(" AND stream_kind = ? AND stream_id = ?");
+            binds.push(Box::new(stream.kind().label().to_owned()));
+            binds.push(Box::new(stream.id().as_str().to_owned()));
+        }
+        if let Some(session_id) = query.session_id {
+            sql.push_str(" AND session_id = ?");
+            binds.push(Box::new(session_id.to_string()));
+        }
+        if let Some(task_id) = query.task_id {
+            sql.push_str(" AND task_id = ?");
+            binds.push(Box::new(task_id.to_string()));
+        }
+        if let Some(event_type) = &query.event_type {
+            sql.push_str(" AND type = ?");
+            binds.push(Box::new(event_type.as_str().to_owned()));
+        }
+        sql.push_str(" ORDER BY global_seq");
+        if let Some(limit) = query.limit {
+            sql.push_str(" LIMIT ?");
+            binds.push(Box::new(i64::from(limit)));
+        }
+
+        let mut statement = connection.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut rows = statement.query(params.as_slice())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(envelope_from_row(row, &self.upcasters, &connection)?);
+        }
+        Ok(out)
+    }
+
+    fn read_one(&self, id: EventId) -> StoreResult<Option<EventEnvelope>> {
+        let connection = self.db.reader()?;
+        let mut statement =
+            connection.prepare(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1"))?;
+        let mut rows = statement.query([id.to_string()])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(envelope_from_row(row, &self.upcasters, &connection)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn head(&self) -> StoreResult<Option<GlobalSeq>> {
+        let connection = self.db.reader()?;
+        let highest: Option<i64> = connection
+            .query_row("SELECT MAX(global_seq) FROM events", [], |row| row.get(0))
+            .optional()?
+            .flatten();
+        highest
+            .map(|h| Ok(GlobalSeq::new(u64_from_sql("events", "global_seq", h)?)))
+            .transpose()
+    }
+}
+
+fn envelope_from_row(
+    row: &rusqlite::Row<'_>,
+    upcasters: &UpcasterRegistry,
+    connection: &Connection,
+) -> StoreResult<EventEnvelope> {
+    const TABLE: &str = "events";
+
+    let global_seq = GlobalSeq::new(u64_from_sql(TABLE, "global_seq", column::<i64>(row, 0)?)?);
+    let stream_kind: StreamKind = enum_from_sql(TABLE, "stream_kind", &column::<String>(row, 2)?)?;
+    let stream = StreamRef::from_parts(stream_kind, &column::<String>(row, 3)?)?;
+    let event_type = EventType::new(column::<String>(row, 5)?)
+        .map_err(|e| StoreError::corrupt(TABLE, "type", e))?;
+    let schema_version = SchemaVersion::new(
+        u32::try_from(column::<i64>(row, 6)?)
+            .map_err(|e| StoreError::corrupt(TABLE, "schema_version", e))?,
+    );
+    let payload_raw: String = column(row, 17)?;
+    let payload_json: serde_json::Value =
+        serde_json::from_str(&payload_raw).map_err(|e| StoreError::corrupt(TABLE, "payload", e))?;
+    let payload: DomainEvent = upcasters.decode(&event_type, schema_version, payload_json)?;
+    let sensitivity: Sensitivity =
+        enum_from_sql(TABLE, "sensitivity", &column::<String>(row, 18)?)?;
+
+    Ok(EventEnvelope {
+        id: id_from_sql::<EventId>(TABLE, "id", &column::<String>(row, 1)?)?,
+        global_seq,
+        stream,
+        stream_seq: StreamSeq::new(u64_from_sql(TABLE, "stream_seq", column::<i64>(row, 4)?)?),
+        event_type,
+        schema_version,
+        occurred_at: timestamp_from_sql(TABLE, "occurred_at", &column::<String>(row, 7)?)?,
+        recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+        principal_id: opt_id_from_sql::<PrincipalId>(TABLE, "principal_id", opt_text(row, 9)?)?,
+        session_id: opt_id_from_sql::<SessionId>(TABLE, "session_id", opt_text(row, 10)?)?,
+        turn_id: opt_id_from_sql::<TurnId>(TABLE, "turn_id", opt_text(row, 11)?)?,
+        task_id: opt_id_from_sql::<TaskId>(TABLE, "task_id", opt_text(row, 12)?)?,
+        agent_id: opt_id_from_sql::<AgentId>(TABLE, "agent_id", opt_text(row, 13)?)?,
+        workspace_id: opt_id_from_sql::<WorkspaceId>(TABLE, "workspace_id", opt_text(row, 14)?)?,
+        causation_id: opt_id_from_sql::<EventId>(TABLE, "causation_id", opt_text(row, 15)?)?,
+        correlation_id: opt_id_from_sql::<CorrelationId>(
+            TABLE,
+            "correlation_id",
+            opt_text(row, 16)?,
+        )?,
+        payload,
+        artifact_refs: read_artifact_refs(connection, global_seq)?,
+        sensitivity,
+    })
+}
+
+fn read_artifact_refs(
+    connection: &Connection,
+    global_seq: GlobalSeq,
+) -> StoreResult<Vec<ArtifactRef>> {
+    const TABLE: &str = "event_artifact_refs";
+    let mut statement = connection.prepare(
+        "SELECT artifact_id, role FROM event_artifact_refs
+         WHERE event_global_seq = ?1 ORDER BY artifact_id, role",
+    )?;
+    let mut rows = statement.query([u64_to_sql(TABLE, "event_global_seq", global_seq.get())?])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(ArtifactRef {
+            artifact_id: id_from_sql::<ArtifactId>(
+                TABLE,
+                "artifact_id",
+                &column::<String>(row, 0)?,
+            )?,
+            role: enum_from_sql(TABLE, "role", &column::<String>(row, 1)?)?,
+        });
+    }
+    Ok(out)
+}

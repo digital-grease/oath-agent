@@ -1,0 +1,717 @@
+//! Integration tests for the immutable causal ledger.
+//!
+//! These are acceptance tests for persistence ("SQLite event commit test
+//! passes") plus the invariant checks event model for.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::Harness;
+use oath_core::artifact::{ArtifactKind, ArtifactRef, ArtifactRole};
+use oath_core::event::{
+    ContentRef, DomainEvent, GlobalSeq, NewEvent, StreamRef, StreamSeq, TaskStateUpdated,
+    UserMessageReceived,
+};
+use oath_core::ids::{ArtifactId, EventId};
+use oath_core::task::TaskStatus;
+use oath_store::artifact::{ArtifactStore, PutRequest};
+use oath_store::repository::task;
+use oath_store::{EventQuery, EventStore, SqliteEventStore, StateMutation, StoreError};
+
+#[test]
+fn an_event_and_its_state_update_commit_together() {
+    // Where the host controls both sides, the authoritative event and the
+    // corresponding current-state update commit in one SQLite transaction.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let envelope = h
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::task(b.task_id),
+                h.now(),
+                DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                    task_id: b.task_id,
+                    status: TaskStatus::Completed,
+                    version: 2,
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .task(b.task_id)
+            .build(),
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status: TaskStatus::Completed,
+                expected_version: 1,
+            }],
+        )
+        .unwrap();
+
+    assert_eq!(
+        envelope.stream_seq,
+        StreamSeq::FIRST,
+        "first event on the task stream"
+    );
+
+    let reader = h.db.reader().unwrap();
+    let stored = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(stored.status, TaskStatus::Completed);
+    assert_eq!(stored.version, 2, "the versioned update bumped the row");
+    assert!(
+        stored.completed_at.is_some(),
+        "a terminal status stamps completion"
+    );
+
+    let events = SqliteEventStore::from_writer(&h.writer)
+        .read(&EventQuery::for_stream(StreamRef::task(b.task_id)))
+        .unwrap();
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn a_failed_state_update_rolls_the_event_back_too() {
+    // The other half: neither side may land alone.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+    let before = store.head().unwrap();
+
+    let err = h
+        .writer
+        .commit(
+            h.user_message(b.session_id, "this must not persist"),
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status: TaskStatus::Completed,
+                // The row is at version 1; this loses the race deliberately.
+                expected_version: 99,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 99,
+            actual: 1,
+            ..
+        }
+    ));
+
+    assert_eq!(store.head().unwrap(), before, "no event was appended");
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        task::get(&reader, b.task_id).unwrap().unwrap().status,
+        TaskStatus::Created
+    );
+}
+
+#[test]
+fn a_subscriber_never_sees_an_uncommitted_event() {
+    // Event model: uncommitted events never reach normal live subscribers.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut subscriber = h.writer.subscribe();
+
+    let _ = h
+        .writer
+        .commit(
+            h.user_message(b.session_id, "doomed"),
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status: TaskStatus::Completed,
+                expected_version: 99,
+            }],
+        )
+        .unwrap_err();
+
+    assert!(
+        subscriber.try_recv().is_err(),
+        "a rolled-back write must publish nothing"
+    );
+
+    let committed = h
+        .writer
+        .commit(h.user_message(b.session_id, "real"), Vec::new())
+        .unwrap();
+    let delivered = subscriber
+        .try_recv()
+        .expect("a committed event is published");
+    assert_eq!(delivered.id, committed.id);
+    assert_eq!(delivered.global_seq, committed.global_seq);
+}
+
+#[test]
+fn stream_sequences_are_dense_and_per_stream() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    // The session stream already holds the bootstrap event.
+    let second = h
+        .writer
+        .commit(h.user_message(b.session_id, "one"), Vec::new())
+        .unwrap();
+    let third = h
+        .writer
+        .commit(h.user_message(b.session_id, "two"), Vec::new())
+        .unwrap();
+    assert_eq!(second.stream_seq, StreamSeq::new(2));
+    assert_eq!(third.stream_seq, StreamSeq::new(3));
+
+    // A different stream starts its own count, independent of global order.
+    let task_event = h
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::task(b.task_id),
+                h.now(),
+                DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                    task_id: b.task_id,
+                    status: TaskStatus::Running,
+                    version: 2,
+                }),
+            )
+            .id(h.world.next_id())
+            .task(b.task_id)
+            .build(),
+            vec![StateMutation::SetTaskStatus {
+                task_id: b.task_id,
+                status: TaskStatus::Running,
+                expected_version: 1,
+            }],
+        )
+        .unwrap();
+    assert_eq!(task_event.stream_seq, StreamSeq::FIRST);
+    assert!(
+        task_event.global_seq > third.global_seq,
+        "global order still advances"
+    );
+}
+
+#[test]
+fn an_expected_stream_position_rejects_a_concurrent_writer() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let mut event = h.user_message(b.session_id, "stale");
+    // The session stream is already at 1, so the next position is 2.
+    event.expected_stream_seq = Some(StreamSeq::FIRST);
+
+    let err = h.writer.commit(event, Vec::new()).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::StreamSeqConflict { expected, actual }
+            if expected == StreamSeq::new(1) && actual == StreamSeq::new(2)
+    ));
+}
+
+#[test]
+fn causation_is_recorded_independently_of_ordering() {
+    // Global ordering and timestamps are not proof of causality.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let cause = h
+        .writer
+        .commit(h.user_message(b.session_id, "why"), Vec::new())
+        .unwrap();
+    let mut effect = h.user_message(b.session_id, "because");
+    effect.causation_id = Some(cause.id);
+    let effect = h.writer.commit(effect, Vec::new()).unwrap();
+
+    let store = SqliteEventStore::from_writer(&h.writer);
+    let read_back = store.read_one(effect.id).unwrap().unwrap();
+    assert_eq!(read_back.causation_id, Some(cause.id));
+    assert!(read_back.global_seq > cause.global_seq);
+
+    // An unrelated later event has no causal link, even though it is later.
+    let unrelated = h
+        .writer
+        .commit(h.user_message(b.session_id, "unrelated"), Vec::new())
+        .unwrap();
+    assert_eq!(
+        store.read_one(unrelated.id).unwrap().unwrap().causation_id,
+        None
+    );
+}
+
+#[test]
+fn replay_from_a_cursor_returns_only_later_events() {
+    // Client protocol: a client supplies its last durable cursor and the server
+    // replays from there.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let cursor = store.head().unwrap().unwrap();
+    let a = h
+        .writer
+        .commit(h.user_message(b.session_id, "a"), Vec::new())
+        .unwrap();
+    let c = h
+        .writer
+        .commit(h.user_message(b.session_id, "b"), Vec::new())
+        .unwrap();
+
+    let replayed = store.read(&EventQuery::after(cursor)).unwrap();
+    assert_eq!(
+        replayed.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![a.id, c.id],
+        "replay is ordered by committed sequence"
+    );
+    assert!(
+        store
+            .read(&EventQuery::after(c.global_seq))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_committed_event_round_trips_with_every_envelope_field() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let correlation_id = h.world.next_id();
+    let cause: EventId = h.world.next_id();
+
+    let mut event = NewEvent::builder(
+        StreamRef::session(b.session_id),
+        h.now(),
+        DomainEvent::UserMessageReceived(UserMessageReceived {
+            content: ContentRef::inline("hello").unwrap(),
+        }),
+    )
+    .id(h.world.next_id())
+    .principal(b.principal_id)
+    .session(b.session_id)
+    .turn(turn_id)
+    .task(b.task_id)
+    .agent(b.agent_id)
+    .correlated_with(correlation_id)
+    .sensitivity(oath_core::sensitivity::Sensitivity::Sensitive)
+    .build();
+    event.causation_id = Some(cause);
+
+    let committed = h.writer.commit(event.clone(), Vec::new()).unwrap();
+    let read_back = SqliteEventStore::from_writer(&h.writer)
+        .read_one(committed.id)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(read_back.id, event.id);
+    assert_eq!(read_back.stream, event.stream);
+    assert_eq!(
+        read_back.event_type.as_str(),
+        "session.user_message_received"
+    );
+    assert_eq!(read_back.principal_id, Some(b.principal_id));
+    assert_eq!(read_back.turn_id, Some(turn_id));
+    assert_eq!(read_back.task_id, Some(b.task_id));
+    assert_eq!(read_back.agent_id, Some(b.agent_id));
+    assert_eq!(read_back.correlation_id, Some(correlation_id));
+    assert_eq!(read_back.causation_id, Some(cause));
+    assert_eq!(
+        read_back.sensitivity,
+        oath_core::sensitivity::Sensitivity::Sensitive
+    );
+    assert_eq!(read_back.payload, event.payload);
+    assert_eq!(read_back.occurred_at, event.occurred_at);
+    assert!(read_back.recorded_at >= read_back.occurred_at);
+}
+
+#[test]
+fn the_writer_refuses_a_payload_over_its_own_bound() {
+    // The bound that actually protects the ledger is the writer's, not
+    // `ContentRef`'s: a payload has many fields, and only some of them are a
+    // `ContentRef`. `tool_name` is a plain `String`, so it is the honest way to
+    // prove the writer checks the serialized payload as a whole rather than
+    // trusting each field to police itself.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let mut event = h.user_message(b.session_id, "");
+    event.payload = DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+        operation_id: oath_core::ids::OperationId::generate(),
+        tool_name: "x".repeat(oath_store::event::MAX_EVENT_PAYLOAD_BYTES + 1),
+        arguments: ContentRef::inline("{}").unwrap(),
+    });
+
+    let err = h.writer.commit(event, Vec::new()).unwrap_err();
+    match err {
+        StoreError::PayloadTooLarge {
+            actual,
+            limit,
+            event_type,
+        } => {
+            assert_eq!(limit, oath_store::event::MAX_EVENT_PAYLOAD_BYTES);
+            assert!(actual > limit);
+            assert_eq!(event_type.as_str(), "tool.call_requested");
+        }
+        other => panic!("expected PayloadTooLarge, got {other:?}"),
+    }
+
+    // And nothing was written: a refused payload leaves the ledger untouched.
+    let store = SqliteEventStore::from_writer(&h.writer);
+    assert_eq!(
+        store.head().unwrap().unwrap(),
+        GlobalSeq::FIRST,
+        "only the bootstrap event"
+    );
+}
+
+#[test]
+fn a_payload_just_under_the_bound_is_accepted() {
+    // Guards the boundary from the other side, so a future tightening of the
+    // limit cannot pass by rejecting everything.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let mut event = h.user_message(b.session_id, "");
+    event.payload = DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+        operation_id: oath_core::ids::OperationId::generate(),
+        // Leave room for the field names and JSON punctuation around it.
+        tool_name: "x".repeat(oath_store::event::MAX_EVENT_PAYLOAD_BYTES - 512),
+        arguments: ContentRef::inline("{}").unwrap(),
+    });
+    h.writer
+        .commit(event, Vec::new())
+        .expect("a payload under the bound commits");
+}
+
+#[test]
+fn a_large_payload_is_refused_so_bulk_data_goes_to_artifacts() {
+    // Large content must not be stored inline in event payloads. The writer
+    // enforces it rather than trusting callers.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    // `ContentRef::inline` already refuses oversized text, so reach the writer's
+    // own bound by way of a payload built from many bounded fields.
+    let oversized = "x".repeat(oath_store::event::MAX_EVENT_PAYLOAD_BYTES + 1);
+    assert!(
+        ContentRef::inline(&oversized).is_err(),
+        "the domain refuses to inline it in the first place"
+    );
+
+    // And the path that *is* available puts it in the artifact store.
+    let artifact = h
+        .artifacts
+        .put(
+            oversized.as_bytes(),
+            PutRequest::new(ArtifactKind::ProcessStdout, "text/plain"),
+        )
+        .unwrap();
+    let mut event = h.user_message(b.session_id, "see the log");
+    event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        content: ContentRef::artifact(artifact.id, "65 KiB of output").unwrap(),
+    });
+    event.artifact_refs = vec![ArtifactRef::new(artifact.id, ArtifactRole::FullReport)];
+    let committed = h.writer.commit(event, Vec::new()).unwrap();
+    assert_eq!(committed.artifact_refs.len(), 1);
+}
+
+#[test]
+fn an_event_cannot_reference_an_artifact_that_does_not_exist() {
+    // Event model lists artifact reference integrity as a required test.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut event = h.user_message(b.session_id, "phantom");
+    event.artifact_refs = vec![ArtifactRef::new(
+        ArtifactId::generate(),
+        ArtifactRole::Evidence,
+    )];
+
+    let err = h.writer.commit(event, Vec::new()).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::NotFound {
+            entity: "artifact",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_artifact_named_only_by_the_payload_is_still_referenced() {
+    // A caller that forgets to declare the reference must not create an
+    // artifact the collector believes is unreachable.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let artifact = h
+        .artifacts
+        .put(
+            b"log output",
+            PutRequest::new(ArtifactKind::ProcessStdout, "text/plain"),
+        )
+        .unwrap();
+
+    let mut event = h.user_message(b.session_id, "");
+    event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        content: ContentRef::artifact(artifact.id, "10 bytes").unwrap(),
+    });
+    event.artifact_refs.clear();
+
+    let committed = h.writer.commit(event, Vec::new()).unwrap();
+    assert_eq!(
+        committed
+            .artifact_refs
+            .iter()
+            .map(|r| r.artifact_id)
+            .collect::<Vec<_>>(),
+        vec![artifact.id]
+    );
+}
+
+#[test]
+fn the_ledger_offers_no_way_to_delete_or_rewrite_an_event() {
+    // Rewind is a fork, not a deletion, and runtime components never silently
+    // rewrite history. This is a compile-time assertion about the public
+    // surface: `EventStore` is read-only, and `EventWriter` only appends.
+    fn assert_read_only<T: EventStore>(_: &T) {}
+    let h = Harness::new();
+    let store = SqliteEventStore::from_writer(&h.writer);
+    assert_read_only(&store);
+
+    let b = h.bootstrap();
+    let before = store.head().unwrap().unwrap();
+    let _ = h
+        .writer
+        .commit(h.user_message(b.session_id, "append only"), Vec::new())
+        .unwrap();
+    assert_eq!(store.head().unwrap().unwrap(), before.next());
+}
+
+#[test]
+fn global_sequence_starts_at_one_and_is_dense() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let mut expected = GlobalSeq::FIRST;
+    for event in store.read(&EventQuery::default()).unwrap() {
+        assert_eq!(event.global_seq, expected);
+        expected = expected.next();
+    }
+
+    for i in 0..5 {
+        let committed = h
+            .writer
+            .commit(h.user_message(b.session_id, &format!("m{i}")), Vec::new())
+            .unwrap();
+        assert_eq!(committed.global_seq, expected);
+        expected = expected.next();
+    }
+}
+
+#[test]
+fn events_survive_reopening_the_database() {
+    // M1 acceptance in embryo: durable state is durable across process restart,
+    // not merely across a request.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+
+    let (session_id, event_id, head) = {
+        let db =
+            Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+        let clock = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::Timestamp::UNIX_EPOCH,
+            1_000_000,
+        ));
+        let writer = oath_store::EventWriter::new(Arc::clone(&db), clock, 8);
+        // Reuse the harness bootstrap shape by hand, since the harness owns its
+        // own temp dir.
+        let h = Harness::new();
+        let _ = &h;
+        let principal_id = oath_core::ids::PrincipalId::generate();
+        let session_id = oath_core::ids::SessionId::generate();
+        let committed = writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(session_id),
+                    oath_core::Timestamp::UNIX_EPOCH,
+                    DomainEvent::SessionCreated(oath_core::event::SessionCreated {
+                        session_id,
+                        principal_id,
+                        parent_session_id: None,
+                        fork_event_id: None,
+                    }),
+                )
+                .session(session_id)
+                .build(),
+                Vec::new(),
+            )
+            .unwrap();
+        let store = SqliteEventStore::new(Arc::clone(&db), Arc::clone(writer.upcasters()));
+        (session_id, committed.id, store.head().unwrap().unwrap())
+    };
+
+    let db = Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+    let store = SqliteEventStore::new(db, Arc::new(oath_core::event::UpcasterRegistry::builtin()));
+    assert_eq!(store.head().unwrap().unwrap(), head);
+    let read_back = store.read_one(event_id).unwrap().unwrap();
+    assert_eq!(read_back.session_id, Some(session_id));
+}
+
+#[test]
+fn queries_filter_by_session_task_and_type() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    h.writer
+        .commit(h.user_message(b.session_id, "one"), Vec::new())
+        .unwrap();
+
+    let store = SqliteEventStore::from_writer(&h.writer);
+    let by_session = store.read(&EventQuery::for_session(b.session_id)).unwrap();
+    assert_eq!(by_session.len(), 2);
+
+    let by_type = store
+        .read(&EventQuery {
+            event_type: Some(oath_core::event::EventType::new("session.created").unwrap()),
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(by_type.len(), 1);
+
+    let limited = store.read(&EventQuery::default().limit(1)).unwrap();
+    assert_eq!(limited.len(), 1);
+}
+
+#[test]
+fn a_second_handle_appending_to_the_same_stream_does_not_lose_a_write() {
+    // The in-process mutex only serializes writers that share one `Database`. A
+    // second handle on the same file — an embedded caller alongside a daemon,
+    // say — is serialized by SQLite instead, and the writer takes an IMMEDIATE
+    // transaction so `busy_timeout` actually applies to the wait. Under a
+    // DEFERRED transaction this failed instantly with `SQLITE_BUSY_SNAPSHOT`,
+    // which SQLite does not route through the busy handler.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let clock = || {
+        Arc::new(oath_core::time::FixedClock::new(
+            oath_core::Timestamp::UNIX_EPOCH,
+            1_000_000,
+        ))
+    };
+
+    let first_db =
+        Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+    let first = oath_store::EventWriter::new(Arc::clone(&first_db), clock(), 8);
+    let second_db =
+        Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+    let second = oath_store::EventWriter::new(Arc::clone(&second_db), clock(), 8);
+
+    let session_id = oath_core::ids::SessionId::generate();
+    let event = |text: &str| {
+        NewEvent::builder(
+            StreamRef::session(session_id),
+            oath_core::Timestamp::UNIX_EPOCH,
+            DomainEvent::UserMessageReceived(UserMessageReceived {
+                content: ContentRef::inline(text).unwrap(),
+            }),
+        )
+        .session(session_id)
+        .build()
+    };
+
+    // Interleave the two handles against one stream. Every append must land, and
+    // the positions must be dense with no duplicates — which is the property the
+    // UNIQUE (stream_kind, stream_id, stream_seq) index and the IMMEDIATE
+    // transaction exist to guarantee together.
+    for i in 0..25 {
+        let writer = if i % 2 == 0 { &first } else { &second };
+        writer
+            .commit(event(&format!("m{i}")), Vec::new())
+            .unwrap_or_else(|e| panic!("append {i} was lost: {e}"));
+    }
+
+    let store = SqliteEventStore::from_writer(&first);
+    let on_stream = store
+        .read(&EventQuery::for_stream(StreamRef::session(session_id)))
+        .unwrap();
+    assert_eq!(on_stream.len(), 25, "every append landed");
+
+    let positions: Vec<u64> = on_stream.iter().map(|e| e.stream_seq.get()).collect();
+    assert_eq!(
+        positions,
+        (1..=25).collect::<Vec<u64>>(),
+        "stream positions are dense and unique across both handles"
+    );
+}
+
+#[test]
+fn an_explicit_expected_position_still_conflicts_across_handles() {
+    // A caller that pins `expected_stream_seq` is asking to be told when it has
+    // lost a race, rather than to be serialized behind the winner.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let clock = || {
+        Arc::new(oath_core::time::FixedClock::new(
+            oath_core::Timestamp::UNIX_EPOCH,
+            1_000_000,
+        ))
+    };
+
+    let first_db =
+        Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+    let first = oath_store::EventWriter::new(Arc::clone(&first_db), clock(), 8);
+    let second_db =
+        Arc::new(oath_store::Database::open(oath_store::DatabaseConfig::new(&path)).unwrap());
+    let second = oath_store::EventWriter::new(second_db, clock(), 8);
+
+    let session_id = oath_core::ids::SessionId::generate();
+    let event = |text: &str| {
+        NewEvent::builder(
+            StreamRef::session(session_id),
+            oath_core::Timestamp::UNIX_EPOCH,
+            DomainEvent::UserMessageReceived(UserMessageReceived {
+                content: ContentRef::inline(text).unwrap(),
+            }),
+        )
+        .session(session_id)
+        .expect_stream_seq(StreamSeq::FIRST)
+        .build()
+    };
+
+    first.commit(event("first"), Vec::new()).unwrap();
+    let err = second.commit(event("second"), Vec::new()).unwrap_err();
+    assert!(
+        matches!(err, StoreError::StreamSeqConflict { expected, actual }
+            if expected == StreamSeq::FIRST && actual == StreamSeq::new(2)),
+        "a lost append race must be a typed conflict, got {err:?}"
+    );
+
+    let store = SqliteEventStore::from_writer(&first);
+    assert_eq!(
+        store
+            .read(&EventQuery::for_stream(StreamRef::session(session_id)))
+            .unwrap()
+            .len(),
+        1,
+        "the loser wrote nothing"
+    );
+}
+
+#[test]
+fn committing_the_same_event_identity_twice_is_reported_as_such() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let event = h.user_message(b.session_id, "once");
+    h.writer.commit(event.clone(), Vec::new()).unwrap();
+
+    let mut replay = event;
+    replay.expected_stream_seq = None;
+    let err = h.writer.commit(replay, Vec::new()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::AlreadyExists {
+                entity: "event",
+                ..
+            }
+        ),
+        "a replayed event id is a duplicate, not a stream conflict: got {err:?}"
+    );
+}

@@ -1,0 +1,322 @@
+//! The session store.
+//!
+//! A frontend does not own session state. This table is the authoritative
+//! answer to "which sessions exist and what are they doing", and it survives
+//! every client that ever attached to it.
+
+use rusqlite::{Connection, Transaction, params};
+
+use oath_core::Timestamp;
+use oath_core::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId};
+use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
+
+use super::{
+    apply_versioned_update, classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql,
+    opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql, u64_from_sql,
+    u64_to_sql,
+};
+use crate::error::{StoreError, StoreResult};
+
+const TABLE: &str = "sessions";
+const ENTITY: &str = "session";
+
+const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
+                       parent_session_id, fork_event_id, current_task_id, active_worker_id, \
+                       created_at, updated_at, version";
+
+/// Insert a new session.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the session is already recorded, and
+/// [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()> {
+    let result = tx.execute(
+        "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
+                               parent_session_id, fork_event_id, current_task_id,
+                               active_worker_id, created_at, updated_at, version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            session.id.to_string(),
+            session.principal_id.to_string(),
+            session.root_agent_id.map(|id| id.to_string()),
+            enum_to_sql(&session.status)?,
+            enum_to_sql(&session.lifecycle)?,
+            session.parent_session_id.map(|id| id.to_string()),
+            session.fork_event_id.map(|id| id.to_string()),
+            session.current_task_id.map(|id| id.to_string()),
+            session.active_worker_id.map(|id| id.to_string()),
+            session.created_at.to_rfc3339(),
+            session.updated_at.to_rfc3339(),
+            u64_to_sql(TABLE, "version", session.version)?,
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(ENTITY, session.id.to_string(), e)),
+    }
+}
+
+/// Change a session's status, checking the caller's expected version.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::VersionConflict`] if another writer moved first, and
+/// [`crate::StoreError::NotFound`] if the session does not exist.
+pub(crate) fn set_status(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    status: SessionStatus,
+    expected_version: u64,
+    now: Timestamp,
+) -> StoreResult<u64> {
+    let id = session_id.to_string();
+    apply_versioned_update(
+        tx,
+        ENTITY,
+        TABLE,
+        &id,
+        expected_version,
+        "UPDATE sessions SET status = ?1, updated_at = ?2, version = version + 1
+         WHERE id = ?3 AND version = ?4",
+        params![
+            enum_to_sql(&status)?,
+            now.to_rfc3339(),
+            &id,
+            u64_to_sql(TABLE, "version", expected_version)?
+        ],
+    )
+}
+
+/// Point a session at its root agent, once the root has been admitted.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::VersionConflict`] or [`crate::StoreError::NotFound`] as above.
+pub(crate) fn set_root_agent(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    root_agent_id: AgentId,
+    expected_version: u64,
+    now: Timestamp,
+) -> StoreResult<u64> {
+    let id = session_id.to_string();
+    apply_versioned_update(
+        tx,
+        ENTITY,
+        TABLE,
+        &id,
+        expected_version,
+        "UPDATE sessions SET root_agent_id = ?1, updated_at = ?2, version = version + 1
+         WHERE id = ?3 AND version = ?4",
+        params![
+            root_agent_id.to_string(),
+            now.to_rfc3339(),
+            &id,
+            u64_to_sql(TABLE, "version", expected_version)?
+        ],
+    )
+}
+
+/// Read one session.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get(connection: &Connection, session_id: SessionId) -> StoreResult<Option<Session>> {
+    let mut statement =
+        connection.prepare(&format!("SELECT {COLUMNS} FROM sessions WHERE id = ?1"))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    rows.next()?.map(from_row).transpose()
+}
+
+/// List a principal's sessions, newest first.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_principal(
+    connection: &Connection,
+    principal_id: PrincipalId,
+    limit: u32,
+) -> StoreResult<Vec<Session>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM sessions WHERE principal_id = ?1
+         ORDER BY created_at DESC, id DESC LIMIT ?2"
+    ))?;
+    let mut rows = statement.query(params![principal_id.to_string(), limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// The sessions descended from `session_id` by forking.
+///
+/// A fork stores lineage rather than copying history, so descendants are found by
+/// walking this relation, never by looking for duplicated events.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_forks(connection: &Connection, session_id: SessionId) -> StoreResult<Vec<Session>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
+    let status_raw: String = column(row, 3)?;
+    Ok(Session {
+        id: id_from_sql::<SessionId>(TABLE, "id", &column::<String>(row, 0)?)?,
+        principal_id: id_from_sql::<PrincipalId>(
+            TABLE,
+            "principal_id",
+            &column::<String>(row, 1)?,
+        )?,
+        root_agent_id: opt_id_from_sql::<AgentId>(TABLE, "root_agent_id", opt_text(row, 2)?)?,
+        status: enum_from_sql(TABLE, "status", &status_raw)?,
+        lifecycle: enum_from_sql::<SessionLifecycle>(
+            TABLE,
+            "lifecycle",
+            &column::<String>(row, 4)?,
+        )?,
+        parent_session_id: opt_id_from_sql::<SessionId>(
+            TABLE,
+            "parent_session_id",
+            opt_text(row, 5)?,
+        )?,
+        fork_event_id: opt_id_from_sql::<EventId>(TABLE, "fork_event_id", opt_text(row, 6)?)?,
+        current_task_id: opt_id_from_sql::<TaskId>(TABLE, "current_task_id", opt_text(row, 7)?)?,
+        active_worker_id: opt_id_from_sql::<WorkerId>(
+            TABLE,
+            "active_worker_id",
+            opt_text(row, 8)?,
+        )?,
+        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 9)?)?,
+        updated_at: timestamp_from_sql(TABLE, "updated_at", &column::<String>(row, 10)?)?,
+        version: u64_from_sql(TABLE, "version", column::<i64>(row, 11)?)?,
+    })
+}
+
+// --------------------------------------------------------------------------------
+// Turns
+// --------------------------------------------------------------------------------
+
+const TURN_TABLE: &str = "turns";
+const TURN_ENTITY: &str = "turn";
+
+const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trigger_event_id, \
+                            started_at, completed_at";
+
+/// Insert a new turn.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if the turn is already recorded.
+pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> {
+    let result = tx.execute(
+        "INSERT INTO turns (id, session_id, task_id, root_agent_id, status, trigger_event_id,
+                            started_at, completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            turn.id.to_string(),
+            turn.session_id.to_string(),
+            turn.task_id.map(|id| id.to_string()),
+            turn.root_agent_id.to_string(),
+            enum_to_sql(&turn.status)?,
+            turn.trigger_event_id.to_string(),
+            turn.started_at.to_rfc3339(),
+            turn.completed_at.map(|t| t.to_rfc3339()),
+        ],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(classify_insert_error(TURN_ENTITY, turn.id.to_string(), e)),
+    }
+}
+
+/// Close a turn.
+///
+/// The `turns` table carries no `version` column — a turn is closed once, by the
+/// loop that opened it — so this uses rows-affected rather than an optimistic
+/// version check.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] if the turn does not exist.
+pub(crate) fn complete_turn(
+    tx: &Transaction<'_>,
+    turn_id: TurnId,
+    status: TurnStatus,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE turns SET status = ?1, completed_at = ?2 WHERE id = ?3",
+        params![enum_to_sql(&status)?, now.to_rfc3339(), turn_id.to_string()],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound {
+            entity: TURN_ENTITY,
+            id: turn_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Read one turn.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_turn(connection: &Connection, turn_id: TurnId) -> StoreResult<Option<Turn>> {
+    let mut statement =
+        connection.prepare(&format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"))?;
+    let mut rows = statement.query([turn_id.to_string()])?;
+    rows.next()?.map(turn_from_row).transpose()
+}
+
+/// List a session's turns in the order they started.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_turns(connection: &Connection, session_id: SessionId) -> StoreResult<Vec<Turn>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {TURN_COLUMNS} FROM turns WHERE session_id = ?1 ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(turn_from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn turn_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Turn> {
+    Ok(Turn {
+        id: id_from_sql::<TurnId>(TURN_TABLE, "id", &column::<String>(row, 0)?)?,
+        session_id: id_from_sql::<SessionId>(TURN_TABLE, "session_id", &column::<String>(row, 1)?)?,
+        task_id: opt_id_from_sql::<TaskId>(TURN_TABLE, "task_id", opt_text(row, 2)?)?,
+        root_agent_id: id_from_sql::<AgentId>(
+            TURN_TABLE,
+            "root_agent_id",
+            &column::<String>(row, 3)?,
+        )?,
+        status: enum_from_sql(TURN_TABLE, "status", &column::<String>(row, 4)?)?,
+        trigger_event_id: id_from_sql::<EventId>(
+            TURN_TABLE,
+            "trigger_event_id",
+            &column::<String>(row, 5)?,
+        )?,
+        started_at: timestamp_from_sql(TURN_TABLE, "started_at", &column::<String>(row, 6)?)?,
+        completed_at: opt_timestamp_from_sql(TURN_TABLE, "completed_at", opt_text(row, 7)?)?,
+    })
+}
