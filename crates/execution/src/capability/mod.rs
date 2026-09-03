@@ -1,0 +1,255 @@
+//! The capability SDK.
+//!
+//! The design asks for internal capability families that are conceptually
+//! separate from model tool schemas, puts them under the broker:
+//!
+//! ```text
+//!       Direct Tools       Persistent Python
+//!             \                 /
+//!              Capability SDK
+//!                    │
+//!             Capability Broker
+//! ```
+//!
+//! The design is why the authority check lives *here* rather than in the
+//! direct-tool adapter: a direct action and the equivalent Python action must
+//! converge on the same host capability implementation, and they only do if the
+//! check is inside the thing they share. A tool adapter that authorized on its
+//! own behalf would leave Python a second, unchecked route.
+//!
+//! Every method here therefore calls the broker before it touches anything, is
+//! the rule it enforces: authority comes from a grant, never from text describing
+//! a tool.
+
+pub mod diff;
+pub mod filesystem;
+pub mod glob;
+pub mod process;
+
+use std::sync::Arc;
+
+use oath_core::capability::{Capability, ResourceScope};
+use oath_core::ids::{AgentId, ArtifactId, PrincipalId, TaskId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+
+use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest};
+use crate::error::{CapabilityError, CapabilityResult};
+
+/// Who is exercising authority, for one capability call.
+///
+/// Assembled by the runtime from durable identities, never from anything the
+/// model produced. The design keeps these dimensions separate, so they travel
+/// separately here too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityContext {
+    /// Whose authority is being exercised.
+    pub principal_id: PrincipalId,
+    /// Which agent is asking.
+    pub agent_id: AgentId,
+    /// The task it is doing.
+    pub task_id: TaskId,
+    /// The workspace view it operates against.
+    pub workspace_id: WorkspaceId,
+}
+
+impl CapabilityContext {
+    /// Ask `broker` whether this context may exercise `capability` over the
+    /// workspace it names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] carrying the broker's own reason.
+    pub fn authorize(
+        &self,
+        broker: &dyn CapabilityBroker,
+        capability: &Capability,
+    ) -> CapabilityResult<oath_core::ids::GrantId> {
+        let request = CapabilityRequest {
+            principal_id: self.principal_id,
+            agent_id: self.agent_id,
+            task_id: self.task_id,
+            capability: capability.clone(),
+            resource_scope: ResourceScope::Workspace {
+                workspace_id: self.workspace_id,
+            },
+        };
+        match broker.authorize(&request) {
+            AuthorizationDecision::Allowed { grant_id } => Ok(grant_id),
+            AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
+                capability: capability.clone(),
+                reason,
+            }),
+        }
+    }
+}
+
+/// How a capability result is being carried.
+///
+/// "Every tool implementation should classify result payload: INLINE,
+/// SUMMARIZED, ARTIFACT. Large results become artifacts automatically." is the
+/// reason it matters — bulk content must not travel in an event payload — and
+/// this is the type that makes the classification visible rather than implied by
+/// a length check somewhere downstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ResultPayload {
+    /// Small enough to carry whole.
+    Inline {
+        /// The content.
+        text: String,
+    },
+    /// Too large to carry whole; a bounded preview plus the full content.
+    Summarized {
+        /// The leading portion, for a reader that will not fetch the rest.
+        preview: String,
+        /// Where the whole thing lives.
+        artifact_id: ArtifactId,
+        /// How large the whole thing is.
+        total_bytes: u64,
+    },
+    /// Held only as an artifact.
+    Artifact {
+        /// Where it lives.
+        artifact_id: ArtifactId,
+        /// How large it is.
+        total_bytes: u64,
+    },
+}
+
+impl ResultPayload {
+    /// The artifact holding the full content, if there is one.
+    #[must_use]
+    pub const fn artifact_id(&self) -> Option<ArtifactId> {
+        match self {
+            Self::Inline { .. } => None,
+            Self::Summarized { artifact_id, .. } | Self::Artifact { artifact_id, .. } => {
+                Some(*artifact_id)
+            }
+        }
+    }
+
+    /// A bounded rendering, suitable for a tool observation.
+    #[must_use]
+    pub fn preview(&self) -> &str {
+        match self {
+            Self::Inline { text } => text,
+            Self::Summarized { preview, .. } => preview,
+            Self::Artifact { .. } => "",
+        }
+    }
+}
+
+/// The largest capability result carried inline rather than stored.
+///
+/// **Provisional.** The rule — large results become artifacts — and not the
+/// number. 4 KiB is half the event payload's inline bound
+/// ([`oath_core::event::MAX_INLINE_CONTENT_BYTES`]), which leaves room for a
+/// tool observation to be wrapped in a payload that also carries its metadata,
+/// and is small enough that a captured build log never qualifies.
+pub const MAX_INLINE_RESULT_BYTES: usize = 4 * 1024;
+
+/// How much of an oversized result the preview keeps.
+///
+/// **Provisional**, for the same reason. Enough for a compiler's first errors,
+/// which is the case that motivates having a preview at all.
+pub const PREVIEW_BYTES: usize = 1024;
+
+/// Store `bytes` as an artifact when they are too large to carry inline.
+///
+/// Text is classified by size alone: the point of the bound is that a caller
+/// downstream never has to guess whether it can put the value in an event.
+///
+/// # Errors
+///
+/// Returns [`CapabilityError::Storage`] if the artifact cannot be written.
+pub(crate) fn classify(
+    bytes: &[u8],
+    kind: oath_core::artifact::ArtifactKind,
+    mime_type: &str,
+    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+) -> CapabilityResult<ResultPayload> {
+    let text = String::from_utf8_lossy(bytes);
+    if bytes.len() <= MAX_INLINE_RESULT_BYTES {
+        return Ok(ResultPayload::Inline {
+            text: text.into_owned(),
+        });
+    }
+    let artifact = artifacts.put(
+        bytes,
+        oath_store::artifact::PutRequest::new(kind, mime_type),
+    )?;
+    Ok(ResultPayload::Summarized {
+        preview: truncate_on_char_boundary(&text, PREVIEW_BYTES).to_owned(),
+        artifact_id: artifact.id,
+        total_bytes: bytes.len() as u64,
+    })
+}
+
+/// The longest prefix of `text` no longer than `limit` bytes that is still valid
+/// UTF-8.
+///
+/// Slicing at a raw byte offset panics mid-character, and a preview that can
+/// panic on non-ASCII output is a preview that fails on exactly the input a
+/// person most wants to see.
+pub(crate) fn truncate_on_char_boundary(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A content hash, as tools and patch preconditions use it.
+///
+/// Self-describing (`<algorithm>:<hex>`), because a precondition outlives the
+/// call that produced it leaves the digest algorithm unresolved: a bare hex
+/// string would become ambiguous the day that decision lands.
+///
+/// Routed through [`oath_store::artifact::content_digest`] rather than hashing
+/// here, so there is one answer to "the hash of these bytes" rather than two
+/// that agree until they do not.
+#[must_use]
+pub fn content_hash(bytes: &[u8]) -> String {
+    oath_store::artifact::content_digest(bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let text = "aaaé";
+        // Byte 3 is mid-character: the naive slice would panic.
+        assert_eq!(truncate_on_char_boundary(text, 4), "aaa");
+        assert_eq!(truncate_on_char_boundary(text, 5), "aaaé");
+        assert_eq!(truncate_on_char_boundary(text, 99), "aaaé");
+    }
+
+    #[test]
+    fn a_hash_of_the_same_bytes_agrees_with_the_artifact_store() {
+        // The precondition on a patch is compared against a hash the store may
+        // also have produced. Two implementations would eventually disagree.
+        let bytes = b"fn main() {}\n";
+        assert_eq!(
+            content_hash(bytes),
+            oath_store::artifact::content_digest(bytes).to_string()
+        );
+        assert!(
+            content_hash(bytes).starts_with("blake3:"),
+            "a precondition hash names its algorithm, because which algorithm is still open"
+        );
+    }
+
+    #[test]
+    fn an_inline_result_holds_no_artifact() {
+        let payload = ResultPayload::Inline {
+            text: "ok".to_owned(),
+        };
+        assert_eq!(payload.artifact_id(), None);
+        assert_eq!(payload.preview(), "ok");
+    }
+}

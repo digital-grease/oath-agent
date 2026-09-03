@@ -1,0 +1,857 @@
+//! Reading, searching, and patching workspace files.
+//!
+//! The design puts `inspect.file`, `inspect.search`, and `patch` in the first
+//! batch to implement. Give their shapes, the capability each operation actually
+//! needs — which is why a create, a write, a delete, and a rename are four
+//! different authority questions here rather than one blanket "the agent may
+//! edit files".
+//!
+//! Every method authorizes before it touches anything, so the Python SDK
+//! reaching the same methods later inherits the same checks rather than needing
+//! its own.
+//!
+//! # What does not do
+//!
+//! The workspace is a single [`oath_core::workspace::WorkspaceMode::LiveRw`]
+//! view, so a write lands in the user's directory rather than in an overlay that
+//! produces a reviewable [`oath_core::workspace::WorkspaceChangeSet`]. The
+//! design requires the change set for an *isolated* workspace, and isolation
+//! arrives together with the backends that can produce one. `workspace_revision`
+//! waits for the same milestone: there is no workspace abstraction yet to have a
+//! revision.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use oath_core::artifact::ArtifactKind;
+use oath_core::capability::Capability;
+use oath_core::ids::ArtifactId;
+use oath_store::artifact::ArtifactStore;
+use serde::{Deserialize, Serialize};
+
+use super::diff::{self, LineRange};
+use super::{CapabilityContext, content_hash, glob};
+use crate::broker::CapabilityBroker;
+use crate::error::{CapabilityError, CapabilityResult};
+use crate::workspace::WorkspaceRoot;
+
+/// The largest file this build will read into memory.
+///
+/// **Provisional.** Only that "the host should avoid returning unnecessarily
+/// large content". 8 MiB is far above any source file and far below anything
+/// that would exhaust a session worker, and it exists so that a path pointing
+/// at a disk image is a typed error rather than an allocation.
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most lines one `inspect.file` returns when no range is asked for.
+///
+/// **Provisional**, for the same reason: enough to read a whole ordinary source
+/// file, bounded so a generated one does not fill a context window.
+pub const DEFAULT_LINE_LIMIT: u64 = 400;
+
+/// The most lines one `inspect.file` returns however the range is written.
+///
+/// **Provisional.** [`DEFAULT_LINE_LIMIT`] is what a caller gets by not asking;
+/// this is the ceiling on what asking can obtain. They are separate numbers
+/// because the first is a courtesy and the second is a bound: a request is
+/// model-controlled input, and a limit only a default enforces is not a limit.
+pub const MAX_LINE_WINDOW: u64 = 4_000;
+
+/// The most hits one `inspect.search` returns.
+///
+/// **Provisional.**
+pub const DEFAULT_SEARCH_LIMIT: usize = 100;
+
+/// The most files one `inspect.search` opens.
+///
+/// **Provisional.** A bound on work rather than on results: a search over a
+/// large tree must terminate even when nothing matches.
+pub const MAX_SEARCHED_FILES: usize = 20_000;
+
+/// One line of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLine {
+    /// One-based line number.
+    pub number: u64,
+    /// The line, without its terminator.
+    pub text: String,
+}
+
+/// What `inspect.file` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileContent {
+    /// The workspace-relative path.
+    pub path: String,
+    /// The whole file's content hash, for use as a patch precondition.
+    pub content_hash: String,
+    /// How many lines the file has.
+    pub total_lines: u64,
+    /// The lines returned.
+    pub lines: Vec<FileLine>,
+    /// Whether lines were withheld.
+    pub truncated: bool,
+}
+
+/// A request to read a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadRequest {
+    /// The workspace-relative path.
+    pub path: String,
+    /// The first line to return, one-based. Defaults to the start.
+    pub first_line: Option<u64>,
+    /// The last line to return, one-based and inclusive.
+    pub last_line: Option<u64>,
+}
+
+/// A request to search the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchRequest {
+    /// The literal substring to look for.
+    ///
+    /// Literal rather than a regular expression: a regex engine is a dependency
+    /// and an unbounded-backtracking risk, example is a query, not a pattern.
+    /// later work may add one deliberately.
+    pub query: String,
+    /// The workspace-relative directory to search under. Defaults to the root.
+    pub root: Option<String>,
+    /// A glob the path must match, e.g. `**/*.rs` (see [`super::glob`]).
+    pub glob: Option<String>,
+    /// The most hits to return.
+    pub limit: Option<usize>,
+}
+
+/// One search hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// The workspace-relative path.
+    pub path: String,
+    /// One-based line number.
+    pub line_number: u64,
+    /// The matching line.
+    pub text: String,
+}
+
+/// What `inspect.search` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResults {
+    /// The hits, in path then line order.
+    pub hits: Vec<SearchHit>,
+    /// Whether the limit stopped the search early.
+    pub truncated: bool,
+    /// How many files were examined.
+    pub files_searched: u64,
+}
+
+/// One mutation within a patch.
+///
+/// The operation list. Line numbers are one-based and inclusive, matching what
+/// `inspect.file` returned, so a caller never has to convert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "op")]
+pub enum PatchOperation {
+    /// Create the file with this content. Fails if it already exists.
+    CreateFile {
+        /// The whole content.
+        content: String,
+    },
+    /// Replace lines `first_line..=last_line`.
+    ReplaceRange {
+        /// First line replaced, one-based.
+        first_line: u64,
+        /// Last line replaced, one-based and inclusive.
+        last_line: u64,
+        /// What to put there. May be empty, which deletes the range.
+        content: String,
+    },
+    /// Insert before `before_line`. `before_line` one past the end appends.
+    Insert {
+        /// The line the new content is placed before, one-based.
+        before_line: u64,
+        /// What to insert.
+        content: String,
+    },
+    /// Delete lines `first_line..=last_line`.
+    Delete {
+        /// First line deleted, one-based.
+        first_line: u64,
+        /// Last line deleted, one-based and inclusive.
+        last_line: u64,
+    },
+    /// Delete the file.
+    DeleteFile,
+    /// Move the file to another workspace-relative path.
+    Rename {
+        /// The destination.
+        to: String,
+    },
+}
+
+/// A request to mutate one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchRequest {
+    /// The workspace-relative path.
+    pub path: String,
+    /// The hash the caller last saw.
+    ///
+    /// "Hash/precondition support prevents stale writes", for stale-state
+    /// protection where practical. Optional because creating a file has nothing
+    /// to be stale against; supplying it for an existing file is how a caller
+    /// avoids overwriting a change it did not see.
+    pub expected_hash: Option<String>,
+    /// The mutations, applied in order.
+    pub operations: Vec<PatchOperation>,
+}
+
+/// What `patch` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchOutcome {
+    /// The path after the patch, which a rename changes.
+    pub path: String,
+    /// The new content hash, absent when the file was deleted.
+    pub new_hash: Option<String>,
+    /// The runs of the new file that differ from the old one.
+    pub changed_ranges: Vec<LineRange>,
+    /// The unified diff, stored so it never travels inline.
+    pub diff_artifact_id: Option<ArtifactId>,
+    // Also lists `workspace_revision`. There is no workspace abstraction to have
+    // a revision, and a per-session counter invented here would be a number
+    // nothing else could interpret.
+}
+
+/// Reading and writing workspace files, behind the broker.
+#[async_trait]
+pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
+    /// Read part or all of a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses, and the path
+    /// and IO variants otherwise.
+    async fn read(
+        &self,
+        context: &CapabilityContext,
+        request: &ReadRequest,
+    ) -> CapabilityResult<FileContent>;
+
+    /// Find lines containing a literal query.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read`].
+    async fn search(
+        &self,
+        context: &CapabilityContext,
+        request: &SearchRequest,
+    ) -> CapabilityResult<SearchResults>;
+
+    /// Apply a patch to one file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::StaleRevision`] when the precondition does not
+    /// hold and [`CapabilityError::PatchConflict`] when an operation cannot be
+    /// applied, in both cases without having written anything.
+    async fn patch(
+        &self,
+        context: &CapabilityContext,
+        request: &PatchRequest,
+    ) -> CapabilityResult<PatchOutcome>;
+}
+
+/// The local-filesystem implementation.
+#[derive(Debug)]
+pub struct LocalFilesystem {
+    root: WorkspaceRoot,
+    broker: Arc<dyn CapabilityBroker>,
+    artifacts: Arc<dyn ArtifactStore>,
+}
+
+impl LocalFilesystem {
+    /// Build a filesystem capability over `root`.
+    #[must_use]
+    pub fn new(
+        root: WorkspaceRoot,
+        broker: Arc<dyn CapabilityBroker>,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> Self {
+        Self {
+            root,
+            broker,
+            artifacts,
+        }
+    }
+
+    /// The workspace this operates over.
+    #[must_use]
+    pub fn root(&self) -> &WorkspaceRoot {
+        &self.root
+    }
+
+    fn read_text(&self, resolved: &Path, path: &str) -> CapabilityResult<String> {
+        let metadata = std::fs::metadata(resolved).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => CapabilityError::PathNotFound {
+                path: path.to_owned(),
+            },
+            _ => CapabilityError::Io {
+                path: path.to_owned(),
+                source: e,
+            },
+        })?;
+        if metadata.is_dir() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!("{path} is a directory"),
+            });
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!(
+                    "{path} is {} bytes, above the {MAX_FILE_BYTES}-byte read limit",
+                    metadata.len()
+                ),
+            });
+        }
+        let bytes = std::fs::read(resolved).map_err(|e| CapabilityError::Io {
+            path: path.to_owned(),
+            source: e,
+        })?;
+        String::from_utf8(bytes).map_err(|_| CapabilityError::UnsupportedOperation {
+            detail: format!("{path} is not UTF-8 text"),
+        })
+    }
+}
+
+/// Split `text` into lines, discarding the terminators.
+fn split_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::to_owned).collect()
+}
+
+/// The line terminator a file already uses.
+///
+/// A patch changes the lines it names. Rewriting every other line's ending as a
+/// side effect is a change nobody asked for, it makes the diff useless, and on a
+/// checkout with `core.autocrlf` it is a whole-file conflict — so the ending is
+/// detected and preserved rather than normalised to `\n`.
+fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// Rejoin lines, always terminating the last one.
+///
+/// A file whose final line lacks a terminator is rewritten with one. That is a
+/// deliberate normalization rather than an oversight: every subsequent line
+/// operation then addresses a stable set of lines, and the alternative is
+/// carrying a "did it end with a newline" flag through every operation for the
+/// sake of preserving a property most tooling removes anyway.
+fn join_lines(lines: &[String], ending: &str) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join(ending);
+    out.push_str(ending);
+    out
+}
+
+/// Apply one operation to a line vector.
+fn apply(lines: &mut Vec<String>, operation: &PatchOperation, path: &str) -> CapabilityResult<()> {
+    let conflict = |detail: String| CapabilityError::PatchConflict {
+        path: path.to_owned(),
+        detail,
+    };
+    match operation {
+        PatchOperation::CreateFile { content } => {
+            *lines = split_lines(content);
+            Ok(())
+        }
+        PatchOperation::ReplaceRange {
+            first_line,
+            last_line,
+            content,
+        } => {
+            let (first, last) = bounds(*first_line, *last_line, lines.len(), &conflict)?;
+            lines.splice(first..=last, split_lines(content));
+            Ok(())
+        }
+        PatchOperation::Delete {
+            first_line,
+            last_line,
+        } => {
+            let (first, last) = bounds(*first_line, *last_line, lines.len(), &conflict)?;
+            lines.drain(first..=last);
+            Ok(())
+        }
+        PatchOperation::Insert {
+            before_line,
+            content,
+        } => {
+            if *before_line < 1 {
+                return Err(conflict("line numbers are one-based".to_owned()));
+            }
+            let at = (*before_line - 1) as usize;
+            if at > lines.len() {
+                return Err(conflict(format!(
+                    "cannot insert before line {before_line}: the file has {} lines",
+                    lines.len()
+                )));
+            }
+            lines.splice(at..at, split_lines(content));
+            Ok(())
+        }
+        // Handled by the caller: they change which file exists, not its content.
+        PatchOperation::DeleteFile | PatchOperation::Rename { .. } => Ok(()),
+    }
+}
+
+fn bounds(
+    first_line: u64,
+    last_line: u64,
+    len: usize,
+    conflict: &dyn Fn(String) -> CapabilityError,
+) -> CapabilityResult<(usize, usize)> {
+    if first_line < 1 {
+        return Err(conflict("line numbers are one-based".to_owned()));
+    }
+    if last_line < first_line {
+        return Err(conflict(format!(
+            "line {last_line} is before line {first_line}"
+        )));
+    }
+    if last_line as usize > len {
+        return Err(conflict(format!(
+            "line {last_line} is past the end of a {len}-line file"
+        )));
+    }
+    Ok(((first_line - 1) as usize, (last_line - 1) as usize))
+}
+
+#[async_trait]
+impl FilesystemCapability for LocalFilesystem {
+    async fn read(
+        &self,
+        context: &CapabilityContext,
+        request: &ReadRequest,
+    ) -> CapabilityResult<FileContent> {
+        context.authorize(self.broker.as_ref(), &read_capability())?;
+        let resolved = self.root.resolve(&request.path)?;
+        let text = self.read_text(&resolved, &request.path)?;
+        let all = split_lines(&text);
+        let total_lines = all.len() as u64;
+
+        let first = request.first_line.unwrap_or(1).max(1);
+        if let (Some(first_line), Some(last_line)) = (request.first_line, request.last_line)
+            && last_line < first_line
+        {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!("line {last_line} is before line {first_line}"),
+            });
+        }
+        // `last_line` is clamped by the window as well as by the file, so asking
+        // for a range does not bypass the bound that applies when no range is
+        // asked for. Without it a caller could materialise every line of an
+        // eight-megabyte file to be shown a two-kilobyte observation.
+        let last = request
+            .last_line
+            .unwrap_or_else(|| first.saturating_add(DEFAULT_LINE_LIMIT - 1))
+            .min(first.saturating_add(MAX_LINE_WINDOW - 1))
+            .min(total_lines);
+
+        let mut lines = Vec::new();
+        if first <= total_lines {
+            for (offset, line) in all[(first - 1) as usize..=(last.max(first) - 1) as usize]
+                .iter()
+                .enumerate()
+            {
+                lines.push(FileLine {
+                    number: first + offset as u64,
+                    text: line.clone(),
+                });
+            }
+        }
+
+        Ok(FileContent {
+            path: request.path.clone(),
+            content_hash: content_hash(text.as_bytes()),
+            total_lines,
+            truncated: last < total_lines || first > 1,
+            lines,
+        })
+    }
+
+    async fn search(
+        &self,
+        context: &CapabilityContext,
+        request: &SearchRequest,
+    ) -> CapabilityResult<SearchResults> {
+        context.authorize(self.broker.as_ref(), &read_capability())?;
+        if request.query.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "an empty query matches everything and helps nobody".to_owned(),
+            });
+        }
+        let start = match &request.root {
+            Some(relative) => self.root.resolve(relative)?,
+            None => self.root.path().to_path_buf(),
+        };
+        let limit = request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+
+        let mut hits = Vec::new();
+        let mut truncated = false;
+        let mut files_searched = 0u64;
+        // Explicit stack rather than recursion: directory depth is workspace
+        // content, and content must not decide how deep the process recurses.
+        let mut stack = vec![start];
+        while let Some(directory) = stack.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            // Sorted so two runs over the same tree return the same hits in the
+            // same order, which is what makes a search assertion stable.
+            paths.sort();
+            for path in paths {
+                // Containment is checked on this route too. `relativize` is a
+                // textual `strip_prefix`, and `is_dir` follows symlinks, so
+                // walking without this check let a symlinked directory carry the
+                // search out of the workspace and report the hit under a
+                // workspace-relative path that was a fiction.
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.file_type().is_symlink() {
+                    match path.canonicalize() {
+                        Ok(target) if target.starts_with(self.root.path()) => {}
+                        // Outside the root, or dangling. Either way not ours.
+                        _ => continue,
+                    }
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let Some(relative) = self.root.relativize(&path) else {
+                    continue;
+                };
+                // The work bound is charged before the glob is evaluated, not
+                // after. Testing the pattern first meant a pathological glob
+                // could burn unbounded time while `files_searched` stayed at
+                // zero, so the bound never applied to the work it names.
+                if files_searched as usize >= MAX_SEARCHED_FILES {
+                    truncated = true;
+                    break;
+                }
+                files_searched += 1;
+                if let Some(pattern) = &request.glob
+                    && !glob::matches(pattern, &relative)
+                {
+                    continue;
+                }
+                let Ok(text) = self.read_text(&path, &relative) else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if !line.contains(&request.query) {
+                        continue;
+                    }
+                    if hits.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    hits.push(SearchHit {
+                        path: relative.clone(),
+                        line_number: index as u64 + 1,
+                        text: line.to_owned(),
+                    });
+                }
+                if truncated {
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        hits.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
+
+        Ok(SearchResults {
+            hits,
+            truncated,
+            files_searched,
+        })
+    }
+
+    async fn patch(
+        &self,
+        context: &CapabilityContext,
+        request: &PatchRequest,
+    ) -> CapabilityResult<PatchOutcome> {
+        if request.operations.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "a patch with no operations changes nothing".to_owned(),
+            });
+        }
+        // Every capability the operation list needs, checked before anything is
+        // read and long before anything is written. A patch that would be
+        // refused half way through is refused before it starts.
+        for capability in required_capabilities(&request.operations) {
+            context.authorize(self.broker.as_ref(), &capability)?;
+        }
+
+        // Write access to source files does not imply `.git` mutation. Checked
+        // after authorization and before anything is touched, and checked on the
+        // destination too — a rename is a write wherever it lands.
+        if WorkspaceRoot::is_git_metadata(&request.path) {
+            return Err(CapabilityError::ProtectedPath {
+                path: request.path.clone(),
+            });
+        }
+        for operation in &request.operations {
+            if let PatchOperation::Rename { to } = operation
+                && WorkspaceRoot::is_git_metadata(to)
+            {
+                return Err(CapabilityError::ProtectedPath { path: to.clone() });
+            }
+        }
+
+        let resolved = self.root.resolve(&request.path)?;
+        let creating = request
+            .operations
+            .iter()
+            .any(|op| matches!(op, PatchOperation::CreateFile { .. }));
+        let exists = resolved.exists();
+
+        if creating && exists {
+            return Err(CapabilityError::PatchConflict {
+                path: request.path.clone(),
+                detail: "the file already exists".to_owned(),
+            });
+        }
+        let before = if exists {
+            self.read_text(&resolved, &request.path)?
+        } else if creating {
+            String::new()
+        } else {
+            return Err(CapabilityError::PathNotFound {
+                path: request.path.clone(),
+            });
+        };
+
+        if let Some(expected) = &request.expected_hash {
+            let actual = content_hash(before.as_bytes());
+            if &actual != expected {
+                return Err(CapabilityError::StaleRevision {
+                    path: request.path.clone(),
+                    expected_hash: expected.clone(),
+                    current_hash: actual,
+                });
+            }
+        }
+
+        // Everything is computed in memory first, so a rejected operation leaves
+        // the file exactly as it was rather than half rewritten.
+        let mut lines = split_lines(&before);
+        let mut destination = request.path.clone();
+        let mut deleted = false;
+        for operation in &request.operations {
+            apply(&mut lines, operation, &request.path)?;
+            match operation {
+                PatchOperation::DeleteFile => deleted = true,
+                PatchOperation::Rename { to } => {
+                    let target = self.root.resolve(to)?;
+                    // A rename that lands on an existing file would destroy it,
+                    // which is a write and a delete wearing a rename's authority.
+                    // The design separates the three, and `CreateFile` above
+                    // refuses to clobber for the same reason — this is that guard
+                    // on the other path.
+                    if target.exists() {
+                        return Err(CapabilityError::PatchConflict {
+                            path: to.clone(),
+                            detail: "the destination already exists; renaming onto it \
+                                     would destroy content that rename authority does \
+                                     not cover"
+                                .to_owned(),
+                        });
+                    }
+                    destination = to.clone();
+                }
+                _ => {}
+            }
+        }
+
+        if deleted {
+            std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
+                path: request.path.clone(),
+                source: e,
+            })?;
+            let diff = diff::unified(&request.path, &before, "");
+            return Ok(PatchOutcome {
+                path: request.path.clone(),
+                new_hash: None,
+                changed_ranges: Vec::new(),
+                diff_artifact_id: self.store_diff(&diff)?,
+            });
+        }
+
+        let after = join_lines(&lines, line_ending(&before));
+        let target = self.root.resolve(&destination)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CapabilityError::Io {
+                path: destination.clone(),
+                source: e,
+            })?;
+        }
+        std::fs::write(&target, after.as_bytes()).map_err(|e| CapabilityError::Io {
+            path: destination.clone(),
+            source: e,
+        })?;
+        if target != resolved && exists {
+            std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
+                path: request.path.clone(),
+                source: e,
+            })?;
+        }
+
+        let diff = diff::unified(&destination, &before, &after);
+        Ok(PatchOutcome {
+            path: destination,
+            new_hash: Some(content_hash(after.as_bytes())),
+            changed_ranges: diff.changed_ranges.clone(),
+            diff_artifact_id: self.store_diff(&diff)?,
+        })
+    }
+}
+
+impl LocalFilesystem {
+    fn store_diff(&self, diff: &diff::Diff) -> CapabilityResult<Option<ArtifactId>> {
+        if diff.text.is_empty() {
+            return Ok(None);
+        }
+        let artifact = self.artifacts.put(
+            diff.text.as_bytes(),
+            oath_store::artifact::PutRequest::new(ArtifactKind::Diff, "text/x-diff"),
+        )?;
+        Ok(Some(artifact.id))
+    }
+}
+
+fn read_capability() -> Capability {
+    "filesystem.read"
+        .parse()
+        .expect("filesystem.read is a valid capability")
+}
+
+/// The capabilities an operation list needs, in a stable order.
+///
+/// The design separates create, write, delete, and rename, so a grant to modify
+/// an existing file does not silently authorize deleting it.
+fn required_capabilities(operations: &[PatchOperation]) -> Vec<Capability> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for operation in operations {
+        let name = match operation {
+            PatchOperation::CreateFile { .. } => "filesystem.create",
+            PatchOperation::ReplaceRange { .. } | PatchOperation::Insert { .. } => {
+                "filesystem.write"
+            }
+            PatchOperation::Delete { .. } => "filesystem.write",
+            PatchOperation::DeleteFile => "filesystem.delete",
+            PatchOperation::Rename { .. } => "filesystem.rename",
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| name.parse().expect("built-in capability names are valid"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_lines_and_deleting_a_file_are_different_authority() {
+        // 30 lists them separately, and conflating them would mean a grant to
+        // edit a file also authorized removing it.
+        let write = required_capabilities(&[PatchOperation::Delete {
+            first_line: 1,
+            last_line: 2,
+        }]);
+        assert_eq!(write.len(), 1);
+        assert_eq!(write[0].to_string(), "filesystem.write");
+
+        let remove = required_capabilities(&[PatchOperation::DeleteFile]);
+        assert_eq!(remove[0].to_string(), "filesystem.delete");
+    }
+
+    #[test]
+    fn every_operation_kind_names_a_capability() {
+        let all = [
+            PatchOperation::CreateFile {
+                content: String::new(),
+            },
+            PatchOperation::ReplaceRange {
+                first_line: 1,
+                last_line: 1,
+                content: String::new(),
+            },
+            PatchOperation::Insert {
+                before_line: 1,
+                content: String::new(),
+            },
+            PatchOperation::Delete {
+                first_line: 1,
+                last_line: 1,
+            },
+            PatchOperation::DeleteFile,
+            PatchOperation::Rename { to: "x".into() },
+        ];
+        let required = required_capabilities(&all);
+        let names: Vec<String> = required.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            names,
+            vec![
+                "filesystem.create",
+                "filesystem.write",
+                "filesystem.delete",
+                "filesystem.rename"
+            ],
+            "deduplicated and in a stable order"
+        );
+    }
+
+    #[test]
+    fn line_bounds_are_one_based_and_refuse_to_run_past_the_end() {
+        let conflict = |detail: String| CapabilityError::PatchConflict {
+            path: "f".into(),
+            detail,
+        };
+        assert_eq!(bounds(1, 3, 5, &conflict).unwrap(), (0, 2));
+        assert!(bounds(0, 1, 5, &conflict).is_err(), "zero is not a line");
+        assert!(bounds(3, 2, 5, &conflict).is_err(), "backwards range");
+        assert!(bounds(1, 6, 5, &conflict).is_err(), "past the end");
+    }
+
+    #[test]
+    fn joining_always_terminates_the_last_line() {
+        assert_eq!(
+            join_lines(&["a".to_owned(), "b".to_owned()], "\n"),
+            "a\nb\n"
+        );
+        assert_eq!(join_lines(&[], "\n"), "");
+    }
+
+    #[test]
+    fn a_files_own_line_ending_survives_a_patch() {
+        // Editing one line must not rewrite every other line's ending. On a
+        // CRLF checkout the normalised version is a whole-file diff.
+        assert_eq!(line_ending("alpha\r\nbeta\r\n"), "\r\n");
+        assert_eq!(line_ending("alpha\nbeta\n"), "\n");
+        assert_eq!(line_ending(""), "\n", "a new file gets the ordinary ending");
+        assert_eq!(
+            join_lines(&["alpha".to_owned(), "BETA".to_owned()], "\r\n"),
+            "alpha\r\nBETA\r\n"
+        );
+    }
+}
