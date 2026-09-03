@@ -1,0 +1,205 @@
+//! Typed capability errors.
+//!
+//! "Tools return typed errors. […] Avoid forcing the model to parse free-form
+//! error prose." adds that a typed error may carry a structured recovery hint,
+//! and that a hint is not an instruction overriding policy.
+//!
+//! The list is introduced with "Examples:", so it is open. What follows is the
+//! subset can actually produce, plus one addition explained on its variant. A
+//! condition this build cannot reach has no variant, so nothing can start
+//! matching on a case that never occurs.
+
+use oath_core::capability::Capability;
+
+use crate::broker::DenialReason;
+
+/// What went wrong in a capability call.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CapabilityError {
+    /// Authority refused the request.
+    ///
+    /// Covers `CapabilityMissing`, `PolicyDenied`, and `ApprovalRequired` as
+    /// one variant carrying the broker's own [`DenialReason`], because the
+    /// broker is the only thing that can tell them apart and re-deriving the
+    /// distinction here would create a second, drifting opinion about it.
+    #[error("{capability} was refused: {reason:?}")]
+    Denied {
+        /// What was asked for.
+        capability: Capability,
+        /// Why it was refused.
+        reason: DenialReason,
+    },
+
+    /// The path does not exist.
+    #[error("{path}: not found")]
+    PathNotFound {
+        /// The workspace-relative path.
+        path: String,
+    },
+
+    /// The path resolves outside the workspace root.
+    ///
+    /// Deliberately **not** `SandboxDenied`. A sandbox is the second
+    /// enforcement plane and does not exist; this is the capability layer
+    /// refusing to resolve a path it was never scoped to. Reporting it as a
+    /// sandbox denial would claim an enforcement plane that is not running.
+    #[error("{path}: outside the workspace root")]
+    PathOutsideWorkspace {
+        /// The path as the caller wrote it.
+        path: String,
+    },
+
+    /// The path is protected and this capability may not mutate it.
+    ///
+    /// Arbitrary write access to source files must not imply unrestricted
+    /// `.git` mutation. Distinct from [`CapabilityError::Denied`] because no
+    /// grant would have helped — the refusal is about *what* was named, not
+    /// about who was asking — and distinct from
+    /// [`CapabilityError::PathOutsideWorkspace`] because the path is squarely
+    /// inside the workspace.
+    #[error("{path}: protected; this capability does not mutate repository metadata")]
+    ProtectedPath {
+        /// The workspace-relative path.
+        path: String,
+    },
+
+    /// The file changed since the caller last read it.
+    ///
+    /// Carries both hashes so the caller can recover without guessing.
+    /// [`CapabilityError::suggested_tool`] names what to call next.
+    #[error("{path}: expected content {expected_hash}, found {current_hash}")]
+    StaleRevision {
+        /// The workspace-relative path.
+        path: String,
+        /// The hash the caller wrote against.
+        expected_hash: String,
+        /// The hash the file actually has.
+        current_hash: String,
+    },
+
+    /// The patch cannot be applied to the file as it stands.
+    #[error("{path}: {detail}")]
+    PatchConflict {
+        /// The workspace-relative path.
+        path: String,
+        /// What made it inapplicable.
+        detail: String,
+    },
+
+    /// The process could not be started, or could not be waited for.
+    #[error("{detail}")]
+    ProcessFailed {
+        /// What went wrong.
+        detail: String,
+    },
+
+    /// The operation exceeded its time limit and was stopped.
+    #[error("timed out after {after_ms}ms")]
+    Timeout {
+        /// How long it was given.
+        after_ms: u64,
+    },
+
+    /// The arguments do not describe a runnable operation.
+    #[error("invalid arguments: {detail}")]
+    InvalidArguments {
+        /// What is wrong with them.
+        detail: String,
+    },
+
+    /// The operation is not available in this build.
+    #[error("unsupported: {detail}")]
+    UnsupportedOperation {
+        /// What was asked for, and what it waits on.
+        detail: String,
+    },
+
+    /// The artifact store or the catalog failed.
+    #[error(transparent)]
+    Storage(#[from] oath_store::StoreError),
+
+    /// The filesystem failed for a reason the variants above do not name.
+    #[error("{path}: {source}")]
+    Io {
+        /// What was being touched.
+        path: String,
+        /// The underlying failure.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl CapabilityError {
+    /// The tool a caller should reach for to recover, where there is one.
+    ///
+    /// Worked example is exactly this: a `StaleRevision` suggests re-inspecting
+    /// the file. A hint is advisory and grants nothing — it cannot override
+    /// policy, and following one still crosses the broker.
+    #[must_use]
+    pub const fn suggested_tool(&self) -> Option<&'static str> {
+        match self {
+            Self::StaleRevision { .. } | Self::PatchConflict { .. } => Some("inspect.file"),
+            _ => None,
+        }
+    }
+
+    /// Whether authority refused, as opposed to the work failing.
+    ///
+    /// The agent loop needs the distinction: a refusal is a
+    /// [`oath_core::session::LoopOutcome::PolicyBlocked`] condition, a failure
+    /// is not.
+    #[must_use]
+    pub const fn is_denial(&self) -> bool {
+        matches!(self, Self::Denied { .. })
+    }
+}
+
+/// The result of a capability call.
+pub type CapabilityResult<T> = Result<T, CapabilityError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_distinguishable_from_a_failure() {
+        // The loop maps one to POLICY_BLOCKED and the other to FAILED, so this
+        // is the distinction rests on at the tool boundary.
+        let denied = CapabilityError::Denied {
+            capability: "filesystem.write".parse().unwrap(),
+            reason: DenialReason::NoMatchingGrant,
+        };
+        assert!(denied.is_denial());
+
+        let failed = CapabilityError::PathNotFound {
+            path: "src/missing.rs".into(),
+        };
+        assert!(!failed.is_denial());
+    }
+
+    #[test]
+    fn a_stale_revision_says_how_to_recover() {
+        let stale = CapabilityError::StaleRevision {
+            path: "src/lib.rs".into(),
+            expected_hash: "aaa".into(),
+            current_hash: "bbb".into(),
+        };
+        assert_eq!(stale.suggested_tool(), Some("inspect.file"));
+        // Both hashes are in the message, so a caller that only logs still has
+        // enough to explain the conflict.
+        let rendered = stale.to_string();
+        assert!(rendered.contains("aaa") && rendered.contains("bbb"));
+    }
+
+    #[test]
+    fn a_denial_carries_no_recovery_hint() {
+        // 22: hints are not instructions overriding policy. Suggesting a retry
+        // after a refusal would be exactly that.
+        let denied = CapabilityError::Denied {
+            capability: "process.exec".parse().unwrap(),
+            reason: DenialReason::EnforcementNotImplemented,
+        };
+        assert_eq!(denied.suggested_tool(), None);
+    }
+}

@@ -43,6 +43,16 @@ pub enum DenialReason {
     NotDelegable,
     /// The capability could be granted, but a person must decide first.
     ApprovalRequired,
+    /// The grant carries a bound this build cannot enforce.
+    ///
+    /// A quantitative ceiling — `max_operations`, `max_bytes`,
+    /// `rate_limit_per_minute` — needs consumption bookkeeping that arrives.
+    /// Honouring the grant while ignoring the ceiling would authorize more than
+    /// the issuer wrote, so the answer is no.
+    UnenforceableConstraint {
+        /// Which bound.
+        constraint: &'static str,
+    },
     /// Nothing is authorized because no enforcement exists yet.
     ///
     /// The answer. Distinct from [`DenialReason::NoMatchingGrant`] so that a
