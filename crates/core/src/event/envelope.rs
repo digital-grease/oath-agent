@@ -484,6 +484,7 @@ mod tests {
             DomainEvent::TurnCompleted(super::super::payload::TurnCompleted {
                 turn_id: crate::ids::TurnId::generate(),
                 status: crate::session::TurnStatus::Completed,
+                outcome: crate::session::LoopOutcome::TurnComplete,
             }),
         )
         .caused_by(cause)

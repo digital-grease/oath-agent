@@ -212,6 +212,89 @@ impl TaskState {
             source_events: Vec::new(),
         }
     }
+
+    /// Which coordination fields differ between this state and `next`.
+    ///
+    /// The answer the `task.state.updated` payload carries. Bookkeeping fields
+    /// — `task_id`, `version`, `updated_at`, `source_events` — are excluded
+    /// deliberately: they change on every update and so say nothing.
+    ///
+    /// Returned in [`TaskStateField::all`] order, so the same pair of states
+    /// always produces the same list.
+    #[must_use]
+    pub fn changed_fields(&self, next: &Self) -> Vec<TaskStateField> {
+        TaskStateField::all()
+            .iter()
+            .copied()
+            .filter(|field| match field {
+                TaskStateField::Status => self.status != next.status,
+                TaskStateField::CurrentPlanRef => self.current_plan_ref != next.current_plan_ref,
+                TaskStateField::ActiveConstraintIds => {
+                    self.active_constraint_ids != next.active_constraint_ids
+                }
+                TaskStateField::Completed => self.completed != next.completed,
+                TaskStateField::Current => self.current != next.current,
+                TaskStateField::Blocked => self.blocked != next.blocked,
+                TaskStateField::ActiveFiles => self.active_files != next.active_files,
+                TaskStateField::ActiveSymbols => self.active_symbols != next.active_symbols,
+                TaskStateField::ActiveArtifacts => self.active_artifacts != next.active_artifacts,
+                TaskStateField::Unresolved => self.unresolved != next.unresolved,
+            })
+            .collect()
+    }
+}
+
+/// One mutable coordination field of a [`TaskState`].
+///
+/// this list is closed. The design routes every execution-state change through
+/// one event, `task.state.updated`, so the payload has to say *what* changed;
+/// this is the vocabulary it says it in.
+///
+/// No contract-owned field appears here, and none can: [`TaskState`] does not
+/// have one to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskStateField {
+    /// [`TaskState::status`].
+    Status,
+    /// [`TaskState::current_plan_ref`].
+    CurrentPlanRef,
+    /// [`TaskState::active_constraint_ids`].
+    ActiveConstraintIds,
+    /// [`TaskState::completed`].
+    Completed,
+    /// [`TaskState::current`].
+    Current,
+    /// [`TaskState::blocked`].
+    Blocked,
+    /// [`TaskState::active_files`].
+    ActiveFiles,
+    /// [`TaskState::active_symbols`].
+    ActiveSymbols,
+    /// [`TaskState::active_artifacts`].
+    ActiveArtifacts,
+    /// [`TaskState::unresolved`].
+    Unresolved,
+}
+
+impl TaskStateField {
+    /// Every field, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Status,
+            Self::CurrentPlanRef,
+            Self::ActiveConstraintIds,
+            Self::Completed,
+            Self::Current,
+            Self::Blocked,
+            Self::ActiveFiles,
+            Self::ActiveSymbols,
+            Self::ActiveArtifacts,
+            Self::Unresolved,
+        ]
+    }
 }
 
 /// A reference to one version of a task's plan.
@@ -471,6 +554,60 @@ mod tests {
             "no second plan shape"
         );
         assert_eq!(state.current_plan_ref.unwrap().version, 3);
+    }
+
+    #[test]
+    fn the_changed_field_list_names_only_what_moved() {
+        let before = TaskState::initial(TaskId::generate(), Timestamp::UNIX_EPOCH);
+
+        let mut after = before.clone();
+        after.version = before.version + 1;
+        after.updated_at = Timestamp::UNIX_EPOCH;
+        after.source_events.push(EventId::generate());
+        assert!(
+            before.changed_fields(&after).is_empty(),
+            "bookkeeping is not a coordination change"
+        );
+
+        after.status = TaskStatus::Running;
+        after.current.push("read the failing test".into());
+        assert_eq!(
+            before.changed_fields(&after),
+            vec![TaskStateField::Status, TaskStateField::Current],
+            "reported in TaskStateField::all order, so the list is stable"
+        );
+    }
+
+    #[test]
+    fn the_field_vocabulary_covers_every_mutable_field() {
+        // this list is closed, and it has to track TaskState:
+        // a field nothing can name is a change no event can report.
+        let json = serde_json::to_value(TaskState::initial(
+            TaskId::generate(),
+            Timestamp::UNIX_EPOCH,
+        ))
+        .unwrap();
+        let bookkeeping = ["task_id", "version", "updated_at", "source_events"];
+        let named: Vec<String> = TaskStateField::all()
+            .iter()
+            .map(|f| {
+                serde_json::to_value(f)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+            })
+            .collect();
+        for key in json.as_object().unwrap().keys() {
+            if bookkeeping.contains(&key.as_str()) {
+                continue;
+            }
+            assert!(
+                named.contains(key),
+                "TaskState.{key} has no TaskStateField"
+            );
+        }
+        assert_eq!(TaskStateField::all().len(), 10);
     }
 
     #[test]

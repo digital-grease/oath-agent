@@ -255,7 +255,7 @@ mod tests {
     use super::*;
     use crate::event::payload::{ContentRef, TurnCompleted, UserMessageReceived};
     use crate::ids::TurnId;
-    use crate::session::TurnStatus;
+    use crate::session::{LoopOutcome, TurnStatus};
 
     fn sample() -> DomainEvent {
         DomainEvent::UserMessageReceived(UserMessageReceived {
@@ -382,6 +382,7 @@ mod tests {
         let event = DomainEvent::TurnCompleted(TurnCompleted {
             turn_id: TurnId::generate(),
             status: TurnStatus::Completed,
+            outcome: LoopOutcome::TurnComplete,
         });
         let err = registry
             .decode(

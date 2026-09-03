@@ -105,6 +105,84 @@ pub enum TurnStatus {
     Cancelled,
 }
 
+/// Why an agent-loop continuation stopped.
+///
+/// this list is closed, and `adr/ -loop-termination-outcome.md` decides its
+/// shape: an outcome is recorded **beside** a [`TurnStatus`], never as one.
+///
+/// The two answer different questions. [`TurnStatus`] says which lifecycle state
+/// the turn reached; `LoopOutcome` says why the loop stopped. Collapsing them
+/// would make [`LoopOutcome::BudgetExhausted`] and [`LoopOutcome::PolicyBlocked`]
+/// indistinguishable from an ordinary failure, which the design forbids in as
+/// many words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LoopOutcome {
+    /// The turn produced its result and stopped.
+    TurnComplete,
+    /// The turn produced its result and the task's success criteria were met.
+    ///
+    /// Distinct from [`LoopOutcome::TurnComplete`]: a final message does not
+    /// complete a task.
+    TaskComplete,
+    /// The loop is waiting on something external and will continue when it
+    /// arrives.
+    Waiting,
+    /// The loop was stopped by request.
+    Cancelled,
+    /// The loop could not proceed.
+    Failed,
+    /// A resource ceiling stopped the loop.
+    ///
+    /// Not a failure of the work: the same continuation may proceed under a
+    /// larger allocation.
+    BudgetExhausted,
+    /// Authority refused an action the loop could not proceed without.
+    ///
+    /// Not a failure of the work either: the same continuation may proceed once
+    /// the missing authority is granted.
+    PolicyBlocked,
+}
+
+impl LoopOutcome {
+    /// The lifecycle state a turn ending this way reaches.
+    ///
+    /// Total by construction. Three outcomes map to [`TurnStatus::Failed`] and
+    /// none of them *becomes* it: the status answers "did the turn produce a
+    /// result?", and the outcome, recorded alongside, still answers "why did it
+    /// stop?".
+    #[must_use]
+    pub const fn turn_status(self) -> TurnStatus {
+        match self {
+            Self::TurnComplete | Self::TaskComplete => TurnStatus::Completed,
+            Self::Waiting => TurnStatus::Waiting,
+            Self::Cancelled => TurnStatus::Cancelled,
+            Self::Failed | Self::BudgetExhausted | Self::PolicyBlocked => TurnStatus::Failed,
+        }
+    }
+
+    /// Whether the loop stopped without leaving work scheduled.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Waiting)
+    }
+
+    /// Every outcome, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::TurnComplete,
+            Self::TaskComplete,
+            Self::Waiting,
+            Self::Cancelled,
+            Self::Failed,
+            Self::BudgetExhausted,
+            Self::PolicyBlocked,
+        ]
+    }
+}
+
 /// One user-visible agent continuation cycle.
 ///
 /// A turn is **not** assumed to equal a single model call; it may contain many
@@ -138,6 +216,63 @@ mod tests {
     fn a_session_outlives_its_clients_by_default() {
         // Expressed as a default rather than a convention.
         assert_eq!(SessionLifecycle::default(), SessionLifecycle::HostOwned);
+    }
+
+    #[test]
+    fn a_budget_or_policy_stop_never_becomes_an_ordinary_failure() {
+        // The three share a status and must stay distinguishable. If this
+        // fails, the ledger has lost the only thing that told a resource
+        // ceiling from a broken turn.
+        for stopped in [LoopOutcome::BudgetExhausted, LoopOutcome::PolicyBlocked] {
+            assert_eq!(stopped.turn_status(), TurnStatus::Failed);
+            assert_ne!(stopped, LoopOutcome::Failed);
+        }
+        assert_ne!(LoopOutcome::BudgetExhausted, LoopOutcome::PolicyBlocked);
+    }
+
+    #[test]
+    fn turn_completion_and_task_completion_stay_distinct() {
+        // A final message does not complete a task.
+        assert_eq!(
+            LoopOutcome::TurnComplete.turn_status(),
+            TurnStatus::Completed
+        );
+        assert_eq!(
+            LoopOutcome::TaskComplete.turn_status(),
+            TurnStatus::Completed
+        );
+        assert_ne!(LoopOutcome::TurnComplete, LoopOutcome::TaskComplete);
+    }
+
+    #[test]
+    fn only_waiting_leaves_the_loop_running() {
+        assert!(!LoopOutcome::Waiting.is_terminal());
+        for terminal in [
+            LoopOutcome::TurnComplete,
+            LoopOutcome::TaskComplete,
+            LoopOutcome::Cancelled,
+            LoopOutcome::Failed,
+            LoopOutcome::BudgetExhausted,
+            LoopOutcome::PolicyBlocked,
+        ] {
+            assert!(terminal.is_terminal());
+        }
+    }
+
+    #[test]
+    fn every_loop_outcome_round_trips() {
+        for outcome in LoopOutcome::all() {
+            let json = serde_json::to_string(outcome).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<LoopOutcome>(&json).unwrap(),
+                outcome
+            );
+        }
+        assert_eq!(
+            LoopOutcome::all().len(),
+            7,
+            "this list is closed"
+        );
     }
 
     #[test]

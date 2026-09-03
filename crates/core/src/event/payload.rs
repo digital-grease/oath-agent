@@ -24,8 +24,8 @@ use crate::ids::{
 };
 use crate::inference::{FinishReason, ReasoningIntensity, Usage};
 use crate::operation::{OperationStatus, RecoveryStrategy};
-use crate::session::TurnStatus;
-use crate::task::TaskStatus;
+use crate::session::{LoopOutcome, TurnStatus};
+use crate::task::{TaskStateField, TaskStatus};
 
 /// The largest text an event payload may carry inline.
 ///
@@ -291,6 +291,14 @@ pub struct OperationFailed {
 }
 
 /// Durable task state changed.
+///
+/// One event carries every kind of execution-state change, so it has to say
+/// which kind this was. [`TaskStateUpdated::changed`] is that answer, and *why*
+/// it happened is the envelope's `causation_id` rather than a second field here.
+///
+/// Nothing in this payload can express a contract amendment: every name in
+/// [`TaskStateField`] belongs to [`crate::task::TaskState`], and the contract
+/// lives on [`crate::task::Task`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TaskStateUpdated {
@@ -300,6 +308,8 @@ pub struct TaskStateUpdated {
     pub status: TaskStatus,
     /// The optimistic-concurrency version after the update.
     pub version: u64,
+    /// Which coordination fields the update touched.
+    pub changed: Vec<TaskStateField>,
 }
 
 /// The assistant produced a complete message.
@@ -311,13 +321,22 @@ pub struct AssistantMessageCompleted {
 }
 
 /// A continuation cycle ended.
+///
+/// Carries both axes (`adr/ -loop-termination-outcome.md`): the status is which
+/// lifecycle state the turn reached, the outcome is why the loop stopped. A
+/// turn stopped by a resource ceiling and a turn that simply failed share the
+/// first and differ in the second, which is what keeps them distinguishable in
+/// the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnCompleted {
     /// The turn.
     pub turn_id: TurnId,
-    /// How it ended.
+    /// Which lifecycle state it reached. Always
+    /// [`LoopOutcome::turn_status`] of [`TurnCompleted::outcome`].
     pub status: TurnStatus,
+    /// Why the loop stopped.
+    pub outcome: LoopOutcome,
 }
 
 /// A durable event's typed payload.
@@ -517,6 +536,7 @@ mod tests {
                 task_id: TaskId::generate(),
                 status: TaskStatus::Running,
                 version: 2,
+                changed: vec![TaskStateField::Status, TaskStateField::Current],
             }),
             DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
                 content: ContentRef::inline("done").unwrap(),
@@ -524,6 +544,7 @@ mod tests {
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
                 status: TurnStatus::Completed,
+                outcome: LoopOutcome::TurnComplete,
             }),
         ]
     }
