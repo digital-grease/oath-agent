@@ -1,0 +1,201 @@
+//! What the compiler is given, and what it may choose from.
+//!
+//! The design lists the potential context sources. The compiler does not go and
+//! fetch them: the agent loop gathers them and hands them over, which is what
+//! `build_situation` is. Keeping the compiler a pure function of its inputs is
+//! what makes a context assertion reproducible.
+
+use oath_core::authority::Authority;
+use oath_core::context::{
+    ContextAuthority, ContextPriority, Fidelity, FragmentKind, Freshness, SemanticRole,
+};
+use oath_core::ids::{AgentId, SessionId, TaskId, TurnId};
+use oath_core::task::{Task, TaskState};
+
+/// One rendering of a fragment at one fidelity.
+///
+/// The design keeps the options a fragment *has* separate from the one the
+/// compiler *chose*, because the first is a property of the source and the
+/// second is a decision made against a budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendering {
+    /// How much of the fragment this is.
+    pub fidelity: Fidelity,
+    /// The text.
+    pub text: String,
+}
+
+impl Rendering {
+    /// A rendering at `fidelity`.
+    #[must_use]
+    pub fn new(fidelity: Fidelity, text: impl Into<String>) -> Self {
+        Self {
+            fidelity,
+            text: text.into(),
+        }
+    }
+}
+
+/// One candidate unit of context, with the text that would be rendered.
+///
+/// The compiler's input counterpart to [`oath_core::context::ContextFragment`],
+/// which is the *record* of what it chose. They are separate types because the
+/// record deliberately holds no rendered content: a manifest saying what was
+/// chosen and why, not a second copy of the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentSource {
+    /// What the fragment is to the compiler.
+    pub kind: FragmentKind,
+    /// What standing it has when rendered.
+    pub semantic_role: SemanticRole,
+    /// Its standing relative to other fragments.
+    pub context_authority: ContextAuthority,
+    /// Where its content's support comes from, for fragments carrying a claim.
+    pub evidence_authority: Option<Authority>,
+    /// Which priority class protects it.
+    pub priority: ContextPriority,
+    /// Where it came from.
+    pub source_ref: String,
+    /// Whether it is still current.
+    pub freshness: Freshness,
+    /// The renderings available, cheapest first.
+    ///
+    /// Must be non-empty; a fragment with nothing to render is not a candidate.
+    pub renderings: Vec<Rendering>,
+}
+
+impl FragmentSource {
+    /// A fragment with one full-fidelity rendering.
+    #[must_use]
+    pub fn full(
+        kind: FragmentKind,
+        semantic_role: SemanticRole,
+        context_authority: ContextAuthority,
+        priority: ContextPriority,
+        source_ref: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            semantic_role,
+            context_authority,
+            evidence_authority: None,
+            priority,
+            source_ref: source_ref.into(),
+            freshness: Freshness::Static,
+            renderings: vec![Rendering::new(Fidelity::Full, text)],
+        }
+    }
+
+    /// Add a cheaper rendering the compiler may fall back to.
+    #[must_use]
+    pub fn with_rendering(mut self, fidelity: Fidelity, text: impl Into<String>) -> Self {
+        self.renderings.push(Rendering::new(fidelity, text));
+        self.renderings.sort_by_key(|r| r.fidelity);
+        self
+    }
+
+    /// Record where the fragment's claim gets its support.
+    #[must_use]
+    pub fn with_evidence(mut self, authority: Authority) -> Self {
+        self.evidence_authority = Some(authority);
+        self
+    }
+
+    /// Record what the fragment was derived from, so staleness is detectable.
+    #[must_use]
+    pub fn with_source_hash(mut self, hash: impl Into<String>) -> Self {
+        self.freshness = Freshness::SourceHash { hash: hash.into() };
+        self
+    }
+
+    /// The renderings, most expensive first.
+    pub(crate) fn by_descending_fidelity(&self) -> impl Iterator<Item = &Rendering> {
+        self.renderings.iter().rev()
+    }
+}
+
+/// Everything the loop knows when it plans a continuation.
+///
+/// The design lists the inputs, and is explicit that the contract and the
+/// execution state are separate inputs that stay separate: demand planning
+/// needs both, and neither is derivable from the other.
+#[derive(Debug, Clone)]
+pub struct Situation<'a> {
+    /// The session.
+    pub session_id: SessionId,
+    /// The turn being planned.
+    pub turn_id: TurnId,
+    /// The agent that will be invoked.
+    pub agent_id: AgentId,
+    /// The responsibility contract.
+    pub task: &'a Task,
+    /// Execution progress against it.
+    pub state: &'a TaskState,
+    /// The candidate fragments, in the order the loop gathered them.
+    pub fragments: Vec<FragmentSource>,
+    /// The tools the invocation will need.
+    pub tool_requirements: Vec<String>,
+    /// Whether the invocation requires schema-constrained output.
+    pub structured_output_required: bool,
+}
+
+impl Situation<'_> {
+    /// The task this situation is about.
+    #[must_use]
+    pub fn task_id(&self) -> TaskId {
+        self.task.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderings_are_kept_cheapest_first() {
+        let fragment = FragmentSource::full(
+            FragmentKind::Code,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "src/lib.rs",
+            "the whole file",
+        )
+        .with_rendering(Fidelity::Gist, "a file about adding");
+
+        assert_eq!(fragment.renderings[0].fidelity, Fidelity::Gist);
+        assert_eq!(fragment.renderings[1].fidelity, Fidelity::Full);
+
+        let preferred: Vec<Fidelity> = fragment
+            .by_descending_fidelity()
+            .map(|r| r.fidelity)
+            .collect();
+        assert_eq!(
+            preferred,
+            vec![Fidelity::Full, Fidelity::Gist],
+            "the compiler tries the best rendering first and degrades"
+        );
+    }
+
+    #[test]
+    fn a_source_hash_makes_staleness_detectable() {
+        // A fragment derived from a file carries what it was derived from, so a
+        // later reader can tell the file moved.
+        let fragment = FragmentSource::full(
+            FragmentKind::Code,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "src/lib.rs",
+            "content",
+        )
+        .with_source_hash("blake3:abc");
+        assert_eq!(
+            fragment.freshness,
+            Freshness::SourceHash {
+                hash: "blake3:abc".into()
+            }
+        );
+    }
+}

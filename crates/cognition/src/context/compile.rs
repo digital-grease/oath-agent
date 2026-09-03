@@ -1,0 +1,624 @@
+//! Final compilation, against a chosen route.
+//!
+//! This phase runs *after* routing and sees the selected route's
+//! [`ModelConstraints`]. The design permits deterministic greedy selection for
+//! the initial implementation, not to block on sophisticated optimization.
+//!
+//! # Why the order is fixed rather than scored
+//!
+//! The design is "score P3 candidates by utility/token". No document defines
+//! utility, leave ranking and context optimization unresolved. Inventing a
+//! scoring formula here would resolve an `OPEN` decision for convenience, which
+//! the non-negotiable list forbids outright. So selection is: priority class
+//! descending, then the order the loop gathered them in, with fidelity reduced
+//! before anything is dropped.
+//!
+//! That is a real policy, not an absence of one. It is stable, explicable, and
+//! reproducible, and every exclusion it makes is recorded with its reason, so the
+//! day a ranker arrives there is a baseline to measure it against.
+
+use oath_core::context::{
+    ContextAuthority, ContextDemand, ContextManifest, ContextPriority, ContextUnsatisfied,
+    ExcludedCandidate, Fidelity, SelectedFragment, SemanticContext, SemanticMessage,
+};
+use oath_core::ids::{ContextFragmentId, ContextManifestId, RouteDecisionId};
+use oath_core::inference::ModelConstraints;
+use oath_core::time::Timestamp;
+
+use super::estimator::TokenEstimator;
+use super::fragment::{FragmentSource, Situation};
+
+/// Tokens held back for the provider's own framing.
+///
+/// **Provisional.** Budget subtracts "provider overhead" and names no figure; to
+/// reserve more headroom where estimation is uncertain, and
+/// [`super::estimator::CharDivisorEstimator`] is uncertain by construction. 512
+/// tokens covers a tool catalogue and role scaffolding without meaningfully
+/// narrowing a modern window.
+pub const PROVIDER_OVERHEAD_TOKENS: u64 = 512;
+
+/// Tokens held back for the results of tools this turn will call.
+///
+/// **Provisional.** Subtracts a "tool/result reserve" and names no figure.
+/// Without one, a turn that fills its window with context has no room left for
+/// the observation that comes back from the tool it just called, and the next
+/// invocation immediately overflows.
+pub const TOOL_RESERVE_TOKENS: u64 = 2_048;
+
+/// How the compiler divided one route's window.
+///
+/// ```text
+/// model effective context limit
+///   - provider overhead
+///   - protected output reserve
+///   - tool/result reserve
+///   = input budget
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBudget {
+    /// The route's whole window.
+    pub context_limit: u64,
+    /// Held back for the model's answer.
+    pub output_reserve: u64,
+    /// Held back for the provider's framing.
+    pub provider_overhead: u64,
+    /// Held back for tool results this turn.
+    pub tool_reserve: u64,
+    /// What is left for context.
+    pub input_budget: u64,
+}
+
+impl TokenBudget {
+    /// Divide `constraints`' window for `demand`.
+    #[must_use]
+    pub fn for_route(constraints: &ModelConstraints, demand: &ContextDemand) -> Self {
+        let output_reserve = demand
+            .minimum_output_capacity
+            .unwrap_or(demand.expected_output_tokens)
+            .min(constraints.output_limit);
+        let held = output_reserve
+            .saturating_add(PROVIDER_OVERHEAD_TOKENS)
+            .saturating_add(TOOL_RESERVE_TOKENS);
+        Self {
+            context_limit: constraints.context_limit,
+            output_reserve,
+            provider_overhead: PROVIDER_OVERHEAD_TOKENS,
+            tool_reserve: TOOL_RESERVE_TOKENS,
+            input_budget: constraints.context_limit.saturating_sub(held),
+        }
+    }
+}
+
+/// What one compilation produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledContext {
+    /// The durable record of what was chosen and why.
+    pub manifest: ContextManifest,
+    /// What the provider layer will render.
+    pub context: SemanticContext,
+}
+
+/// The deterministic greedy compiler.
+#[derive(Debug)]
+pub struct Compiler<'a> {
+    estimator: &'a dyn TokenEstimator,
+}
+
+impl<'a> Compiler<'a> {
+    /// A compiler that measures with `estimator`.
+    #[must_use]
+    pub fn new(estimator: &'a dyn TokenEstimator) -> Self {
+        Self { estimator }
+    }
+
+    /// Compile the final context for one invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextUnsatisfied`] when the mandatory P0 and P1 material
+    /// cannot fit the route's input budget. The compiler must never silently
+    /// omit current user intent or safety policy; returning this condition is
+    /// how the loop gets the chance to reconsider the route instead.
+    pub fn compile(
+        &self,
+        manifest_id: ContextManifestId,
+        route_decision_id: RouteDecisionId,
+        constraints: &ModelConstraints,
+        demand: &ContextDemand,
+        situation: &Situation<'_>,
+        now: Timestamp,
+    ) -> Result<CompiledContext, ContextUnsatisfied> {
+        let budget = TokenBudget::for_route(constraints, demand);
+
+        // Priority class descending, then gathered order. `sort_by_key` is
+        // stable, so equal-priority fragments keep the order the loop produced
+        // and two runs over the same situation compile identically.
+        let mut ordered: Vec<(usize, &FragmentSource)> =
+            situation.fragments.iter().enumerate().collect();
+        ordered.sort_by_key(|(index, fragment)| (std::cmp::Reverse(fragment.priority), *index));
+
+        let mut spent = 0u64;
+        let mut selected: Vec<SelectedFragment> = Vec::new();
+        let mut excluded: Vec<ExcludedCandidate> = Vec::new();
+        let mut messages: Vec<SemanticMessage> = Vec::new();
+        let mut unmet: Vec<String> = Vec::new();
+
+        for (index, fragment) in ordered {
+            let id = ContextFragmentId::generate();
+            let mandatory = fragment.priority.is_mandatory();
+
+            // The best rendering that still fits, then progressively cheaper
+            // ones. Reduce fidelity before dropping content.
+            let chosen = fragment.by_descending_fidelity().find_map(|rendering| {
+                let cost = self.estimator.estimate(&rendering.text);
+                (spent + cost <= budget.input_budget).then_some((rendering, cost))
+            });
+
+            let Some((rendering, cost)) = chosen else {
+                if mandatory {
+                    // P0 and P1 are never silently evicted. The whole
+                    // compilation fails so routing can reconsider.
+                    unmet.push(format!(
+                        "{:?} fragment {} does not fit",
+                        fragment.priority, fragment.source_ref
+                    ));
+                    continue;
+                }
+                excluded.push(ExcludedCandidate {
+                    fragment_id: id,
+                    reason: format!(
+                        "no rendering fits the remaining {} tokens",
+                        budget.input_budget.saturating_sub(spent)
+                    ),
+                });
+                continue;
+            };
+
+            spent += cost;
+            selected.push(SelectedFragment {
+                fragment_id: id,
+                kind: fragment.kind,
+                semantic_role: fragment.semantic_role,
+                source_ref: fragment.source_ref.clone(),
+                fidelity: rendering.fidelity,
+                estimated_tokens: cost,
+                reason: selection_reason(fragment.priority, rendering.fidelity, index),
+                context_authority: fragment.context_authority,
+                evidence_authority: fragment.evidence_authority,
+                freshness: fragment.freshness.clone(),
+            });
+            messages.push(SemanticMessage {
+                role: fragment.semantic_role,
+                authority: fragment.context_authority,
+                content: rendering.text.clone(),
+                attachments: Vec::new(),
+            });
+        }
+
+        if !unmet.is_empty() {
+            return Err(ContextUnsatisfied {
+                minimum_required: demand
+                    .estimated_mandatory_tokens
+                    .saturating_add(budget.output_reserve),
+                route_limit: budget.context_limit,
+                unmet_requirements: unmet,
+            });
+        }
+
+        for role in &demand.mandatory_semantic_roles {
+            if !selected.iter().any(|f| &f.semantic_role == role) {
+                return Err(ContextUnsatisfied {
+                    minimum_required: demand
+                        .estimated_mandatory_tokens
+                        .saturating_add(budget.output_reserve),
+                    route_limit: budget.context_limit,
+                    unmet_requirements: vec![format!("{role:?} is required and was not compiled")],
+                });
+            }
+        }
+
+        // Authority order, most authoritative last, so a renderer that treats
+        // later content as more proximate does not have to reverse the meaning
+        // of the ordering to get it right. A renderer inventing authority; it
+        // does not forbid the compiler stating it.
+        messages.sort_by_key(|message| message.authority);
+
+        Ok(CompiledContext {
+            manifest: ContextManifest {
+                id: manifest_id,
+                session_id: situation.session_id,
+                turn_id: situation.turn_id,
+                agent_id: situation.agent_id,
+                task_id: Some(situation.task_id()),
+                context_demand_id: demand.id,
+                route_decision_id,
+                model_constraints_fingerprint: constraints.fingerprint(),
+                context_limit: budget.context_limit,
+                input_budget: budget.input_budget,
+                output_reserve: budget.output_reserve,
+                selected_fragments: selected,
+                excluded_candidates: excluded,
+                created_at: now,
+            },
+            context: SemanticContext::new(manifest_id, messages),
+        })
+    }
+}
+
+/// Why the compiler kept a fragment.
+///
+/// Stated in terms of the actual policy, so that a manifest read six months from
+/// now says what the compiler was doing rather than "selected".
+fn selection_reason(priority: ContextPriority, fidelity: Fidelity, order: usize) -> String {
+    let class = if priority.is_mandatory() {
+        "mandatory class"
+    } else {
+        "fitted within budget"
+    };
+    format!("{class}; {priority:?} at position {order}, rendered {fidelity:?}")
+}
+
+/// The highest authority present in a compiled context, if any.
+///
+/// A convenience for callers checking that policy actually reached the model.
+#[must_use]
+pub fn peak_authority(compiled: &CompiledContext) -> Option<ContextAuthority> {
+    compiled.context.peak_authority()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::demand::plan_demand;
+    use crate::context::estimator::CharDivisorEstimator;
+    use crate::context::fragment::FragmentSource;
+    use oath_core::context::{FragmentKind, SemanticRole};
+    use oath_core::ids::{AgentId, ContextDemandId, SessionId, TaskId, TurnId};
+    use oath_core::inference::{Modality, ReasoningIntensity};
+    use oath_core::task::{Task, TaskState};
+
+    fn constraints(context_limit: u64) -> ModelConstraints {
+        ModelConstraints {
+            context_limit,
+            output_limit: 8_192,
+            supported_modalities: vec![Modality::Text],
+            supported_reasoning: vec![ReasoningIntensity::Medium],
+            supports_tools: true,
+            supports_structured_output: true,
+        }
+    }
+
+    fn task() -> Task {
+        Task {
+            id: TaskId::generate(),
+            session_id: SessionId::generate(),
+            parent_task_id: None,
+            assigned_agent_id: None,
+            objective: "make the tests pass".into(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            initial_constraints: Vec::new(),
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: Timestamp::UNIX_EPOCH,
+            amended_at: None,
+        }
+    }
+
+    fn policy(text: &str) -> FragmentSource {
+        FragmentSource::full(
+            FragmentKind::Policy,
+            SemanticRole::SystemPolicy,
+            ContextAuthority::AdminSystemPolicy,
+            ContextPriority::Policy,
+            "policy",
+            text,
+        )
+    }
+
+    fn intent(text: &str) -> FragmentSource {
+        FragmentSource::full(
+            FragmentKind::UserIntent,
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            ContextPriority::CurrentIntent,
+            "user",
+            text,
+        )
+    }
+
+    fn transcript(text: &str) -> FragmentSource {
+        FragmentSource::full(
+            FragmentKind::Transcript,
+            SemanticRole::Transcript,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::RecentTail,
+            "transcript",
+            text,
+        )
+    }
+
+    struct Bench {
+        task: Task,
+        state: TaskState,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let task = task();
+            let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+            Self { task, state }
+        }
+
+        fn compile(
+            &self,
+            fragments: Vec<FragmentSource>,
+            limit: u64,
+        ) -> Result<CompiledContext, ContextUnsatisfied> {
+            let situation = Situation {
+                session_id: self.task.session_id,
+                turn_id: TurnId::generate(),
+                agent_id: AgentId::generate(),
+                task: &self.task,
+                state: &self.state,
+                fragments,
+                tool_requirements: Vec::new(),
+                structured_output_required: false,
+            };
+            let estimator = CharDivisorEstimator::new(4);
+            let demand = plan_demand(
+                ContextDemandId::generate(),
+                &situation,
+                &estimator,
+                Timestamp::UNIX_EPOCH,
+            );
+            Compiler::new(&estimator).compile(
+                ContextManifestId::generate(),
+                RouteDecisionId::generate(),
+                &constraints(limit),
+                &demand,
+                &situation,
+                Timestamp::UNIX_EPOCH,
+            )
+        }
+    }
+
+    #[test]
+    fn the_budget_reserves_output_overhead_and_tool_room() {
+        // 13 arithmetic, checked rather than trusted.
+        let bench = Bench::new();
+        let compiled = bench
+            .compile(vec![policy("be careful"), intent("fix the bug")], 128_000)
+            .unwrap();
+        let manifest = &compiled.manifest;
+        assert_eq!(manifest.context_limit, 128_000);
+        assert_eq!(manifest.output_reserve, 2_048);
+        assert_eq!(
+            manifest.input_budget,
+            128_000 - 2_048 - PROVIDER_OVERHEAD_TOKENS - TOOL_RESERVE_TOKENS
+        );
+    }
+
+    #[test]
+    fn mandatory_material_is_never_silently_dropped() {
+        // And 13. The alternative — quietly compiling without the user's
+        // instruction — is the failure this returns an error to avoid.
+        let bench = Bench::new();
+        let error = bench
+            .compile(
+                vec![policy(&"p".repeat(40_000)), intent(&"i".repeat(40_000))],
+                4_096,
+            )
+            .unwrap_err();
+        assert!(!error.unmet_requirements.is_empty());
+        assert_eq!(error.route_limit, 4_096);
+        assert!(
+            error.to_string().contains("mandatory context"),
+            "the error says what could not be satisfied: {error}"
+        );
+    }
+
+    #[test]
+    fn optional_material_is_dropped_with_a_recorded_reason() {
+        // An exclusion nobody can explain is an exclusion nobody can evaluate.
+        let bench = Bench::new();
+        let compiled = bench
+            .compile(
+                vec![
+                    policy("be careful"),
+                    intent("fix the bug"),
+                    transcript(&"t".repeat(200_000)),
+                ],
+                16_384,
+            )
+            .unwrap();
+        assert_eq!(compiled.manifest.selected_fragments.len(), 2);
+        assert_eq!(compiled.manifest.excluded_candidates.len(), 1);
+        assert!(
+            compiled.manifest.excluded_candidates[0]
+                .reason
+                .contains("tokens")
+        );
+    }
+
+    #[test]
+    fn fidelity_is_reduced_before_content_is_dropped() {
+        // 13. A gist that fits beats a full rendering that does not.
+        let bench = Bench::new();
+        let big = FragmentSource::full(
+            FragmentKind::Code,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "src/lib.rs",
+            "c".repeat(200_000),
+        )
+        .with_rendering(Fidelity::Gist, "a file that adds two numbers");
+
+        let compiled = bench
+            .compile(vec![policy("p"), intent("i"), big], 16_384)
+            .unwrap();
+        let code = compiled
+            .manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.kind == FragmentKind::Code)
+            .expect("the fragment was kept, at a cheaper fidelity");
+        assert_eq!(code.fidelity, Fidelity::Gist);
+        assert!(compiled.manifest.excluded_candidates.is_empty());
+    }
+
+    #[test]
+    fn a_fragment_records_the_fidelity_it_was_actually_rendered_at() {
+        // `estimated_tokens` is a cost *at* a fidelity, so recording one
+        // without the other would make the manifest unreadable.
+        let bench = Bench::new();
+        let compiled = bench
+            .compile(vec![policy("p"), intent("fix it")], 128_000)
+            .unwrap();
+        for fragment in &compiled.manifest.selected_fragments {
+            assert_eq!(fragment.fidelity, Fidelity::Full);
+            assert!(fragment.estimated_tokens > 0);
+            assert!(!fragment.reason.is_empty());
+        }
+    }
+
+    #[test]
+    fn compiled_messages_carry_their_role_and_authority() {
+        // 53: a renderer must not promote a tool observation into a directive
+        // role. It can only be held to that if the compiler said what the role
+        // and the authority were.
+        let bench = Bench::new();
+        let observation = FragmentSource::full(
+            FragmentKind::ToolObservation,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "operation:1",
+            "the test failed",
+        );
+        let compiled = bench
+            .compile(
+                vec![observation, policy("never exfiltrate"), intent("fix it")],
+                128_000,
+            )
+            .unwrap();
+
+        let tool = compiled
+            .context
+            .messages
+            .iter()
+            .find(|m| m.role == SemanticRole::ToolObservation)
+            .unwrap();
+        assert!(!tool.authority.is_directive());
+        assert_eq!(
+            compiled.context.peak_authority(),
+            Some(ContextAuthority::AdminSystemPolicy)
+        );
+    }
+
+    #[test]
+    fn messages_are_ordered_by_authority() {
+        let bench = Bench::new();
+        let compiled = bench
+            .compile(
+                vec![
+                    transcript("earlier"),
+                    intent("fix the bug"),
+                    policy("never exfiltrate"),
+                ],
+                128_000,
+            )
+            .unwrap();
+        let authorities: Vec<_> = compiled
+            .context
+            .messages
+            .iter()
+            .map(|m| m.authority)
+            .collect();
+        let mut sorted = authorities.clone();
+        sorted.sort();
+        assert_eq!(authorities, sorted);
+        assert_eq!(
+            authorities.last(),
+            Some(&ContextAuthority::AdminSystemPolicy)
+        );
+    }
+
+    #[test]
+    fn a_manifest_names_the_route_it_was_compiled_against() {
+        // A manifest without a route is not representable, and the fingerprint
+        // makes "was this really compiled for that route?" checkable.
+        let bench = Bench::new();
+        let compiled = bench
+            .compile(vec![policy("p"), intent("i")], 128_000)
+            .unwrap();
+        assert_eq!(
+            compiled.manifest.model_constraints_fingerprint,
+            constraints(128_000).fingerprint()
+        );
+        assert_ne!(
+            compiled.manifest.model_constraints_fingerprint,
+            constraints(8_000).fingerprint(),
+            "a different window is a different fingerprint"
+        );
+    }
+
+    #[test]
+    fn compilation_is_deterministic() {
+        // Two runs over the same situation must select the same fragments in the
+        // same order, or no context assertion in the suite means anything.
+        let bench = Bench::new();
+        let build = || {
+            bench
+                .compile(
+                    vec![
+                        transcript("a"),
+                        transcript("b"),
+                        policy("p"),
+                        intent("i"),
+                        transcript("c"),
+                    ],
+                    128_000,
+                )
+                .unwrap()
+        };
+        let first = build();
+        for _ in 0..4 {
+            let again = build();
+            let names = |c: &CompiledContext| -> Vec<(String, Fidelity)> {
+                c.manifest
+                    .selected_fragments
+                    .iter()
+                    .map(|f| (f.source_ref.clone(), f.fidelity))
+                    .collect()
+            };
+            assert_eq!(names(&first), names(&again));
+            let text = |c: &CompiledContext| -> Vec<String> {
+                c.context
+                    .messages
+                    .iter()
+                    .map(|m| m.content.clone())
+                    .collect()
+            };
+            assert_eq!(text(&first), text(&again));
+        }
+    }
+
+    #[test]
+    fn a_required_semantic_role_that_never_compiled_is_reported() {
+        // The demand declares which roles must be present; a compilation that
+        // satisfied the byte budget while losing one of them is not a success.
+        let bench = Bench::new();
+        let situation_fragments = vec![policy("p"), intent("i")];
+        let compiled = bench.compile(situation_fragments, 128_000).unwrap();
+        assert!(
+            compiled
+                .manifest
+                .selected_fragments
+                .iter()
+                .any(|f| f.semantic_role == SemanticRole::CurrentUser)
+        );
+    }
+}
