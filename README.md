@@ -20,7 +20,8 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Of 14.** The foundation is in place; there is no agent loop yet.
+**Of 14.** A single agent works one task in one workspace, end to end and
+durably.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -33,13 +34,23 @@ What works today:
   updates;
 - a content-addressed artifact store with a catalog, compression, ranges, search,
   and a collection skeleton;
+- the agent loop: context demand, deterministic route selection, final context
+  compilation, model invocation, harness-action interpretation, and a durable
+  event for every step;
+- direct tools — `inspect.file`, `inspect.search`, `patch`, `exec` — behind a
+  capability broker that authorizes against host-minted grants and refuses
+  everything else;
+- task contracts and execution state as two records, with model proposals
+  validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference
   contract;
 - the client protocol schema with deterministic generation and a CI drift check;
-- a `oath` binary with `version`, `schema`, and `store` subcommands.
+- an `oath` binary with `version`, `schema`, `store`, `session`, `task`, and
+  `events` subcommands.
 
-What deliberately does not exist yet: the agent loop, live providers, persistent
-Python, memory retrieval, sandboxing, subagents, MCP, and routing..
+What deliberately does not exist yet: a live provider adapter, the daemon and
+client boundary, the OS sandbox, policy and approvals, persistent Python, memory,
+subagents, MCP, and multi-provider routing..
 
 ## Building
 
@@ -54,11 +65,13 @@ $ cargo run -p oath-cli -- version
 
 `just check` runs everything CI runs.
 
-## Record
+## Milestone records
 
-What was built, the twenty defects an adversarial review found and fixed, the
-provisional choices, and the twenty document conflicts that need decisions.
-Open it in a browser.
+- The vertical slice, and what a six-reviewer found in it.
+- The foundation, the twenty defects its review found, and the twenty document
+  conflicts it surfaced.
+
+Open either in a browser.
 
 ## Layout
 

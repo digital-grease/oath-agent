@@ -9,11 +9,25 @@ The design asks for first-class, reusable fixtures.
 | `adversarial/` | malicious-repository, MCP, and sandbox-escape fixtures |
 | `evals/`       | memory and context evaluation cases |
 
-Empty at. Everything these suites would exercise — providers, the sandbox,
-memory, the context compiler — arrives later, and a fixture with nothing to
-test against is a fixture that rots.
+Still empty. `contracts/` waits on a live provider adapter and `adversarial/`
+on the sandbox; `evals/` waits on memory and on the evaluation framework
+itself. A fixture with nothing to test against is a fixture that rots.
 
-Per-crate tests live in each crate's own `tests/` directory. The suites are in
-`crates/store/tests/` and `crates/inference/tests/`, including
-`crates/store/tests/schema_invariants.rs`, which asserts architectural
-invariants against the live database schema.
+The context compiler *did* arrive, and its constraint-preservation coverage
+lives beside it as a crate test rather than here:
+`crates/cognition/src/context/compile.rs` asserts that mandatory context is
+never silently dropped. `evals/` gets the context cases when there is a scoring
+harness to run them under.
+
+Per-crate tests live in each crate's own `tests/` directory:
+
+```text
+crates/store/tests/            the ledger, repositories, artifacts, and
+                               schema_invariants.rs, which asserts architectural
+                               invariants against the live database schema
+crates/inference/tests/        the scripted model against the provider contract
+crates/execution/tests/        the capability SDK through a real broker,
+                               including the workspace-containment regressions
+crates/runtime/tests/          the agent loop against a scripted model
+apps/cli/tests/                the vertical slice through the installed binary
+```
