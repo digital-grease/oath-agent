@@ -15,7 +15,7 @@ use oath_core::event::{
     TaskStateUpdated, UserMessageReceived,
 };
 use oath_core::ids::{ArtifactId, EventId, SessionId};
-use oath_core::task::TaskStatus;
+use oath_core::task::{TaskStateField, TaskStatus};
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::task;
 use oath_store::{EventQuery, EventStore, SqliteEventStore, StateMutation, StoreError};
@@ -37,6 +37,7 @@ fn an_event_and_its_state_update_commit_together() {
                     task_id: b.task_id,
                     status: TaskStatus::Completed,
                     version: 2,
+                    changed: vec![TaskStateField::Status],
                 }),
             )
             .id(h.world.next_id())
@@ -111,6 +112,7 @@ fn a_task_state_update_never_touches_the_contract() {
                         task_id: b.task_id,
                         status,
                         version: expected_version + 1,
+                        changed: vec![TaskStateField::Status],
                     }),
                 )
                 .id(h.world.next_id())
@@ -213,6 +215,7 @@ fn a_status_change_cannot_move_the_contract_version() {
                     task_id: b.task_id,
                     status: TaskStatus::Completed,
                     version: 2,
+                    changed: vec![TaskStateField::Status],
                 }),
             )
             .id(h.world.next_id())
@@ -483,6 +486,7 @@ fn stream_sequences_are_dense_and_per_stream() {
                     task_id: b.task_id,
                     status: TaskStatus::Running,
                     version: 2,
+                    changed: vec![TaskStateField::Status],
                 }),
             )
             .id(h.world.next_id())

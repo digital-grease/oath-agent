@@ -113,7 +113,7 @@ pub struct SearchHit {
 /// Deliberately narrow (artifact store) and deliberately range-aware: the point
 /// of the artifact store is that a caller can look at part of a large object
 /// without pulling all of it into memory or into model context.
-pub trait ArtifactStore {
+pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// Store bytes and record the artifact.
     ///
     /// # Errors
@@ -295,6 +295,26 @@ fn should_compress(mime_type: &str, size: usize) -> bool {
             | "application/javascript"
             | "application/sql"
     )
+}
+
+/// The digest this store records for `bytes`.
+///
+/// Exposed so that a caller comparing a hash against a stored artifact's — a
+/// patch precondition, say — uses the same algorithm the store used. Two
+/// implementations of "the hash of these bytes" would agree until the day they
+/// did not, and the failure would look like a spurious conflict.
+///
+/// # Panics
+///
+/// Never: `blake3::hash` returns exactly [`DigestAlgorithm::Blake3`]'s output
+/// length, which is the only thing [`ContentDigest::new`] rejects.
+#[must_use]
+pub fn content_digest(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::new(
+        DigestAlgorithm::Blake3,
+        blake3::hash(bytes).as_bytes().to_vec(),
+    )
+    .expect("blake3 output is the algorithm's declared length")
 }
 
 impl ArtifactStore for LocalCasArtifactStore {

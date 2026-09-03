@@ -77,6 +77,15 @@ pub enum StateMutation {
         /// The version the caller believes the row is at.
         expected_version: u64,
     },
+    /// Point a session at the task currently in focus.
+    SetSessionCurrentTask {
+        /// Which session.
+        session_id: SessionId,
+        /// The task now in focus, or `None` to clear it.
+        task_id: Option<TaskId>,
+        /// The version the caller believes the row is at.
+        expected_version: u64,
+    },
     /// Point a session at its root agent.
     SetSessionRootAgent {
         /// Which session.
@@ -138,6 +147,19 @@ pub enum StateMutation {
         /// The plan version now in force.
         plan: oath_core::task::TaskPlanRef,
         /// The state version the caller believes is current.
+        expected_version: u64,
+    },
+    /// Replace a task's execution state with a validated successor.
+    ///
+    /// The whole record, because [`oath_core::task::TaskState`] has no contract
+    /// field: a caller on this path cannot rewrite the objective, deliverable,
+    /// or success criteria however it builds its argument. That is the type
+    /// system carrying the invariant rather than a validation step that could
+    /// be forgotten.
+    ReplaceTaskState {
+        /// The validated successor. Its `version` must be `expected_version + 1`.
+        state: Box<oath_core::task::TaskState>,
+        /// The version the caller believes the row is at.
         expected_version: u64,
     },
     /// Move a task to a new status, checking the expected version.
@@ -491,6 +513,13 @@ fn apply_mutation(
         } => {
             session::set_status(tx, *session_id, *status, *expected_version, now)?;
         }
+        StateMutation::SetSessionCurrentTask {
+            session_id,
+            task_id,
+            expected_version,
+        } => {
+            session::set_current_task(tx, *session_id, *task_id, *expected_version, now)?;
+        }
         StateMutation::SetSessionRootAgent {
             session_id,
             root_agent_id,
@@ -530,6 +559,12 @@ fn apply_mutation(
             expected_version,
         } => {
             task::set_plan_ref(tx, *task_id, *plan, *expected_version, now)?;
+        }
+        StateMutation::ReplaceTaskState {
+            state,
+            expected_version,
+        } => {
+            task::replace_state(tx, state, *expected_version, now)?;
         }
         StateMutation::SetTaskStatus {
             task_id,
@@ -659,7 +694,7 @@ impl EventQuery {
 ///
 /// Kept as a trait so that a later backend — Postgres, a remote event service —
 /// can be substituted without the rest of the runtime noticing.
-pub trait EventStore {
+pub trait EventStore: std::fmt::Debug + Send + Sync {
     /// Read events matching `query`, in committed order.
     ///
     /// # Errors
@@ -692,6 +727,16 @@ pub trait EventStore {
 /// diagnostic or a client attach, and both are the obvious things to fix when
 /// starts measuring replay: a pooled reader and a single joined query. Recorded
 /// here so neither is mistaken for an oversight.
+///
+/// Added a caller outside that envelope: the agent loop rebuilds its transcript
+/// tail from the ledger on every iteration
+/// (`oath_runtime::situation::transcript_tail`), so the cost is the whole
+/// session's events per iteration and grows with the session. That is deliberate
+/// — makes the transcript a projection, and reading it back is what lets a
+/// restarted process reproduce it — but it is the read this note's "handful of
+/// rows" no longer describes. Bounding it needs a tail-ordered query this API
+/// cannot express today: `EventQuery::limit` orders by ascending `global_seq`,
+/// so it returns the first N rather than the last.
 #[derive(Debug)]
 pub struct SqliteEventStore {
     db: Arc<Database>,

@@ -131,6 +131,42 @@ pub(crate) fn set_root_agent(
     )
 }
 
+/// Point a session at the task currently in focus.
+///
+/// Not a task-contract operation: which task a session is looking at says
+/// nothing about what any task was assigned to do.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::VersionConflict`] or [`crate::StoreError::NotFound`] as above.
+pub(crate) fn set_current_task(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    task_id: Option<TaskId>,
+    expected_version: u64,
+    now: Timestamp,
+) -> StoreResult<u64> {
+    let id = session_id.to_string();
+    apply_versioned_update(
+        tx,
+        VersionedTable {
+            entity: ENTITY,
+            table: TABLE,
+            key_column: "id",
+        },
+        &id,
+        expected_version,
+        "UPDATE sessions SET current_task_id = ?1, updated_at = ?2, version = version + 1
+         WHERE id = ?3 AND version = ?4",
+        params![
+            task_id.map(|id| id.to_string()),
+            now.to_rfc3339(),
+            &id,
+            u64_to_sql(TABLE, "version", expected_version)?
+        ],
+    )
+}
+
 /// Read one session.
 ///
 /// # Errors

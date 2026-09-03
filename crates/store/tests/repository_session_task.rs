@@ -24,7 +24,7 @@ use oath_core::ids::{
 };
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
-use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStatus};
+use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStateField, TaskStatus};
 use oath_core::time::Timestamp;
 use oath_store::repository::{principal, session, task};
 use oath_store::{EventQuery, EventStore, SqliteEventStore, StateMutation, StoreError};
@@ -178,6 +178,7 @@ fn insert_task_with_state(h: &Harness, task: &Task, state: &TaskState) -> Result
             task_id: task.id,
             status: state.status,
             version: state.version,
+            changed: vec![TaskStateField::Status],
         }),
     )
     .id(h.world.next_id())
@@ -2117,4 +2118,175 @@ fn a_missing_session_is_not_reported_as_a_duplicate_task() {
         matches!(err, StoreError::MissingReference { entity: "task", .. }),
         "a missing session is a missing reference, not a duplicate task: got {err}"
     );
+}
+
+// --------------------------------------------------------------------------------
+// Replacing execution state
+// --------------------------------------------------------------------------------
+
+/// Commit `next` as the task's execution state, announced by `task.state.updated`.
+fn replace_state(
+    h: &Harness,
+    previous: &TaskState,
+    next: &TaskState,
+    expected_version: u64,
+) -> Result<(), StoreError> {
+    let event = NewEvent::builder(
+        StreamRef::task(next.task_id),
+        h.now(),
+        DomainEvent::TaskStateUpdated(TaskStateUpdated {
+            task_id: next.task_id,
+            status: next.status,
+            version: next.version,
+            changed: previous.changed_fields(next),
+        }),
+    )
+    .id(h.world.next_id())
+    .task(next.task_id)
+    .build();
+    h.writer
+        .commit(
+            event,
+            vec![StateMutation::ReplaceTaskState {
+                state: Box::new(next.clone()),
+                expected_version,
+            }],
+        )
+        .map(|_| ())
+}
+
+#[test]
+fn replacing_execution_state_writes_every_coordination_field() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let before = task::get_state(&reader, b.task_id).unwrap().unwrap();
+
+    let mut next = before.clone();
+    next.version = before.version + 1;
+    next.status = TaskStatus::Running;
+    next.current = vec!["read the failing test".into()];
+    next.completed = vec!["cloned the repository".into()];
+    next.blocked = vec!["waiting on a fixture".into()];
+    next.active_files = vec!["src/lib.rs".into()];
+    next.active_symbols = vec!["parse".into()];
+    next.unresolved = vec!["which formatter?".into()];
+
+    replace_state(&h, &before, &next, before.version).unwrap();
+
+    let stored = task::get_state(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(stored.status, TaskStatus::Running);
+    assert_eq!(stored.current, next.current);
+    assert_eq!(stored.completed, next.completed);
+    assert_eq!(stored.blocked, next.blocked);
+    assert_eq!(stored.active_files, next.active_files);
+    assert_eq!(stored.active_symbols, next.active_symbols);
+    assert_eq!(stored.unresolved, next.unresolved);
+    assert_eq!(stored.version, before.version + 1);
+}
+
+#[test]
+fn replacing_execution_state_cannot_touch_the_contract() {
+    // The type carries the invariant. `TaskState` has no objective, so no
+    // argument to this path can rewrite one — the assertion is that a full
+    // state replacement leaves the contract byte-identical and its own version
+    // untouched.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let contract_before = task::get(&reader, b.task_id).unwrap().unwrap();
+    let before = task::get_state(&reader, b.task_id).unwrap().unwrap();
+
+    let mut next = before.clone();
+    next.version = before.version + 1;
+    next.status = TaskStatus::Completed;
+    replace_state(&h, &before, &next, before.version).unwrap();
+
+    let contract_after = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(contract_after, contract_before);
+    assert_eq!(contract_after.contract_version, 1);
+    assert_eq!(contract_after.amended_at, None);
+}
+
+#[test]
+fn a_stale_execution_state_replacement_is_refused() {
+    // Late model output must not overwrite newer state.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let before = task::get_state(&reader, b.task_id).unwrap().unwrap();
+
+    let mut first = before.clone();
+    first.version = before.version + 1;
+    first.status = TaskStatus::Running;
+    replace_state(&h, &before, &first, before.version).unwrap();
+
+    // A second writer that still believes the row is at the original version.
+    let mut late = before.clone();
+    late.version = before.version + 1;
+    late.status = TaskStatus::Blocked;
+    let err = replace_state(&h, &before, &late, before.version).unwrap_err();
+    assert!(
+        matches!(err, StoreError::VersionConflict { .. }),
+        "expected a version conflict, got {err}"
+    );
+
+    let stored = task::get_state(&reader, b.task_id).unwrap().unwrap();
+    assert_eq!(
+        stored.status,
+        TaskStatus::Running,
+        "the winning write must survive"
+    );
+}
+
+#[test]
+fn a_successor_that_does_not_follow_its_base_is_refused() {
+    // A caller that computed its successor from a different base gets a
+    // conflict rather than a silent renumbering, so the version sequence stays
+    // a real record of how many updates happened.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let before = task::get_state(&reader, b.task_id).unwrap().unwrap();
+
+    let mut skipped = before.clone();
+    skipped.version = before.version + 7;
+    let err = replace_state(&h, &before, &skipped, before.version).unwrap_err();
+    assert!(
+        matches!(err, StoreError::VersionConflict { .. }),
+        "got {err}"
+    );
+
+    assert_eq!(
+        task::get_state(&reader, b.task_id).unwrap().unwrap(),
+        before,
+        "nothing was written"
+    );
+}
+
+#[test]
+fn a_session_can_be_pointed_at_a_different_task() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let session = session::get(&reader, b.session_id).unwrap().unwrap();
+    assert_eq!(session.current_task_id, Some(b.task_id));
+
+    let second = plain_task(&h, b.session_id, "a second piece of work");
+    insert_task(&h, &second).unwrap();
+
+    h.writer
+        .commit(
+            h.user_message(b.session_id, "now do the other thing"),
+            vec![StateMutation::SetSessionCurrentTask {
+                session_id: b.session_id,
+                task_id: Some(second.id),
+                expected_version: session.version,
+            }],
+        )
+        .unwrap();
+
+    let moved = session::get(&reader, b.session_id).unwrap().unwrap();
+    assert_eq!(moved.current_task_id, Some(second.id));
+    assert_eq!(moved.version, session.version + 1);
 }

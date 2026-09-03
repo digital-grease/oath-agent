@@ -353,6 +353,81 @@ pub(crate) fn set_plan_ref(
     )
 }
 
+/// Replace a task's execution state with a validated successor.
+///
+/// The whole record rather than a field-by-field patch, and that is the point:
+/// [`TaskState`] has no contract field to write, so a caller reaching this
+/// function *cannot* amend the objective, the deliverable, or the success
+/// criteria however it builds its argument. The amendment path is
+/// [`super::super::StateMutation::AmendTaskContract`], and nothing a model
+/// produces reaches it.
+///
+/// `next.version` must be exactly `expected_version + 1`. A caller that computed
+/// its successor from a different base is rejected rather than silently
+/// renumbered.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::VersionConflict`] if another writer moved first
+/// or if `next.version` does not follow `expected_version`,
+/// [`crate::StoreError::NotFound`] if the task has no state, and
+/// [`crate::StoreError::Invalid`] if `next` is for a different task.
+pub(crate) fn replace_state(
+    tx: &Transaction<'_>,
+    next: &TaskState,
+    expected_version: u64,
+    now: Timestamp,
+) -> StoreResult<u64> {
+    if next.version != expected_version + 1 {
+        return Err(StoreError::VersionConflict {
+            entity: STATE_ENTITY,
+            id: next.task_id.to_string(),
+            expected: expected_version,
+            actual: next.version,
+        });
+    }
+    let id = next.task_id.to_string();
+    apply_versioned_update(
+        tx,
+        VersionedTable {
+            entity: STATE_ENTITY,
+            table: STATE_TABLE,
+            key_column: "task_id",
+        },
+        &id,
+        expected_version,
+        "UPDATE task_state SET status = ?1, current_plan_task_id = ?2, current_plan_version = ?3,
+                               active_constraint_ids = ?4, completed = ?5, current = ?6,
+                               blocked = ?7, active_files = ?8, active_symbols = ?9,
+                               active_artifacts = ?10, unresolved = ?11, source_events = ?12,
+                               updated_at = ?13, version = version + 1
+         WHERE task_id = ?14 AND version = ?15",
+        params![
+            enum_to_sql(&next.status)?,
+            next.current_plan_ref.map(|r| r.task_id.to_string()),
+            next.current_plan_ref
+                .map(|r| u64_to_sql(STATE_TABLE, "current_plan_version", r.version))
+                .transpose()?,
+            json_to_sql(
+                STATE_TABLE,
+                "active_constraint_ids",
+                &next.active_constraint_ids
+            )?,
+            json_to_sql(STATE_TABLE, "completed", &next.completed)?,
+            json_to_sql(STATE_TABLE, "current", &next.current)?,
+            json_to_sql(STATE_TABLE, "blocked", &next.blocked)?,
+            json_to_sql(STATE_TABLE, "active_files", &next.active_files)?,
+            json_to_sql(STATE_TABLE, "active_symbols", &next.active_symbols)?,
+            json_to_sql(STATE_TABLE, "active_artifacts", &next.active_artifacts)?,
+            json_to_sql(STATE_TABLE, "unresolved", &next.unresolved)?,
+            json_to_sql(STATE_TABLE, "source_events", &next.source_events)?,
+            now.to_rfc3339(),
+            &id,
+            u64_to_sql(STATE_TABLE, "version", expected_version)?
+        ],
+    )
+}
+
 /// Read a task's execution state.
 ///
 /// # Errors

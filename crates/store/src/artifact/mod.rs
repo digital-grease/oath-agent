@@ -20,4 +20,5 @@ mod local_cas;
 pub use catalog::{ArtifactCatalog, GcCandidate, SqliteArtifactCatalog};
 pub use local_cas::{
     ArtifactStore, DEDUP_SENSITIVITY_CEILING, LocalCasArtifactStore, PutRequest, SearchHit,
+    content_digest,
 };
