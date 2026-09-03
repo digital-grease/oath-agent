@@ -415,6 +415,10 @@ impl ProviderAdapter for ScriptedModel {
         self.constraints.clone()
     }
 
+    fn estimate_text_tokens(&self, text: &str) -> u64 {
+        (text.chars().count() as u64).div_ceil(self.chars_per_token)
+    }
+
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
         let chars: usize = request
             .context

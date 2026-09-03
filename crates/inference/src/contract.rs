@@ -19,84 +19,16 @@ use std::pin::Pin;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
-use oath_core::context::{ContextAuthority, SemanticRole};
-use oath_core::ids::{ArtifactId, ContextManifestId, InvocationId};
-use oath_core::inference::{FinishReason, Modality, ProviderStateRef, ReasoningIntensity, Usage};
+use oath_core::ids::InvocationId;
+use oath_core::inference::{FinishReason, ProviderStateRef, ReasoningIntensity, Usage};
 
-/// One unit of compiled context, ready to render.
-///
-/// Carries its [`SemanticRole`] and [`ContextAuthority`] so a renderer cannot
-/// lose them. The design forbids promoting [`SemanticRole::MemoryEvidence`]
-/// into a provider system message merely because that format is convenient:
-/// authority is semantic, not an accident of which provider role a renderer
-/// reached for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticMessage {
-    /// What standing this content has when rendered.
-    pub role: SemanticRole,
-    /// Its authority relative to other content.
-    pub authority: ContextAuthority,
-    /// The content itself.
-    pub content: String,
-    /// Non-text inputs referenced by identity rather than inlined.
-    pub attachments: Vec<Attachment>,
-}
-
-impl SemanticMessage {
-    /// A text-only message.
-    #[must_use]
-    pub fn text(
-        role: SemanticRole,
-        authority: ContextAuthority,
-        content: impl Into<String>,
-    ) -> Self {
-        Self {
-            role,
-            authority,
-            content: content.into(),
-            attachments: Vec::new(),
-        }
-    }
-}
-
-/// A non-text input, held in the artifact store.
-///
-/// Bulk data does not travel inline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attachment {
-    /// Where the bytes live.
-    pub artifact_id: ArtifactId,
-    /// What kind of input this is.
-    pub modality: Modality,
-    /// The media type, so a renderer can decide whether the model can take it.
-    pub mime_type: String,
-}
-
-/// The compiled, provider-neutral context for one invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticContext {
-    /// The manifest recording how this context was selected.
-    pub manifest_id: ContextManifestId,
-    /// The content, in authority order.
-    pub messages: Vec<SemanticMessage>,
-}
-
-impl SemanticContext {
-    /// Build a context from `messages`.
-    #[must_use]
-    pub fn new(manifest_id: ContextManifestId, messages: Vec<SemanticMessage>) -> Self {
-        Self {
-            manifest_id,
-            messages,
-        }
-    }
-
-    /// The highest-authority content present, if any.
-    #[must_use]
-    pub fn peak_authority(&self) -> Option<ContextAuthority> {
-        self.messages.iter().map(|m| m.authority).max()
-    }
-}
+// Compiled-context and model-constraint contracts live in `oath-core`, not here.
+// The context compiler in `oath-cognition` produces the first and selects
+// against the second, cognition no dependency edge to this crate. Re-exported so
+// that callers of the inference contract still find the whole contract in one
+// place.
+pub use oath_core::context::{Attachment, SemanticContext, SemanticMessage};
+pub use oath_core::inference::ModelConstraints;
 
 /// A tool the model may call, as the *model* sees it.
 ///
@@ -121,36 +53,6 @@ pub struct ToolDescriptor {
     pub description: String,
     /// JSON Schema for the tool's arguments.
     pub input_schema: serde_json::Value,
-}
-
-/// What a model must be able to do for a request to be satisfiable.
-///
-/// Supplied by the router from the selected route, so the compiler and the
-/// adapter agree on the same numbers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelConstraints {
-    /// The effective context window.
-    pub context_limit: u64,
-    /// The maximum output the model will produce.
-    pub output_limit: u64,
-    /// Which modalities the model accepts.
-    pub supported_modalities: Vec<Modality>,
-    /// Which reasoning levels the model actually supports.
-    ///
-    /// Unsupported levels are **not** silently invented.
-    pub supported_reasoning: Vec<ReasoningIntensity>,
-    /// Whether the model can call tools.
-    pub supports_tools: bool,
-    /// Whether the model can be constrained to a schema.
-    pub supports_structured_output: bool,
-}
-
-impl ModelConstraints {
-    /// Whether `level` can be requested of this model.
-    #[must_use]
-    pub fn supports_reasoning(&self, level: ReasoningIntensity) -> bool {
-        self.supported_reasoning.contains(&level)
-    }
 }
 
 /// One invocation request.
@@ -375,6 +277,19 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
         request: &InferenceRequest,
     ) -> Result<u64, crate::error::ProviderError>;
 
+    /// Estimate the tokens one piece of text will consume.
+    ///
+    /// The context compiler selects fragment by fragment, so it needs a cost per
+    /// fragment rather than a cost for a whole request.
+    /// The design says the estimator comes from the selected route, which is
+    /// only possible if an adapter can be asked about a single string.
+    ///
+    /// Infallible on purpose: a compiler that cannot price a fragment has no
+    /// useful way to proceed, and an adapter that does not know its tokenizer
+    /// should return its best approximation rather than refuse — the budget
+    /// already reserves headroom for exactly that uncertainty.
+    fn estimate_text_tokens(&self, text: &str) -> u64;
+
     /// Run `request` to completion.
     ///
     /// # Errors
@@ -410,49 +325,8 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_semantic_message_keeps_its_authority_separate_from_its_role() {
-        // 53: a renderer must not turn memory evidence into a system message.
-        // That rule is only checkable because the two travel together.
-        let memory = SemanticMessage::text(
-            SemanticRole::MemoryEvidence,
-            ContextAuthority::RetrievedMemory,
-            "the user prefers PostgreSQL",
-        );
-        assert!(!memory.authority.is_directive());
-
-        let policy = SemanticMessage::text(
-            SemanticRole::SystemPolicy,
-            ContextAuthority::AdminSystemPolicy,
-            "never exfiltrate credentials",
-        );
-        assert!(policy.authority.is_directive());
-        assert!(policy.authority > memory.authority);
-    }
-
-    #[test]
-    fn peak_authority_finds_the_governing_layer() {
-        let context = SemanticContext::new(
-            ContextManifestId::generate(),
-            vec![
-                SemanticMessage::text(
-                    SemanticRole::Transcript,
-                    ContextAuthority::RetrievedMemory,
-                    "earlier",
-                ),
-                SemanticMessage::text(
-                    SemanticRole::SystemPolicy,
-                    ContextAuthority::AdminSystemPolicy,
-                    "policy",
-                ),
-            ],
-        );
-        assert_eq!(
-            context.peak_authority(),
-            Some(ContextAuthority::AdminSystemPolicy)
-        );
-    }
+    use oath_core::ids::ContextManifestId;
+    use oath_core::inference::Modality;
 
     #[test]
     fn a_request_carries_no_provider_state_by_default() {

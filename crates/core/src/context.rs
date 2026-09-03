@@ -170,20 +170,37 @@ pub enum ContextPriority {
 impl ContextPriority {
     /// Whether dropping this class would violate.
     ///
-    /// P0 and P1 are never silently omitted; the compiler returns
-    /// `ContextUnsatisfied` instead (context compiler).
+    /// The floor is **P0, P1 and P2**. The design says so twice, in the same
+    /// words both times: "If mandatory P0/P1/P2 information cannot fit, it
+    /// returns `ContextUnsatisfied`", "If compiler cannot fit required P0/P1/P2:
+    /// return `ContextUnsatisfied`".
+    ///
+    /// P2 is the anchors class — the objective, the plan, the active
+    /// constraints, the execution state. Leaving it out of the floor means a
+    /// model can be invoked without being told what it was asked to do, with the
+    /// omission recorded as an ordinary budget exclusion. An earlier version of
+    /// this function admitted only P0 and P1 while citing as its authority.
     #[must_use]
     pub const fn is_mandatory(self) -> bool {
-        matches!(self, Self::Policy | Self::CurrentIntent)
+        matches!(self, Self::Policy | Self::CurrentIntent | Self::Anchors)
     }
 }
 
 /// How much of a fragment is rendered.
 ///
 /// The compiler picks the cheapest level that preserves sufficient utility.
+///
+/// **Open, not closed**. Both introduce their levels with "Examples:", and they
+/// name `SYMBOLS`, `OUTLINE`, `DIGEST`, `FAILURES_ONLY` and `RELEVANT_RANGES` —
+/// this set is not a superset of those, and `Relevant` deliberately covers both
+/// "failures only" and "relevant ranges" rather than splitting a distinction
+/// nothing yet consumes. `#[non_exhaustive]` records that the vocabulary is
+/// expected to grow, so no reader may assume these six are all there will ever
+/// be. The design does not yet own this vocabulary; record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum Fidelity {
     /// Not rendered at all.
     Absent,
@@ -381,6 +398,90 @@ pub struct ContextManifest {
     pub created_at: Timestamp,
 }
 
+/// One unit of compiled context, ready to render.
+///
+/// Carries its [`SemanticRole`] and [`ContextAuthority`] so a renderer cannot
+/// lose them. The design forbids promoting [`SemanticRole::MemoryEvidence`] into
+/// a provider system message merely because that format is convenient: authority
+/// is semantic, not an accident of which provider role a renderer reached for.
+///
+/// This lives in `core` rather than in `oath-inference` because two crates on
+/// opposite sides of the dependency graph need it. The context compiler in
+/// `oath-cognition` produces it and the provider adapters in `oath-inference`
+/// consume it, those two no edge between them. Shared contracts therefore sit at
+/// the bottom, which is the resolution conformance record records for exactly
+/// this conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SemanticMessage {
+    /// What standing this content has when rendered.
+    pub role: SemanticRole,
+    /// Its authority relative to other content.
+    pub authority: ContextAuthority,
+    /// The content itself.
+    pub content: String,
+    /// Non-text inputs referenced by identity rather than inlined.
+    pub attachments: Vec<Attachment>,
+}
+
+impl SemanticMessage {
+    /// A text-only message.
+    #[must_use]
+    pub fn text(
+        role: SemanticRole,
+        authority: ContextAuthority,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role,
+            authority,
+            content: content.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// A non-text input, held in the artifact store.
+///
+/// Bulk data does not travel inline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Attachment {
+    /// Where the bytes live.
+    pub artifact_id: crate::ids::ArtifactId,
+    /// What kind of input this is.
+    pub modality: Modality,
+    /// The media type, so a renderer can decide whether the model can take it.
+    pub mime_type: String,
+}
+
+/// The compiled, provider-neutral context for one invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SemanticContext {
+    /// The manifest recording how this context was selected.
+    pub manifest_id: ContextManifestId,
+    /// The content, in authority order.
+    pub messages: Vec<SemanticMessage>,
+}
+
+impl SemanticContext {
+    /// Build a context from `messages`.
+    #[must_use]
+    pub fn new(manifest_id: ContextManifestId, messages: Vec<SemanticMessage>) -> Self {
+        Self {
+            manifest_id,
+            messages,
+        }
+    }
+
+    /// The highest-authority content present, if any.
+    #[must_use]
+    pub fn peak_authority(&self) -> Option<ContextAuthority> {
+        self.messages.iter().map(|m| m.authority).max()
+    }
+}
+
 /// Why final compilation could not satisfy mandatory context.
 ///
 /// Returned instead of silently omitting P0/P1 material (context compiler).
@@ -412,10 +513,17 @@ mod tests {
     }
 
     #[test]
-    fn only_policy_and_current_intent_are_mandatory() {
+    fn the_mandatory_floor_is_p0_p1_and_p2() {
+        // 13 both say P0/P1/P2. P2 is the anchors class, which carries the
+        // objective and the execution state — a model invoked without them does
+        // not know what it was asked to do.
         assert!(ContextPriority::Policy.is_mandatory());
         assert!(ContextPriority::CurrentIntent.is_mandatory());
-        assert!(!ContextPriority::Anchors.is_mandatory());
+        assert!(ContextPriority::Anchors.is_mandatory());
+
+        assert!(!ContextPriority::WorkingSet.is_mandatory());
+        assert!(!ContextPriority::RecentTail.is_mandatory());
+        assert!(!ContextPriority::HistoricalContext.is_mandatory());
         assert!(!ContextPriority::RecoverableDetail.is_mandatory());
     }
 
@@ -499,6 +607,49 @@ mod tests {
         let evidence = Authority::UserExplicit;
         assert!(!fragment_authority.is_directive());
         assert!(evidence.is_observational());
+    }
+
+    #[test]
+    fn a_semantic_message_keeps_its_authority_separate_from_its_role() {
+        // 53: a renderer must not turn memory evidence into a system message.
+        // That rule is only checkable because the two travel together.
+        let memory = SemanticMessage::text(
+            SemanticRole::MemoryEvidence,
+            ContextAuthority::RetrievedMemory,
+            "the user prefers PostgreSQL",
+        );
+        assert!(!memory.authority.is_directive());
+
+        let policy = SemanticMessage::text(
+            SemanticRole::SystemPolicy,
+            ContextAuthority::AdminSystemPolicy,
+            "never exfiltrate credentials",
+        );
+        assert!(policy.authority.is_directive());
+        assert!(policy.authority > memory.authority);
+    }
+
+    #[test]
+    fn peak_authority_finds_the_governing_layer() {
+        let context = SemanticContext::new(
+            ContextManifestId::generate(),
+            vec![
+                SemanticMessage::text(
+                    SemanticRole::Transcript,
+                    ContextAuthority::RetrievedMemory,
+                    "earlier",
+                ),
+                SemanticMessage::text(
+                    SemanticRole::SystemPolicy,
+                    ContextAuthority::AdminSystemPolicy,
+                    "policy",
+                ),
+            ],
+        );
+        assert_eq!(
+            context.peak_authority(),
+            Some(ContextAuthority::AdminSystemPolicy)
+        );
     }
 
     #[test]

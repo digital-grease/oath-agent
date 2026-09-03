@@ -322,6 +322,72 @@ pub struct RouteDecision {
     pub created_at: Timestamp,
 }
 
+/// What a model must be able to do for a request to be satisfiable.
+///
+/// Supplied by the router from the selected route, so the context compiler and
+/// the provider adapter agree on the same numbers.
+///
+/// It lives here rather than in `oath-inference` for the reason
+/// [`crate::context::SemanticMessage`] does: the compiler in `oath-cognition`
+/// must select fragments against these constraints, cognition no edge to
+/// inference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ModelConstraints {
+    /// The effective context window.
+    pub context_limit: u64,
+    /// The maximum output the model will produce.
+    pub output_limit: u64,
+    /// Which modalities the model accepts.
+    pub supported_modalities: Vec<Modality>,
+    /// Which reasoning levels the model actually supports.
+    ///
+    /// Unsupported levels are **not** silently invented.
+    pub supported_reasoning: Vec<ReasoningIntensity>,
+    /// Whether the model can call tools.
+    pub supports_tools: bool,
+    /// Whether the model can be constrained to a schema.
+    pub supports_structured_output: bool,
+}
+
+impl ModelConstraints {
+    /// Whether `level` can be requested of this model.
+    #[must_use]
+    pub fn supports_reasoning(&self, level: ReasoningIntensity) -> bool {
+        self.supported_reasoning.contains(&level)
+    }
+
+    /// A stable fingerprint of these constraints.
+    ///
+    /// Recorded on a [`crate::context::ContextManifest`] so a manifest can be
+    /// checked against the route it claims to have been compiled for. Derived
+    /// from the values rather than from an identity, because two routes with the
+    /// same numbers are interchangeable to the compiler and a manifest is a
+    /// record of what the compiler was working against.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let modalities: Vec<String> = self
+            .supported_modalities
+            .iter()
+            .map(|m| format!("{m:?}"))
+            .collect();
+        let reasoning: Vec<String> = self
+            .supported_reasoning
+            .iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        format!(
+            "ctx={};out={};mod={};reason={};tools={};schema={}",
+            self.context_limit,
+            self.output_limit,
+            modalities.join("+"),
+            reasoning.join("+"),
+            self.supports_tools,
+            self.supports_structured_output,
+        )
+    }
+}
+
 /// An opaque provider continuation handle.
 ///
 /// Provider thread IDs and reasoning continuation state may be stored, but they
