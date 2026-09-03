@@ -1,0 +1,607 @@
+//! Deterministic route selection.
+//!
+//! Routing is deterministic policy, not model judgement. V1 is a deterministic hard
+//! filter and a static quality score, route changes to be auditable.
+//!
+//! The design is what makes that last part real: every decision records the
+//! candidates it *excluded* and why. A router that reports only its winner cannot
+//! be debugged, because the interesting question when routing goes wrong is always
+//! about the candidate that should have won.
+//!
+//! # Order of operations
+//!
+//! ```text
+//! hard filter          eliminate candidates that cannot satisfy the request
+//!      ↓
+//! static score         rank the survivors
+//!      ↓
+//! deterministic tie    registration order
+//! ```
+//!
+//! Hard policy is never softened by scoring. A candidate eliminated by the filter
+//! does not come back because it scored well.
+//!
+//! # What does not do
+//!
+//! No health, no quota, no stickiness, no cost or latency weighting, no
+//! fallback chain, no user model pin. The design places all of those alongside the
+//! second provider that gives them something to choose between.
+//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit
+//! must be able to send the loop back to routing — and it is a re-filter rather
+//! than a fallback chain.
+
+use oath_core::context::ContextDemand;
+use oath_core::ids::{DeploymentId, RouteDecisionId};
+use oath_core::inference::{
+    InferenceIntent, ModelConstraints, ReasoningIntensity, RouteCandidate, RouteDecision,
+};
+use oath_core::time::Timestamp;
+
+use crate::catalog::{ModelRegistry, RegisteredDeployment};
+
+/// The policy version recorded on every decision this build makes.
+///
+/// **Provisional.** A `RouteDecision` a `policy_version` and does not say how it
+/// is minted. A build-scoped constant is the honest answer while the policy is
+/// compiled in: it changes when the policy changes, which is what the field is
+/// for. A configured policy will supply its own.
+pub const POLICY_VERSION: &str = "m1-static-deterministic";
+
+/// Why no route could be selected.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum RoutingError {
+    /// Every candidate was eliminated by the hard filter.
+    ///
+    /// Carries the candidates and their exclusion reasons, because "no route"
+    /// with no explanation is the least actionable failure a runtime can
+    /// report.
+    #[error("no deployment satisfies the request; {} candidate(s) excluded", candidates.len())]
+    NoCandidate {
+        /// What was considered, and why each was excluded.
+        candidates: Vec<RouteCandidate>,
+    },
+
+    /// The registry holds nothing at all.
+    #[error("no deployment is registered")]
+    EmptyRegistry,
+}
+
+/// The deterministic router.
+#[derive(Debug)]
+pub struct Router {
+    registry: ModelRegistry,
+}
+
+impl Router {
+    /// A router over `registry`.
+    #[must_use]
+    pub const fn new(registry: ModelRegistry) -> Self {
+        Self { registry }
+    }
+
+    /// The deployments it may choose from.
+    #[must_use]
+    pub const fn registry(&self) -> &ModelRegistry {
+        &self.registry
+    }
+
+    /// Choose a route for `intent`, given the pre-route `demand`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError::NoCandidate`] carrying every exclusion reason, or
+    /// [`RoutingError::EmptyRegistry`].
+    pub fn select(
+        &self,
+        id: RouteDecisionId,
+        intent: &InferenceIntent,
+        demand: &ContextDemand,
+        now: Timestamp,
+    ) -> Result<RouteDecision, RoutingError> {
+        self.select_excluding(id, intent, demand, &[], now)
+    }
+
+    /// Choose a route, ignoring deployments that have already been tried.
+    ///
+    /// When final compilation returns `ContextUnsatisfied`, the loop returns
+    /// the condition to routing so another compatible route can be considered.
+    /// Excluding the route that failed is what stops that becoming a loop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Router::select`].
+    pub fn reconsider(
+        &self,
+        id: RouteDecisionId,
+        intent: &InferenceIntent,
+        demand: &ContextDemand,
+        already_tried: &[DeploymentId],
+        now: Timestamp,
+    ) -> Result<RouteDecision, RoutingError> {
+        self.select_excluding(id, intent, demand, already_tried, now)
+    }
+
+    fn select_excluding(
+        &self,
+        id: RouteDecisionId,
+        intent: &InferenceIntent,
+        demand: &ContextDemand,
+        already_tried: &[DeploymentId],
+        now: Timestamp,
+    ) -> Result<RouteDecision, RoutingError> {
+        if self.registry.is_empty() {
+            return Err(RoutingError::EmptyRegistry);
+        }
+
+        let mut candidates: Vec<RouteCandidate> = Vec::new();
+        let mut viable: Vec<(&RegisteredDeployment, ReasoningIntensity, usize)> = Vec::new();
+
+        for (order, entry) in self.registry.deployments().iter().enumerate() {
+            let constraints = entry.adapter.constraints();
+            let exclusion = if already_tried.contains(&entry.id()) {
+                Some("already attempted for this invocation".to_owned())
+            } else {
+                hard_filter(&constraints, intent, demand)
+            };
+
+            match exclusion {
+                Some(reason) => candidates.push(RouteCandidate {
+                    model_id: entry.model_id(),
+                    deployment_id: entry.id(),
+                    score: None,
+                    exclusion_reason: Some(reason),
+                }),
+                None => {
+                    let effort = effective_reasoning(&constraints, intent)
+                        .expect("the hard filter admitted a supported level");
+                    candidates.push(RouteCandidate {
+                        model_id: entry.model_id(),
+                        deployment_id: entry.id(),
+                        score: Some(f64::from(entry.quality)),
+                        exclusion_reason: None,
+                    });
+                    viable.push((entry, effort, order));
+                }
+            }
+        }
+
+        // Highest score wins; registration order breaks a tie. Both halves are
+        // total orders over integers, so there is no floating-point comparison
+        // deciding a route.
+        let winner = viable
+            .into_iter()
+            .max_by_key(|(entry, _, order)| (entry.quality, std::cmp::Reverse(*order)));
+
+        let Some((entry, reasoning_effort, _)) = winner else {
+            return Err(RoutingError::NoCandidate { candidates });
+        };
+
+        Ok(RouteDecision {
+            id,
+            inference_intent_id: intent.id,
+            selected_model_id: entry.model_id(),
+            selected_deployment_id: entry.id(),
+            // Credential selection is auditable and, at, empty: there is no
+            // credential pool because there is no live provider to authenticate
+            // to. The design fills it.
+            selected_credential_binding_id: None,
+            candidates,
+            reasoning_effort,
+            policy_version: POLICY_VERSION.to_owned(),
+            created_at: now,
+        })
+    }
+}
+
+/// Why `constraints` cannot satisfy the request, or `None` if they can.
+///
+/// Hard filter. Every check here is a *capability* question the deployment
+/// either answers or does not; nothing here is a preference, which is what keeps
+/// true.
+fn hard_filter(
+    constraints: &ModelConstraints,
+    intent: &InferenceIntent,
+    demand: &ContextDemand,
+) -> Option<String> {
+    let requirements = &intent.requirements;
+
+    let reserve = demand
+        .minimum_output_capacity
+        .unwrap_or(demand.expected_output_tokens);
+    if reserve > constraints.output_limit {
+        return Some(format!(
+            "output limit {} is below the {reserve} tokens the invocation reserves",
+            constraints.output_limit
+        ));
+    }
+    let needed = demand.estimated_mandatory_tokens.saturating_add(reserve);
+    if needed > constraints.context_limit {
+        return Some(format!(
+            "context limit {} cannot hold {needed} mandatory tokens plus the output reserve",
+            constraints.context_limit
+        ));
+    }
+    if let Some(minimum) = requirements.min_context_tokens
+        && constraints.context_limit < minimum
+    {
+        return Some(format!(
+            "context limit {} is below the required {minimum}",
+            constraints.context_limit
+        ));
+    }
+    if let Some(minimum) = requirements.min_output_tokens
+        && constraints.output_limit < minimum
+    {
+        return Some(format!(
+            "output limit {} is below the required {minimum}",
+            constraints.output_limit
+        ));
+    }
+    if (requirements.requires_tools || !demand.tool_requirements.is_empty())
+        && !constraints.supports_tools
+    {
+        return Some("the deployment does not support tool calling".to_owned());
+    }
+    if (requirements.requires_structured_output || demand.structured_output_required)
+        && !constraints.supports_structured_output
+    {
+        return Some("the deployment does not support structured output".to_owned());
+    }
+    for modality in requirements
+        .required_modalities
+        .iter()
+        .chain(demand.modality_requirements.iter())
+    {
+        if !constraints.supported_modalities.contains(modality) {
+            return Some(format!("the deployment does not accept {modality:?}"));
+        }
+    }
+    if effective_reasoning(constraints, intent).is_none() {
+        return Some(
+            match intent.desired_reasoning.or(requirements.desired_reasoning) {
+                Some(level) => format!("the deployment does not support reasoning level {level:?}"),
+                None => "the deployment advertises no reasoning level".to_owned(),
+            },
+        );
+    }
+    None
+}
+
+/// The reasoning level this deployment will actually be asked for.
+///
+/// "Adapters map only to the levels a provider actually supports. Unsupported
+/// levels are **not** silently invented unless policy explicitly permits
+/// approximation."
+///
+/// No policy in this build permits approximation, so there is no downgrade path:
+/// a requested level the deployment does not advertise eliminates the candidate,
+/// and it is the router's job to find one that does support it rather than to
+/// quietly ask for something else. When nothing is requested, the lowest
+/// advertised level is used, which asks for the least rather than assuming a
+/// default the profile never expressed.
+fn effective_reasoning(
+    constraints: &ModelConstraints,
+    intent: &InferenceIntent,
+) -> Option<ReasoningIntensity> {
+    match intent
+        .desired_reasoning
+        .or(intent.requirements.desired_reasoning)
+    {
+        Some(level) => constraints.supports_reasoning(level).then_some(level),
+        None => constraints.supported_reasoning.iter().copied().min(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::RegisteredDeployment;
+    use crate::scripted::ScriptedModel;
+    use oath_core::ids::{
+        AgentId, ContextDemandId, DeploymentId, InferenceIntentId, ModelId, SessionId, TurnId,
+    };
+    use oath_core::inference::{
+        CapabilityClaimSource, DeploymentDescriptor, InferenceRequirements, Modality,
+        ModelDescriptor, WorkloadClass,
+    };
+    use std::sync::Arc;
+
+    fn entry(constraints: ModelConstraints, quality: u32) -> RegisteredDeployment {
+        let model_id = ModelId::generate();
+        RegisteredDeployment::new(
+            ModelDescriptor {
+                id: model_id,
+                family: "scripted".into(),
+                version: "1".into(),
+                modalities: constraints.supported_modalities.clone(),
+                context_limit: constraints.context_limit,
+                output_limit: constraints.output_limit,
+                capability_claim_source: CapabilityClaimSource::Declared,
+            },
+            DeploymentDescriptor {
+                id: DeploymentId::generate(),
+                model_id,
+                provider: "scripted".into(),
+                endpoint: "in-process".into(),
+                region: None,
+                credential_pool_id: None,
+                service_tier: None,
+                policy_tags: Vec::new(),
+                capability_claim_source: CapabilityClaimSource::Declared,
+            },
+            Arc::new(ScriptedModel::new(Vec::new()).with_constraints(constraints)),
+        )
+        .with_quality(quality)
+    }
+
+    fn constraints(context_limit: u64, tools: bool) -> ModelConstraints {
+        ModelConstraints {
+            context_limit,
+            output_limit: 8_192,
+            supported_modalities: vec![Modality::Text],
+            supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
+            supports_tools: tools,
+            supports_structured_output: true,
+        }
+    }
+
+    fn intent(requirements: InferenceRequirements) -> InferenceIntent {
+        InferenceIntent {
+            id: InferenceIntentId::generate(),
+            workload_class: WorkloadClass::AgentForeground,
+            agent_id: None,
+            task_id: None,
+            budget_id: None,
+            context_demand_id: None,
+            desired_reasoning: requirements.desired_reasoning,
+            requirements,
+            created_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    fn demand(mandatory: u64, tools: Vec<String>) -> ContextDemand {
+        ContextDemand {
+            id: ContextDemandId::generate(),
+            session_id: SessionId::generate(),
+            turn_id: TurnId::generate(),
+            agent_id: AgentId::generate(),
+            task_id: None,
+            mandatory_semantic_roles: Vec::new(),
+            estimated_mandatory_tokens: mandatory,
+            estimated_desired_tokens: 0,
+            expected_output_tokens: 2_048,
+            minimum_output_capacity: Some(2_048),
+            modality_requirements: vec![Modality::Text],
+            tool_requirements: tools,
+            structured_output_required: false,
+            stable_prefix_fingerprint: None,
+            cache_affinity_hint: None,
+            created_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn the_highest_scoring_viable_deployment_wins() {
+        let weak = entry(constraints(128_000, true), 10);
+        let strong = entry(constraints(128_000, true), 90);
+        let wanted = strong.id();
+        let router = Router::new(ModelRegistry::new(vec![weak, strong]));
+
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, wanted);
+        assert_eq!(decision.policy_version, POLICY_VERSION);
+    }
+
+    #[test]
+    fn a_tie_is_broken_by_registration_order() {
+        // Deterministic policy needs a total order. Without this, two equally
+        // scored deployments would route by whatever the iterator felt like.
+        let first = entry(constraints(128_000, true), 50);
+        let second = entry(constraints(128_000, true), 50);
+        let wanted = first.id();
+        let router = Router::new(ModelRegistry::new(vec![first, second]));
+        for _ in 0..4 {
+            let decision = router
+                .select(
+                    RouteDecisionId::generate(),
+                    &intent(InferenceRequirements::default()),
+                    &demand(100, Vec::new()),
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap();
+            assert_eq!(decision.selected_deployment_id, wanted);
+        }
+    }
+
+    #[test]
+    fn every_candidate_is_recorded_with_its_exclusion_reason() {
+        // Routing is inspectable, or it is not debuggable.
+        let small = entry(constraints(1_000, true), 100);
+        let usable = entry(constraints(128_000, true), 10);
+        let small_id = small.id();
+        let router = Router::new(ModelRegistry::new(vec![small, usable]));
+
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(5_000, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+
+        assert_eq!(decision.candidates.len(), 2);
+        let excluded = decision
+            .candidates
+            .iter()
+            .find(|c| c.deployment_id == small_id)
+            .unwrap();
+        assert!(excluded.score.is_none());
+        assert!(
+            excluded
+                .exclusion_reason
+                .as_deref()
+                .unwrap()
+                .contains("context limit"),
+            "an exclusion says which check failed"
+        );
+    }
+
+    #[test]
+    fn hard_policy_is_not_softened_by_a_high_score() {
+        // 52. The excluded deployment scores nine times higher and still loses,
+        // because it cannot do what was asked.
+        let no_tools = entry(constraints(128_000, false), 900);
+        let tools = entry(constraints(128_000, true), 100);
+        let wanted = tools.id();
+        let router = Router::new(ModelRegistry::new(vec![no_tools, tools]));
+
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements {
+                    requires_tools: true,
+                    ..Default::default()
+                }),
+                &demand(100, vec!["inspect.file".into()]),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, wanted);
+    }
+
+    #[test]
+    fn an_unsupported_reasoning_level_excludes_rather_than_approximates() {
+        // Unsupported levels are not silently invented. The candidate supports
+        // OFF and MEDIUM; asking for MAX must not quietly become MEDIUM.
+        let only = entry(constraints(128_000, true), 100);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let error = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements {
+                    desired_reasoning: Some(ReasoningIntensity::Max),
+                    ..Default::default()
+                }),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        match error {
+            RoutingError::NoCandidate { candidates } => {
+                assert!(
+                    candidates[0]
+                        .exclusion_reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("reasoning level")
+                );
+            }
+            other => panic!("expected no candidate, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_supported_reasoning_level_is_requested_exactly() {
+        let only = entry(constraints(128_000, true), 100);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements {
+                    desired_reasoning: Some(ReasoningIntensity::Medium),
+                    ..Default::default()
+                }),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.reasoning_effort, ReasoningIntensity::Medium);
+    }
+
+    #[test]
+    fn asking_for_nothing_asks_for_the_least() {
+        // A profile that expresses no reasoning requirement should not have one
+        // chosen for it, and the cheapest advertised level is the closest thing
+        // to not choosing.
+        let only = entry(constraints(128_000, true), 100);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.reasoning_effort, ReasoningIntensity::Off);
+    }
+
+    #[test]
+    fn reconsidering_skips_what_already_failed() {
+        // 20: a compilation that cannot fit sends the loop back to routing.
+        // Handing back the same route would make that a loop.
+        let first = entry(constraints(16_000, true), 100);
+        let second = entry(constraints(128_000, true), 10);
+        let first_id = first.id();
+        let second_id = second.id();
+        let router = Router::new(ModelRegistry::new(vec![first, second]));
+
+        let initial = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(initial.selected_deployment_id, first_id);
+
+        let again = router
+            .reconsider(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                &[first_id],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(again.selected_deployment_id, second_id);
+        assert!(
+            again
+                .candidates
+                .iter()
+                .find(|c| c.deployment_id == first_id)
+                .unwrap()
+                .exclusion_reason
+                .as_deref()
+                .unwrap()
+                .contains("already attempted")
+        );
+    }
+
+    #[test]
+    fn an_empty_registry_is_a_distinct_failure() {
+        // "Nothing is configured" and "nothing qualified" call for different
+        // responses from an operator.
+        let router = Router::new(ModelRegistry::default());
+        assert_eq!(
+            router
+                .select(
+                    RouteDecisionId::generate(),
+                    &intent(InferenceRequirements::default()),
+                    &demand(100, Vec::new()),
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap_err(),
+            RoutingError::EmptyRegistry
+        );
+    }
+}

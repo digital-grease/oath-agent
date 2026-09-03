@@ -1,0 +1,172 @@
+//! A serialized form for [`ScriptedModel`](crate::scripted::ScriptedModel).
+//!
+//! The design requires a provider-neutral scripted model for deterministic
+//! agent-loop testing. A Rust test builds one in code; anything outside the test
+//! binary — the CLI driving the vertical slice, an evaluation fixture — needs
+//! the same script as data.
+//!
+//! **This is a development affordance, not a product surface.** No document in
+//! the design suite specifies a script file, so nothing here is a public
+//! contract: it exists because ships a CLI and no live provider adapter, and a
+//! person exercising the loop needs some way to say what the model should do.
+//! When a live adapter lands, this stops being the only way to run a session and
+//! becomes what it reads like — a fixture format.
+
+use oath_core::inference::FinishReason;
+use serde::{Deserialize, Serialize};
+
+use crate::contract::InferenceOutputItem;
+use crate::error::{ErrorClass, ProviderError};
+use crate::scripted::{ScriptedResponse, ScriptedTurn};
+
+/// A whole script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptFile {
+    /// The turns, in the order the model will answer them.
+    pub turns: Vec<ScriptedTurnFile>,
+}
+
+/// One scripted turn, as data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
+pub enum ScriptedTurnFile {
+    /// Produce output and finish.
+    Respond {
+        /// The normalized output items.
+        items: Vec<InferenceOutputItem>,
+        /// Why generation stopped.
+        #[serde(default = "default_finish_reason")]
+        finish_reason: FinishReason,
+    },
+    /// Fail with a normalized error class.
+    Fail {
+        /// Which class.
+        class: ErrorClass,
+        /// What to say about it.
+        message: String,
+    },
+}
+
+const fn default_finish_reason() -> FinishReason {
+    FinishReason::Stop
+}
+
+impl ScriptFile {
+    /// Parse a script.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `serde_json` error, which names the offending
+    /// field. A script is written by a person, so the error is for a person.
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// The turns, as the scripted model wants them.
+    #[must_use]
+    pub fn into_turns(self) -> Vec<ScriptedTurn> {
+        self.turns
+            .into_iter()
+            .map(|turn| match turn {
+                ScriptedTurnFile::Respond {
+                    items,
+                    finish_reason,
+                } => ScriptedResponse {
+                    items,
+                    finish_reason,
+                    usage: oath_core::inference::Usage::default(),
+                    provider_state: None,
+                    provider_request_id: None,
+                    provider_response_id: None,
+                }
+                .into_turn(),
+                ScriptedTurnFile::Fail { class, message } => {
+                    ScriptedTurn::Fail(ProviderError::new(class, message))
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ToolCall;
+
+    #[test]
+    fn a_script_of_a_tool_call_then_an_answer_parses() {
+        let json = r#"{
+          "turns": [
+            {
+              "kind": "RESPOND",
+              "finish_reason": "TOOL_CALL",
+              "items": [
+                {
+                  "kind": "TOOL_CALL",
+                  "call_id": "1",
+                  "name": "inspect.file",
+                  "arguments": "{\"path\":\"src/lib.rs\"}"
+                }
+              ]
+            },
+            {
+              "kind": "RESPOND",
+              "items": [{ "kind": "ASSISTANT_TEXT", "text": "it subtracts" }]
+            }
+          ]
+        }"#;
+        let turns = ScriptFile::parse(json).unwrap().into_turns();
+        assert_eq!(turns.len(), 2);
+        match &turns[0] {
+            ScriptedTurn::Respond(response) => {
+                assert_eq!(response.finish_reason, FinishReason::ToolCall);
+                assert_eq!(
+                    response.items,
+                    vec![InferenceOutputItem::ToolCall(ToolCall {
+                        call_id: "1".into(),
+                        name: "inspect.file".into(),
+                        arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                    })]
+                );
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_turn_carries_its_normalized_class() {
+        let json = r#"{"turns":[{"kind":"FAIL","class":"RATE_LIMIT","message":"slow down"}]}"#;
+        let turns = ScriptFile::parse(json).unwrap().into_turns();
+        match &turns[0] {
+            ScriptedTurn::Fail(error) => {
+                assert_eq!(error.class, ErrorClass::RateLimit);
+                assert!(error.to_string().contains("slow down"));
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_field_is_reported_rather_than_ignored() {
+        // A script is hand-written, so a typo must be a loud failure rather
+        // than a turn that silently does something else.
+        let json = r#"{"turns":[{"kind":"RESPOND","itmes":[]}]}"#;
+        let error = ScriptFile::parse(json).unwrap_err();
+        assert!(error.to_string().contains("itmes"), "{error}");
+    }
+
+    #[test]
+    fn a_response_round_trips() {
+        let file = ScriptFile {
+            turns: vec![ScriptedTurnFile::Respond {
+                items: vec![InferenceOutputItem::AssistantText {
+                    text: "done".into(),
+                }],
+                finish_reason: FinishReason::Stop,
+            }],
+        };
+        let json = serde_json::to_string(&file).unwrap();
+        assert_eq!(ScriptFile::parse(&json).unwrap(), file);
+    }
+}
