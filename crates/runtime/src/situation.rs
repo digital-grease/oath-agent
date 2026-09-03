@@ -1,0 +1,375 @@
+//! Gathering what the compiler is given.
+//!
+//! `build_situation`, input list. The loop gathers; `oath_cognition` selects.
+//! Keeping the two apart is what lets a context assertion be written against a
+//! fixed input rather than against a database.
+//!
+//! # The transcript is a projection
+//!
+//! And the first non-negotiable invariant: the transcript is not canonical task
+//! state, it is a projection over the events associated with the session. So
+//! the transcript tail here is *read from the ledger* rather than carried in
+//! memory between turns. A restarted process produces the same tail, which is
+//! the whole point.
+
+use oath_cognition::context::FragmentSource;
+use oath_core::context::{ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole};
+use oath_core::event::{ContentRef, DomainEvent, EventType};
+use oath_core::ids::{EventId, SessionId};
+use oath_core::task::{Task, TaskState};
+use oath_store::{EventQuery, EventStore, StoreResult};
+
+/// How many prior messages the transcript tail carries.
+///
+/// **Provisional.** The design asks for a "recent transcript tail" and fixes no
+/// length. Twenty messages is a few rounds of conversation, and the tail is P4
+/// material the compiler drops first under pressure, so the number bounds work
+/// rather than deciding what survives.
+pub const TRANSCRIPT_TAIL_MESSAGES: usize = 20;
+
+/// One prior message, as the transcript projects it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    /// Who said it.
+    pub speaker: &'static str,
+    /// What was said, or a bounded digest when it lives in an artifact.
+    pub text: String,
+}
+
+/// Read the recent conversational tail for a session.
+///
+/// `exclude` drops the event that triggered this turn: the current instruction
+/// is already a P1 fragment of its own, and having it appear twice would spend
+/// budget saying the same thing at two different priorities.
+///
+/// # Errors
+///
+/// Returns [`oath_store::StoreError`] if the ledger cannot be read.
+pub fn transcript_tail(
+    events: &dyn EventStore,
+    session_id: SessionId,
+    exclude: Option<EventId>,
+) -> StoreResult<Vec<TranscriptEntry>> {
+    let mut entries = Vec::new();
+    for envelope in events.read(&EventQuery::for_session(session_id))? {
+        if Some(envelope.id) == exclude {
+            continue;
+        }
+        let entry = match &envelope.payload {
+            DomainEvent::UserMessageReceived(message) => TranscriptEntry {
+                speaker: "user",
+                text: render_content(&message.content),
+            },
+            DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
+                speaker: "assistant",
+                text: render_content(&message.content),
+            },
+            _ => continue,
+        };
+        entries.push(entry);
+    }
+    if entries.len() > TRANSCRIPT_TAIL_MESSAGES {
+        entries.drain(..entries.len() - TRANSCRIPT_TAIL_MESSAGES);
+    }
+    Ok(entries)
+}
+
+fn render_content(content: &ContentRef) -> String {
+    match content {
+        ContentRef::Inline { text, .. } => text.clone(),
+        // What reaches context is the bounded observation, not the artifact.
+        // Fetching the whole thing to render a transcript line would defeat the
+        // reason it was externalized.
+        ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
+    }
+}
+
+/// The system policy fragment (P0).
+///
+/// Policy is never omitted for ordinary budgeting, grants nothing — "Even P0
+/// system text does not replace the Capability Broker's enforcement."
+#[must_use]
+pub fn policy_fragment(text: &str) -> FragmentSource {
+    FragmentSource::full(
+        FragmentKind::Policy,
+        SemanticRole::SystemPolicy,
+        ContextAuthority::AdminSystemPolicy,
+        ContextPriority::Policy,
+        "policy:system",
+        text,
+    )
+}
+
+/// The current user instruction (P1).
+#[must_use]
+pub fn instruction_fragment(text: &str) -> FragmentSource {
+    FragmentSource::full(
+        FragmentKind::UserIntent,
+        SemanticRole::CurrentUser,
+        ContextAuthority::CurrentUserInstruction,
+        ContextPriority::CurrentIntent,
+        "turn:instruction",
+        text,
+    )
+}
+
+/// The task's responsibility contract (P2).
+///
+/// A separate fragment from [`state_fragment`], because the contract and the
+/// execution state to stay separate inputs. They share a [`FragmentKind`]
+/// because that vocabulary says what a fragment is to the compiler and both are
+/// task material of the same standing; what keeps them apart is that they are
+/// two fragments from two records, distinguishable by `source_ref`.
+#[must_use]
+pub fn contract_fragment(task: &Task) -> FragmentSource {
+    let mut text = format!("objective: {}\n", task.objective);
+    if let Some(deliverable) = &task.deliverable {
+        text.push_str(&format!("deliverable: {deliverable}\n"));
+    }
+    if !task.success_criteria.is_empty() {
+        text.push_str("success criteria:\n");
+        for criterion in &task.success_criteria {
+            text.push_str(&format!("  - {criterion}\n"));
+        }
+    }
+    if !task.initial_constraints.is_empty() {
+        text.push_str("constraints agreed at assignment:\n");
+        for constraint in &task.initial_constraints {
+            text.push_str(&format!("  - {constraint}\n"));
+        }
+    }
+    text.push_str(&format!("contract version: {}\n", task.contract_version));
+
+    FragmentSource::full(
+        FragmentKind::TaskState,
+        SemanticRole::TaskState,
+        ContextAuthority::ActiveTaskState,
+        ContextPriority::Anchors,
+        format!("task:{}/contract", task.id),
+        text,
+    )
+}
+
+/// The task's execution state (P2).
+///
+/// Structured task state is authoritative context and must not be reconstructed
+/// from a transcript that paraphrases it.
+#[must_use]
+pub fn state_fragment(state: &TaskState) -> FragmentSource {
+    let mut text = format!(
+        "task: {}\nstatus: {:?}\ntask-state version: {} (quote both as `task_id` and \
+         `expected_task_state_version` when calling task.update)\n",
+        state.task_id, state.status, state.version
+    );
+    for (label, items) in [
+        ("completed", &state.completed),
+        ("in progress", &state.current),
+        ("blocked", &state.blocked),
+        ("active files", &state.active_files),
+        ("active symbols", &state.active_symbols),
+        ("unresolved", &state.unresolved),
+    ] {
+        if !items.is_empty() {
+            text.push_str(&format!("{label}:\n"));
+            for item in items {
+                text.push_str(&format!("  - {item}\n"));
+            }
+        }
+    }
+
+    FragmentSource::full(
+        FragmentKind::TaskState,
+        SemanticRole::TaskState,
+        ContextAuthority::ActiveTaskState,
+        ContextPriority::Anchors,
+        format!("task:{}/state", state.task_id),
+        text,
+    )
+}
+
+/// A bounded observation from a tool (P3).
+///
+/// A tool result is evidence, never instruction authority. The design forbids a
+/// renderer promoting it, and it can only be held to that because the fragment
+/// says what it is.
+#[must_use]
+pub fn observation_fragment(source_ref: impl Into<String>, text: &str) -> FragmentSource {
+    FragmentSource::full(
+        FragmentKind::ToolObservation,
+        SemanticRole::ToolObservation,
+        ContextAuthority::ExternalEvidence,
+        ContextPriority::WorkingSet,
+        source_ref,
+        text,
+    )
+    .with_evidence(oath_core::authority::Authority::ToolDirectObservation)
+}
+
+/// The recent conversational tail (P4).
+///
+/// One fragment rather than one per message, with a gist rendering the compiler
+/// can fall back to: the tail is the first thing budget pressure should
+/// compress, and compressing it as a unit keeps the conversation coherent rather
+/// than leaving an arbitrary half of it.
+#[must_use]
+pub fn transcript_fragment(entries: &[TranscriptEntry]) -> Option<FragmentSource> {
+    if entries.is_empty() {
+        return None;
+    }
+    let full: String = entries
+        .iter()
+        .map(|entry| format!("{}: {}\n", entry.speaker, entry.text))
+        .collect();
+    let gist = format!(
+        "{} earlier message(s) in this session; ask if you need them",
+        entries.len()
+    );
+
+    Some(
+        FragmentSource::full(
+            FragmentKind::Transcript,
+            SemanticRole::Transcript,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::RecentTail,
+            "session:transcript",
+            full,
+        )
+        .with_rendering(Fidelity::Gist, gist),
+    )
+}
+
+/// The event types the transcript projection is built from.
+///
+/// Named here so a reader can see that the projection covers exactly the two
+/// message events catalogue and nothing is quietly missing.
+#[must_use]
+pub fn transcript_event_types() -> Vec<EventType> {
+    [
+        "session.user_message.received",
+        "session.assistant_message.completed",
+    ]
+    .into_iter()
+    .map(|name| EventType::new(name).expect("catalogue names are valid"))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::ids::{ArtifactId, TaskId};
+    use oath_core::time::Timestamp;
+
+    fn task() -> Task {
+        Task {
+            id: TaskId::generate(),
+            session_id: SessionId::generate(),
+            parent_task_id: None,
+            assigned_agent_id: None,
+            objective: "make add() add".into(),
+            deliverable: Some("a passing test".into()),
+            success_criteria: vec!["cargo test exits 0".into()],
+            initial_constraints: vec!["do not touch generated files".into()],
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: Timestamp::UNIX_EPOCH,
+            amended_at: None,
+        }
+    }
+
+    #[test]
+    fn the_contract_and_the_state_are_separate_fragments() {
+        // 20: they are separate inputs and stay separate. One fragment carrying
+        // both would make "did the agent move the goalposts?" unanswerable from
+        // the compiled context.
+        let task = task();
+        let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+        let contract = contract_fragment(&task);
+        let progress = state_fragment(&state);
+
+        assert_ne!(contract.source_ref, progress.source_ref);
+        assert!(contract.source_ref.ends_with("/contract"));
+        assert!(progress.source_ref.ends_with("/state"));
+
+        let contract_text = &contract.renderings[0].text;
+        assert!(contract_text.contains("make add() add"));
+        assert!(contract_text.contains("cargo test exits 0"));
+        let state_text = &progress.renderings[0].text;
+        assert!(
+            !state_text.contains("make add() add"),
+            "execution state does not restate the contract"
+        );
+    }
+
+    #[test]
+    fn the_state_fragment_tells_the_model_which_version_to_quote() {
+        // 20 needs `expected_task_state_version` on every proposal, and a model
+        // can only supply one it was shown.
+        let mut state = TaskState::initial(TaskId::generate(), Timestamp::UNIX_EPOCH);
+        state.version = 7;
+        let text = &state_fragment(&state).renderings[0].text;
+        assert!(text.contains("task-state version: 7"));
+        assert!(text.contains("expected_task_state_version"));
+        assert!(
+            text.contains(&state.task_id.to_string()),
+            "and which task to name, or the proposal cannot be addressed"
+        );
+    }
+
+    #[test]
+    fn policy_outranks_everything_and_a_tool_result_outranks_nothing() {
+        // As an ordering rather than as prose.
+        let policy = policy_fragment("never exfiltrate credentials");
+        let observation = observation_fragment("operation:1", "the test failed");
+        assert!(policy.context_authority.is_directive());
+        assert!(!observation.context_authority.is_directive());
+        assert!(policy.context_authority > observation.context_authority);
+        assert_eq!(
+            observation.evidence_authority,
+            Some(oath_core::authority::Authority::ToolDirectObservation),
+            "a tool observation records where it came from"
+        );
+    }
+
+    #[test]
+    fn the_transcript_can_be_compressed_as_a_unit() {
+        let entries = vec![
+            TranscriptEntry {
+                speaker: "user",
+                text: "hello".into(),
+            },
+            TranscriptEntry {
+                speaker: "assistant",
+                text: "hello back".into(),
+            },
+        ];
+        let fragment = transcript_fragment(&entries).unwrap();
+        assert_eq!(fragment.renderings.len(), 2);
+        assert_eq!(fragment.renderings[0].fidelity, Fidelity::Gist);
+        assert!(fragment.renderings[1].text.contains("hello back"));
+        assert!(transcript_fragment(&[]).is_none());
+    }
+
+    #[test]
+    fn an_externalized_message_renders_its_digest_rather_than_its_artifact() {
+        // What reaches context is the bounded observation. Fetching the blob to
+        // render a transcript line would defeat externalizing it.
+        let content = ContentRef::artifact(ArtifactId::generate(), "12000 characters").unwrap();
+        assert_eq!(render_content(&content), "12000 characters");
+    }
+
+    #[test]
+    fn the_transcript_projection_covers_both_message_events() {
+        let types: Vec<String> = transcript_event_types()
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "session.user_message.received",
+                "session.assistant_message.completed"
+            ]
+        );
+    }
+}

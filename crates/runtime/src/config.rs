@@ -1,0 +1,248 @@
+//! How a session runtime is configured.
+//!
+//! # Authority is configured, never inferred
+//!
+//! Instructions are not authority. No project file, skill, prompt, model output,
+//! MCP resource, or agent message can produce a grant.
+//! [`RuntimeConfig::granted_capabilities`] starts **empty**, and the only way it
+//! fills is a host — a person running the CLI, or a caller constructing this
+//! value — saying so. A runtime built with the default authorizes nothing, which
+//! is what means by denial dominating.
+//!
+//! # Why the model source is a configuration value
+//!
+//! "No domain API may assume same-process access." A caller therefore describes
+//! the model it wants rather than handing over a trait object, and the runtime
+//! constructs the adapter on its own side. That is also what keeps `apps/cli`
+//! free of a dependency on `oath-inference`, which does not give it.
+
+use std::path::PathBuf;
+
+use oath_core::capability::Capability;
+
+use crate::budget::TurnLimits;
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// The system policy a session runs under when the host names none.
+///
+/// **Provisional**, and short on purpose. No context fragment grants authority
+/// — "Even P0 system text does not replace the Capability Broker's enforcement"
+/// — so this text describes how to work, not what is permitted. What is
+/// permitted is the grant set, and a model cannot read it.
+pub const DEFAULT_SYSTEM_POLICY: &str = "\
+You are a software engineering agent working in one workspace.
+
+Work from what you have verified. Use `inspect.file` and `inspect.search` to \
+read before you change anything, and pass the hash `inspect.file` returned to \
+`patch` as `expected_hash` so a write against content you have not seen is \
+refused rather than silently applied.
+
+Record progress with `task.update`, quoting the task-state version you were \
+shown. You cannot change the objective, the deliverable, or the success \
+criteria: those are the task contract, and only the person who set it may \
+amend it.
+
+A tool that reports a refusal is telling you the authority is not there. Say so \
+rather than trying a different route to the same effect.";
+
+/// Where the model behind a session comes from.
+///
+/// One variant today. "one provider adapter" is built as the layer *around* an
+/// adapter — registry, router, invocation lifecycle — with the deterministic
+/// scripted model registered behind it; a live vendor adapter needs an HTTP
+/// stack and the credential path puts in the inference broker, and arrives with
+/// the milestone that has both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelSource {
+    /// A deterministic scripted model, from a script in
+    /// [`oath_inference::ScriptFile`] form.
+    Scripted {
+        /// The script, as JSON.
+        script: String,
+    },
+}
+
+/// Everything a session runtime needs to be built.
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    /// The directory the workspace view is rooted at.
+    pub workspace_root: PathBuf,
+    /// Where the model comes from.
+    pub model: ModelSource,
+    /// The capabilities the host grants this session.
+    ///
+    /// Empty by default. Every entry is a deliberate act by whoever built this
+    /// value.
+    pub granted_capabilities: Vec<Capability>,
+    /// The P0 policy fragment.
+    pub system_policy: String,
+    /// The bounds one turn runs under.
+    pub limits: TurnLimits,
+}
+
+impl RuntimeConfig {
+    /// A configuration that authorizes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the signature leaves room for validation that a
+    /// configured value can actually be honoured.
+    pub fn new(workspace_root: impl Into<PathBuf>, model: ModelSource) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            model,
+            granted_capabilities: Vec::new(),
+            system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
+            limits: TurnLimits::default(),
+        }
+    }
+
+    /// Grant `capabilities`, named as `namespace.action`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Configuration`] if a name is not in the locked
+    /// namespace vocabulary, so `git.commit` refuses to start rather than
+    /// quietly granting nothing.
+    ///
+    /// An unrecognised *action* within a valid namespace is accepted, because
+    /// capability granularity may evolve and this build has no register of every
+    /// action a future subsystem might name. Such a grant authorizes nothing,
+    /// since nothing requests it, so the failure mode is a session that cannot
+    /// do a thing rather than one that can do too much.
+    pub fn granting<I, S>(mut self, capabilities: I) -> RuntimeResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for name in capabilities {
+            let name = name.as_ref();
+            let capability: Capability = name.parse().map_err(|e| {
+                RuntimeError::Configuration(format!("`{name}` is not a capability: {e}"))
+            })?;
+            if !self.granted_capabilities.contains(&capability) {
+                self.granted_capabilities.push(capability);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Replace the system policy fragment.
+    #[must_use]
+    pub fn with_system_policy(mut self, policy: impl Into<String>) -> Self {
+        self.system_policy = policy.into();
+        self
+    }
+
+    /// Replace the per-turn limits.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: TurnLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+/// The capabilities tools can use.
+///
+/// Offered as a named set so a host granting "what the tools need" does not have
+/// to reverse-engineer it from the tool implementations, and so that a reader
+/// can see the whole of what a fully enabled session may do in one place.
+///
+/// This is **not** a default. Nothing grants it unless a host asks.
+#[must_use]
+pub fn tool_capabilities() -> Vec<&'static str> {
+    vec![
+        "filesystem.read",
+        "filesystem.create",
+        "filesystem.write",
+        "filesystem.delete",
+        "filesystem.rename",
+        "process.exec",
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> RuntimeConfig {
+        RuntimeConfig::new(
+            "/tmp",
+            ModelSource::Scripted {
+                script: "{\"turns\":[]}".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_new_configuration_grants_nothing() {
+        // As a value rather than as a convention: the thing you get without
+        // asking authorizes nothing.
+        assert!(config().granted_capabilities.is_empty());
+    }
+
+    #[test]
+    fn a_misspelt_capability_refuses_to_start() {
+        // A typo that silently granted nothing would look like a broken tool
+        // rather than a broken configuration.
+        let error = config()
+            .granting(["filesystem.reed", "git.commit"])
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::Configuration(_)));
+
+        let git = config().granting(["git.commit"]).unwrap_err();
+        assert!(
+            git.to_string().contains("git.commit"),
+            "`git` is not one of the locked namespaces: {git}"
+        );
+    }
+
+    #[test]
+    fn granting_is_idempotent_and_ordered() {
+        let config = config()
+            .granting(["filesystem.read", "process.exec", "filesystem.read"])
+            .unwrap();
+        let names: Vec<String> = config
+            .granted_capabilities
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, vec!["filesystem.read", "process.exec"]);
+    }
+
+    #[test]
+    fn the_named_tool_set_parses_and_covers_every_tool() {
+        let config = config().granting(tool_capabilities()).unwrap();
+        assert_eq!(config.granted_capabilities.len(), 6);
+        // Every namespace tools reach, and nothing else: no network, no
+        // secrets, no agents, no memory.
+        for capability in &config.granted_capabilities {
+            assert!(matches!(
+                capability.namespace(),
+                oath_core::capability::CapabilityNamespace::Filesystem
+                    | oath_core::capability::CapabilityNamespace::Process
+            ));
+        }
+    }
+
+    #[test]
+    fn the_default_policy_describes_working_rather_than_permitting() {
+        // 13: prompt semantics and runtime authority stay separate. A policy
+        // fragment that reads like a grant invites a model to treat it as one.
+        let policy = DEFAULT_SYSTEM_POLICY.to_lowercase();
+        for granting in [
+            "you may",
+            "you are allowed",
+            "permission to",
+            "you have access",
+        ] {
+            assert!(
+                !policy.contains(granting),
+                "the policy reads like a grant: {granting}"
+            );
+        }
+        assert!(policy.contains("expected_hash"));
+        assert!(policy.contains("task contract"));
+    }
+}

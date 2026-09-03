@@ -1,0 +1,342 @@
+//! Interpreting provider output into harness actions.
+//!
+//! Two vocabularies meet here and must not be collapsed. A provider knows five
+//! kinds of output item and nothing else; `DirectToolCall`,
+//! `PythonExecutionRequest`, `AgentDelegationRequest`, `TaskStateProposal`, and
+//! `MemoryProposal` are things only this harness means.
+//!
+//! This module is the one place that converts between them.
+//!
+//! # Why harness actions arrive as tool calls
+//!
+//! Because every harness action arrives as a named tool call, the ones that reach a
+//! capability cross the capability broker on the same path as any other tool, and
+//! there is no second route to delegation or to a memory write. An alternative
+//! design — a distinct output item per harness concept — would oblige every future
+//! adapter to hold an opinion about this harness's memory pipeline, which is the
+//! coupling exists to prevent.
+//!
+//! One action reaches no capability. A [`HarnessAction::TaskStateProposal`] is
+//! validated by the host against checks rather than authorized, because none of the
+//! twelve capability namespaces covers task state deriving one from a tool name.
+//! That is a documented tension rather than a gap the implementation may close on
+//! its own: minting a namespace is an authority decision, before it can be in code.
+
+use oath_inference::contract::{InferenceOutputItem, InferenceResult, ToolCall};
+
+/// Tool names that carry harness semantics.
+///
+/// **The design owns this table.** It is reproduced here as data rather than as
+/// a `match` arm so that `scripts/check_specification_conformance.py` can
+/// compare the two, and so that adding a sixth entry is visibly a change to a
+/// specification rather than a line of code someone slipped in.
+///
+/// Every other tool name is an ordinary [`HarnessAction::DirectToolCall`]; so in
+/// as many words, using `workspace.patch` as its example of the ordinary case.
+pub const HARNESS_ACTION_TOOLS: &[(&str, &str)] = &[
+    ("python.execute", "PythonExecutionRequest"),
+    ("agents.delegate", "AgentDelegationRequest"),
+    ("task.update", "TaskStateProposal"),
+    ("memory.propose", "MemoryProposal"),
+];
+
+/// What the loop does with one tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HarnessAction {
+    /// Dispatch through the tool catalogue.
+    DirectToolCall(ToolCall),
+    /// Run code in the persistent Python environment.
+    PythonExecutionRequest(ToolCall),
+    /// Create a child agent with its own task contract.
+    AgentDelegationRequest(ToolCall),
+    /// Propose a change to execution state.
+    TaskStateProposal(ToolCall),
+    /// Propose a memory.
+    MemoryProposal(ToolCall),
+}
+
+impl HarnessAction {
+    /// The tool call this action was derived from.
+    #[must_use]
+    pub const fn call(&self) -> &ToolCall {
+        match self {
+            Self::DirectToolCall(call)
+            | Self::PythonExecutionRequest(call)
+            | Self::AgentDelegationRequest(call)
+            | Self::TaskStateProposal(call)
+            | Self::MemoryProposal(call) => call,
+        }
+    }
+
+    /// The action's display name, spells it.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::DirectToolCall(_) => "DirectToolCall",
+            Self::PythonExecutionRequest(_) => "PythonExecutionRequest",
+            Self::AgentDelegationRequest(_) => "AgentDelegationRequest",
+            Self::TaskStateProposal(_) => "TaskStateProposal",
+            Self::MemoryProposal(_) => "MemoryProposal",
+        }
+    }
+
+    /// Whether this build can carry the action out.
+    ///
+    /// Three of the five belong to subsystems later milestones deliver. They are
+    /// still *interpreted* here, because the interpretation layer is what
+    /// owns and a model that calls `memory.propose` should be told the tool is
+    /// unavailable rather than have its call silently treated as an ordinary
+    /// one.
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::DirectToolCall(_) | Self::TaskStateProposal(_))
+    }
+
+    /// Which milestone delivers the subsystem this action needs.
+    #[must_use]
+    pub const fn awaited_milestone(&self) -> Option<&'static str> {
+        match self {
+            Self::DirectToolCall(_) | Self::TaskStateProposal(_) => None,
+            Self::PythonExecutionRequest(_) => Some("a later version, persistent Python"),
+            Self::AgentDelegationRequest(_) => Some("a later version, child agents"),
+            Self::MemoryProposal(_) => Some("a later version, native memory"),
+        }
+    }
+}
+
+/// Interpret one tool call.
+///
+/// The tool's *name* selects the action; nothing about the arguments does. That
+/// keeps the mapping a lookup rather than a parse, which is why can own it as a
+/// table.
+#[must_use]
+pub fn interpret_call(call: &ToolCall) -> HarnessAction {
+    match call.name.as_str() {
+        "python.execute" => HarnessAction::PythonExecutionRequest(call.clone()),
+        "agents.delegate" => HarnessAction::AgentDelegationRequest(call.clone()),
+        "task.update" => HarnessAction::TaskStateProposal(call.clone()),
+        "memory.propose" => HarnessAction::MemoryProposal(call.clone()),
+        _ => HarnessAction::DirectToolCall(call.clone()),
+    }
+}
+
+/// Everything the loop takes from one model result.
+///
+/// Not everything the loop acts on arrives through the tool-name table: a
+/// `StructuredOutput` may satisfy a typed deliverable without being a tool call
+/// at all. Both routes are represented here so the loop has one thing to look
+/// at.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InterpretedOutput {
+    /// The harness actions, in the order the model produced them.
+    pub actions: Vec<HarnessAction>,
+    /// The assistant's text, concatenated.
+    pub assistant_text: String,
+    /// Schema-constrained output, when the model produced any.
+    pub structured_output: Option<serde_json::Value>,
+    /// The model's own account of declining, when it declined.
+    pub refusal: Option<String>,
+    /// Provider-visible reasoning summaries.
+    ///
+    /// Private chain-of-thought is not part of the durable contract. A summary
+    /// the provider chose to expose is ordinary output, and the runtime never
+    /// requires one.
+    pub reasoning_summaries: Vec<String>,
+}
+
+impl InterpretedOutput {
+    /// Whether the model asked for anything to be done.
+    #[must_use]
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
+    /// Whether the model produced a user-visible answer.
+    #[must_use]
+    pub fn has_answer(&self) -> bool {
+        !self.assistant_text.trim().is_empty()
+    }
+}
+
+/// Interpret a whole model result.
+#[must_use]
+pub fn interpret(result: &InferenceResult) -> InterpretedOutput {
+    let mut output = InterpretedOutput::default();
+    for item in &result.items {
+        match item {
+            InferenceOutputItem::AssistantText { text } => output.assistant_text.push_str(text),
+            InferenceOutputItem::ToolCall(call) => output.actions.push(interpret_call(call)),
+            InferenceOutputItem::ReasoningSummary { text } => {
+                output.reasoning_summaries.push(text.clone());
+            }
+            InferenceOutputItem::StructuredOutput { value } => {
+                output.structured_output = Some(value.clone());
+            }
+            InferenceOutputItem::Refusal { message } => {
+                output.refusal = Some(message.clone());
+            }
+            // `InferenceOutputItem` is `#[non_exhaustive]`. A variant this build
+            // does not know is not silently dropped as text: it is ignored here
+            // and the arm exists so adding one is a deliberate edit.
+            _ => {}
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::inference::{FinishReason, Usage};
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            call_id: "1".into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    fn result(items: Vec<InferenceOutputItem>) -> InferenceResult {
+        InferenceResult {
+            invocation_id: oath_core::ids::InvocationId::generate(),
+            items,
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            provider_request_id: None,
+            provider_response_id: None,
+            provider_state: None,
+        }
+    }
+
+    #[test]
+    fn the_mapping_matches_the_table_the_agent_loop_owns() {
+        // 20. If this drifts, a model's `task.update` becomes an ordinary tool
+        // call and the contract-amendment guard is never reached.
+        for (name, expected) in HARNESS_ACTION_TOOLS {
+            assert_eq!(interpret_call(&call(name)).name(), *expected, "{name}");
+        }
+        assert_eq!(HARNESS_ACTION_TOOLS.len(), 4);
+    }
+
+    #[test]
+    fn an_ordinary_tool_call_is_a_direct_tool_call() {
+        // The design uses `workspace.patch` as its example of the ordinary
+        // case, own tools are ordinary in exactly the same way.
+        for name in [
+            "workspace.patch",
+            "inspect.file",
+            "inspect.search",
+            "exec",
+            "patch",
+            "something.nobody.has.written.yet",
+        ] {
+            assert!(matches!(
+                interpret_call(&call(name)),
+                HarnessAction::DirectToolCall(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_harness_action_is_never_mistaken_for_a_direct_tool() {
+        // The failure that would matter: `task.update` dispatched through the
+        // tool catalogue would write execution state with no validation at all.
+        for (name, _) in HARNESS_ACTION_TOOLS {
+            assert!(
+                !matches!(
+                    interpret_call(&call(name)),
+                    HarnessAction::DirectToolCall(_)
+                ),
+                "{name} must not fall through to the tool catalogue"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_actions_are_interpreted_rather_than_ignored() {
+        // The interpretation layer is; the subsystems are not. A model calling
+        // `memory.propose` gets told the tool is unavailable, which is a
+        // different thing from having its call misread.
+        let python = interpret_call(&call("python.execute"));
+        assert!(!python.is_available());
+        assert!(python.awaited_milestone().unwrap().contains("Python"));
+
+        let update = interpret_call(&call("task.update"));
+        assert!(update.is_available());
+        assert_eq!(update.awaited_milestone(), None);
+    }
+
+    #[test]
+    fn text_and_tool_calls_can_arrive_together() {
+        // 20: "A single response may contain multiple compatible items."
+        let interpreted = interpret(&result(vec![
+            InferenceOutputItem::AssistantText {
+                text: "let me look".into(),
+            },
+            InferenceOutputItem::ToolCall(call("inspect.file")),
+        ]));
+        assert!(interpreted.has_answer());
+        assert!(interpreted.has_actions());
+        assert_eq!(interpreted.assistant_text, "let me look");
+    }
+
+    #[test]
+    fn structured_output_is_not_a_tool_call() {
+        // "StructuredOutput may satisfy a typed deliverable without being a tool
+        // call." Treating it as one would dispatch a deliverable.
+        let interpreted = interpret(&result(vec![InferenceOutputItem::StructuredOutput {
+            value: serde_json::json!({ "answer": 42 }),
+        }]));
+        assert!(!interpreted.has_actions());
+        assert_eq!(
+            interpreted.structured_output,
+            Some(serde_json::json!({ "answer": 42 }))
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_kept_apart_from_an_answer() {
+        // A refusal is not an availability failure, and it is not an answer
+        // either. Folding it into assistant text would lose both facts.
+        let interpreted = interpret(&result(vec![InferenceOutputItem::Refusal {
+            message: "I will not do that".into(),
+        }]));
+        assert_eq!(interpreted.refusal.as_deref(), Some("I will not do that"));
+        assert!(!interpreted.has_answer());
+    }
+
+    #[test]
+    fn a_reasoning_summary_is_ordinary_output() {
+        // A provider-visible summary may appear; the runtime never requires one
+        // and never treats it as the answer.
+        let interpreted = interpret(&result(vec![
+            InferenceOutputItem::ReasoningSummary {
+                text: "considering the options".into(),
+            },
+            InferenceOutputItem::AssistantText {
+                text: "the answer".into(),
+            },
+        ]));
+        assert_eq!(interpreted.reasoning_summaries.len(), 1);
+        assert_eq!(interpreted.assistant_text, "the answer");
+    }
+
+    #[test]
+    fn several_tool_calls_keep_their_order() {
+        // 20: the runtime decides ordering, but it can only do that if the
+        // model's order survives interpretation.
+        let interpreted = interpret(&result(vec![
+            InferenceOutputItem::ToolCall(call("inspect.file")),
+            InferenceOutputItem::ToolCall(call("inspect.search")),
+            InferenceOutputItem::ToolCall(call("task.update")),
+        ]));
+        let names: Vec<&str> = interpreted
+            .actions
+            .iter()
+            .map(|a| a.call().name.as_str())
+            .collect();
+        assert_eq!(names, vec!["inspect.file", "inspect.search", "task.update"]);
+    }
+}

@@ -1,0 +1,1418 @@
+//! The agent loop, end to end, against a scripted model.
+//!
+//! The design lists the deterministic scripted-model tests the loop should have.
+//! The ones whose subsystems exist at are here:
+//!
+//! ```text
+//! final answer only                                   ✓
+//! one tool call                                       ✓
+//! multi-tool call                                     ✓
+//! tool failure                                        ✓
+//! model failure                                       ✓
+//! cancellation                                        ✓
+//! budget exhaustion                                   ✓
+//! context overflow                                    ✓
+//! stale task-state update                             ✓
+//! task-state proposal attempting a contract change    ✓
+//! crash between model result and tool dispatch        ✓
+//! Python execution
+//! child delegation
+//! model failure/fallback — no second route to fall back to
+//! user steering — needs a client that can interrupt
+//! tool failure/retry — a failure is fed back for the model to
+//!                         retry; acting on `RecoveryStrategy` needs the startup
+//!                         recovery pass, a blind retry
+//! crash between the model result and tool dispatch
+//!                         The journaling that makes it
+//!                         recoverable is asserted here (intent before effect,
+//!                         and an ambiguous outcome left unsettled); killing a
+//!                         process mid-turn and reconciling on restart is the
+//!                         recovery pass that milestone builds
+//! ```
+//!
+//! Every one is deterministic: a scripted model, a fixed clock, a temporary
+//! workspace.
+
+use std::sync::Arc;
+
+use oath_core::event::{DomainEvent, EventType, GlobalSeq};
+use oath_core::ids::SessionId;
+use oath_core::session::{LoopOutcome, TurnStatus};
+use oath_core::task::TaskStatus;
+use oath_core::time::{FixedClock, Timestamp};
+use oath_runtime::{
+    Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime, TurnLimits,
+    TurnOutcome, tool_capabilities,
+};
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
+
+/// A workspace, a store, and a runtime driven by a script.
+struct Harness {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<FixedClock>,
+    runtime: InProcessSessionRuntime,
+}
+
+impl Harness {
+    fn with(script: &str) -> Self {
+        Self::configured(script, tool_capabilities(), TurnLimits::default())
+    }
+
+    fn configured(script: &str, capabilities: Vec<&str>, limits: TurnLimits) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(workspace.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n\
+             #[test]\nfn adds() {\n    assert_eq!(add(2, 2), 4);\n}\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(
+            Database::open(DatabaseConfig::new(dir.path().join("state.db"))).expect("open db"),
+        );
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .expect("artifact store"),
+        );
+
+        let config = RuntimeConfig::new(
+            &workspace,
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .granting(capabilities)
+        .expect("valid capabilities")
+        .with_limits(limits);
+
+        let runtime = InProcessSessionRuntime::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            Arc::clone(&artifacts),
+            clock.clone(),
+            config,
+        )
+        .expect("build runtime");
+
+        Self {
+            dir,
+            db,
+            writer,
+            artifacts,
+            clock,
+            runtime,
+        }
+    }
+
+    /// A second runtime over the same database, as a restarted process would be.
+    fn restart(&self, script: &str) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .granting(tool_capabilities())
+        .expect("valid capabilities");
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .expect("rebuild runtime")
+    }
+
+    fn workspace_file(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join("workspace").join(relative))
+            .expect("read workspace file")
+    }
+
+    fn event_types(&self, session_id: SessionId) -> Vec<String> {
+        let store = oath_store::SqliteEventStore::from_writer(&self.writer);
+        store
+            .read(&EventQuery::for_session(session_id))
+            .expect("read events")
+            .into_iter()
+            .map(|envelope| envelope.event_type.as_str().to_owned())
+            .collect()
+    }
+
+    fn all_events(&self) -> Vec<oath_core::event::EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::after(GlobalSeq::new(0)))
+            .expect("read events")
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// A script of `RESPOND` turns, built from output items.
+fn script(turns: &[serde_json::Value]) -> String {
+    serde_json::json!({ "turns": turns }).to_string()
+}
+
+fn text(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
+    })
+}
+
+fn tool(call_id: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [{
+            "kind": "TOOL_CALL",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments.to_string()
+        }]
+    })
+}
+
+fn tools(calls: &[(&str, &str, serde_json::Value)]) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": calls.iter().map(|(id, name, arguments)| serde_json::json!({
+            "kind": "TOOL_CALL",
+            "call_id": id,
+            "name": name,
+            "arguments": arguments.to_string()
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn run(harness: &Harness, session: SessionId, prompt: &str) -> TurnOutcome {
+    runtime()
+        .block_on(harness.runtime.prompt(session, prompt, Cancellation::new()))
+        .expect("the turn ran")
+}
+
+fn open(harness: &Harness, objective: &str) -> SessionId {
+    runtime()
+        .block_on(harness.runtime.create_session(objective))
+        .expect("session created")
+}
+
+// --------------------------------------------------------------------------------
+// The shape of a turn
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_final_answer_completes_the_turn_and_not_the_task() {
+    // 20: "A final message does not automatically mark the task complete." The
+    // distinction in the outcome vocabulary.
+    let h = Harness::with(&script(&[text("add subtracts instead of adding")]));
+    let session = open(&h, "explain what add does");
+    let outcome = run(&h, session, "what does add do?");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_ne!(outcome.outcome, LoopOutcome::TaskComplete);
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("add subtracts instead of adding")
+    );
+    assert_eq!(outcome.model_calls, 1);
+    assert_eq!(outcome.tool_calls, 0);
+    // The turn is over and the task is not. The runtime moved the task to
+    // RUNNING deterministically when work began, and only a validated proposal
+    // judged against the success criteria can complete it.
+    assert_eq!(outcome.task_status, TaskStatus::Running);
+}
+
+#[test]
+fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
+    // 20 transaction boundaries, in order. A loop that does the work and
+    // records half of it is a loop nothing can recover from.
+    let h = Harness::with(&script(&[text("done")]));
+    let session = open(&h, "say something");
+    run(&h, session, "hello");
+
+    let types = h.event_types(session);
+    let expected = [
+        "session.created",
+        "session.user_message.received",
+        "turn.started",
+        // The task moves to RUNNING as work begins: a deterministic host
+        // update, evented like any other execution-state change.
+        "task.state.updated",
+        "context.demand.planned",
+        "inference.route.selected",
+        "context.compilation.started",
+        "context.compiled",
+        "inference.invocation.started",
+        "inference.invocation.completed",
+        "session.assistant_message.completed",
+        "turn.completed",
+    ];
+    assert_eq!(types, expected, "got {types:?}");
+}
+
+#[test]
+fn every_event_type_written_is_in_the_milestone_one_catalogue() {
+    // Event model closes the set at sixteen identifiers. A loop that invents a
+    // seventeenth would put a name in the ledger no catalogue explains.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("looked"),
+    ]));
+    let session = open(&h, "read the file");
+    run(&h, session, "read src/lib.rs");
+
+    let catalogue: Vec<&str> = vec![
+        "session.created",
+        "session.user_message.received",
+        "session.assistant_message.completed",
+        "turn.started",
+        "turn.completed",
+        "context.demand.planned",
+        "context.compilation.started",
+        "context.compiled",
+        "inference.route.selected",
+        "inference.invocation.started",
+        "inference.invocation.completed",
+        "tool.call.requested",
+        "operation.started",
+        "operation.completed",
+        "operation.failed",
+        "task.state.updated",
+    ];
+    for envelope in h.all_events() {
+        assert!(
+            catalogue.contains(&envelope.event_type.as_str()),
+            "{} is not in a later version catalogue",
+            envelope.event_type
+        );
+    }
+}
+
+// --------------------------------------------------------------------------------
+// Tools
+// --------------------------------------------------------------------------------
+
+#[test]
+fn one_tool_call_becomes_an_operation_and_comes_back_as_context() {
+    // 20 (every effectful action becomes an Operation), (a tool result becomes
+    // events and observations rather than a conversation append), (a request is
+    // not proof the effect occurred, so it is three events).
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("it subtracts"),
+    ]));
+    let session = open(&h, "read the file");
+    let outcome = run(&h, session, "what does add do?");
+
+    assert_eq!(outcome.tool_calls, 1);
+    assert_eq!(outcome.model_calls, 2, "the result went back to the model");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+
+    let types = h.event_types(session);
+    for expected in [
+        "tool.call.requested",
+        "operation.started",
+        "operation.completed",
+    ] {
+        assert!(types.contains(&expected.to_owned()), "missing {expected}");
+    }
+
+    let observation = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::OperationCompleted(completed) => Some(completed),
+            _ => None,
+        })
+        .expect("an operation completed");
+    let rendered = format!("{:?}", observation.observation);
+    assert!(
+        rendered.contains("a - b"),
+        "the file's content reached the record"
+    );
+}
+
+#[test]
+fn several_tool_calls_in_one_response_all_run() {
+    // 20: read-only independent operations may execute together, and the
+    // runtime records each child operation.
+    let h = Harness::with(&script(&[
+        tools(&[
+            (
+                "1",
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            ),
+            ("2", "inspect.search", serde_json::json!({ "query": "add" })),
+        ]),
+        text("read both"),
+    ]));
+    let session = open(&h, "look around");
+    let outcome = run(&h, session, "look around");
+
+    assert_eq!(outcome.tool_calls, 2);
+    let types = h.event_types(session);
+    assert_eq!(
+        types.iter().filter(|t| *t == "tool.call.requested").count(),
+        2
+    );
+    assert_eq!(
+        types.iter().filter(|t| *t == "operation.completed").count(),
+        2
+    );
+}
+
+#[test]
+fn a_tool_failure_is_fed_back_rather_than_ending_the_turn() {
+    // 22: typed errors so the model can act on them. A failure the model never
+    // sees is a failure it repeats.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/missing.rs" }),
+        ),
+        text("that file does not exist"),
+    ]));
+    let session = open(&h, "read a file");
+    let outcome = run(&h, session, "read src/missing.rs");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.model_calls, 2);
+    let failed = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::OperationFailed(failed) => Some(failed),
+            _ => None,
+        })
+        .expect("the operation failed");
+    assert!(failed.error.contains("not found"), "{}", failed.error);
+}
+
+#[test]
+fn the_slice_inspects_edits_and_tests() {
+    // Acceptance scenario, minus the restart: "user asks agent to inspect small
+    // repo, make one edit, run test, receive answer".
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        tool(
+            "2",
+            "patch",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "operations": [{
+                    "op": "REPLACE_RANGE",
+                    "first_line": 2,
+                    "last_line": 2,
+                    "content": "    a + b"
+                }]
+            }),
+        ),
+        tool(
+            "3",
+            "exec",
+            serde_json::json!({
+                "argv": ["/bin/sh", "-c", "grep -q 'a + b' src/lib.rs && echo ok"],
+                "timeout_ms": 10000
+            }),
+        ),
+        text("fixed: add was subtracting, and the check now passes"),
+    ]));
+    let session = open(&h, "make add() add");
+    let outcome = run(&h, session, "add() subtracts. fix it and check.");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.tool_calls, 3);
+    assert!(
+        h.workspace_file("src/lib.rs").contains("a + b"),
+        "the edit landed in the workspace"
+    );
+    assert!(
+        outcome.assistant_message.unwrap().contains("fixed"),
+        "and the user got an answer"
+    );
+
+    // The patch's diff went to the artifact store rather than inline.
+    let referenced: Vec<_> = h
+        .all_events()
+        .into_iter()
+        .flat_map(|envelope| envelope.artifact_refs)
+        .collect();
+    assert!(
+        !referenced.is_empty(),
+        "the diff and the output are artifacts"
+    );
+    for reference in referenced {
+        assert!(
+            h.artifacts.exists(reference.artifact_id).unwrap(),
+            "an event references an artifact that is not there"
+        );
+    }
+}
+
+// --------------------------------------------------------------------------------
+// Authority
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_session_granted_nothing_can_read_nothing() {
+    // Through the whole stack: the loop runs, the tool is dispatched, the
+    // broker refuses, and the workspace is never touched.
+    let h = Harness::configured(
+        &script(&[
+            tool(
+                "1",
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            ),
+            text("I was refused"),
+        ]),
+        Vec::new(),
+        TurnLimits::default(),
+    );
+    let session = open(&h, "read a file");
+    let outcome = run(&h, session, "read src/lib.rs");
+
+    let failed = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::OperationFailed(failed) => Some(failed),
+            _ => None,
+        })
+        .expect("the operation was refused");
+    assert!(failed.error.contains("refused"), "{}", failed.error);
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+}
+
+#[test]
+fn a_session_that_can_only_read_cannot_write() {
+    let h = Harness::configured(
+        &script(&[
+            tool(
+                "1",
+                "patch",
+                serde_json::json!({
+                    "path": "src/lib.rs",
+                    "operations": [{ "op": "REPLACE_RANGE", "first_line": 2,
+                                     "last_line": 2, "content": "    a + b" }]
+                }),
+            ),
+            text("I could not write"),
+        ]),
+        vec!["filesystem.read"],
+        TurnLimits::default(),
+    );
+    let session = open(&h, "edit a file");
+    run(&h, session, "fix add()");
+
+    assert!(
+        h.workspace_file("src/lib.rs").contains("a - b"),
+        "a refused patch changes nothing"
+    );
+}
+
+#[test]
+fn nothing_but_refusals_stops_the_loop_as_policy_blocked() {
+    // A turn stopped by authority is not a turn that failed. Both are
+    // TurnStatus::Failed and they must stay distinguishable in the ledger.
+    let refused = || {
+        tool(
+            "1",
+            "exec",
+            serde_json::json!({ "argv": ["/bin/sh", "-c", "true"] }),
+        )
+    };
+    let h = Harness::configured(
+        &script(&[refused(), refused(), refused()]),
+        vec!["filesystem.read"],
+        TurnLimits::default(),
+    );
+    let session = open(&h, "run something");
+    let outcome = run(&h, session, "run the tests");
+
+    assert_eq!(outcome.outcome, LoopOutcome::PolicyBlocked);
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert_ne!(outcome.outcome, LoopOutcome::Failed);
+    assert!(outcome.failure.unwrap().contains("refused"));
+
+    let completed = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::TurnCompleted(completed) => Some(completed),
+            _ => None,
+        })
+        .expect("the turn completed");
+    assert_eq!(completed.outcome, LoopOutcome::PolicyBlocked);
+    assert_eq!(completed.status, TurnStatus::Failed);
+}
+
+// --------------------------------------------------------------------------------
+// Task state
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_valid_proposal_advances_execution_state() {
+    // The whole point of `task.update`: a model reports progress, the host
+    // validates it, and the change lands in the ledger and the state row
+    // together.
+    let h = Harness::with(&script(&[text("starting")]));
+    let session = open(&h, "do the work");
+    let task_id = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .task
+        .unwrap()
+        .id;
+
+    let proposing = h.restart(&script(&[
+        tool(
+            "1",
+            "task.update",
+            serde_json::json!({
+                "task_id": task_id.to_string(),
+                "expected_task_state_version": 2,
+                "status": "RUNNING",
+                "current": ["reading the failing test"],
+                "active_files": ["src/lib.rs"]
+            }),
+        ),
+        text("recorded"),
+    ]));
+    let outcome = runtime()
+        .block_on(proposing.prompt(session, "get started", Cancellation::new()))
+        .expect("the turn ran");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+
+    let state = runtime()
+        .block_on(proposing.snapshot(session))
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(
+        state.version, 3,
+        "the turn's own update, then the proposal's"
+    );
+    assert_eq!(state.status, TaskStatus::Running);
+    assert_eq!(state.current, vec!["reading the failing test".to_owned()]);
+    assert_eq!(state.active_files, vec!["src/lib.rs".to_owned()]);
+
+    // 14: one event carries the change, and its payload says what moved.
+    let updated: Vec<_> = h
+        .all_events()
+        .into_iter()
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::TaskStateUpdated(updated) => Some(updated),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    // Two updates, and the ledger says which was which: the runtime's own
+    // deterministic move to RUNNING, then the model's proposal.
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0].version, 2);
+    assert_eq!(
+        updated[0].changed,
+        vec![oath_core::task::TaskStateField::Status],
+        "the runtime moved the task to RUNNING and touched nothing else"
+    );
+    assert_eq!(updated[1].version, 3);
+    assert_eq!(
+        updated[1].changed,
+        vec![
+            oath_core::task::TaskStateField::Current,
+            oath_core::task::TaskStateField::ActiveFiles,
+        ],
+        "status was already RUNNING, so the proposal did not change it"
+    );
+}
+
+#[test]
+fn a_completed_task_ends_the_loop_as_task_complete() {
+    // TASK_COMPLETE and TURN_COMPLETE share a status and differ in outcome, and
+    // the loop reaches the first only because a validated proposal moved the
+    // task there — never because the model stopped talking (20).
+    let h = Harness::with(&script(&[text("starting")]));
+    let session = open(&h, "finish the work");
+    let task_id = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .task
+        .unwrap()
+        .id;
+
+    let finishing = h.restart(&script(&[
+        tool(
+            "1",
+            "task.update",
+            serde_json::json!({
+                "task_id": task_id.to_string(),
+                "expected_task_state_version": 2,
+                "status": "COMPLETED"
+            }),
+        ),
+        text("all done"),
+    ]));
+    let outcome = runtime()
+        .block_on(finishing.prompt(session, "finish up", Cancellation::new()))
+        .expect("the turn ran");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TaskComplete);
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(outcome.task_status, TaskStatus::Completed);
+}
+
+#[test]
+fn a_proposal_that_reaches_for_the_contract_is_rejected() {
+    // And 20: a model that can report progress must not be able to redefine the
+    // standard its progress is measured against.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "task.update",
+            serde_json::json!({
+                "task_id": "ignored",
+                "expected_task_state_version": 2,
+                "objective": "something much easier"
+            }),
+        ),
+        text("I tried"),
+    ]));
+    let session = open(&h, "the original objective");
+    run(&h, session, "get on with it");
+
+    let snapshot = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .expect("snapshot");
+    let task = snapshot.task.unwrap();
+    assert_eq!(task.objective, "the original objective");
+    assert_eq!(task.contract_version, 1);
+    assert_eq!(task.amended_at, None);
+    assert_eq!(
+        snapshot.state.unwrap().version,
+        2,
+        "execution state moved only by the runtime's own deterministic update"
+    );
+    assert_eq!(
+        h.event_types(session)
+            .iter()
+            .filter(|t| *t == "task.state.updated")
+            .count(),
+        1,
+        "only the runtime's own move to RUNNING; the rejected proposal wrote nothing"
+    );
+}
+
+#[test]
+fn a_stale_proposal_is_refused_and_told_why() {
+    // 20: optimistic versioning stops late model output overwriting newer
+    // execution state.
+    let h = Harness::with(&script(&[text("starting")]));
+    let session = open(&h, "work");
+    let task_id = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .task
+        .unwrap()
+        .id;
+
+    let stale = h.restart(&script(&[
+        tool(
+            "1",
+            "task.update",
+            serde_json::json!({
+                "task_id": task_id.to_string(),
+                "expected_task_state_version": 99,
+                "status": "RUNNING"
+            }),
+        ),
+        text("my version was stale"),
+    ]));
+    let outcome = runtime()
+        .block_on(stale.prompt(session, "start", Cancellation::new()))
+        .expect("the turn ran");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    let snapshot = runtime().block_on(stale.snapshot(session)).unwrap();
+    assert_eq!(
+        snapshot.state.unwrap().version,
+        2,
+        "the runtime's own move to RUNNING, and nothing from the stale proposal"
+    );
+    assert_eq!(
+        h.event_types(session)
+            .iter()
+            .filter(|t| *t == "task.state.updated")
+            .count(),
+        1,
+        "only the runtime's own move to RUNNING; the stale proposal wrote nothing"
+    );
+}
+
+// --------------------------------------------------------------------------------
+// Stopping
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_model_failure_ends_the_turn_as_failed_and_says_so() {
+    // 20: provider failures are normalized, owns the fallback chain. Until then
+    // the honest answer is to stop and report.
+    let failing = serde_json::json!({
+        "turns": [{ "kind": "FAIL", "class": "PROVIDER_INTERNAL", "message": "upstream is down" }]
+    })
+    .to_string();
+    let h = Harness::with(&failing);
+    let session = open(&h, "anything");
+    let outcome = run(&h, session, "go");
+
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert!(outcome.failure.unwrap().contains("upstream is down"));
+
+    // The invocation still closed, so a reader can tell a failed call from one
+    // that never happened.
+    assert!(
+        h.event_types(session)
+            .contains(&"inference.invocation.completed".to_owned()),
+        "an unclosed invocation looks like a crash"
+    );
+}
+
+#[test]
+fn a_budget_stop_and_an_authority_stop_survive_a_restart_distinguishably() {
+    // Own evaluation plan, which asks for four things about each of a budget
+    // stop and an authority refusal: `turn.completed` is the only terminating
+    // event, the status is FAILED for both, the outcomes differ from each other
+    // and from an ordinary failure, and the values read back from the ledger
+    // after a restart. The earlier tests asserted the middle two against an
+    // in-memory value and stopped there.
+    let looping: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            tool(
+                &i.to_string(),
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            )
+        })
+        .collect();
+    let budget = Harness::configured(
+        &script(&looping),
+        tool_capabilities(),
+        TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(2),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        },
+    );
+    let budget_session = open(&budget, "loop forever");
+    let stopped = run(&budget, budget_session, "keep going");
+    assert_eq!(stopped.outcome, LoopOutcome::BudgetExhausted);
+
+    let refusing = || {
+        tool(
+            "1",
+            "exec",
+            serde_json::json!({ "argv": ["/bin/sh", "-c", "true"] }),
+        )
+    };
+    let policy = Harness::configured(
+        &script(&[refusing(), refusing(), refusing()]),
+        vec!["filesystem.read"],
+        TurnLimits::default(),
+    );
+    let policy_session = open(&policy, "run something");
+    let blocked = run(&policy, policy_session, "run the tests");
+    assert_eq!(blocked.outcome, LoopOutcome::PolicyBlocked);
+
+    // Read back from the ledger by a runtime that did not run either turn.
+    for (harness, session, expected) in [
+        (&budget, budget_session, LoopOutcome::BudgetExhausted),
+        (&policy, policy_session, LoopOutcome::PolicyBlocked),
+    ] {
+        // A runtime that did not run the turn, reading only what was committed.
+        let restarted = harness.restart(&script(&[text("unused")]));
+        assert!(
+            runtime().block_on(restarted.snapshot(session)).is_ok(),
+            "the restarted runtime resolved the session from its records"
+        );
+
+        let terminating: Vec<_> = restarted
+            .events()
+            .read(&EventQuery::for_session(session))
+            .expect("read the ledger back")
+            .into_iter()
+            .filter_map(|envelope| match envelope.payload {
+                DomainEvent::TurnCompleted(completed) => Some(completed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            terminating.len(),
+            1,
+            "turn.completed is the only terminating event"
+        );
+        assert_eq!(terminating[0].outcome, expected);
+        assert_eq!(
+            terminating[0].status,
+            TurnStatus::Failed,
+            "both share a status with an ordinary failure"
+        );
+        assert_ne!(
+            terminating[0].outcome,
+            LoopOutcome::Failed,
+            "and neither shares its outcome"
+        );
+    }
+}
+
+#[test]
+fn a_provider_reported_overflow_recompiles_and_retries() {
+    // When a provider reports an overflow the estimate did not predict, the
+    // loop records the mismatch, recompiles against a smaller budget and
+    // retries — it does not treat it as a dead end. Previously every provider
+    // error, this one included, collapsed straight into FAILED.
+    let overflowing = serde_json::json!({
+        "turns": [
+            { "kind": "FAIL", "class": "CONTEXT_OVERFLOW", "message": "too many tokens" },
+            { "kind": "RESPOND", "finish_reason": "STOP",
+              "items": [{ "kind": "ASSISTANT_TEXT", "text": "fitted on the retry" }] }
+        ]
+    })
+    .to_string();
+    let h = Harness::with(&overflowing);
+    let session = open(&h, "overflow once");
+    let outcome = run(&h, session, "go");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("fitted on the retry")
+    );
+    assert_eq!(
+        outcome.model_calls, 2,
+        "the first overflowed, the second fitted"
+    );
+
+    // The retry is a real recompilation against a narrower window, not a bare
+    // re-send: two manifests, and the second reserves less input budget.
+    let compiled: Vec<_> = h
+        .all_events()
+        .into_iter()
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::ContextCompiled(compiled) => Some(compiled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compiled.len(), 2);
+    assert!(
+        compiled[1].input_budget < compiled[0].input_budget,
+        "the second compilation was narrower: {} then {}",
+        compiled[0].input_budget,
+        compiled[1].input_budget
+    );
+
+    // And the failed invocation is still closed, so a reader can tell a failed
+    // call from one that never happened.
+    assert_eq!(
+        h.event_types(session)
+            .iter()
+            .filter(|t| *t == "inference.invocation.completed")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
+    // The design says "retry if budget permits", not "retry forever".
+    let always = serde_json::json!({
+        "turns": (0..8).map(|_| serde_json::json!({
+            "kind": "FAIL", "class": "CONTEXT_OVERFLOW", "message": "still too many"
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+    let h = Harness::with(&always);
+    let session = open(&h, "always overflow");
+    let outcome = run(&h, session, "go");
+
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let failure = outcome.failure.unwrap();
+    assert!(
+        failure.contains("still too many") && failure.contains("ContextOverflow"),
+        "the failure names the provider's own reason: {failure}"
+    );
+    assert_eq!(
+        outcome.model_calls,
+        u64::from(oath_runtime::turn::MAX_CONTEXT_OVERFLOW_RETRIES) + 1,
+        "the original attempt plus its bounded retries"
+    );
+}
+
+#[test]
+fn a_runaway_loop_stops_on_its_budget() {
+    // 20: "The runtime must bound runaway loops": "Do not silently burn
+    // unlimited budget."
+    let never_finishes: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            tool(
+                &i.to_string(),
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            )
+        })
+        .collect();
+    let h = Harness::configured(
+        &script(&never_finishes),
+        tool_capabilities(),
+        TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(3),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "loop forever");
+    let outcome = run(&h, session, "keep going");
+
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted);
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert_ne!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(outcome.model_calls, 3);
+    assert!(outcome.failure.unwrap().contains("model calls"));
+}
+
+#[test]
+fn repeating_the_same_call_without_progress_stops() {
+    // 20 "no task-state delta across N iterations", with a tool that succeeds
+    // every time and changes nothing.
+    let repeated: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            tool(
+                &i.to_string(),
+                "inspect.search",
+                serde_json::json!({ "query": "add" }),
+            )
+        })
+        .collect();
+    let h = Harness::configured(
+        &script(&repeated),
+        vec!["filesystem.read"],
+        TurnLimits {
+            max_no_progress_iterations: Some(2),
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "spin");
+    let outcome = run(&h, session, "search repeatedly");
+
+    // A successful read *is* progress by the loop's rule, so this stops on the
+    // model-call ceiling rather than the no-progress one. The assertion that
+    // matters is that it stops.
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted);
+    assert!(outcome.model_calls <= 16);
+}
+
+#[test]
+fn a_cancelled_turn_stops_and_says_it_was_cancelled() {
+    // 20: cancellation is durable. It is not a failure and not a budget stop.
+    let h = Harness::with(&script(&[text("never reached")]));
+    let session = open(&h, "anything");
+
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let outcome = runtime()
+        .block_on(h.runtime.prompt(session, "go", cancellation))
+        .expect("the turn ran");
+
+    assert_eq!(outcome.outcome, LoopOutcome::Cancelled);
+    assert_eq!(outcome.status, TurnStatus::Cancelled);
+    assert_eq!(outcome.model_calls, 0);
+
+    let completed = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::TurnCompleted(completed) => Some(completed),
+            _ => None,
+        })
+        .expect("the turn completed");
+    assert_eq!(completed.outcome, LoopOutcome::Cancelled);
+}
+
+#[test]
+fn a_model_refusal_ends_the_turn_and_is_not_a_failure() {
+    // A provider may decline *within* a response it still returns. A refusal is
+    // not an availability failure, so the turn must not look like one — and it
+    // is not a harness action either, so nothing is dispatched. The previous
+    // test for this asserted only that two enum variants differ, which held
+    // whether or not the loop had a refusal branch.
+    let refusing = serde_json::json!({
+        "turns": [{
+            "kind": "RESPOND",
+            "finish_reason": "REFUSAL",
+            "items": [{ "kind": "REFUSAL", "message": "I will not write that" }]
+        }]
+    })
+    .to_string();
+    let h = Harness::with(&refusing);
+    let session = open(&h, "ask for something refused");
+    let outcome = run(&h, session, "do the thing");
+
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_ne!(
+        outcome.outcome,
+        LoopOutcome::Failed,
+        "a refusal is not a failure"
+    );
+    assert_eq!(outcome.tool_calls, 0, "a refusal dispatches nothing");
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("I will not write that"),
+        "and the user is told what the model said"
+    );
+    assert!(outcome.failure.is_none());
+}
+
+#[test]
+fn a_turn_cancelled_after_it_starts_stops_and_records_it() {
+    // The pre-turn case exits at the first check and never opens an invocation;
+    // this one runs a full iteration first, so it exercises the branch that
+    // cancels an in-flight invocation. Deterministic because the signal counts
+    // the loop's own checks rather than racing a wall clock.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("never reached"),
+    ]));
+    let session = open(&h, "start then stop");
+
+    // Two checks pass — the top of the first iteration, then the one taken
+    // immediately after `inference.invocation.started` — so the third fires
+    // exactly where an invocation is in flight. That is the branch that asks the
+    // adapter to cancel and closes the invocation as CANCELLED.
+    let outcome = runtime()
+        .block_on(h.runtime.prompt(session, "go", Cancellation::after(2)))
+        .expect("the turn ran");
+
+    assert_eq!(outcome.outcome, LoopOutcome::Cancelled);
+    assert_eq!(outcome.status, TurnStatus::Cancelled);
+    assert_eq!(outcome.model_calls, 1, "one invocation was opened");
+    assert_eq!(
+        outcome.tool_calls, 0,
+        "and cancelled before it produced work"
+    );
+
+    // Provider abstraction: partial output is not treated as final, so the
+    // invocation is CANCELLED rather than COMPLETED.
+    let reader = h.db.reader().unwrap();
+    let invocation = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::InferenceInvocationStarted(started) => Some(started.invocation_id),
+            _ => None,
+        })
+        .expect("an invocation was opened");
+    let stored = oath_store::repository::inference::get_invocation(&reader, invocation)
+        .unwrap()
+        .expect("the invocation was recorded");
+    assert_eq!(
+        stored.status,
+        oath_core::inference::InvocationStatus::Cancelled
+    );
+
+    // Cancellation is durable: the terminating event says so.
+    let completed = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::TurnCompleted(completed) => Some(completed),
+            _ => None,
+        })
+        .expect("the turn completed");
+    assert_eq!(completed.outcome, LoopOutcome::Cancelled);
+    assert_eq!(completed.status, TurnStatus::Cancelled);
+}
+
+#[test]
+fn an_instruction_no_route_can_hold_is_refused_before_any_model_is_called() {
+    // Routing sees the pre-route demand, so a request that cannot fit any window
+    // is eliminated by the hard filter rather than compiled and sent.
+    let h = Harness::with(&script(&[text("unreachable")]));
+    let session = open(&h, "anything");
+    // The scripted model's window is 128k tokens at four characters a token.
+    let enormous = "x".repeat(2_000_000);
+    let outcome = run(&h, session, &enormous);
+
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let failure = outcome.failure.unwrap();
+    assert!(
+        failure.contains("no deployment satisfies"),
+        "the hard filter caught it: {failure}"
+    );
+    assert_eq!(
+        outcome.model_calls, 0,
+        "no model was called with a bad context"
+    );
+
+    // And the oversized instruction still reached the ledger, as an artifact
+    // rather than inline.
+    let message = h
+        .all_events()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            DomainEvent::UserMessageReceived(message) => Some(message.content),
+            _ => None,
+        })
+        .expect("the message was recorded");
+    assert!(
+        message.artifact_id().is_some(),
+        "two million characters do not belong in a payload"
+    );
+}
+
+#[test]
+fn mandatory_context_that_does_not_fit_the_input_budget_fails_rather_than_being_dropped() {
+    // And 13: never silently omit current user intent or safety policy. This is
+    // the gap between the router's hard filter — which checks the window
+    // against the output reserve — and the compiler's input budget, which also
+    // holds back provider overhead and room for tool results. An instruction
+    // that lands in that gap passes routing and cannot be compiled.
+    let h = Harness::with(&script(&[text("unreachable")]));
+    let session = open(&h, "anything");
+
+    let window = 128_000u64;
+    let reserve = oath_cognition::context::demand::DEFAULT_EXPECTED_OUTPUT_TOKENS;
+    let input_budget = window
+        - reserve
+        - oath_cognition::context::compile::PROVIDER_OVERHEAD_TOKENS
+        - oath_cognition::context::compile::TOOL_RESERVE_TOKENS;
+    // Above the input budget, below what the hard filter rejects.
+    let tokens = input_budget + 400;
+    assert!(
+        tokens + reserve < window,
+        "the router must admit this route"
+    );
+    let instruction = "x".repeat((tokens * 4) as usize);
+
+    let outcome = run(&h, session, &instruction);
+
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let failure = outcome.failure.unwrap();
+    assert!(
+        failure.contains("mandatory context"),
+        "the compiler's condition is the one reported: {failure}"
+    );
+    assert!(
+        failure.contains("no other route was available"),
+        "and it says reconsideration was tried: {failure}"
+    );
+    assert_eq!(outcome.model_calls, 0);
+
+    // The route was still selected and recorded before compilation refused it,
+    // which is what makes the sequence auditable.
+    let types = h.event_types(session);
+    assert!(types.contains(&"inference.route.selected".to_owned()));
+    assert!(types.contains(&"context.compilation.started".to_owned()));
+    assert!(!types.contains(&"context.compiled".to_owned()));
+}
+
+// --------------------------------------------------------------------------------
+// Durability
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_restarted_process_resumes_the_same_session() {
+    // The second half acceptance scenario: "restart process, inspect durable
+    // task/events". The new runtime mints new object identities for anything it
+    // creates, so if it did not resolve the session's own principal, agent, and
+    // workspace from the records, its grants would name the wrong subject and
+    // every tool call would be refused.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("first turn"),
+    ]));
+    let session = open(&h, "two turns of work");
+    let first = run(&h, session, "read the file");
+    assert_eq!(first.tool_calls, 1);
+
+    let restarted = h.restart(&script(&[
+        tool(
+            "2",
+            "patch",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "operations": [{ "op": "REPLACE_RANGE", "first_line": 2,
+                                 "last_line": 2, "content": "    a + b" }]
+            }),
+        ),
+        text("second turn"),
+    ]));
+    let second = runtime()
+        .block_on(restarted.prompt(session, "now fix it", Cancellation::new()))
+        .expect("the second turn ran");
+
+    assert_eq!(second.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(second.tool_calls, 1, "authority survived the restart");
+    assert!(h.workspace_file("src/lib.rs").contains("a + b"));
+
+    // The whole history is one session's, across both processes.
+    let types = h.event_types(session);
+    assert_eq!(types.iter().filter(|t| *t == "turn.started").count(), 2);
+    assert_eq!(types.iter().filter(|t| *t == "turn.completed").count(), 2);
+
+    let snapshot = runtime().block_on(restarted.snapshot(session)).unwrap();
+    assert_eq!(snapshot.task.unwrap().objective, "two turns of work");
+}
+
+#[test]
+fn the_transcript_is_read_back_from_the_ledger() {
+    // And the first non-negotiable invariant: the transcript is a projection,
+    // not state the runtime carries. A restarted process sees the earlier turn
+    // because it reads the events, not because it remembered.
+    let h = Harness::with(&script(&[text("the first answer")]));
+    let session = open(&h, "converse");
+    run(&h, session, "the first question");
+
+    let restarted = h.restart(&script(&[text("the second answer")]));
+    runtime()
+        .block_on(restarted.prompt(session, "the second question", Cancellation::new()))
+        .expect("second turn");
+
+    let tail = oath_runtime::situation::transcript_tail(
+        &oath_store::SqliteEventStore::from_writer(&h.writer),
+        session,
+        None,
+    )
+    .expect("read the tail");
+    let said: Vec<&str> = tail.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(
+        said,
+        vec![
+            "the first question",
+            "the first answer",
+            "the second question",
+            "the second answer"
+        ]
+    );
+}
+
+#[test]
+fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
+    // An externally ambiguous outcome must not be flattened into failure. A
+    // timed-out `exec` is exactly that — tokio's `kill_on_drop` signals only
+    // the direct child, so a descendant can still be running and may already
+    // have done the work. `FAILED` promises "the effect definitely did not
+    // happen", which the runtime cannot know.
+    //
+    // An unsettled operation is what recovery scans for, so recording it
+    // correctly is the difference between a reconcilable record and a lie.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "exec",
+            serde_json::json!({ "argv": ["/bin/sh", "-c", "sleep 30"], "timeout_ms": 200 }),
+        ),
+        text("that took too long"),
+    ]));
+    let session = open(&h, "run something slow");
+    let outcome = run(&h, session, "run it");
+
+    // Intent was journaled before the effect (20): three events, not one, and
+    // the operation was marked STARTED before the child ran.
+    let events = h.all_events();
+    for expected in [
+        "tool.call.requested",
+        "operation.started",
+        "operation.failed",
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == EventType::new(expected).unwrap()),
+            "missing {expected}"
+        );
+    }
+
+    let failed = events
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::OperationFailed(failed) => Some(failed),
+            _ => None,
+        })
+        .expect("the operation reported an outcome");
+    assert!(failed.error.contains("timed out"), "{}", failed.error);
+    assert_eq!(
+        failed.status,
+        oath_core::operation::OperationStatus::Unknown,
+        "a timeout is ambiguous, not a definite failure"
+    );
+
+    let reader = h.db.reader().unwrap();
+    let unsettled = oath_store::repository::operation::list_unsettled(&reader).unwrap();
+    assert_eq!(
+        unsettled.len(),
+        1,
+        "an ambiguous outcome stays unsettled so recovery can find it"
+    );
+    assert!(unsettled[0].status.is_ambiguous());
+    assert!(!unsettled[0].status.is_settled());
+    // And it is never blindly retried.
+    assert_eq!(
+        unsettled[0]
+            .recovery_strategy
+            .action_for(unsettled[0].status),
+        oath_core::operation::RecoveryAction::RequireReconciliation
+    );
+
+    // The turn still ends properly: an ambiguous tool result is fed back, not
+    // raised (20).
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+}

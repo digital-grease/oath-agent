@@ -1,0 +1,556 @@
+//! The direct tool catalogue, and dispatch into the capability SDK.
+//!
+//! The design puts this layer above the capability SDK and below the model:
+//!
+//! ```text
+//!                   Model
+//!              /               \
+//!       Direct Tools       Persistent Python
+//!             \                 /
+//!               Capability SDK
+//! ```
+//!
+//! "The direct tool layer is an adapter." That is all it is. It parses the
+//! model's arguments into a typed capability request, calls the capability, and
+//! turns the answer into a bounded observation. It does **not** authorize:
+//! authorization happens inside the capability so that the Python SDK reaching
+//! the same method later cannot miss it (–).
+//!
+//! # The catalogue
+//!
+//! The design names four tools the same first batch. `task.update` is offered
+//! alongside them because makes it the only way a model can propose a
+//! task-state change, and a model that cannot see the tool cannot use it.
+//!
+//! `python.execute`, `agents.delegate`, and `memory.propose` are deliberately
+//! **not** offered. Their subsystems do not exist, and advertising a tool whose
+//! call cannot be honoured would teach a model to make requests that always
+//! fail. The loop still interprets them if a model calls one anyway
+//! ([`crate::action`]), which is the difference between "not offered" and "not
+//! understood".
+
+use std::sync::Arc;
+
+use oath_core::event::ContentRef;
+use oath_core::ids::{ArtifactId, OperationId};
+use oath_core::operation::{OperationStatus, RecoveryStrategy};
+use oath_execution::capability::filesystem::{
+    FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
+};
+use oath_execution::capability::process::{ExecRequest, ProcessCapability};
+use oath_execution::{CapabilityContext, CapabilityError, ResultPayload};
+use oath_inference::contract::{ToolCall, ToolDescriptor};
+
+/// How much of a tool result reaches the model as an observation.
+///
+/// **Provisional.** The design fixes the shape — raw result to artifact store
+/// to bounded observation to model context — and not the bound. 2 KiB is enough
+/// for a file window or a compiler's first errors, and small enough that
+/// several observations in one turn do not crowd out the task contract.
+pub const MAX_OBSERVATION_BYTES: usize = 2 * 1024;
+
+/// What one dispatched tool call produced.
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    /// The operation this call became.
+    pub operation_id: OperationId,
+    /// What kind of effect it was, for [`oath_core::operation::Operation::kind`].
+    pub kind: String,
+    /// How an interruption may be recovered.
+    pub recovery_strategy: RecoveryStrategy,
+    /// How the operation was left.
+    pub status: OperationStatus,
+    /// A bounded description of what happened, for the next context compilation.
+    pub observation: String,
+    /// A bounded description of what went wrong, when something did.
+    pub error: Option<String>,
+    /// Artifacts the result lives.
+    pub artifacts: Vec<ArtifactId>,
+    /// Whether authority refused the call.
+    ///
+    /// Distinct from an ordinary failure: a refusal is a
+    /// [`oath_core::session::LoopOutcome::PolicyBlocked`] condition and a
+    /// failure is not.
+    pub denied: bool,
+}
+
+impl ToolOutcome {
+    /// The observation as an event payload's content reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`oath_core::DomainError::TooLarge`] only if
+    /// [`MAX_OBSERVATION_BYTES`] were ever raised above the event payload's own
+    /// inline bound; the observation is truncated to fit before this is called.
+    pub fn content(&self) -> oath_core::DomainResult<ContentRef> {
+        // Always inline. The observation is already bounded by
+        // [`MAX_OBSERVATION_BYTES`], so it fits; and a `ContentRef::Artifact`
+        // would assert that the named artifact *holds* this content, which is
+        // false when a tool produced several — an `exec` observation summarises
+        // stdout and stderr, and neither artifact contains it. The artifacts are
+        // declared on the event instead, where a reference to each can be
+        // recorded rather than a claim about one.
+        ContentRef::inline(&self.observation)
+    }
+}
+
+/// The tools offered to the model, and the capabilities behind them.
+#[derive(Debug)]
+pub struct ToolCatalog {
+    filesystem: Arc<dyn FilesystemCapability>,
+    process: Arc<dyn ProcessCapability>,
+}
+
+impl ToolCatalog {
+    /// A catalogue over `filesystem` and `process`.
+    #[must_use]
+    pub fn new(
+        filesystem: Arc<dyn FilesystemCapability>,
+        process: Arc<dyn ProcessCapability>,
+    ) -> Self {
+        Self {
+            filesystem,
+            process,
+        }
+    }
+
+    /// What the model is told it may call.
+    ///
+    /// The model-facing projection: name, description, and input schema.
+    /// `required_capabilities` and `risk_metadata` stay host-side, because puts
+    /// the capability check before execution rather than on the provider path —
+    /// a model does not need to be told what authority a tool would require,
+    /// and sending it would put security metadata into a prompt.
+    #[must_use]
+    pub fn descriptors() -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor {
+                name: "inspect.file".into(),
+                description: "Read a workspace file. Returns numbered lines and a content hash \
+                              that `patch` accepts as a precondition."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative path." },
+                        "first_line": { "type": "integer", "minimum": 1 },
+                        "last_line": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "inspect.search".into(),
+                description: "Find workspace lines containing a literal substring.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "query": { "type": "string" },
+                        "root": { "type": "string", "description": "Workspace-relative directory." },
+                        "glob": { "type": "string", "description": "e.g. `**/*.rs`." },
+                        "limit": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "patch".into(),
+                description: "Change one workspace file. Supply `expected_hash` from \
+                              `inspect.file` to refuse a write against content you have not seen."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["path", "operations"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": { "type": "string" },
+                        "expected_hash": { "type": "string" },
+                        "operations": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "required": ["op"],
+                                "properties": {
+                                    "op": {
+                                        "type": "string",
+                                        "enum": [
+                                            "CREATE_FILE", "REPLACE_RANGE", "INSERT",
+                                            "DELETE", "DELETE_FILE", "RENAME"
+                                        ]
+                                    },
+                                    "content": { "type": "string" },
+                                    "first_line": { "type": "integer", "minimum": 1 },
+                                    "last_line": { "type": "integer", "minimum": 1 },
+                                    "before_line": { "type": "integer", "minimum": 1 },
+                                    "to": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "exec".into(),
+                description: "Run one command to completion in the workspace. Argument vector \
+                              form; there is no shell."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["argv"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "argv": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" }
+                        },
+                        "cwd": { "type": "string" },
+                        "timeout_ms": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "task.update".into(),
+                description: "Propose a change to task execution state. Cannot change the \
+                              objective, the deliverable, or the success criteria: those are the \
+                              task contract and changing one is a separate, authorized amendment."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["task_id", "expected_task_state_version"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "expected_task_state_version": { "type": "integer", "minimum": 1 },
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "QUEUED", "ASSIGNED", "RUNNING", "WAITING",
+                                "BLOCKED", "COMPLETED", "FAILED", "CANCELLED"
+                            ]
+                        },
+                        "completed": { "type": "array", "items": { "type": "string" } },
+                        "current": { "type": "array", "items": { "type": "string" } },
+                        "blocked": { "type": "array", "items": { "type": "string" } },
+                        "active_files": { "type": "array", "items": { "type": "string" } },
+                        "active_symbols": { "type": "array", "items": { "type": "string" } },
+                        "unresolved": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            },
+        ]
+    }
+
+    /// Whether `name` is a tool this catalogue offers.
+    #[must_use]
+    pub fn offers(name: &str) -> bool {
+        Self::descriptors().iter().any(|tool| tool.name == name)
+    }
+
+    /// Run one direct tool call.
+    ///
+    /// Never returns an error: a tool that failed produces a [`ToolOutcome`]
+    /// carrying the failure, because makes a tool result into events and
+    /// observations rather than into a control-flow exception, and the model
+    /// needs to see what went wrong to do anything about it.
+    pub async fn dispatch(
+        &self,
+        operation_id: OperationId,
+        context: &CapabilityContext,
+        call: &ToolCall,
+    ) -> ToolOutcome {
+        let kind = call.name.clone();
+        let recovery_strategy = recovery_for(&call.name);
+        let result = self.run(context, call).await;
+
+        match result {
+            Ok(success) => ToolOutcome {
+                operation_id,
+                kind,
+                recovery_strategy,
+                status: OperationStatus::Completed,
+                observation: truncate(&success.observation),
+                error: None,
+                artifacts: success.artifacts,
+                denied: false,
+            },
+            Err(error) => ToolOutcome {
+                operation_id,
+                kind,
+                recovery_strategy,
+                status: outcome_status(&error),
+                observation: truncate(&render_error(&call.name, &error)),
+                error: Some(truncate(&error.to_string())),
+                artifacts: Vec::new(),
+                denied: error.is_denial(),
+            },
+        }
+    }
+
+    async fn run(
+        &self,
+        context: &CapabilityContext,
+        call: &ToolCall,
+    ) -> Result<Success, CapabilityError> {
+        match call.name.as_str() {
+            "inspect.file" => {
+                let request: ReadRequest = parse(&call.arguments)?;
+                let content = self.filesystem.read(context, &request).await?;
+                let mut rendered = format!(
+                    "{} ({} lines, hash {})\n",
+                    content.path, content.total_lines, content.content_hash
+                );
+                for line in &content.lines {
+                    rendered.push_str(&format!("{:>5}  {}\n", line.number, line.text));
+                }
+                if content.truncated {
+                    rendered.push_str("… truncated; ask for a line range\n");
+                }
+                Ok(Success::text(rendered))
+            }
+            "inspect.search" => {
+                let request: SearchRequest = parse(&call.arguments)?;
+                let results = self.filesystem.search(context, &request).await?;
+                let mut rendered = format!(
+                    "{} hit(s) across {} file(s){}\n",
+                    results.hits.len(),
+                    results.files_searched,
+                    if results.truncated { ", truncated" } else { "" }
+                );
+                for hit in &results.hits {
+                    rendered.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
+                }
+                Ok(Success::text(rendered))
+            }
+            "patch" => {
+                let request: PatchRequest = parse(&call.arguments)?;
+                let outcome = self.filesystem.patch(context, &request).await?;
+                let rendered = match &outcome.new_hash {
+                    Some(hash) => format!(
+                        "patched {} ({} changed range(s)); new hash {hash}",
+                        outcome.path,
+                        outcome.changed_ranges.len()
+                    ),
+                    None => format!("deleted {}", outcome.path),
+                };
+                Ok(Success {
+                    observation: rendered,
+                    artifacts: outcome.diff_artifact_id.into_iter().collect(),
+                })
+            }
+            "exec" => {
+                let request: ExecRequest = parse(&call.arguments)?;
+                let outcome = self.process.exec(context, &request).await?;
+                let artifacts = [&outcome.stdout, &outcome.stderr]
+                    .into_iter()
+                    .filter_map(ResultPayload::artifact_id)
+                    .collect();
+                let mut rendered = outcome.summary.clone();
+                for (stream, payload) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)]
+                {
+                    let preview = payload.preview();
+                    if !preview.trim().is_empty() {
+                        rendered.push_str(&format!("\n--- {stream} ---\n{preview}"));
+                    }
+                }
+                Ok(Success {
+                    observation: rendered,
+                    artifacts,
+                })
+            }
+            other => Err(CapabilityError::UnsupportedOperation {
+                detail: format!("`{other}` is not a tool this build offers"),
+            }),
+        }
+    }
+}
+
+struct Success {
+    observation: String,
+    artifacts: Vec<ArtifactId>,
+}
+
+impl Success {
+    fn text(observation: impl Into<String>) -> Self {
+        Self {
+            observation: observation.into(),
+            artifacts: Vec::new(),
+        }
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(arguments: &str) -> Result<T, CapabilityError> {
+    serde_json::from_str(arguments).map_err(|e| CapabilityError::InvalidArguments {
+        detail: e.to_string(),
+    })
+}
+
+/// How a failed capability call leaves the operation.
+///
+/// An externally ambiguous outcome is [`OperationStatus::Unknown`], and it
+/// "must not be collapsed into either" success or failure.
+/// [`OperationStatus::Failed`] is a promise — "the effect definitely did not
+/// happen" — and a timeout cannot make it.
+///
+/// A timed-out `exec` is the case that matters. Tokio's `kill_on_drop` signals
+/// only the direct child, so a descendant it spawned can still be running, and
+/// one was observed touching the workspace three seconds after the call
+/// returned. The command may have done its work, may have done half of it, or
+/// may have done none; the runtime does not know, and `UNKNOWN` is the answer
+/// that says so. That is also what puts the row in
+/// [`oath_store::repository::operation::list_unsettled`], where recovery looks.
+///
+/// Everything else is a definite failure: a refusal never ran, a missing path
+/// never opened, a rejected argument never reached the filesystem.
+const fn outcome_status(error: &CapabilityError) -> OperationStatus {
+    match error {
+        CapabilityError::Timeout { .. } => OperationStatus::Unknown,
+        _ => OperationStatus::Failed,
+    }
+}
+
+/// How an interruption to this tool may be recovered.
+pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
+    match tool {
+        // A read has no side effect at all.
+        "inspect.file" | "inspect.search" => RecoveryStrategy::SafeRetry,
+        // A staged local mutation with content hashes to reconcile against,
+        // which is precisely what this strategy names.
+        "patch" => RecoveryStrategy::JournalReconcile,
+        // Fail closed. Some commands are safe to re-run and the runtime cannot
+        // tell which, so an interrupted `exec` is an ambiguous non-idempotent
+        // effect blindly retrying one. The design process supervisor can do
+        // better, because it will know what it started.
+        _ => RecoveryStrategy::NonIdempotentAmbiguous,
+    }
+}
+
+/// Render a capability failure for the model.
+///
+/// Typed errors rather than free-form prose, lets an error carry a recovery
+/// hint. This is the rendering of both into the one observation the model
+/// actually reads.
+fn render_error(tool: &str, error: &CapabilityError) -> String {
+    let mut rendered = format!("{tool} failed: {error}");
+    if let Some(next) = error.suggested_tool() {
+        rendered.push_str(&format!("\nsuggested next step: {next}"));
+    }
+    rendered
+}
+
+/// Trim an observation to [`MAX_OBSERVATION_BYTES`] without splitting a
+/// character.
+fn truncate(text: &str) -> String {
+    if text.len() <= MAX_OBSERVATION_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_OBSERVATION_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… truncated", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalogue_offers_exactly_the_milestone_one_tools() {
+        // Roadmap four; `task.update` joins them because 20 makes it the only
+        // route to a task-state proposal.
+        let names: Vec<String> = ToolCatalog::descriptors()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "inspect.file",
+                "inspect.search",
+                "patch",
+                "exec",
+                "task.update"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_tool_is_offered_for_a_subsystem_that_does_not_exist() {
+        // Advertising `memory.propose` would teach a model to make a request
+        // that can only ever fail.
+        for absent in ["python.execute", "agents.delegate", "memory.propose"] {
+            assert!(!ToolCatalog::offers(absent), "{absent} must not be offered");
+        }
+    }
+
+    #[test]
+    fn a_descriptor_carries_no_security_metadata() {
+        // 22: required capabilities and risk metadata stay host-side. Sending
+        // them would put security metadata into a prompt where a model could
+        // reason about it.
+        for tool in ToolCatalog::descriptors() {
+            let rendered = serde_json::to_string(&tool).unwrap();
+            for leaked in ["required_capabilities", "risk", "grant", "filesystem.write"] {
+                assert!(!rendered.contains(leaked), "{} leaked {leaked}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn every_descriptor_is_a_well_formed_object_schema() {
+        for tool in ToolCatalog::descriptors() {
+            assert_eq!(tool.input_schema["type"], "object");
+            assert!(tool.input_schema["properties"].is_object());
+            assert!(!tool.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_exec_is_never_blindly_retried() {
+        // An ambiguous non-idempotent effect must not be retried, and the
+        // runtime cannot tell which commands are safe to re-run.
+        assert_eq!(
+            recovery_for("exec"),
+            RecoveryStrategy::NonIdempotentAmbiguous
+        );
+        assert_eq!(
+            recovery_for("exec").action_for(OperationStatus::Unknown),
+            oath_core::operation::RecoveryAction::RequireReconciliation
+        );
+    }
+
+    #[test]
+    fn a_read_is_safe_to_retry_and_a_patch_reconciles() {
+        assert_eq!(recovery_for("inspect.file"), RecoveryStrategy::SafeRetry);
+        assert_eq!(recovery_for("patch"), RecoveryStrategy::JournalReconcile);
+        assert_eq!(
+            recovery_for("patch").action_for(OperationStatus::Unknown),
+            oath_core::operation::RecoveryAction::Reconcile
+        );
+    }
+
+    #[test]
+    fn an_observation_is_bounded_and_never_split_mid_character() {
+        let long = "é".repeat(MAX_OBSERVATION_BYTES);
+        let trimmed = truncate(&long);
+        assert!(trimmed.len() <= MAX_OBSERVATION_BYTES + "\n… truncated".len());
+        assert!(trimmed.ends_with("… truncated"));
+        assert_eq!(truncate("short"), "short");
+    }
+
+    #[test]
+    fn a_failure_renders_its_recovery_hint() {
+        let error = CapabilityError::StaleRevision {
+            path: "src/lib.rs".into(),
+            expected_hash: "blake3:a".into(),
+            current_hash: "blake3:b".into(),
+        };
+        let rendered = render_error("patch", &error);
+        assert!(rendered.contains("inspect.file"));
+        assert!(rendered.contains("blake3:b"));
+    }
+}

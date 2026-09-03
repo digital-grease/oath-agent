@@ -1,0 +1,1349 @@
+//! One agent-loop continuation.
+//!
+//! State machine, transaction boundaries, pseudocode, in that order:
+//!
+//! ```text
+//! READY → PLAN_CONTEXT_DEMAND → ROUTE_INFERENCE → COMPILE_FINAL_CONTEXT
+//!       → INVOKE_MODEL → PROCESS_RESPONSE
+//!            ├── final response ──► COMPLETE
+//!            ├── direct tools ────► EXECUTE_ACTIONS → COMMIT_RESULTS ──┐
+//!            └── task proposals ──► COMMIT_STATE ─────────────────────┘
+//!                                                                      │
+//!                            more work needed ◄─────────────────────────┘
+//! ```
+//!
+//! Core rule: **the model proposes actions; the runtime owns execution and
+//! continuity.**
+//!
+//! # Everything durable, before it happens
+//!
+//! "Before expensive/effectful work, the loop records intent […] The runtime
+//! should never infer completion solely from an in-memory future resolving."
+//! Every arrow above commits an event and its state change together, which is
+//! why a process killed mid-turn leaves a record that says exactly how far it
+//! got.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
+use oath_cognition::task::{ProposalRejection, TaskStateProposal};
+use oath_core::artifact::{ArtifactRef, ArtifactRole};
+use oath_core::context::ContextUnsatisfied;
+use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
+use oath_core::ids::{
+    ContextDemandId, ContextManifestId, DeploymentId, EventId, InferenceIntentId, InvocationId,
+    OperationId, RouteDecisionId, TurnId,
+};
+use oath_core::inference::{
+    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus, Usage,
+    WorkloadClass,
+};
+use oath_core::operation::{Operation, OperationStatus};
+use oath_core::session::{LoopOutcome, Turn, TurnStatus};
+use oath_core::task::{Task, TaskState, TaskStatus};
+use oath_core::time::Clock;
+use oath_execution::CapabilityContext;
+use oath_inference::Router;
+use oath_inference::contract::InferenceRequest;
+use oath_store::{EventStore, EventWriter, StateMutation};
+
+use crate::action::{HarnessAction, InterpretedOutput, interpret};
+use crate::budget::{BudgetExhausted, TurnBudget, TurnLimits};
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::session::SessionHandle;
+use crate::situation;
+use crate::tools::{ToolCatalog, ToolOutcome};
+
+/// How many consecutive iterations of nothing but refusals end the turn.
+///
+/// **Provisional.** The design lists "same tool call repeatedly fails" as a
+/// no-progress signal and permits the host to stop; it fixes no number. Two
+/// gives a model one chance to adapt to a refusal and stops it asking a third
+/// time, which is where continuing stops being adaptation and starts being a
+/// loop.
+pub const MAX_CONSECUTIVE_REFUSED_ITERATIONS: u32 = 2;
+
+/// What one turn did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// Why the loop stopped.
+    pub outcome: LoopOutcome,
+    /// Which lifecycle state the turn reached.
+    pub status: TurnStatus,
+    /// The final user-visible message, when the model produced one.
+    pub assistant_message: Option<String>,
+    /// What went wrong, when something did.
+    pub failure: Option<String>,
+    /// Model invocations made.
+    pub model_calls: u64,
+    /// Tool calls dispatched.
+    pub tool_calls: u64,
+    /// The task's status when the turn ended.
+    pub task_status: TaskStatus,
+}
+
+/// A cooperative cancellation signal.
+///
+/// Cancellation is cooperative then forceful, to be durable. The design has the
+/// cooperative half and the durable record; the forceful half — signalling child
+/// processes and agents, and the grace period before cleanup — belongs to the
+/// process supervisor and the orchestration.
+#[derive(Debug, Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Cancellation {
+    /// A signal that has not been raised.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A signal that raises itself once the loop has checked it `checks` times.
+    ///
+    /// A testing affordance, in the same family as
+    /// [`oath_core::time::FixedClock`] and
+    /// [`oath_inference::ScriptedModel`]: cancelling a running turn from another
+    /// thread is a race, and a race is not a test. Counting the loop's own
+    /// checks makes "cancel *during* the turn" reproducible — the mid-turn
+    /// branch that cancels an in-flight invocation is otherwise unreachable
+    /// without timing, for cancellation to be covered.
+    ///
+    /// `checks` of zero is cancelled from the start, which is the same thing
+    /// [`Cancellation::cancel`] does before a turn begins.
+    #[must_use]
+    pub fn after(checks: usize) -> Self {
+        Self(Arc::new(AtomicBool::new(false)), Arc::new(checks.into()))
+    }
+
+    /// Ask the loop to stop at its next safe boundary.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation has been requested.
+    ///
+    /// Consumes one of the countdown [`Cancellation::after`] set, if any, so the
+    /// signal raises itself at a reproducible point in the loop.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        if self.0.load(Ordering::SeqCst) {
+            return true;
+        }
+        let remaining = self.1.load(Ordering::SeqCst);
+        if remaining == 0 {
+            return false;
+        }
+        if self.1.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+}
+
+/// Everything one turn needs.
+pub(crate) struct TurnRunner<'a> {
+    pub(crate) writer: &'a EventWriter,
+    pub(crate) events: &'a dyn EventStore,
+    pub(crate) artifacts: &'a Arc<dyn oath_store::artifact::ArtifactStore>,
+    pub(crate) router: &'a Router,
+    pub(crate) catalog: &'a ToolCatalog,
+    pub(crate) clock: &'a dyn Clock,
+    pub(crate) estimator: &'a dyn TokenEstimator,
+    pub(crate) system_policy: &'a str,
+    pub(crate) limits: TurnLimits,
+    pub(crate) cancellation: Cancellation,
+}
+
+/// State carried between iterations of one turn.
+struct TurnProgress {
+    task: Task,
+    state: TaskState,
+    observations: Vec<FragmentSource>,
+    /// What this turn has already learned, so a repeat is recognisable.
+    ///
+    /// No-progress signals are all forms of "the same thing happened again",
+    /// which needs a memory of what happened before.
+    seen_observations: std::collections::BTreeSet<String>,
+    last_event: EventId,
+    consecutive_refused: u32,
+    assistant_message: Option<String>,
+}
+
+impl TurnRunner<'_> {
+    /// Run one continuation to a stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] only for host failures — a ledger that will not
+    /// commit, a task that has vanished. A model failure, a refused tool, or an
+    /// exhausted budget is a [`TurnOutcome`], not an error: the turn happened,
+    /// and its record is the answer.
+    pub(crate) async fn run(
+        &self,
+        handle: &SessionHandle,
+        task: Task,
+        state: TaskState,
+        instruction: &str,
+        trigger_event: EventId,
+    ) -> RuntimeResult<TurnOutcome> {
+        let turn_id = TurnId::generate();
+        let mut budget = TurnBudget::new(self.limits);
+
+        let started = self.commit(
+            NewEvent::builder(
+                StreamRef::turn(turn_id),
+                self.clock.now(),
+                DomainEvent::TurnStarted(oath_core::event::TurnStarted {
+                    turn_id,
+                    trigger_event_id: trigger_event,
+                }),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .task(task.id)
+            .agent(handle.agent_id)
+            .workspace(handle.workspace_id)
+            .caused_by(trigger_event),
+            vec![StateMutation::InsertTurn(Box::new(Turn {
+                id: turn_id,
+                session_id: handle.session_id,
+                task_id: Some(task.id),
+                root_agent_id: handle.agent_id,
+                status: TurnStatus::Running,
+                trigger_event_id: trigger_event,
+                started_at: self.clock.now(),
+                completed_at: None,
+            }))],
+        )?;
+
+        let mut progress = TurnProgress {
+            task,
+            state,
+            observations: Vec::new(),
+            seen_observations: std::collections::BTreeSet::new(),
+            last_event: started.id,
+            consecutive_refused: 0,
+            assistant_message: None,
+        };
+
+        // "The runtime should prefer deterministic updates where semantics are
+        // obvious." A turn beginning work on a task is that case, and leaving the
+        // task in `CREATED` until a model happens to call `task.update` would make
+        // the durable record say work never started. This is a host update, not a
+        // proposal — it moves execution state and touches no contract field.
+        if !progress.state.status.is_terminal() && progress.state.status != TaskStatus::Running {
+            self.set_task_running(handle, turn_id, &mut progress)?;
+        }
+
+        let stop = self
+            .iterate(handle, turn_id, &mut progress, instruction, &mut budget)
+            .await;
+
+        let (outcome, failure) = match stop {
+            Ok(outcome) => (outcome, None),
+            Err(StopReason::Budget(exhausted)) => {
+                (exhausted.outcome(), Some(exhausted.to_string()))
+            }
+            Err(StopReason::PolicyBlocked(detail)) => (LoopOutcome::PolicyBlocked, Some(detail)),
+            Err(StopReason::Failed(detail)) => (LoopOutcome::Failed, Some(detail)),
+            Err(StopReason::Host(error)) => return Err(error),
+        };
+
+        let status = outcome.turn_status();
+        self.commit(
+            NewEvent::builder(
+                StreamRef::turn(turn_id),
+                self.clock.now(),
+                DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
+                    turn_id,
+                    status,
+                    outcome,
+                }),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .task(progress.task.id)
+            .agent(handle.agent_id)
+            .caused_by(progress.last_event),
+            vec![StateMutation::CompleteTurn { turn_id, status }],
+        )?;
+
+        Ok(TurnOutcome {
+            turn_id,
+            outcome,
+            status,
+            assistant_message: progress.assistant_message,
+            failure,
+            model_calls: budget.spend().model_calls,
+            tool_calls: budget.spend().tool_calls,
+            task_status: progress.state.status,
+        })
+    }
+
+    /// The loop proper: plan, route, compile, invoke, act, decide.
+    async fn iterate(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        instruction: &str,
+        budget: &mut TurnBudget,
+    ) -> Result<LoopOutcome, StopReason> {
+        // How many times a provider-reported overflow has narrowed this turn's
+        // budget. Carried across iterations because a model that overflowed once
+        // is likely to again, and re-widening between iterations would make the
+        // loop oscillate.
+        let mut overflow_retries = 0u32;
+
+        loop {
+            if self.cancellation.is_cancelled() {
+                return Ok(LoopOutcome::Cancelled);
+            }
+
+            let task = progress.task.clone();
+            let state = progress.state.clone();
+            let observations = progress.observations.clone();
+            let situation =
+                self.build_situation(handle, turn_id, &task, &state, observations, instruction);
+            let demand_id = ContextDemandId::generate();
+            let demand = plan_demand(demand_id, &situation, self.estimator, self.clock.now());
+
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::turn(turn_id),
+                        self.clock.now(),
+                        DomainEvent::ContextDemandPlanned(oath_core::event::ContextDemandPlanned {
+                            context_demand_id: demand_id,
+                            estimated_mandatory_tokens: demand.estimated_mandatory_tokens,
+                            estimated_desired_tokens: demand.estimated_desired_tokens,
+                            expected_output_tokens: demand.expected_output_tokens,
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
+                )?
+                .id;
+
+            // Route, compile, and — if the chosen route cannot hold the
+            // mandatory material — reconsider once with that route excluded.
+            let mut tried: Vec<DeploymentId> = Vec::new();
+            let mut unsatisfied: Option<ContextUnsatisfied> = None;
+            let (route, compiled, adapter) = loop {
+                let intent = self.intent(handle, &task, &demand);
+                let route_id = RouteDecisionId::generate();
+                let selected = if tried.is_empty() {
+                    self.router
+                        .select(route_id, &intent, &demand, self.clock.now())
+                } else {
+                    self.router
+                        .reconsider(route_id, &intent, &demand, &tried, self.clock.now())
+                };
+                let route = match selected {
+                    Ok(route) => route,
+                    // When routing has nothing left *and* a compilation already
+                    // told us why, the compiler's reason is the useful one. "No
+                    // deployment satisfies the request" is true and says nothing
+                    // about what could not be made to fit.
+                    Err(routing) => {
+                        return Err(StopReason::Failed(match &unsatisfied {
+                            Some(condition) => format!(
+                                "{}; and no other route was available ({routing})",
+                                unsatisfied_detail(condition)
+                            ),
+                            None => routing.to_string(),
+                        }));
+                    }
+                };
+
+                progress.last_event = self
+                    .commit(
+                        NewEvent::builder(
+                            StreamRef::turn(turn_id),
+                            self.clock.now(),
+                            DomainEvent::RouteSelected(oath_core::event::RouteSelected {
+                                route_decision_id: route.id,
+                                inference_intent_id: route.inference_intent_id,
+                                selected_model_id: route.selected_model_id,
+                                selected_deployment_id: route.selected_deployment_id,
+                                reasoning_effort: route.reasoning_effort,
+                            }),
+                        )
+                        .principal(handle.principal_id)
+                        .session(handle.session_id)
+                        .turn(turn_id)
+                        .task(progress.task.id)
+                        .agent(handle.agent_id)
+                        .caused_by(progress.last_event),
+                        vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+                    )?
+                    .id;
+
+                let entry = self
+                    .router
+                    .registry()
+                    .get(route.selected_deployment_id)
+                    .ok_or_else(|| {
+                        StopReason::Failed("the router chose a deployment it does not hold".into())
+                    })?;
+
+                progress.last_event = self
+                    .commit(
+                        NewEvent::builder(
+                            StreamRef::turn(turn_id),
+                            self.clock.now(),
+                            DomainEvent::ContextCompilationStarted(
+                                oath_core::event::ContextCompilationStarted {
+                                    context_demand_id: demand.id,
+                                    route_decision_id: route.id,
+                                },
+                            ),
+                        )
+                        .principal(handle.principal_id)
+                        .session(handle.session_id)
+                        .turn(turn_id)
+                        .task(progress.task.id)
+                        .agent(handle.agent_id)
+                        .caused_by(progress.last_event),
+                        Vec::new(),
+                    )?
+                    .id;
+
+                let manifest_id = ContextManifestId::generate();
+                match Compiler::new(self.estimator).compile(
+                    manifest_id,
+                    route.id,
+                    &narrowed(&entry.adapter.constraints(), overflow_retries),
+                    &demand,
+                    &situation,
+                    self.clock.now(),
+                ) {
+                    Ok(compiled) => break (route, compiled, Arc::clone(&entry.adapter)),
+                    Err(condition) => {
+                        tried.push(route.selected_deployment_id);
+                        // Return the condition to routing so another compatible
+                        // route can be considered. One reconsideration, because a
+                        // second would be trying the same filter with the same
+                        // inputs.
+                        if tried.len() > 1 {
+                            return Err(StopReason::Failed(unsatisfied_detail(&condition)));
+                        }
+                        unsatisfied = Some(condition);
+                    }
+                }
+            };
+
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::turn(turn_id),
+                        self.clock.now(),
+                        DomainEvent::ContextCompiled(oath_core::event::ContextCompiled {
+                            context_manifest_id: compiled.manifest.id,
+                            selected_fragment_count: compiled.manifest.selected_fragments.len()
+                                as u32,
+                            excluded_candidate_count: compiled.manifest.excluded_candidates.len()
+                                as u32,
+                            input_budget: compiled.manifest.input_budget,
+                            output_reserve: compiled.manifest.output_reserve,
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::InsertContextManifest(Box::new(
+                        compiled.manifest.clone(),
+                    ))],
+                )?
+                .id;
+
+            budget.charge_model_call().map_err(StopReason::Budget)?;
+
+            let invocation_id = InvocationId::generate();
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::inference(invocation_id),
+                        self.clock.now(),
+                        DomainEvent::InferenceInvocationStarted(
+                            oath_core::event::InferenceInvocationStarted {
+                                invocation_id,
+                                route_decision_id: route.id,
+                                context_manifest_id: compiled.manifest.id,
+                            },
+                        ),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::InsertInferenceInvocation(Box::new(
+                        InferenceInvocation {
+                            id: invocation_id,
+                            route_decision_id: route.id,
+                            context_manifest_id: compiled.manifest.id,
+                            status: InvocationStatus::Started,
+                            started_at: self.clock.now(),
+                            completed_at: None,
+                            usage: Usage::default(),
+                            finish_reason: None,
+                            provider_request_id: None,
+                            provider_response_id: None,
+                            provider_state_ref: None,
+                        },
+                    ))],
+                )?
+                .id;
+
+            if self.cancellation.is_cancelled() {
+                let _ = adapter.cancel(invocation_id).await;
+                self.close_invocation(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    InvocationCompletion::cancelled(),
+                )?;
+                return Ok(LoopOutcome::Cancelled);
+            }
+
+            let request = InferenceRequest::new(
+                invocation_id,
+                compiled.context.clone(),
+                route.reasoning_effort,
+            )
+            .with_tools(ToolCatalog::descriptors());
+
+            let result = match adapter.invoke(request).await {
+                Ok(result) => result,
+                Err(error) => {
+                    self.close_invocation(
+                        handle,
+                        turn_id,
+                        progress,
+                        invocation_id,
+                        InvocationCompletion::failed(),
+                    )?;
+                    // A provider that reports an overflow the estimate did not
+                    // predict is not a dead end. Record the mismatch, recompile
+                    // against a smaller budget, and retry if budget permits —
+                    // only then consider a larger route.
+                    //
+                    // "invalidate/update capability estimate" half needs the
+                    // model catalog builds: there is nowhere to record a
+                    // corrected estimate yet, so this narrows for the rest of
+                    // this turn and does not claim to have learned anything
+                    // durable.
+                    if error.class.prefers_compaction_over_rerouting()
+                        && overflow_retries < MAX_CONTEXT_OVERFLOW_RETRIES
+                    {
+                        overflow_retries += 1;
+                        progress.observations.push(situation::observation_fragment(
+                            "context.overflow",
+                            &format!(
+                                "the provider reported a context overflow the estimate did not \
+                                 predict ({error}); recompiling against a smaller input budget"
+                            ),
+                        ));
+                        continue;
+                    }
+
+                    // Everything else is normalized and handed to routing for a
+                    // recovery plan. The design owns the fallback chain; until
+                    // then the honest response is to stop and say so rather
+                    // than to invent a retry policy.
+                    return Err(StopReason::Failed(format!(
+                        "the provider failed: {error} ({:?}, {:?})",
+                        error.class,
+                        error.retryability()
+                    )));
+                }
+            };
+
+            self.close_invocation(
+                handle,
+                turn_id,
+                progress,
+                invocation_id,
+                InvocationCompletion::completed(result.usage, result.finish_reason),
+            )?;
+            budget
+                .record_usage(&result.usage)
+                .map_err(StopReason::Budget)?;
+
+            let interpreted = interpret(&result);
+            let acted = self
+                .execute(handle, turn_id, progress, budget, &interpreted)
+                .await?;
+
+            if interpreted.has_answer() {
+                progress.assistant_message = Some(interpreted.assistant_text.clone());
+                progress.last_event = self
+                    .commit(
+                        NewEvent::builder(
+                            StreamRef::session(handle.session_id),
+                            self.clock.now(),
+                            DomainEvent::AssistantMessageCompleted(
+                                oath_core::event::AssistantMessageCompleted {
+                                    content: externalize(
+                                        self.artifacts,
+                                        &interpreted.assistant_text,
+                                        oath_core::artifact::ArtifactKind::Report,
+                                    )
+                                    .map_err(StopReason::Host)?,
+                                },
+                            ),
+                        )
+                        .principal(handle.principal_id)
+                        .session(handle.session_id)
+                        .turn(turn_id)
+                        .task(progress.task.id)
+                        .agent(handle.agent_id)
+                        .caused_by(progress.last_event),
+                        Vec::new(),
+                    )?
+                    .id;
+            }
+
+            // A refusal is provider output, not a harness action. It ends the
+            // turn because there is nothing to continue from, and it is not an
+            // availability failure so it must not look like one.
+            if let Some(message) = &interpreted.refusal
+                && !interpreted.has_actions()
+            {
+                // The refusal becomes the answer only when the model gave no
+                // other one. A response may carry both, and overwriting the
+                // text with the decline would discard the part the user
+                // actually asked for.
+                if !interpreted.has_answer() {
+                    progress.assistant_message = Some(message.clone());
+                }
+                return Ok(LoopOutcome::TurnComplete);
+            }
+
+            if acted.every_action_refused && !interpreted.has_answer() {
+                progress.consecutive_refused += 1;
+                if progress.consecutive_refused >= MAX_CONSECUTIVE_REFUSED_ITERATIONS {
+                    return Err(StopReason::PolicyBlocked(
+                        "every requested action was refused by authority, twice running".into(),
+                    ));
+                }
+            } else {
+                progress.consecutive_refused = 0;
+            }
+
+            // A final message does not complete a task. The loop stops when the
+            // model asked for nothing further, and the *task* is complete only
+            // if a validated proposal moved it there.
+            //
+            // Checked before the no-progress bound is charged: signal is about
+            // iterations that *continue* without moving, and a turn that answers
+            // and stops has not failed to make progress — it has finished.
+            if !interpreted.has_actions() {
+                return Ok(if progress.state.status == TaskStatus::Completed {
+                    LoopOutcome::TaskComplete
+                } else {
+                    LoopOutcome::TurnComplete
+                });
+            }
+
+            budget
+                .record_progress(acted.made_progress)
+                .map_err(StopReason::Budget)?;
+        }
+    }
+
+    /// Carry out one iteration's actions.
+    async fn execute(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        interpreted: &InterpretedOutput,
+    ) -> Result<ActionSummary, StopReason> {
+        let mut summary = ActionSummary {
+            every_action_refused: interpreted.has_actions(),
+            made_progress: false,
+        };
+
+        for action in &interpreted.actions {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            match action {
+                HarnessAction::TaskStateProposal(call) => {
+                    let refused = self.apply_proposal(handle, turn_id, progress, call)?;
+                    summary.every_action_refused = false;
+                    summary.made_progress |= !refused;
+                }
+                HarnessAction::DirectToolCall(call) => {
+                    budget.charge_tool_call().map_err(StopReason::Budget)?;
+                    let outcome = self.run_tool(handle, turn_id, progress, call).await?;
+                    if !outcome.denied {
+                        summary.every_action_refused = false;
+                    }
+                    // Progress is learning something, not merely succeeding.
+                    // Lists "same tool call repeatedly fails" and "same memory
+                    // search repeated" as no-progress signals, and both are
+                    // invisible if any completed operation counts — a loop
+                    // reading the same file forever would look productive right
+                    // up to its model-call ceiling.
+                    let novel = progress
+                        .seen_observations
+                        .insert(format!("{}:{}", call.name, outcome.observation));
+                    summary.made_progress |= outcome.status == OperationStatus::Completed && novel;
+                }
+                unavailable => {
+                    // Interpreted, and refused as unavailable rather than
+                    // dispatched. The subsystem does not exist; saying so is
+                    // more useful than a tool-not-found.
+                    //
+                    // The refusal is fed back as an observation and *not*
+                    // journaled as an operation. Nothing was attempted, so
+                    // there is no effect to record — and an earlier version
+                    // that minted an operation id without inserting the row
+                    // committed a status update for a row that did not exist,
+                    // which rolled the transaction back and killed the turn
+                    // before `turn.completed` was written. One ordinary model
+                    // output left the turn `RUNNING` forever.
+                    let detail = unavailable
+                        .awaited_milestone()
+                        .unwrap_or("a later milestone");
+                    let call = unavailable.call();
+                    summary.every_action_refused = false;
+                    progress.observations.push(situation::observation_fragment(
+                        format!("tool:{}", call.name),
+                        &format!(
+                            "`{}` is a {} action and is not available in this build; \
+                             it arrives with {detail}",
+                            call.name,
+                            unavailable.name()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Dispatch one direct tool call, journaling it as an operation.
+    ///
+    /// Every effectful action becomes an [`Operation`]. A request is not proof
+    /// that an effect occurred, so `tool.call.requested`, `operation.started`,
+    /// and the outcome are three events rather than one.
+    async fn run_tool(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<ToolOutcome, StopReason> {
+        let operation_id = OperationId::generate();
+        let arguments = externalize(
+            self.artifacts,
+            &call.arguments,
+            oath_core::artifact::ArtifactKind::Blob,
+        )
+        .map_err(StopReason::Host)?;
+
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    self.clock.now(),
+                    DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+                        operation_id,
+                        tool_name: call.name.clone(),
+                        arguments,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::InsertOperation(Box::new(Operation {
+                    id: operation_id,
+                    kind: call.name.clone(),
+                    principal_id: handle.principal_id,
+                    agent_id: Some(handle.agent_id),
+                    task_id: Some(progress.task.id),
+                    status: OperationStatus::Requested,
+                    idempotency_key: None,
+                    recovery_strategy: crate::tools::recovery_for(&call.name),
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: self.clock.now(),
+                    started_at: None,
+                    finished_at: None,
+                    error: None,
+                }))],
+            )?
+            .id;
+
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation_id),
+                    self.clock.now(),
+                    DomainEvent::OperationStarted(oath_core::event::OperationStarted {
+                        operation_id,
+                        kind: call.name.clone(),
+                        recovery_strategy: crate::tools::recovery_for(&call.name),
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Started,
+                    error: None,
+                }],
+            )?
+            .id;
+
+        let context = CapabilityContext {
+            principal_id: handle.principal_id,
+            agent_id: handle.agent_id,
+            task_id: progress.task.id,
+            workspace_id: handle.workspace_id,
+        };
+        let outcome = self.catalog.dispatch(operation_id, &context, call).await;
+        self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
+        Ok(outcome)
+    }
+
+    /// Commit a tool's result and keep its observation for the next compilation.
+    ///
+    /// A tool result is not appended to a conversation array. It becomes an
+    /// event, artifacts, and a bounded observation, and the next context
+    /// compilation decides what to include.
+    fn record_tool_outcome(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        outcome: &ToolOutcome,
+    ) -> Result<(), StopReason> {
+        let payload = if outcome.status == OperationStatus::Completed {
+            DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
+                operation_id: outcome.operation_id,
+                observation: outcome
+                    .content()
+                    .map_err(|e| StopReason::Host(RuntimeError::Domain(e)))?,
+            })
+        } else {
+            DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                operation_id: outcome.operation_id,
+                status: outcome.status,
+                error: outcome.error.clone().unwrap_or_default(),
+            })
+        };
+
+        // Every artifact the tool produced is declared, not just the first.
+        // `EventWriter::commit` records the union of declared references and
+        // those the payload names, and that union is what stops the artifact
+        // collector reclaiming a blob an event still points at — so an
+        // undeclared one is unreachable from the ledger and collectable. An
+        // `exec` produces two, and the stderr of a failing build is exactly the
+        // evidence worth keeping.
+        let mut builder = NewEvent::builder(
+            StreamRef::operation(outcome.operation_id),
+            self.clock.now(),
+            payload,
+        );
+        for artifact_id in &outcome.artifacts {
+            builder = builder.artifact(ArtifactRef::new(*artifact_id, ArtifactRole::FullReport));
+        }
+
+        progress.last_event = self
+            .commit(
+                builder
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .workspace(handle.workspace_id)
+                    .caused_by(progress.last_event),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id: outcome.operation_id,
+                    status: outcome.status,
+                    error: outcome.error.clone(),
+                }],
+            )?
+            .id;
+
+        progress.observations.push(situation::observation_fragment(
+            format!("operation:{} ({})", outcome.operation_id, call.name),
+            &outcome.observation,
+        ));
+        Ok(())
+    }
+
+    /// Validate and apply a model's task-state proposal.
+    ///
+    /// Returns whether the proposal was refused. A rejection is fed back as an
+    /// observation rather than raised: makes rejection a validation outcome,
+    /// and a model that gets told why can supply a correct version.
+    fn apply_proposal(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<bool, StopReason> {
+        let rejected = |progress: &mut TurnProgress, rejection: &ProposalRejection| {
+            progress.observations.push(situation::observation_fragment(
+                "task.update",
+                &format!("the task-state proposal was rejected: {rejection}"),
+            ));
+        };
+
+        let proposal = match TaskStateProposal::parse(&call.arguments) {
+            Ok(proposal) => proposal,
+            Err(rejection) => {
+                rejected(progress, &rejection);
+                return Ok(true);
+            }
+        };
+        let next = match proposal.apply(&progress.state, progress.last_event, self.clock.now()) {
+            Ok(next) => next,
+            Err(rejection) => {
+                rejected(progress, &rejection);
+                return Ok(true);
+            }
+        };
+        let changed = progress.state.changed_fields(&next);
+        if changed.is_empty() {
+            progress.observations.push(situation::observation_fragment(
+                "task.update",
+                "the proposal changed nothing",
+            ));
+            return Ok(false);
+        }
+
+        let expected_version = progress.state.version;
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(progress.task.id),
+                    self.clock.now(),
+                    DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                        task_id: next.task_id,
+                        status: next.status,
+                        version: next.version,
+                        changed: changed.clone(),
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::ReplaceTaskState {
+                    state: Box::new(next.clone()),
+                    expected_version,
+                }],
+            )?
+            .id;
+
+        progress.observations.push(situation::observation_fragment(
+            "task.update",
+            &format!(
+                "execution state is now version {} ({} field(s) changed)",
+                next.version,
+                changed.len()
+            ),
+        ));
+        progress.state = next;
+        Ok(false)
+    }
+
+    /// Move the task to `RUNNING` because a turn has begun working it.
+    ///
+    /// A deterministic host update, evented like any other execution change so
+    /// the ledger shows when work actually started.
+    fn set_task_running(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+    ) -> RuntimeResult<()> {
+        let mut next = progress.state.clone();
+        next.version = progress.state.version + 1;
+        next.status = TaskStatus::Running;
+        next.updated_at = self.clock.now();
+        next.source_events.push(progress.last_event);
+        let changed = progress.state.changed_fields(&next);
+        let expected_version = progress.state.version;
+
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(progress.task.id),
+                    self.clock.now(),
+                    DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                        task_id: next.task_id,
+                        status: next.status,
+                        version: next.version,
+                        changed,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::ReplaceTaskState {
+                    state: Box::new(next.clone()),
+                    expected_version,
+                }],
+            )?
+            .id;
+        progress.state = next;
+        Ok(())
+    }
+
+    fn close_invocation(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        invocation_id: InvocationId,
+        completion: InvocationCompletion,
+    ) -> RuntimeResult<()> {
+        let InvocationCompletion {
+            status,
+            usage,
+            finish_reason,
+        } = completion;
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::inference(invocation_id),
+                    self.clock.now(),
+                    DomainEvent::InferenceInvocationCompleted(
+                        oath_core::event::InferenceInvocationCompleted {
+                            invocation_id,
+                            finish_reason: finish_reason
+                                .unwrap_or(oath_core::inference::FinishReason::Error),
+                            usage,
+                        },
+                    ),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::CompleteInferenceInvocation {
+                    invocation_id,
+                    status,
+                    usage,
+                    finish_reason,
+                }],
+            )?
+            .id;
+        Ok(())
+    }
+
+    fn build_situation<'s>(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        task: &'s Task,
+        state: &'s TaskState,
+        observations: Vec<FragmentSource>,
+        instruction: &str,
+    ) -> Situation<'s> {
+        let mut fragments = vec![
+            situation::policy_fragment(self.system_policy),
+            situation::instruction_fragment(instruction),
+            situation::contract_fragment(task),
+            situation::state_fragment(state),
+        ];
+        fragments.extend(observations);
+        // A transcript that cannot be read is not a reason to fail a turn: the
+        // tail is P4 material the compiler drops first under pressure anyway.
+        if let Ok(tail) =
+            situation::transcript_tail(self.events, handle.session_id, Some(handle.trigger_event))
+            && let Some(fragment) = situation::transcript_fragment(&tail)
+        {
+            fragments.push(fragment);
+        }
+
+        Situation {
+            session_id: handle.session_id,
+            turn_id,
+            agent_id: handle.agent_id,
+            task,
+            state,
+            fragments,
+            tool_requirements: ToolCatalog::descriptors()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect(),
+            structured_output_required: false,
+        }
+    }
+
+    fn intent(
+        &self,
+        handle: &SessionHandle,
+        task: &Task,
+        demand: &oath_core::context::ContextDemand,
+    ) -> InferenceIntent {
+        InferenceIntent {
+            id: InferenceIntentId::generate(),
+            workload_class: WorkloadClass::AgentForeground,
+            agent_id: Some(handle.agent_id),
+            task_id: Some(task.id),
+            budget_id: task.budget_id,
+            context_demand_id: Some(demand.id),
+            requirements: InferenceRequirements {
+                min_context_tokens: None,
+                min_output_tokens: demand.minimum_output_capacity,
+                required_modalities: demand.modality_requirements.clone(),
+                requires_tools: !demand.tool_requirements.is_empty(),
+                requires_structured_output: demand.structured_output_required,
+                // A profile expresses requirements, not a level it guessed. The
+                // design has no profile policy that sets one, so nothing is
+                // requested and the router asks for the least the deployment
+                // offers.
+                desired_reasoning: None,
+            },
+            desired_reasoning: None,
+            created_at: self.clock.now(),
+        }
+    }
+
+    fn commit(
+        &self,
+        builder: oath_core::event::NewEventBuilder,
+        mutations: Vec<StateMutation>,
+    ) -> RuntimeResult<EventEnvelope> {
+        Ok(self.writer.commit(builder.build(), mutations)?)
+    }
+}
+
+/// How one model invocation ended.
+///
+/// The three fields travel together because they are one fact — an invocation
+/// that reports `COMPLETED` with no finish reason, or `CANCELLED` with usage
+/// from a response it never received, is a record that contradicts itself.
+struct InvocationCompletion {
+    status: InvocationStatus,
+    usage: Usage,
+    finish_reason: Option<oath_core::inference::FinishReason>,
+}
+
+impl InvocationCompletion {
+    const fn completed(usage: Usage, finish_reason: oath_core::inference::FinishReason) -> Self {
+        Self {
+            status: InvocationStatus::Completed,
+            usage,
+            finish_reason: Some(finish_reason),
+        }
+    }
+
+    /// Cancelled before the provider answered.
+    ///
+    /// No usage and no finish reason: provider abstraction partial output is
+    /// not treated as final, and reporting usage for a response nobody received
+    /// would be worse than reporting none.
+    const fn cancelled() -> Self {
+        Self {
+            status: InvocationStatus::Cancelled,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                cost_micros: None,
+                provider_reported: false,
+            },
+            finish_reason: None,
+        }
+    }
+
+    /// The provider failed.
+    const fn failed() -> Self {
+        Self {
+            status: InvocationStatus::Failed,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                cost_micros: None,
+                provider_reported: false,
+            },
+            finish_reason: None,
+        }
+    }
+}
+
+/// What one iteration's actions amounted to.
+struct ActionSummary {
+    /// Every action the model asked for was refused by authority.
+    every_action_refused: bool,
+    /// Something actually happened.
+    made_progress: bool,
+}
+
+/// Why the loop stopped short of a clean outcome.
+enum StopReason {
+    Budget(BudgetExhausted),
+    PolicyBlocked(String),
+    Failed(String),
+    Host(RuntimeError),
+}
+
+impl From<RuntimeError> for StopReason {
+    fn from(error: RuntimeError) -> Self {
+        Self::Host(error)
+    }
+}
+
+impl From<oath_store::StoreError> for StopReason {
+    fn from(error: oath_store::StoreError) -> Self {
+        Self::Host(RuntimeError::Store(error))
+    }
+}
+
+fn unsatisfied_detail(unsatisfied: &ContextUnsatisfied) -> String {
+    format!(
+        "no route can hold the mandatory context: {unsatisfied}; unmet: {}",
+        unsatisfied.unmet_requirements.join("; ")
+    )
+}
+
+/// How many times a turn recompiles after a provider-reported overflow.
+///
+/// **Provisional.** "retry if budget permits" and fixes no count. Two halvings
+/// take a window to a quarter, which is past any plausible estimation error; a
+/// third would mean the estimate is not merely wrong but unrelated, and
+/// continuing would burn model calls to learn nothing.
+pub const MAX_CONTEXT_OVERFLOW_RETRIES: u32 = 2;
+
+/// The route's constraints, narrowed after a provider-reported overflow.
+///
+/// Halves the usable window per retry. The estimator said the context fit and
+/// the provider disagreed, so the correction has to cover an unknown error
+/// rather than a measured one: "if token estimation is uncertain, reserve more
+/// headroom", applied once uncertainty has been demonstrated.
+fn narrowed(
+    constraints: &oath_core::inference::ModelConstraints,
+    halvings: u32,
+) -> oath_core::inference::ModelConstraints {
+    let mut narrowed = constraints.clone();
+    narrowed.context_limit = constraints.context_limit >> halvings.min(16);
+    narrowed
+}
+
+/// A content reference for `text`, storing it when it is too large to inline.
+///
+/// Large content must not sit in an event payload. Truncating instead would be
+/// worse than externalizing — a user's message and an assistant's answer are
+/// the two things a transcript exists to preserve, and a silently shortened one
+/// is a record that lies.
+pub(crate) fn externalize(
+    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+    text: &str,
+    kind: oath_core::artifact::ArtifactKind,
+) -> RuntimeResult<ContentRef> {
+    if text.len() <= oath_core::event::MAX_INLINE_CONTENT_BYTES {
+        return Ok(ContentRef::inline(text)?);
+    }
+    let artifact = artifacts.put(
+        text.as_bytes(),
+        oath_store::artifact::PutRequest::new(kind, "text/plain"),
+    )?;
+    Ok(ContentRef::artifact(artifact.id, digest_of(text))?)
+}
+
+/// A bounded description of externalized content.
+fn digest_of(text: &str) -> String {
+    let limit = 512;
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{} characters, beginning: {}",
+        text.chars().count(),
+        &text[..end]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_is_visible_once_requested() {
+        let cancellation = Cancellation::new();
+        assert!(!cancellation.is_cancelled());
+        let handle = cancellation.clone();
+        handle.cancel();
+        assert!(
+            cancellation.is_cancelled(),
+            "a clone shares the signal, so a caller elsewhere can raise it"
+        );
+    }
+
+    #[test]
+    fn a_digest_of_externalized_content_is_bounded_and_whole() {
+        let long = "é".repeat(4000);
+        let digest = digest_of(&long);
+        assert!(ContentRef::artifact(oath_core::ids::ArtifactId::generate(), &digest).is_ok());
+        assert!(digest.contains("4000 characters"));
+        assert!(digest.is_char_boundary(digest.len()));
+    }
+
+    #[test]
+    fn a_countdown_cancellation_fires_on_the_nth_check() {
+        // The affordance the mid-turn cancellation test depends on. If this
+        // stopped counting, that test would silently become the pre-turn case
+        // again — which is exactly how the mid-turn branch went untested.
+        let signal = Cancellation::after(3);
+        assert!(!signal.is_cancelled());
+        assert!(!signal.is_cancelled());
+        assert!(signal.is_cancelled());
+        assert!(signal.is_cancelled(), "and stays raised");
+
+        let never = Cancellation::new();
+        for _ in 0..10 {
+            assert!(!never.is_cancelled());
+        }
+    }
+}

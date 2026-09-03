@@ -5,16 +5,49 @@
 //! This crate composes cognition, inference, execution, and the stores into a
 //! running agent. It is the only crate permitted to depend on all of them.
 //!
-//! # Why it is empty at
+//! # The rule everything here serves
 //!
-//! Roadmap scopes to the domain and durability foundation, puts the first agent
-//! loop. Baseline Phase A is explicit that ids, the event envelope, the SQLite
-//! writer, artifact identity, and the task/session/agent identities come first.
+//! > The model proposes actions; the runtime owns execution and continuity.
 //!
-//! The `SessionRuntime` abstraction that will live here has one constraint worth
-//! recording before it exists: to support both an in-process and a subprocess
-//! worker behind one interface, and that **no domain API may assume same-process
-//! access**. Writing the loop against an in-process runtime and extracting the
-//! interface afterwards is how that constraint gets broken.
+//! [`action`] is where a model's proposal becomes a harness action, [`tools`] is
+//! where an action becomes a capability call, and [`turn`] is where the whole
+//! thing becomes a durable record. Nothing a model produces reaches canonical
+//! state without passing through validation in one of the three.
+//!
+//! # Scope
+//!
+//! The vertical slice: an embedded [`session::SessionRuntime`], the loop, the
+//! tool-name-to-action interpretation table, direct tools, task-state proposals,
+//! budgets, and durable events for every step.
+//!
+//! # What is deliberately absent
+//!
+//! * **Child agents.** Admission control delegation contract arrive.
+//!   [`action::HarnessAction`] interprets `agents.delegate` and refuses it,
+//!   which is different from not understanding it.
+//! * **Persistent Python.** Must not arrive early as an unsandboxed shortcut.
+//! * **Memory.**. Shadow pipeline has nothing to append to yet.
+//! * **A scheduler.** The design owns admission, concurrency, and durable
+//!   budgets. [`budget`] bounds one turn in memory, which is what and no more.
+//! * **The waiting state.** Wake conditions are approvals, child results,
+//!   background processes, and callbacks. The design has none of them, so
+//!   [`oath_core::session::LoopOutcome::Waiting`] is defined and unreachable.
 
 #![forbid(unsafe_code)]
+
+pub mod action;
+pub mod budget;
+pub mod config;
+pub mod error;
+pub mod session;
+pub mod situation;
+pub mod tools;
+pub mod turn;
+
+pub use action::{HarnessAction, InterpretedOutput, interpret};
+pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
+pub use config::{ModelSource, RuntimeConfig, tool_capabilities};
+pub use error::{RuntimeError, RuntimeResult};
+pub use session::{InProcessSessionRuntime, SessionHandle, SessionRecords, SessionRuntime};
+pub use tools::{ToolCatalog, ToolOutcome};
+pub use turn::{Cancellation, TurnOutcome};
