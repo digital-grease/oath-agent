@@ -1,0 +1,270 @@
+//! A daemon on a socket, and the pieces a test needs to talk to it.
+//!
+//! Every test here runs the real transport: a real Unix socket, real framing,
+//! and the real dispatch path. The design asks for contract tests over connect,
+//! attach, replay and disconnect, and a harness that shortcut the socket would
+//! test something else.
+
+// A test support module is compiled into each test binary that includes it, so
+// items only one of them uses look dead and public items look unreachable from
+// the others.
+#![allow(
+    dead_code,
+    unreachable_pub,
+    reason = "each test binary uses a different part of this module"
+)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use oath_daemon::{Daemon, DaemonConfig, Shutdown};
+use oath_protocol::client::{Client, EventStream};
+use oath_protocol::envelope::{CommandEnvelope, ProtocolVersion, ResponseEnvelope};
+use oath_protocol::transport::{Endpoint, FrameReader, FrameWriter, connect};
+use oath_runtime::{ModelSource, RuntimeConfig, tool_capabilities};
+
+/// A model script with enough turns for any test here.
+///
+/// Each turn answers and stops, so one prompt is one model call and one durable
+/// assistant message. Nothing in these tests is about what a model says.
+pub const ANSWERS: &str = r#"{
+  "turns": [
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "first answer" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "second answer" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "third answer" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "fourth answer" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "fifth answer" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "sixth answer" }] }
+  ]
+}"#;
+
+/// A running daemon with its own data directory and socket.
+pub struct Harness {
+    dir: tempfile::TempDir,
+    pub endpoint: Endpoint,
+    pub shutdown: Shutdown,
+    pub daemon: Arc<Daemon>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Harness {
+    /// Start a daemon serving a Unix socket in a temporary directory.
+    pub async fn start() -> Self {
+        Self::start_with(ANSWERS).await
+    }
+
+    /// Start a daemon whose live-event buffer is `live_buffer` frames.
+    ///
+    /// A small buffer is how a test reaches the path a slow client takes: the
+    /// bus drops for a subscriber that falls behind, and the host reads the gap
+    /// back from the ledger.
+    pub async fn start_with_buffer(live_buffer: usize) -> Self {
+        Self::build(ANSWERS, live_buffer).await
+    }
+
+    /// Start a daemon whose sessions are driven by `script`.
+    pub async fn start_with(script: &str) -> Self {
+        Self::build(script, 256).await
+    }
+
+    async fn build(script: &str, live_buffer: usize) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // A short socket path: a Unix socket address is capped near 108 bytes,
+        // and a temp directory plus a long name can pass it.
+        let endpoint = Endpoint::unix(dir.path().join("s"));
+        let runtime = RuntimeConfig::new(
+            &workspace,
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .granting(
+            tool_capabilities()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .expect("runtime config");
+
+        let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
+        config.live_buffer = live_buffer;
+        let daemon = Daemon::open(&config).expect("open the daemon");
+        let shutdown = Shutdown::new();
+
+        let listener = oath_protocol::transport::listen(&config.endpoint).expect("bind the socket");
+        let serving = Arc::clone(&daemon);
+        let stopping = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serving
+                .serve_on(listener, stopping)
+                .await
+                .expect("serve the client protocol");
+        });
+
+        Self {
+            dir,
+            endpoint,
+            shutdown,
+            daemon,
+            server,
+        }
+    }
+
+    /// The data directory this daemon uses.
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    /// The workspace its sessions work in.
+    pub fn workspace(&self) -> PathBuf {
+        self.dir.path().join("workspace")
+    }
+
+    /// Connect a client and negotiate.
+    pub async fn client(&self) -> (Client, EventStream) {
+        Client::connect(&self.endpoint, "test", Vec::new())
+            .await
+            .expect("connect and negotiate")
+    }
+
+    /// Send one hand-built envelope, bypassing the typed client.
+    ///
+    /// For the cases a typed client cannot express: a wrong protocol version, a
+    /// method the protocol declares and this build has no shape for, or a method
+    /// the protocol does not declare at all.
+    pub async fn raw_call(&self, method: &str, protocol: u32) -> ResponseEnvelope {
+        let (mut reader, mut writer) = connect(&self.endpoint).await.expect("connect");
+        // Negotiate first, the way a client does, so what these tests observe
+        // is the command's own answer rather than the handshake's.
+        writer
+            .write(&serde_json::json!({
+                "protocol": ProtocolVersion::CURRENT.major,
+                "id": "cmd_hello",
+                "method": "connection.hello",
+                "params": {
+                    "protocol": ProtocolVersion::CURRENT,
+                    "client_name": "raw",
+                    "capabilities": [],
+                },
+            }))
+            .await
+            .expect("write the hello");
+        let _: serde_json::Value = reader
+            .read()
+            .await
+            .expect("read the hello answer")
+            .expect("the server answered the hello");
+
+        writer
+            .write(&serde_json::json!({
+                "protocol": protocol,
+                "id": "cmd_raw",
+                "method": method,
+                "params": {},
+            }))
+            .await
+            .expect("write the command");
+        let deadline = std::time::Duration::from_secs(20);
+        tokio::time::timeout(deadline, async move {
+            loop {
+                let value: serde_json::Value = reader
+                    .read()
+                    .await
+                    .expect("read a frame")
+                    .expect("the server answered");
+                if value.get("id").and_then(|id| id.as_str()) == Some("cmd_raw") {
+                    return serde_json::from_value(value).expect("a response envelope");
+                }
+            }
+        })
+        .await
+        .expect("the server answered within the deadline")
+    }
+
+    /// Send an arbitrary frame and read the answer, if one comes.
+    ///
+    /// `None` means the server closed without answering, which is itself a
+    /// finding for most of these tests.
+    pub async fn raw(&self, frame: serde_json::Value) -> Option<ResponseEnvelope> {
+        let (mut reader, mut writer) = connect(&self.endpoint).await.expect("connect");
+        writer.write(&frame).await.expect("write the frame");
+        let deadline = std::time::Duration::from_secs(20);
+        tokio::time::timeout(deadline, async move {
+            loop {
+                let value: serde_json::Value = reader.read().await.ok()??;
+                if value.get("id").is_some() {
+                    return serde_json::from_value(value).ok();
+                }
+            }
+        })
+        .await
+        .expect("the server answered or closed within the deadline")
+    }
+
+    /// Ask the daemon to stop, and wait for it.
+    ///
+    /// The wait is asserted rather than swallowed: a daemon that never winds
+    /// down should fail the test that asked it to, not pass quietly ten seconds
+    /// later.
+    pub async fn stop(self) {
+        self.shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(20), self.server)
+            .await
+            .expect("the daemon wound down when it was asked to")
+            .expect("the server task did not panic");
+    }
+}
+
+/// Build an envelope the way a client would, for raw transport tests.
+pub fn envelope(id: &str, method: oath_protocol::Method) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol: ProtocolVersion::CURRENT.major,
+        id: id.to_owned(),
+        method,
+        params: serde_json::json!({}),
+    }
+}
+
+/// Read frames until one satisfies `wanted`, or time out.
+pub async fn wait_for(
+    events: &mut EventStream,
+    wanted: impl Fn(&oath_protocol::envelope::EventFrame) -> bool,
+) -> oath_protocol::envelope::EventFrame {
+    let deadline = std::time::Duration::from_secs(20);
+    tokio::time::timeout(deadline, async {
+        loop {
+            let frame = events.next().await.expect("the stream stayed open");
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("the awaited frame arrived")
+}
+
+/// Drain whatever has already arrived.
+pub fn drain(events: &mut EventStream) -> Vec<oath_protocol::envelope::EventFrame> {
+    let mut frames = Vec::new();
+    while let Some(frame) = events.try_next() {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// The typed halves of a raw connection, for tests that never read.
+pub type RawHalves = (
+    FrameReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    FrameWriter<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
+);

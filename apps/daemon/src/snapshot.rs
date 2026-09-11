@@ -1,0 +1,256 @@
+//! Building the projection a client attaches to.
+//!
+//! Describe the same object from two sides, a field added to one belongs in the
+//! other. What a snapshot is *not* is the event history: it is enough to render,
+//! and the history is reached by replay from the cursor it carries.
+//!
+//! # Read the cursor first
+//!
+//! The order below is the whole correctness argument for "continuous history".
+//! The cursor is read *before* the state, so anything committed while the
+//! snapshot is being built lands after the cursor and is replayed or delivered
+//! live. Reading it afterwards would open a window in which an event is neither
+//! in the state nor after the cursor, and the client would never see it.
+//! Duplication is the safe direction, already requires a client to render
+//! completion state idempotently.
+
+use std::sync::Arc;
+
+use oath_core::event::{DomainEvent, GlobalSeq};
+use oath_core::ids::{SessionId, TaskId};
+use oath_core::inference::FinishReason;
+use oath_core::session::TurnStatus;
+use oath_core::task::TaskStatus;
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::{
+    AgentSummary, SessionSnapshot, SessionSummary, TaskSummary, UsageSummary,
+};
+use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
+use oath_store::{Database, EventQuery, EventStore};
+
+use crate::error::{DaemonError, DaemonResult};
+
+/// Build the attach projection for one session.
+///
+/// List ten things a snapshot carries. This builds the six that have something
+/// behind them: the session, its root task, the tasks in flight, its agents,
+/// usage, and the cursor. The other four wait for what produces them, and the
+/// wait is recorded rather than assumed: processes with workspace isolation,
+/// pending approvals with the approval path, unread child results with child
+/// agents, and the current model route with the model catalog that would let it
+/// be named as anything other than an opaque id.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::SessionNotFound`] if there is no such session, and
+/// [`DaemonError::Store`] if the records cannot be read.
+pub fn build(
+    db: &Arc<Database>,
+    events: &dyn EventStore,
+    session_id: SessionId,
+) -> DaemonResult<SessionSnapshot> {
+    // First, per the module note.
+    let cursor = session_head(events, session_id)?;
+
+    let reader = db.reader()?;
+    let session =
+        session_repo::get(&reader, session_id)?.ok_or(DaemonError::SessionNotFound(session_id))?;
+
+    let root_task = match session.current_task_id {
+        Some(task_id) => match (
+            task_repo::get(&reader, task_id)?,
+            task_repo::get_state(&reader, task_id)?,
+        ) {
+            (Some(task), Some(state)) => Some(TaskSummary::from_domain(&task, &state)),
+            _ => None,
+        },
+        None => None,
+    };
+
+    let mut active_tasks = Vec::new();
+    for task in task_repo::list_for_session(&reader, session_id)? {
+        let Some(state) = task_repo::get_state(&reader, task.id)? else {
+            continue;
+        };
+        if is_in_flight(state.status) {
+            active_tasks.push(TaskSummary::from_domain(&task, &state));
+        }
+    }
+
+    // Both list the session's agents. The design has one per session, and the
+    // shape is the one child agents will fill.
+    let agents = agent_repo::list_for_session(&reader, session_id)?
+        .iter()
+        .map(AgentSummary::from_domain)
+        .collect();
+
+    // The most recent turn that has not reached a terminal state, not the first
+    // one whose row says RUNNING. Nothing reconciles a turn left running by a
+    // lost process, so the oldest match can be a dead turn that would then be
+    // reported as current for the rest of the session's life. WAITING counts:
+    // makes it a live state, and a turn waiting on an approval is the session's
+    // current turn.
+    let current_turn_id = session_repo::list_turns(&reader, session_id)?
+        .into_iter()
+        .rev()
+        .find(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting))
+        .map(|turn| turn.id);
+
+    Ok(SessionSnapshot {
+        session: SessionSummary::from_domain(&session),
+        root_task,
+        active_tasks,
+        agents,
+        current_turn_id,
+        usage: usage_for(events, session_id)?,
+        cursor,
+    })
+}
+
+/// Whether a task counts as in flight for the snapshot's `active_tasks`.
+///
+/// Written as a match so that a status added is a compile error here rather
+/// than a silent classification.
+///
+/// `CREATED` is excluded. Defines it as "recorded but not yet queued", so a
+/// task in it is not in flight by the document's own words, and including it
+/// made a session that had been created and never prompted report its root task
+/// as active — in a field that already carries it as `root_task`.
+const fn is_in_flight(status: TaskStatus) -> bool {
+    match status {
+        TaskStatus::Queued
+        | TaskStatus::Assigned
+        | TaskStatus::Running
+        | TaskStatus::Waiting
+        | TaskStatus::Blocked => true,
+        TaskStatus::Created
+        | TaskStatus::Completed
+        | TaskStatus::Failed
+        | TaskStatus::Cancelled => false,
+    }
+}
+
+/// The public cursor for a session's most recent durable event.
+///
+/// The *session's* head rather than the ledger's: a cursor is handed back on the
+/// next attach and resolved against this session's events, so a position drawn
+/// from another session's activity would be a number this session's history
+/// cannot explain.
+fn session_head(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<EventCursor> {
+    let mut highest = None;
+    let mut after: Option<GlobalSeq> = None;
+    // `EventQuery::limit` returns the *first* N in committed order, so the head
+    // is found by walking forward rather than by asking for the last one. The
+    // store's own cost note records that a tail-ordered read is the API change
+    // this wants; until then, batching keeps the read bounded.
+    loop {
+        let mut query = EventQuery::for_session(session_id).limit(BATCH);
+        query.after_global_seq = after;
+        let batch = events.read(&query)?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        highest = Some(last.global_seq);
+        if batch.len() < BATCH as usize {
+            break;
+        }
+        after = highest;
+    }
+    Ok(highest.map_or(EventCursor::BEGINNING, EventCursor::from_global_seq))
+}
+
+/// How many events one read of the ledger asks for.
+///
+/// **Provisional.** No document fixes a page size. Large enough that an ordinary
+/// session's history is one or two reads, small enough that a long-running
+/// session does not materialise its whole ledger to answer one attach. The
+/// store's own cost note says a tail-ordered read is the API change that would
+/// make the paging unnecessary.
+const BATCH: u32 = 512;
+
+/// Token and cost totals, summed from the session's own durable record.
+///
+/// Read from the ledger rather than from `inference_invocations`, because the
+/// ledger is what makes authoritative and because an invocation row is reached
+/// from a session only through its context manifest. The numbers are the ones
+/// the provider reported or the host estimated; this only adds them up.
+fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<UsageSummary> {
+    let mut usage = UsageSummary::default();
+    let mut after: Option<GlobalSeq> = None;
+    loop {
+        let mut query = EventQuery::for_session(session_id).limit(BATCH);
+        query.after_global_seq = after;
+        let batch = events.read(&query)?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        let count = batch.len();
+        after = Some(last.global_seq);
+        for envelope in batch {
+            if let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload {
+                // An invocation cancelled or failed before the provider answered
+                // carries no usage and contributed nothing: partial output is
+                // not final, and counting it would also drag `provider_reported`
+                // false for the whole session, because a completion nobody made
+                // cannot have been reported.
+                if !contributed(completed) {
+                    continue;
+                }
+                usage.input_tokens += completed.usage.input_tokens;
+                usage.output_tokens += completed.usage.output_tokens;
+                usage.reasoning_tokens += completed.usage.reasoning_tokens.unwrap_or(0);
+                // An optional figure means *not reported*, not zero, and
+                // `provider_reported` is what keeps a provider that reports
+                // nothing distinguishable from one that reports zero. Summing
+                // `unwrap_or(0)` into a plain total would erase both, so the
+                // total stays absent until something reports one, and the flag
+                // holds only if every contributing invocation reported.
+                if let Some(cost) = completed.usage.cost_micros {
+                    usage.cost_micros = Some(usage.cost_micros.unwrap_or(0) + cost);
+                }
+                usage.provider_reported = usage.invocations == 0
+                    && completed.usage.provider_reported
+                    || usage.provider_reported && completed.usage.provider_reported;
+                usage.invocations += 1;
+            }
+        }
+        if count < BATCH as usize {
+            break;
+        }
+    }
+    Ok(usage)
+}
+
+/// Whether an invocation contributed anything to a session's totals.
+///
+/// Zero tokens *and* an ending that says the provider never answered. A model
+/// that legitimately produced nothing still stopped for its own reason, so the
+/// ending is what distinguishes the two.
+fn contributed(completed: &oath_core::event::InferenceInvocationCompleted) -> bool {
+    let empty = completed.usage.input_tokens == 0 && completed.usage.output_tokens == 0;
+    let unanswered = matches!(
+        completed.finish_reason,
+        FinishReason::Cancelled | FinishReason::Error
+    );
+    !(empty && unanswered)
+}
+
+/// A task and its execution state, projected together.
+///
+/// Takes the database rather than an open connection: splits the two records, a
+/// client asking "what is this task and how is it going" wants both, and the
+/// app layer has no business naming a SQLite type to get them.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::Store`] if the records cannot be read.
+pub fn summarize_task(db: &Arc<Database>, task_id: TaskId) -> DaemonResult<Option<TaskSummary>> {
+    let reader = db.reader()?;
+    let Some(task) = task_repo::get(&reader, task_id)? else {
+        return Ok(None);
+    };
+    let Some(state) = task_repo::get_state(&reader, task_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(TaskSummary::from_domain(&task, &state)))
+}

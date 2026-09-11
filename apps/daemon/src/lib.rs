@@ -4,9 +4,15 @@
 //!
 //! The daemon owns the client protocol endpoint, the canonical database writer,
 //! credential store access, the inference broker, global provider health and
-//! quota, the capability and grant service, the integration gateway, plugin
-//! host coordination, the session registry, worker supervision, global
-//! scheduling, and the artifact catalog and store.
+//! quota, the capability and grant service, the integration gateway, plugin host
+//! coordination, the session registry, worker supervision, global scheduling,
+//! and the artifact catalog and store.
+//!
+//! The design builds the ones that have something to own today: the endpoint
+//! ([`server`]), the writer and the artifact store (opened here and handed to
+//! the runtime), the session registry and worker supervision ([`registry`]), and
+//! the attach projection ([`snapshot`]). The rest are named and arrive with the
+//! milestones that create what they would govern.
 //!
 //! # Why this is a library with no binary
 //!
@@ -14,12 +20,26 @@
 //! is explicit that the separate `apps/*` crates are development and build
 //! boundaries, "not a requirement to install several unrelated executables".
 //!
-//! So the daemon's wiring will live here and be reached through a subcommand of
-//! the single `oath` binary in `apps/cli`, rather than shipping a second
+//! So the daemon's wiring lives here and is reached through a subcommand of the
+//! single `oath` binary in `apps/cli`, rather than shipping a second
 //! user-facing program.
 //!
-//! # Milestone status
+//! # What a client can and cannot do through it
 //!
-//! Empty at. The daemon and the client boundary are.
+//! A frontend does not own canonical state. Every command here reads or asks;
+//! none of them hands a client a writable handle on anything. A client that
+//! disconnects loses its subscription and nothing else, which is the property
+//! criterion checks by closing a client and reopening it.
 
 #![forbid(unsafe_code)]
+
+pub mod config;
+pub mod error;
+pub mod registry;
+pub mod server;
+pub mod snapshot;
+
+pub use config::DaemonConfig;
+pub use error::{DaemonError, DaemonResult};
+pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
+pub use server::{Daemon, SHUTDOWN_EVENT, Shutdown};

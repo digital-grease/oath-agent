@@ -1,0 +1,1018 @@
+//! Contract tests.
+//!
+//! The design lists what a client protocol implementation has to be checked
+//! against. Each test below is named for one of its rows. Two rows are answered
+//! elsewhere: `schema generation` by the drift check `oath schema check` runs in
+//! CI, and `approval` by the milestone that adds approvals, which this build
+//! reports as `NOT_IMPLEMENTED` rather than pretending to serve.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::Harness;
+use oath_protocol::command::{
+    Request, Response, SessionAttachParams, SessionCreateParams, SessionDetachParams,
+    SessionPromptParams,
+};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::envelope::ServerCapability;
+use oath_protocol::error::ProtocolErrorCode;
+
+/// A cursor's ledger position.
+///
+/// The conversion reserves for the server. A test runs beside the server and
+/// may make it; a client may not, which is why `EventCursor` offers no ordering
+/// and no accessor.
+fn position(cursor: EventCursor) -> u64 {
+    cursor
+        .to_global_seq()
+        .map_or(0, oath_core::event::GlobalSeq::get)
+}
+
+/// Create a session and return its id.
+async fn create(client: &oath_protocol::Client, objective: &str) -> oath_core::ids::SessionId {
+    match client
+        .call(Request::SessionCreate(SessionCreateParams {
+            principal_id: None,
+            objective: objective.to_owned(),
+        }))
+        .await
+        .expect("create a session")
+    {
+        Response::SessionCreate(result) => result.session.session_id,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+async fn attach(
+    client: &oath_protocol::Client,
+    session_id: oath_core::ids::SessionId,
+    cursor: Option<EventCursor>,
+) -> oath_protocol::command::SessionAttachResult {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor,
+        }))
+        .await
+        .expect("attach")
+    {
+        Response::SessionAttach(result) => result,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+async fn prompt(
+    client: &oath_protocol::Client,
+    session_id: oath_core::ids::SessionId,
+    text: &str,
+) -> EventCursor {
+    match client
+        .call(Request::SessionPrompt(SessionPromptParams {
+            session_id,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }))
+        .await
+        .expect("prompt")
+    {
+        Response::SessionPrompt(result) => result.cursor,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_negotiates_before_anything_else() {
+    // Every connection negotiates protocol major, minor, and capabilities.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+
+    let negotiated = client.negotiated();
+    assert_eq!(
+        negotiated.protocol,
+        oath_protocol::envelope::ProtocolVersion::CURRENT
+    );
+    assert!(
+        negotiated
+            .capabilities
+            .contains(&ServerCapability::EventReplay),
+        "a server that can replay says so, because the protocol lets a client rely on it"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_protocol_major_is_refused_rather_than_half_served() {
+    // Unknown required semantics cause negotiation failure. A client on a
+    // different major is not partially understood.
+    let harness = Harness::start().await;
+    let response = harness.raw_call("session.list", 2).await;
+    let error = response.error.expect("a mismatch is an error");
+    assert_eq!(error.code, ProtocolErrorCode::ProtocolMismatch);
+    assert!(response.result.is_none(), "never both");
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_but_unserved_method_is_not_implemented_rather_than_unknown() {
+    // The two are different failures. `session.fork` is in this protocol's
+    // vocabulary and not in this build, which is capability information.
+    let harness = Harness::start().await;
+    let response = harness.raw_call("session.fork", 1).await;
+    let error = response.error.expect("an unserved method is an error");
+    assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
+    assert!(
+        error.message.contains("session.fork"),
+        "a client probing for a feature is told which method it asked about"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_skipped_the_handshake_is_not_served() {
+    // Every connection negotiates. Echoing a major on each frame is not
+    // negotiation — it never establishes the minor and never exchanges
+    // capabilities — so a client that went straight to a command has agreed
+    // nothing with the host.
+    let harness = Harness::start().await;
+    let answered = harness
+        .raw(serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_straight_in",
+            "method": "session.list",
+            "params": {},
+        }))
+        .await
+        .expect("the server answered");
+    let error = answered
+        .error
+        .expect("an unnegotiated connection is refused");
+    assert_eq!(error.code, ProtocolErrorCode::ProtocolMismatch);
+    assert!(
+        error.message.contains("connection.hello"),
+        "{}",
+        error.message
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_method_outside_the_vocabulary_is_answered_rather_than_disconnected() {
+    // `UnknownMethod` means "not in this protocol version at all", and it is
+    // the contrast `NotImplemented` is defined against. Closing the socket
+    // communicates neither, and leaves a client probing for a feature with no
+    // connection and no answer.
+    let harness = Harness::start().await;
+    let answered = harness
+        .raw(serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_probe",
+            "method": "memory.forget",
+            "params": {},
+        }))
+        .await
+        .expect("the server answered instead of hanging up");
+    let error = answered.error.expect("an unknown method is an error");
+    assert_eq!(error.code, ProtocolErrorCode::UnknownMethod);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_host_cannot_describe_is_still_answered() {
+    // An error message quotes what the client sent, so a long enough method name
+    // makes the *answer* too large for the transport. A dropped answer on a
+    // healthy connection is the worst outcome available: no request timeout, so
+    // the client waits for that id forever.
+    let harness = Harness::start().await;
+    let enormous = "m".repeat(oath_protocol::transport::MAX_FRAME_BYTES - 500);
+    let answered = harness
+        .raw(serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_enormous",
+            "method": enormous,
+            "params": {},
+        }))
+        .await
+        .expect("the server answered rather than dropping the frame");
+    let error = answered.error.expect("an unknown method is an error");
+    assert_eq!(error.code, ProtocolErrorCode::UnknownMethod);
+    assert!(
+        error.message.len() < 4_000,
+        "and the answer is a size the transport can carry: {} bytes",
+        error.message.len()
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_at_an_unservable_version_is_told_that_and_not_that_the_host_is_busy() {
+    // The envelope-level check catches a wrong major; this is the negotiation
+    // itself, where a client at a newer minor is refused. Reporting it as
+    // SESSION_UNAVAILABLE would tell the client to retry later, which will never
+    // help.
+    let harness = Harness::start().await;
+    let answered = harness
+        .raw(serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_hello",
+            "method": "connection.hello",
+            "params": {
+                "protocol": { "major": 1, "minor": 99 },
+                "client_name": "from the future",
+                "capabilities": [],
+            },
+        }))
+        .await
+        .expect("the server answered");
+    let error = answered.error.expect("an unservable version is an error");
+    assert_eq!(error.code, ProtocolErrorCode::ProtocolMismatch);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_cannot_name_the_principal_its_work_runs_under() {
+    // Authority comes from a grant, never from a request. A `0600` socket says
+    // which *user* may connect and nothing about which principal a connection
+    // may act as, so until there is a peer identity to check a name against, a
+    // named principal is refused rather than honoured.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let first = create(&client, "mint a principal").await;
+
+    let reader = harness
+        .daemon
+        .runtime()
+        .snapshot(first)
+        .await
+        .expect("read");
+    let existing = reader.session.principal_id;
+
+    let refused = client
+        .call(Request::SessionCreate(SessionCreateParams {
+            principal_id: Some(existing),
+            objective: "borrow someone else's authority".to_owned(),
+        }))
+        .await
+        .expect_err("naming a principal is refused");
+    assert!(
+        matches!(
+            refused,
+            oath_protocol::ClientError::Server(ref error)
+                if error.code == ProtocolErrorCode::UnauthorizedClient
+        ),
+        "got {refused:?}"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_is_winding_down_starts_no_new_work() {
+    // First step. Breaking the accept loop stops new *connections*; an
+    // established one could still ask for a turn and get one on a daemon that
+    // was about to exit underneath it.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "stop cleanly").await;
+
+    harness.shutdown.trigger();
+    let refused = client
+        .call(Request::SessionPrompt(
+            oath_protocol::command::SessionPromptParams {
+                session_id,
+                text: "one more thing".to_owned(),
+                attachments: Vec::new(),
+            },
+        ))
+        .await
+        .expect_err("a shutting-down host takes no new work");
+    assert!(
+        matches!(
+            refused,
+            oath_protocol::ClientError::Server(ref error)
+                if error.code == ProtocolErrorCode::SessionUnavailable
+        ),
+        "got {refused:?}"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creating_a_session_and_attaching_yields_a_snapshot() {
+    // Attach always returns a snapshot. It is not "snapshot or replay".
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "hold a conversation").await;
+
+    let attached = attach(&client, session_id, None).await;
+    assert_eq!(attached.snapshot.session.session_id, session_id);
+    assert_eq!(
+        attached
+            .snapshot
+            .root_task
+            .as_ref()
+            .expect("a session has a root task")
+            .objective,
+        "hold a conversation"
+    );
+    assert!(
+        // Compared as a ledger position: a cursor is opaque on the wire and
+        // offers no ordering, which is point. A test is host-side and may make
+        // the conversion the server makes.
+        position(attached.snapshot.cursor) > 0,
+        "a created session already has durable history"
+    );
+    assert!(
+        !attached.replay_available,
+        "a client attaching with no cursor has nothing to replay"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_turn_reaches_an_attached_client_as_durable_frames() {
+    // Completed items emit durable completion events. A durable frame carries a
+    // cursor, which is what makes it replayable.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "answer once").await;
+    attach(&client, session_id, None).await;
+
+    prompt(&client, session_id, "say something").await;
+
+    // The answer, then the turn that produced it, in the order the ledger holds
+    // them. Both are completions rather than deltas, so both are replayable.
+    let message = common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "session.assistant_message.completed"
+    })
+    .await;
+    assert!(message.is_durable());
+    assert_eq!(message.session_id, Some(session_id));
+
+    let completed = common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "turn.completed"
+    })
+    .await;
+    assert!(
+        completed.is_durable(),
+        "a completion a client may have missed must be replayable"
+    );
+    assert_eq!(completed.session_id, Some(session_id));
+    assert!(
+        position(completed.cursor.expect("durable")) > position(message.cursor.expect("durable")),
+        "frames arrive in committed order"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_reattaches_with_its_cursor_gets_the_history_it_missed() {
+    // The client supplies its last public cursor and holds continuous history:
+    // cached tail, replayed events, live stream. This is the milestone
+    // acceptance criterion "durable events replay".
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "survive a client restart").await;
+
+    let first = attach(&client, session_id, None).await;
+    let left_at = first.snapshot.cursor;
+    prompt(&client, session_id, "while the first client watched").await;
+    common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "turn.completed"
+    })
+    .await;
+
+    // The client goes away entirely, and the session carries on.
+    client.close().await;
+    drop(events);
+    let (second, mut replayed) = harness.client().await;
+    prompt(&second, session_id, "while nobody was watching").await;
+
+    let reattached = attach(&second, session_id, Some(left_at)).await;
+    assert!(
+        reattached.replay_available,
+        "the position is still in the ledger, so replay is satisfiable"
+    );
+
+    // Everything after the saved position, including the turn that ran with no
+    // client connected at all.
+    // Each wait is bounded: a regression in replay must fail this test rather
+    // than park it, because a hung job is a job nobody reads.
+    let mut names = Vec::new();
+    let mut completions = 0;
+    while completions < 2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(20), replayed.next())
+            .await
+            .expect("replay delivered a frame within the deadline")
+            .expect("the stream stayed open");
+        assert!(
+            frame
+                .cursor
+                .is_some_and(|cursor| position(cursor) > position(left_at)),
+            "replay starts after the cursor the client handed back"
+        );
+        if frame.event.as_str() == "turn.completed" {
+            completions += 1;
+        }
+        names.push(frame.event);
+    }
+    // Not `assert_eq!(completions, 2)`: the loop's only exit is that equality,
+    // so it could never fail and would read as coverage it does not provide.
+    // What the loop actually establishes is that both completions arrived inside
+    // the deadline. What is worth asserting beyond that is the content: the turn
+    // this client watched and the turn it missed are both in the replay, each
+    // with its own exposed events rather than a bare pair of completions.
+    for expected in [
+        "session.user_message.received",
+        "session.assistant_message.completed",
+        "turn.completed",
+    ] {
+        assert_eq!(
+            names
+                .iter()
+                .filter(|event| event.as_str() == expected)
+                .count(),
+            2,
+            "both turns are replayed in full, {expected} appears once each: {names:?}"
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsatisfiable_cursor_is_reported_rather_than_looking_like_nothing_happened() {
+    // A client must be able to read whether replay was satisfiable, because an
+    // empty replay is also what a fully caught-up client sees.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "attach from nowhere").await;
+
+    let attached = attach(
+        &client,
+        session_id,
+        Some(EventCursor::from_global_seq(
+            oath_core::event::GlobalSeq::new(9_999_999),
+        )),
+    )
+    .await;
+    assert!(
+        !attached.replay_available,
+        "the ledger never held that position"
+    );
+    assert_eq!(
+        attached.snapshot.session.session_id, session_id,
+        "the snapshot is the unconditional half, so the client is never left with nothing"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cursor_from_another_session_is_not_satisfiable_here() {
+    // A cursor is resolved against the session it came from. Accepting a
+    // position this session has never reached would seed the fan-out past its
+    // own head, and every durable event it produced until the global counter
+    // caught up would be dropped on a healthy client.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+
+    let busy = create(&client, "run ahead").await;
+    let quiet = create(&client, "stay behind").await;
+    attach(&client, busy, None).await;
+    prompt(&client, busy, "make some history").await;
+    let ahead = common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "turn.completed"
+    })
+    .await
+    .cursor
+    .expect("a durable frame carries a cursor");
+
+    let attached = attach(&client, quiet, Some(ahead)).await;
+    assert!(
+        !attached.replay_available,
+        "the quiet session's history does not contain that position"
+    );
+    assert!(
+        position(attached.snapshot.cursor) < position(ahead),
+        "and its own head is behind it"
+    );
+
+    // The consequence that matters: the next turn's events still arrive.
+    prompt(&client, quiet, "say something").await;
+    let seen = common::wait_for(&mut events, |frame| {
+        frame.session_id == Some(quiet) && frame.event.as_str() == "turn.completed"
+    })
+    .await;
+    assert!(seen.is_durable());
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attaching_from_the_beginning_replays_the_whole_session() {
+    // The difference between "no cursor" and "the cursor before everything".
+    // The design makes replay the conditional half of attach: a client that
+    // supplies no cursor is asking for none and gets the snapshot alone, while
+    // one that supplies `BEGINNING` is asking for all of it. `oath session
+    // attach --from-start` sent the first and promised the second.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "be replayed in full").await;
+    prompt(&client, session_id, "something to replay").await;
+
+    let without = attach(&client, session_id, None).await;
+    assert!(
+        !without.replay_available,
+        "no cursor is a request for no replay"
+    );
+
+    let from_the_start = attach(&client, session_id, Some(EventCursor::BEGINNING)).await;
+    assert!(
+        from_the_start.replay_available,
+        "and the beginning is a request for all of it"
+    );
+
+    // The whole session, not just its first frame. Checking only the first
+    // would pass against a replay truncated to one event, which is the defect
+    // the name of this test promises to catch.
+    let mut replayed: Vec<String> = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(20), events.next())
+            .await
+            .expect("replayed frames keep arriving")
+            .expect("the stream stayed open");
+        replayed.push(frame.event.as_str().to_owned());
+        if frame.event.as_str() == "turn.completed" {
+            break;
+        }
+    }
+    assert_eq!(
+        replayed.first().map(String::as_str),
+        Some("session.created"),
+        "replay starts at the session's first exposed event, not after the snapshot: \
+         {replayed:?}"
+    );
+    for expected in [
+        "session.user_message.received",
+        "turn.started",
+        "inference.invocation.completed",
+        "session.assistant_message.completed",
+        "turn.completed",
+    ] {
+        assert!(
+            replayed.iter().any(|event| event == expected),
+            "and runs to the end of the session, missing {expected}: {replayed:?}"
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_cursor_is_refused_rather_than_taken_as_start_over() {
+    // Three cases, and the distinction between the last two. A cursor the server
+    // cannot resolve is history it cannot serve, answered with the snapshot and
+    // `replay_available: false`. A cursor that is not a cursor is a client that
+    // has garbled its own state, and telling it so is what lets it discard the
+    // bad value on purpose; silently starting over would turn corruption into an
+    // ordinary-looking catch-up.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "hand back nonsense").await;
+    prompt(&client, session_id, "make some history").await;
+
+    // Well-formed and unresolvable: this session never held that position.
+    let far_ahead = EventCursor::from_global_seq(oath_core::event::GlobalSeq::new(9_999));
+    let unresolvable = attach(&client, session_id, Some(far_ahead)).await;
+    assert!(
+        !unresolvable.replay_available,
+        "a position this session never held cannot be replayed from"
+    );
+    assert_eq!(
+        unresolvable.snapshot.session.session_id, session_id,
+        "and the snapshot is given anyway, because the protocol makes it unconditional"
+    );
+
+    // Malformed: not a cursor at all. Sent as a raw frame, because the typed
+    // client cannot construct one, which is the point.
+    for nonsense in ["", "12", "c1_", "zz_1", "not-a-cursor"] {
+        let refused = client
+            .call_with(
+                oath_protocol::command::Method::SessionAttach,
+                serde_json::json!({ "session_id": session_id, "cursor": nonsense }),
+            )
+            .await
+            .expect_err("a malformed cursor is refused");
+        assert!(
+            matches!(
+                refused,
+                oath_protocol::ClientError::Server(ref error)
+                    if error.code == ProtocolErrorCode::InvalidRequest
+            ),
+            "{nonsense:?} should be an invalid request, got {refused:?}"
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_may_carry_no_session() {
+    // A client must not assume every frame is session-scoped. The daemon's own
+    // shutdown notice is one that is not.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "watch the host stop").await;
+    attach(&client, session_id, None).await;
+
+    harness.shutdown.trigger();
+    let notice = common::wait_for(&mut events, |frame| {
+        frame.event == oath_daemon::SHUTDOWN_EVENT
+    })
+    .await;
+    assert_eq!(notice.session_id, None);
+    assert!(
+        !notice.is_durable(),
+        "a notice that is not in the ledger must not claim a replay position"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_that_falls_behind_is_caught_up_from_the_ledger() {
+    // Other half. The bus drops for a lagging subscriber rather than blocking
+    // the writer, and the host reads the gap back from the ledger. This is the
+    // machinery that makes a durable event survive a slow client, and it is
+    // unreachable unless the bus is small enough to overrun.
+    let harness = Harness::start_with_buffer(1).await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "outrun the bus").await;
+    attach(&client, session_id, None).await;
+
+    prompt(&client, session_id, "produce a burst of events").await;
+    // A second turn, so the collection below runs past the first one's events.
+    // A duplicate produced by the catch-up meeting the live bus lands among the
+    // events it already sent, which is *before* a later turn finishes; a loop
+    // that stopped at the first `turn.completed` would break before the
+    // duplicate arrived and could never see it.
+    prompt(&client, session_id, "and another").await;
+
+    // Every exposed event of the turn arrives, in committed order. Kept as it
+    // comes rather than waited for, because a frame skipped while waiting for a
+    // later one is a frame this test cannot say anything about.
+    let mut positions: Vec<u64> = Vec::new();
+    let mut arrived: Vec<String> = Vec::new();
+    let mut completed = 0u32;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(20), events.next())
+            .await
+            .expect("frames keep arriving")
+            .expect("the stream stayed open");
+        if let Some(cursor) = frame.cursor {
+            positions.push(position(cursor));
+        }
+        arrived.push(frame.event.as_str().to_owned());
+        if frame.event.as_str() == "turn.completed" {
+            completed += 1;
+            if completed == 2 {
+                break;
+            }
+        }
+    }
+    // By name, not by count. What a turn puts on the wire is the exposure
+    // registry's answer, so a count would be asserting the size of a reviewed
+    // set and would have to be edited every time the review changes.
+    for expected in [
+        "session.user_message.received",
+        "turn.started",
+        "inference.invocation.completed",
+        "session.assistant_message.completed",
+        "turn.completed",
+    ] {
+        assert!(
+            arrived.iter().any(|event| event == expected),
+            "a turn's exposed events all arrived, missing {expected}: {arrived:?}"
+        );
+    }
+    // Strictly increasing, which is two claims at once: committed order, and
+    // at-most-once. A durable frame delivered twice would break this, and every
+    // client contract assumes it cannot happen: "keep the newest one I was
+    // given" is only safe if the newest is genuinely newest. The catch-up and
+    // the live bus overlap by construction here, since a lagging broadcast
+    // receiver resumes at the oldest slot it still holds, so this is the
+    // assertion that the `<= through` suppression is doing its job.
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "in committed order, with nothing repeated or out of place: {positions:?}"
+    );
+    // And nothing the registry withholds reached the wire. This test forces a
+    // one-slot bus, so `arrived` was filled by both delivery paths: the live one
+    // and the ledger catch-up. Both go through `frame_for`, whose `?` on
+    // `public_name` is the single place the filter is applied and the one thing
+    // the conformance build cannot.
+    assert!(
+        arrived
+            .iter()
+            .all(|event| !oath_protocol::event_name::WITHHELD.contains(&event.as_str())),
+        "a withheld event reached a client: {arrived:?}"
+    );
+    // Deliberately *not* asserted: that the positions are contiguous. A cursor
+    // is a ledger position and a withheld event still occupies one, so the run a
+    // client sees has holes in it wherever the registry withheld something. That
+    // is safe because a cursor is opaque and is only ever handed back: the
+    // server replays everything after it and filters again, so a client is never
+    // owed the events in a gap. A test demanding contiguity here would be a test
+    // demanding that nothing is ever withheld.
+
+    assert!(
+        harness.daemon.caught_up() > 0,
+        "and at least one of them arrived by way of the ledger rather than the bus"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
+    // Cancelling an idle session is compliance, not an error, and the client is
+    // told the same either way.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "be cancelled").await;
+
+    for _ in 0..2 {
+        let answered = client
+            .call(Request::SessionCancel(
+                oath_protocol::command::SessionCancelParams {
+                    session_id,
+                    reason: Some("the person changed their mind".to_owned()),
+                },
+            ))
+            .await
+            .expect("cancel is answered");
+        assert!(matches!(answered, Response::SessionCancel));
+    }
+
+    // And the session is still there to work with afterwards.
+    prompt(&client, session_id, "carry on then").await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_approval_path_says_which_milestone_it_arrives_in() {
+    // The design lists an approval row. This build has no approvals, and what it
+    // owes a client is the answer defines rather than a pretence of serving.
+    let harness = Harness::start().await;
+    let response = harness.raw_call("approval.resolve", 1).await;
+    let error = response.error.expect("an unserved method is an error");
+    assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
+    assert!(error.message.contains("a later version"), "{}", error.message);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_never_reads_cannot_stall_the_runtime() {
+    // 's invariant 3. The silent client is a raw connection with its read half
+    // dropped: a `Client` would not do, because its reader task drains the
+    // socket continuously and only its own channel fills, which is a different
+    // thing being slow.
+    let harness = Harness::start().await;
+    let (working, _events) = harness.client().await;
+    let session_id = create(&working, "keep working").await;
+
+    let (silent_read, mut silent_write) = oath_protocol::transport::connect(&harness.endpoint)
+        .await
+        .expect("connect");
+    silent_write
+        .write(&serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_hello",
+            "method": "connection.hello",
+            "params": {
+                "protocol": oath_protocol::envelope::ProtocolVersion::CURRENT,
+                "client_name": "silent",
+                "capabilities": [],
+            },
+        }))
+        .await
+        .expect("negotiate");
+    silent_write
+        .write(&serde_json::json!({
+            "protocol": 1,
+            "id": "cmd_attach",
+            "method": "session.attach",
+            "params": { "session_id": session_id },
+        }))
+        .await
+        .expect("attach");
+    // Nothing will ever read this connection again.
+    drop(silent_read);
+
+    for question in ["one", "two", "three", "four"] {
+        let ran = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            prompt(&working, session_id, question),
+        )
+        .await;
+        assert!(
+            ran.is_ok(),
+            "a subscriber that stopped reading must not hold up a turn"
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detaching_stops_the_subscription_and_nothing_else() {
+    // Detach removes a client subscription; the task and agent carry on.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "keep going after a detach").await;
+    attach(&client, session_id, None).await;
+
+    // A turn while attached, so the comparison below is against something.
+    prompt(&client, session_id, "while watching").await;
+    common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "turn.completed"
+    })
+    .await;
+
+    client
+        .call(Request::SessionDetach(SessionDetachParams { session_id }))
+        .await
+        .expect("detach");
+    // Anything already queued may still arrive, so the count is taken after the
+    // detach has been answered and the stream has been drained.
+    let _ = common::drain(&mut events);
+
+    prompt(&client, session_id, "carry on").await;
+    // The turn has completed by the time the prompt is answered, so anything it
+    // was going to send has been sent.
+    let after_detach = common::drain(&mut events);
+    assert!(
+        after_detach.is_empty(),
+        "a detached client receives nothing: {:?}",
+        after_detach
+            .iter()
+            .map(|frame| frame.event.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let after = attach(&client, session_id, None).await;
+    assert!(
+        after.snapshot.usage.invocations >= 2,
+        "and both turns happened regardless"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_does_not_exist_starts_no_worker() {
+    // `worker_for` starts a worker on demand, so an unchecked prompt would let a
+    // client grow the host's registry by naming ids nobody minted.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let before = harness.daemon.registry().started();
+
+    let refused = client
+        .call(Request::SessionPrompt(
+            oath_protocol::command::SessionPromptParams {
+                session_id: oath_core::ids::SessionId::generate(),
+                text: "who am I talking to".to_owned(),
+                attachments: Vec::new(),
+            },
+        ))
+        .await
+        .expect_err("a session nobody created cannot be prompted");
+    assert!(
+        matches!(
+            refused,
+            oath_protocol::ClientError::Server(ref error)
+                if error.code == ProtocolErrorCode::NotFound
+        ),
+        "got {refused:?}"
+    );
+    assert_eq!(
+        harness.daemon.registry().started(),
+        before,
+        "no worker was started for it"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_content_is_fetched_by_reference_and_in_bounded_pieces() {
+    // Content too large for an event travels as an artifact id, puts artifact
+    // fetch in the initial implementation. The design is why the fetch is
+    // bounded: a caller-chosen range must not become a caller-chosen response
+    // size.
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "say something long").await;
+    attach(&client, session_id, None).await;
+
+    // Past the inline bound, so the message is stored as an artifact.
+    let long = (0..4_000)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    prompt(&client, session_id, &long).await;
+
+    let recorded = common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "session.user_message.received"
+    })
+    .await;
+    let artifact_id = recorded.data["content"]["artifact_id"]
+        .as_str()
+        .expect("a message this size is referenced, not inlined")
+        .parse::<oath_core::ids::ArtifactId>()
+        .expect("an artifact id");
+
+    let fetched = match client
+        .call(Request::ArtifactGet(
+            oath_protocol::command::ArtifactGetParams {
+                artifact_id,
+                line_range: Some((1, 5)),
+            },
+        ))
+        .await
+        .expect("fetch the artifact")
+    {
+        Response::ArtifactGet(result) => result,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(fetched.artifact.artifact_id, artifact_id);
+    assert_eq!(fetched.lines.len(), 5, "the range asked for, and no more");
+    assert_eq!(fetched.lines[0], "line 0");
+
+    // And a caller asking for everything gets a bounded answer.
+    let whole = match client
+        .call(Request::ArtifactGet(
+            oath_protocol::command::ArtifactGetParams {
+                artifact_id,
+                line_range: Some((1, u64::MAX)),
+            },
+        ))
+        .await
+        .expect("fetch the whole thing")
+    {
+        Response::ArtifactGet(result) => result,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        whole.lines.len() < 4_000,
+        "the host bounds the response, whatever the caller asked for: {} lines",
+        whole.lines.len()
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_can_be_inspected_and_its_two_records_stay_apart() {
+    // The contract and the execution state are two records. A client asking
+    // about a task wants both, and must not be handed one wearing the other's
+    // name.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "be inspected").await;
+    let attached = attach(&client, session_id, None).await;
+    let task_id = attached.snapshot.root_task.expect("a root task").task_id;
+
+    let inspected = match client
+        .call(Request::TaskInspect(
+            oath_protocol::command::TaskInspectParams { task_id },
+        ))
+        .await
+        .expect("inspect the task")
+    {
+        Response::TaskInspect(result) => result,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(inspected.task.task_id, task_id);
+    assert_eq!(inspected.task.objective, "be inspected");
+    assert!(inspected.children.is_empty(), "no child agents yet");
+    assert_eq!(
+        inspected.task.status,
+        oath_protocol::dto::TaskState::Created,
+        "the contract exists and no work has begun on it"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_prompt_waits_for_the_first_rather_than_racing_it() {
+    // `TaskState` carries an optimistic version, so two continuations on one
+    // session must not overlap.
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let client = Arc::new(client);
+    let session_id = create(&client, "two prompts at once").await;
+
+    let first = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { prompt(&client, session_id, "one").await })
+    };
+    let second = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { prompt(&client, session_id, "two").await })
+    };
+    let (a, b) = tokio::join!(first, second);
+    let (a, b) = (a.expect("first prompt"), b.expect("second prompt"));
+    assert_ne!(a, b, "each prompt recorded its own message");
+    harness.stop().await;
+}

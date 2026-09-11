@@ -12,3 +12,16 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+oath-core = { workspace = true }
+oath-protocol = { workspace = true }
+oath-runtime = { workspace = true }
+oath-store = { workspace = true }
+oath-telemetry = { workspace = true }
+
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

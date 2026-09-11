@@ -1,0 +1,1328 @@
+//! The authoritative host service.
+//!
+//! The design lists what the daemon owns. This milestone wires the ones that exist:
+//! the client protocol endpoint, the canonical database writer, the session registry,
+//! worker supervision, and the artifact catalog and store. The credential store, the
+//! inference broker, provider health and quota, the capability service, the
+//! integration gateway, the plugin host and the global scheduler are named and built
+//! by later milestones; none of them is stubbed here, because a stub in front of an
+//! authority service is worse than its absence.
+//!
+//! # One connection, three tasks
+//!
+//! ```text
+//! reader   ── one task per request ──▶ dispatch ──▶ outbound
+//! fanout   ── durable events ─────────────────────▶ outbound
+//! writer   ◀── outbound ──────────────────────────  socket
+//! ```
+//!
+//! A request is dispatched in its own task, so a `session.prompt` that runs for
+//! a minute does not stop the same client sending `session.cancel`.
+//!
+//! One queue preserves the order things are *put into it*, which is what an
+//! attach relies on: its subscription is registered after its response is
+//! queued, so the snapshot always precedes the events it is the base for. It is
+//! not a claim about a prompt, whose response is queued after the turn it ran,
+//! by which time the turn's own events are already through.
+//!
+//! # A slow client cannot block the runtime
+//!
+//! And its invariant 3. The queue is bounded, so a client that stops reading backs up
+//! its own fan-out task, which then falls behind the event bus. The bus drops for a
+//! lagging subscriber rather than blocking the writer, and the fan-out task notices
+//! and catches up **from the ledger**. Durable events are never lost by a slow
+//! reader, because the ledger is where they live; what a slow reader loses is the
+//! chance to see them promptly.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
+use oath_core::ids::SessionId;
+use oath_core::time::{Clock, SystemClock};
+use oath_protocol::command::{
+    Method, Request, Response, SessionAttachParams, SessionAttachResult, SessionCancelParams,
+    SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionListParams,
+    SessionListResult, SessionPromptParams, SessionPromptResult, TaskInspectParams,
+    TaskInspectResult,
+};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::{ArtifactSummary, SessionSummary};
+use oath_protocol::envelope::{
+    ClientCapability, EventFrame, HelloResult, ProtocolVersion, ResponseEnvelope, ServerCapability,
+};
+use oath_protocol::error::{ProtocolError, ProtocolErrorCode};
+use oath_protocol::event_name::public_name;
+use oath_protocol::transport::{FrameReader, FrameWriter, Halves, Listener, listen};
+use oath_runtime::{Cancellation, InProcessSessionRuntime, SessionRuntime};
+use oath_store::artifact::{
+    ArtifactCatalog, ArtifactStore, LocalCasArtifactStore, SqliteArtifactCatalog,
+};
+use oath_store::repository::{session as session_repo, task as task_repo};
+use oath_store::{
+    Database, DatabaseConfig, EventQuery, EventStore, EventWriter, SqliteEventStore, paths,
+};
+
+use crate::config::DaemonConfig;
+use crate::error::{DaemonError, DaemonResult};
+use crate::registry::SessionRegistry;
+use crate::snapshot;
+
+/// How many frames a connection may fall behind before its writer is the thing
+/// that waits.
+///
+/// **Provisional.** Bounded because unbounded is how a stalled client turns into
+/// a host memory leak; this size because a turn's durable events plus a
+/// response should not have to wait on a client that is merely busy drawing.
+const OUTBOUND_QUEUE: usize = 512;
+
+/// How many lines of an artifact one `artifact.get` returns.
+///
+/// **Provisional.** `artifact.get` a line range and no ceiling, bulk content
+/// enters through bounded representations. Wide enough to fill a screen many
+/// times over, narrow enough that no range a client can name produces a response
+/// the transport cannot carry.
+const MAX_ARTIFACT_LINES: u64 = 2_000;
+
+/// How many of one connection's requests may be dispatched at once.
+///
+/// **Provisional.** No document fixes a number; what is that a client must not
+/// be able to make the host unwell. Enough that a frontend can keep a prompt, a
+/// cancel and an inspect in the air together, few enough that a client which
+/// writes and never reads cannot grow the host's task count without limit.
+const CONCURRENT_REQUESTS: usize = 16;
+
+/// How many events one ledger catch-up read asks for.
+///
+/// **Provisional**, for the reason [`crate::snapshot`]'s page size is: replay
+/// and fixes no page size, and a bounded read is what keeps a client catching
+/// up from materialising a whole session at once.
+const CATCH_UP_BATCH: u32 = 512;
+
+/// The wire name for the daemon's own shutdown notice.
+///
+/// **Provisional.** A graceful shutdown to "notify clients" and names no event.
+/// It is transient by construction: it carries no cursor because it is not in
+/// the ledger and will never be replayed, and it carries no `session_id`
+/// because it concerns the host rather than a session, which is the case
+/// clients to tolerate.
+pub const SHUTDOWN_EVENT: oath_protocol::event_name::PublicEvent =
+    oath_protocol::event_name::PublicEvent::DaemonStopping;
+
+/// A running host.
+#[derive(Debug)]
+pub struct Daemon {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    events: Arc<SqliteEventStore>,
+    artifacts: Arc<dyn ArtifactStore>,
+    // The concrete catalog rather than `Arc<dyn ArtifactCatalog>`: the trait is
+    // not `Send + Sync`, and a daemon holds its state across an await on every
+    // connection it serves.
+    catalog: SqliteArtifactCatalog,
+    runtime: Arc<dyn SessionRuntime>,
+    registry: SessionRegistry,
+    server_name: String,
+    connections: AtomicU64,
+    live: std::sync::Mutex<Vec<Arc<Connection>>>,
+    /// The caller's stop handle, adopted when serving begins.
+    ///
+    /// `serve_on` takes a `Shutdown` of its own channel, so the daemon's
+    /// `shutdown` below and the caller's are two handles. Mirroring one onto the
+    /// other with a task leaves a window: between the caller's `trigger()` and
+    /// the mirror task being scheduled, dispatch still reads `false` and admits
+    /// work a stopping host should refuse. Holding the caller's handle here
+    /// closes it, because `triggered()` then reads the same cell the caller
+    /// wrote.
+    linked: std::sync::Mutex<Option<Shutdown>>,
+    /// Set while the host is winding down, so dispatch can refuse new work.
+    shutdown: Shutdown,
+    /// How many times a subscriber fell behind the live bus and had to be caught
+    /// up from the ledger.
+    ///
+    /// An operational number, not a defect count: makes falling behind something
+    /// the host absorbs. Worth counting because a client that is always behind
+    /// is a client the host is doing extra reads for.
+    caught_up: AtomicU64,
+}
+
+/// A handle that asks a running daemon to stop.
+#[derive(Debug, Clone)]
+pub struct Shutdown {
+    tx: tokio::sync::watch::Sender<bool>,
+    /// Kept so the channel always has a receiver.
+    ///
+    /// `watch::Sender::send` fails and **discards the value** when no receiver
+    /// is alive, and the only other receiver exists while `serve_on` is parked
+    /// in its select. A stop asked for before the loop starts, or while it is
+    /// handling an accept, would otherwise be silently lost and the service
+    /// manager would escalate to a kill.
+    _alive: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shutdown {
+    /// A handle that has not been triggered.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self { tx, _alive: rx }
+    }
+
+    /// Ask the daemon to stop accepting work and wind down.
+    pub fn trigger(&self) {
+        // `send_replace` stores the value whether or not anyone is listening,
+        // which is the property a stop signal needs.
+        self.tx.send_replace(true);
+    }
+
+    /// Whether a stop has been asked for.
+    #[must_use]
+    pub fn triggered(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Daemon {
+    /// Open the host's state and build the session runtime behind it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::Store`] if the database or artifact store cannot
+    /// be opened, and [`DaemonError::Runtime`] if the runtime cannot be built.
+    pub fn open(config: &DaemonConfig) -> DaemonResult<Arc<Self>> {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
+            &config.data_dir,
+        )))?);
+        let writer = Arc::new(EventWriter::new(
+            Arc::clone(&db),
+            Arc::clone(&clock),
+            config.live_buffer,
+        ));
+        let artifacts = Arc::new(LocalCasArtifactStore::open(
+            paths::artifact_root(&config.data_dir),
+            Arc::clone(&db),
+            Arc::clone(&clock),
+        )?);
+        let runtime = InProcessSessionRuntime::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            artifacts.clone(),
+            Arc::clone(&clock),
+            config.runtime.clone(),
+        )?;
+        Ok(Self::with_parts(
+            db,
+            writer,
+            artifacts,
+            Arc::new(runtime),
+            clock,
+            config.server_name.clone(),
+        ))
+    }
+
+    /// Assemble a daemon over parts a caller already holds.
+    ///
+    /// The seam an embedded host and a test both use: the runtime to be
+    /// embeddable, and a daemon that could only build its own runtime would
+    /// make "the same core tests over both paths" impossible.
+    #[must_use]
+    pub fn with_parts(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        runtime: Arc<dyn SessionRuntime>,
+        clock: Arc<dyn Clock>,
+        server_name: String,
+    ) -> Arc<Self> {
+        let events = Arc::new(SqliteEventStore::from_writer(&writer));
+        let catalog = SqliteArtifactCatalog::new(Arc::clone(&db));
+        Arc::new(Self {
+            db,
+            writer,
+            events,
+            artifacts,
+            catalog,
+            runtime,
+            registry: SessionRegistry::new(clock),
+            server_name,
+            connections: AtomicU64::new(0),
+            live: std::sync::Mutex::new(Vec::new()),
+            linked: std::sync::Mutex::new(None),
+            shutdown: Shutdown::new(),
+            caught_up: AtomicU64::new(0),
+        })
+    }
+
+    /// The session runtime this daemon serves.
+    #[must_use]
+    pub fn runtime(&self) -> &Arc<dyn SessionRuntime> {
+        &self.runtime
+    }
+
+    /// The session registry.
+    #[must_use]
+    pub const fn registry(&self) -> &SessionRegistry {
+        &self.registry
+    }
+
+    /// How many times a subscriber has been caught up from the ledger.
+    #[must_use]
+    pub fn caught_up(&self) -> u64 {
+        self.caught_up.load(Ordering::Relaxed)
+    }
+
+    /// Whether a stop has been asked for, on either handle.
+    fn stopping(&self) -> bool {
+        self.shutdown.triggered()
+            || self
+                .linked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(Shutdown::triggered)
+    }
+
+    /// Serve `endpoint` until `shutdown` is triggered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::Transport`] if the endpoint cannot be bound or the
+    /// accept loop fails.
+    pub async fn serve(
+        self: Arc<Self>,
+        endpoint: &oath_protocol::transport::Endpoint,
+        shutdown: Shutdown,
+    ) -> DaemonResult<()> {
+        let listener = listen(endpoint)?;
+        self.serve_on(listener, shutdown).await
+    }
+
+    /// Serve an already-bound listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::Transport`] if the accept loop fails.
+    pub async fn serve_on(
+        self: Arc<Self>,
+        listener: Listener,
+        shutdown: Shutdown,
+    ) -> DaemonResult<()> {
+        // The caller's handle drives the loop, and dispatch consults it too.
+        // Adopted synchronously, before the first connection can be accepted: a
+        // task that mirrors one handle onto the other would leave the window
+        // between a `trigger()` and that task's next turn, during which a
+        // stopping host still takes work.
+        *self
+            .linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown.clone());
+        tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
+        loop {
+            tokio::select! {
+                () = shutdown.wait() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(halves) => {
+                        let daemon = Arc::clone(&self);
+                        tokio::spawn(async move { daemon.serve_connection(halves).await });
+                    }
+                    Err(error) => {
+                        // One failed accept is not a reason to abandon every
+                        // other client: the daemon outlives its connections.
+                        tracing::warn!(%error, "accepting a connection failed");
+                    }
+                },
+            }
+        }
+        // Set here as well as by the watcher above: the watcher is a task, and
+        // between its wake-up and this point a request could still be admitted.
+        // By the time clients are told the host is stopping, dispatch is already
+        // refusing new work.
+        self.shutdown.trigger();
+        self.wind_down().await;
+        Ok(())
+    }
+
+    /// Stop accepting new work, notify clients, stop the workers.
+    async fn wind_down(&self) {
+        let notice = EventFrame {
+            protocol: ProtocolVersion::CURRENT.major,
+            cursor: None,
+            event: SHUTDOWN_EVENT,
+            session_id: None,
+            turn_id: None,
+            recorded_at: None,
+            data: serde_json::json!({}),
+        };
+        let connections = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for connection in connections {
+            // Best effort, and deliberately not awaited: a client that has
+            // stopped reading must not be able to hold up the host's shutdown.
+            // It loses a courtesy, not a durable event.
+            connection.try_send_frame(&notice);
+        }
+        // A continuation in flight is asked to stop at its next safe boundary.
+        // What it has already done is journaled: an operation whose outcome is
+        // unknown stays unsettled for the recovery pass owns, rather than being
+        // guessed at here.
+        //
+        // Three five steps. The other two are deferred rather than forgotten:
+        // there is nothing to checkpoint `RuntimeCheckpoint` is written, and the
+        // database writer closes when the process exits, since every commit is
+        // already durable on its own (`synchronous=NORMAL`) and there is no
+        // buffered write for a close to flush. "Pause or terminate workers per
+        // policy" is a cancel here because there is no policy engine to ask.
+        for worker in self.registry.live() {
+            worker.cancel();
+        }
+        tracing::info!("stopped");
+    }
+
+    /// Serve one connection to completion.
+    async fn serve_connection(self: Arc<Self>, halves: Halves) {
+        let (reader, writer) = halves;
+        let id = self.connections.fetch_add(1, Ordering::Relaxed);
+        let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_QUEUE);
+        let (attach_tx, attach_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection = Arc::new(Connection {
+            id,
+            outbound: outbound_tx,
+            attach: attach_tx,
+            in_flight: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_REQUESTS)),
+            negotiated: std::sync::Mutex::new(None),
+            disconnect: tokio::sync::Notify::new(),
+        });
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(&connection));
+
+        let write_task = tokio::spawn(write_loop(writer, outbound_rx));
+        let fanout = tokio::spawn(Arc::clone(&self).fan_out(
+            Arc::clone(&connection),
+            self.writer.subscribe(),
+            attach_rx,
+        ));
+
+        tokio::select! {
+            () = self.read_loop(&connection, reader) => {}
+            () = connection.disconnect.notified() => {
+                tracing::warn!(
+                    connection = id,
+                    "ending a connection whose replay could not be completed"
+                );
+            }
+        }
+
+        // The client is gone. Its subscription goes with it and nothing else
+        // does: make a session's life independent of the frontend watching it.
+        fanout.abort();
+        write_task.abort();
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|live| live.id != id);
+        tracing::debug!(connection = id, "client disconnected");
+    }
+
+    async fn read_loop(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        mut reader: FrameReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    ) {
+        loop {
+            // Read leniently. Typing the frame as `CommandEnvelope` would make
+            // an unknown method a deserialization failure, and the only thing a
+            // reader can do with one of those is close the connection — so
+            // `UNKNOWN_METHOD` would be unreachable and a client probing for a
+            // feature would lose its connection instead of being answered.
+            let frame = match reader.read::<serde_json::Value>().await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::debug!(connection = connection.id, %error, "unreadable frame");
+                    break;
+                }
+            };
+            let Some(id) = frame
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned)
+            else {
+                // Without an id there is nothing to answer *to*: a response
+                // envelope is addressed by it.
+                tracing::debug!(connection = connection.id, "a frame carried no id");
+                break;
+            };
+            let protocol = frame
+                .get("protocol")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let method = frame
+                .get("method")
+                .and_then(|method| method.as_str())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let params = frame
+                .get("params")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            // Bounded: one task per inbound frame with no ceiling lets a client
+            // that writes and never reads grow the host's task count and memory
+            // without limit. Waiting here applies backpressure to that client's
+            // own socket and to nobody else's.
+            let Ok(permit) = Arc::clone(&connection.in_flight).acquire_owned().await else {
+                break;
+            };
+            let daemon = Arc::clone(self);
+            let connection = Arc::clone(connection);
+            tokio::spawn(async move {
+                let (response, after) = daemon
+                    .dispatch(&connection, &id, protocol, &method, params)
+                    .await;
+                connection.send_response(&response).await;
+                if let Some(action) = after {
+                    connection.after_response(action);
+                }
+                drop(permit);
+            });
+        }
+    }
+
+    /// Answer one command.
+    ///
+    /// Returns the response and, where the command changes what the connection
+    /// receives, the action to take *after* the response has been queued. That
+    /// ordering is what puts an attach's snapshot in front of the events it is
+    /// the base for.
+    async fn dispatch(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        id: &str,
+        protocol: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> (ResponseEnvelope, Option<PostResponse>) {
+        if protocol != u64::from(ProtocolVersion::CURRENT.major) {
+            return (
+                failure(
+                    id,
+                    ProtocolError::new(
+                        ProtocolErrorCode::ProtocolMismatch,
+                        format!(
+                            "this server speaks protocol {}",
+                            ProtocolVersion::CURRENT.major
+                        ),
+                    ),
+                ),
+                None,
+            );
+        }
+
+        let Some(known) = Method::all().iter().find(|m| m.as_str() == method).copied() else {
+            // Not in this protocol's vocabulary at all, which distinct from a
+            // method this build has not implemented.
+            return (
+                failure(
+                    id,
+                    ProtocolError::new(
+                        ProtocolErrorCode::UnknownMethod,
+                        format!(
+                            "{} is not a method of protocol {}",
+                            reflected(method),
+                            ProtocolVersion::CURRENT.major
+                        ),
+                    ),
+                ),
+                None,
+            );
+        };
+
+        // A shutting-down host takes no new work. Reads still answer, because
+        // telling a client what happened is part of stopping well.
+        if self.stopping() && starts_work(known) {
+            return (
+                failure(
+                    id,
+                    ProtocolError::new(
+                        ProtocolErrorCode::SessionUnavailable,
+                        "the host is shutting down and is not starting new work",
+                    ),
+                ),
+                None,
+            );
+        }
+
+        // Every connection negotiates, and it does so first. A per-frame major
+        // check is not negotiation: it never establishes the minor and never
+        // exchanges capabilities, so a connection that skipped the handshake is
+        // one whose semantics were never agreed.
+        if known != Method::ConnectionHello && !connection.has_negotiated() {
+            return (
+                failure(
+                    id,
+                    ProtocolError::new(
+                        ProtocolErrorCode::ProtocolMismatch,
+                        "this connection has not negotiated; send connection.hello first",
+                    ),
+                ),
+                None,
+            );
+        }
+
+        let typed = serde_json::json!({ "method": method, "params": params });
+        let Ok(request) = serde_json::from_value::<Request>(typed) else {
+            if known.has_typed_shape() {
+                return (
+                    failure(
+                        id,
+                        ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            format!(
+                                "{} was not given the parameters it takes",
+                                reflected(method)
+                            ),
+                        ),
+                    ),
+                    None,
+                );
+            }
+            return (
+                failure(
+                    id,
+                    ProtocolError::not_implemented(&reflected(method), arrival(known)),
+                ),
+                None,
+            );
+        };
+
+        match self.handle(connection, request).await {
+            Ok((response, after)) => (bounded(id, &response), after),
+            Err(error) => {
+                tracing::warn!(%error, method, "command failed");
+                (failure(id, error.to_protocol()), None)
+            }
+        }
+    }
+
+    async fn handle(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        request: Request,
+    ) -> DaemonResult<(Response, Option<PostResponse>)> {
+        match request {
+            Request::ConnectionHello(hello) => {
+                // A client speaking another major is refused rather than served
+                // something it will misread. The check lives here because
+                // negotiation is a command in this protocol.
+                if !ProtocolVersion::CURRENT.can_serve(hello.protocol) {
+                    return Err(DaemonError::ProtocolMismatch {
+                        client: format!("{}.{}", hello.protocol.major, hello.protocol.minor),
+                    });
+                }
+                connection.negotiated(hello.capabilities.clone());
+                Ok((
+                    Response::ConnectionHello(HelloResult {
+                        protocol: ProtocolVersion::CURRENT,
+                        server_name: self.server_name.clone(),
+                        capabilities: vec![
+                            ServerCapability::EventReplay,
+                            ServerCapability::ArtifactFetch,
+                        ],
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionCreate(SessionCreateParams {
+                principal_id,
+                objective,
+            }) => {
+                // Refused rather than honoured. Makes local identity an OS
+                // question and this build answers it with a `0600` socket, which
+                // says *which user* may connect and nothing about which
+                // principal a connection may act as. Accepting the field would
+                // let the request pick the subject its work runs under, which is
+                // authority arriving from a request rather than from a grant —
+                // the same objection that stops a client naming a principal into
+                // existence, one step later. The host mints one until there is a
+                // peer identity to validate a name against.
+                if principal_id.is_some() {
+                    return Err(DaemonError::Unauthorized(
+                        "this build cannot verify which principal a client may act as, \
+                         so it mints one; omit principal_id"
+                            .to_owned(),
+                    ));
+                }
+                let session_id = self.runtime.create_session_as(None, &objective).await?;
+                let reader = self.db.reader()?;
+                let session = session_repo::get(&reader, session_id)?
+                    .ok_or(DaemonError::SessionNotFound(session_id))?;
+                let root_task = match session.current_task_id {
+                    Some(task_id) => match (
+                        task_repo::get(&reader, task_id)?,
+                        task_repo::get_state(&reader, task_id)?,
+                    ) {
+                        (Some(task), Some(state)) => {
+                            oath_protocol::dto::TaskSummary::from_domain(&task, &state)
+                        }
+                        // The session was committed moments ago, so this is the
+                        // host disagreeing with itself rather than the client
+                        // asking about something that does not exist. Reporting
+                        // it as NOT_FOUND would tell the client its own new
+                        // session is missing.
+                        _ => {
+                            return Err(DaemonError::Configuration(format!(
+                                "session {session_id} was created without a readable root task"
+                            )));
+                        }
+                    },
+                    None => {
+                        return Err(DaemonError::Configuration(format!(
+                            "session {session_id} was created with no task in focus"
+                        )));
+                    }
+                };
+                Ok((
+                    Response::SessionCreate(SessionCreateResult {
+                        session: SessionSummary::from_domain(&session),
+                        root_task,
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionList(SessionListParams {
+                principal_id,
+                limit,
+            }) => {
+                let reader = self.db.reader()?;
+                // **Provisional.** Declares `session.list` and gives it no
+                // default page size, and `SessionListParams.limit` is optional.
+                // Fifty is a person asking what is running; a client that wants
+                // a different number says so.
+                let limit = limit.unwrap_or(50);
+                let sessions = match principal_id {
+                    Some(principal) => session_repo::list_for_principal(&reader, principal, limit)?,
+                    None => session_repo::list_recent(&reader, limit)?,
+                };
+                Ok((
+                    Response::SessionList(SessionListResult {
+                        sessions: sessions.iter().map(SessionSummary::from_domain).collect(),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionAttach(SessionAttachParams { session_id, cursor }) => {
+                let snapshot = snapshot::build(&self.db, self.events.as_ref(), session_id)?;
+                // Replay is the conditional half, and the client must be able
+                // to read whether it was satisfiable rather than infer it from
+                // an empty replay, which is what a caught-up client sees.
+                let replay_available = match cursor {
+                    Some(supplied) => {
+                        self.can_replay_from(session_id, supplied, snapshot.cursor)?
+                    }
+                    None => false,
+                };
+                let from = if replay_available {
+                    cursor.unwrap_or(EventCursor::BEGINNING)
+                } else {
+                    snapshot.cursor
+                };
+                Ok((
+                    Response::SessionAttach(SessionAttachResult {
+                        snapshot,
+                        replay_available,
+                    }),
+                    Some(PostResponse::Attach { session_id, from }),
+                ))
+            }
+
+            Request::SessionDetach(SessionDetachParams { session_id }) => Ok((
+                Response::SessionDetach,
+                Some(PostResponse::Detach { session_id }),
+            )),
+
+            Request::SessionPrompt(SessionPromptParams {
+                session_id,
+                text,
+                attachments: _,
+            }) => {
+                // Checked before a worker exists. `worker_for` starts one on
+                // demand, so without this a client could grow the registry by
+                // naming session ids nobody ever minted.
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let events = Arc::clone(&self.events);
+                // The ledger position is read *inside* the worker, after this
+                // continuation has the session to itself. Reading it before the
+                // queue would give two prompts arriving together the same
+                // position, and both would report the first one's message.
+                let (before, outcome) = worker
+                    .run_turn(Cancellation::new(), |cancellation| async move {
+                        let before = events.head();
+                        let outcome = runtime.prompt(session_id, &text, cancellation).await;
+                        (before, outcome)
+                    })
+                    .await;
+                // The turn's own outcome is not an error: it reached a status
+                // and a loop outcome, and both are already durable. What a
+                // failed *host* call means is that nothing was recorded. Given
+                // back whatever happened, so an idle session does not hold a
+                // worker for the daemon's lifetime.
+                self.registry.release(session_id);
+                outcome?;
+                Ok((
+                    Response::SessionPrompt(SessionPromptResult {
+                        cursor: self.message_cursor(session_id, before?)?,
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionCancel(SessionCancelParams {
+                session_id,
+                reason: _,
+            }) => {
+                // Cancelling an idle session is not an error: the client asked
+                // for the session to stop working, and it is not working.
+                if let Some(worker) = self.registry.running(session_id) {
+                    let stopped = worker.cancel();
+                    tracing::info!(%session_id, stopped, "cancelled at a client's request");
+                }
+                Ok((Response::SessionCancel, None))
+            }
+
+            Request::TaskInspect(TaskInspectParams { task_id }) => {
+                let Some(task) = snapshot::summarize_task(&self.db, task_id)? else {
+                    return Err(DaemonError::Store(oath_store::StoreError::NotFound {
+                        entity: "task",
+                        id: task_id.to_string(),
+                    }));
+                };
+                let reader = self.db.reader()?;
+                let mut children = Vec::new();
+                for child in task_repo::list_children(&reader, task_id)? {
+                    if let Some(state) = task_repo::get_state(&reader, child.id)? {
+                        children.push(oath_protocol::dto::TaskSummary::from_domain(&child, &state));
+                    }
+                }
+                Ok((
+                    Response::TaskInspect(TaskInspectResult {
+                        assigned_agent_id: task.assigned_agent_id,
+                        task,
+                        children,
+                    }),
+                    None,
+                ))
+            }
+
+            // `Request` is `#[non_exhaustive]`: a shape added to the protocol
+            // and not served here is capability information, not a defect.
+            Request::ArtifactGet(params) => {
+                let Some(artifact) = self.catalog.get(params.artifact_id)? else {
+                    return Err(DaemonError::Store(oath_store::StoreError::NotFound {
+                        entity: "artifact",
+                        id: params.artifact_id.to_string(),
+                    }));
+                };
+                // Content is fetched in the bounded slice the caller asked for,
+                // never handed over whole by default.
+                let lines = match params.line_range {
+                    Some((first, last)) => {
+                        // Bounded by the host. A caller-chosen range is a
+                        // caller-chosen response size, are about bulk content
+                        // never arriving whole whoever asked for it.
+                        let last = last.min(first.saturating_add(MAX_ARTIFACT_LINES - 1));
+                        self.artifacts
+                            .lines(params.artifact_id, first, last)?
+                            .into_iter()
+                            .map(|hit| hit.text)
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
+                Ok((
+                    Response::ArtifactGet(oath_protocol::command::ArtifactGetResult {
+                        artifact: ArtifactSummary {
+                            artifact_id: artifact.id,
+                            mime_type: artifact.mime_type.clone(),
+                            size: artifact.size,
+                            // A description a client can show *without*
+                            // fetching, so it is a bounded look at the content
+                            // rather than a restatement of the two fields
+                            // beside it.
+                            preview: preview_of(self.artifacts.as_ref(), &artifact),
+                        },
+                        lines,
+                    }),
+                    None,
+                ))
+            }
+
+            other => Err(DaemonError::MethodNotServed {
+                method: other.method().as_str().to_owned(),
+                arrival: arrival(other.method()),
+            }),
+        }
+    }
+
+    /// Whether this session's history still holds the position a client handed
+    /// back.
+    ///
+    /// Unsatisfiable cases are a cursor older than retained history and history
+    /// purged. Both look the same from here: the event that position names is
+    /// gone from this session.
+    ///
+    /// The check is against *this session's* events, not the ledger's. A cursor
+    /// is handed back to be resolved against the session it was taken from, so a
+    /// position drawn from somewhere else is not satisfiable here even though the
+    /// ledger holds an event at that number. Accepting one would be worse than
+    /// refusing it: the fan-out would start after a position this session has not
+    /// reached, and every durable event it produces until the global counter
+    /// passes that number would be dropped on a healthy client.
+    fn can_replay_from(
+        &self,
+        session_id: SessionId,
+        cursor: EventCursor,
+        head: EventCursor,
+    ) -> DaemonResult<bool> {
+        let Some(seq) = cursor.to_global_seq() else {
+            // The beginning is always satisfiable: nothing precedes it.
+            return Ok(true);
+        };
+        // Compared as ledger positions, which is the server's own vocabulary.
+        // The cursor is opaque on the wire and offers no ordering; crossing
+        // back into a position is the explicit conversion this file is allowed
+        // to make.
+        if head.to_global_seq().is_none_or(|highest| seq > highest) {
+            // Ahead of everything this session has ever committed.
+            return Ok(false);
+        }
+        let previous = seq.get().checked_sub(1).filter(|value| *value > 0);
+        let mut query = EventQuery::for_session(session_id).limit(1);
+        query.after_global_seq = previous.map(GlobalSeq::new);
+        let found = self.events.read(&query)?;
+        Ok(found.first().is_some_and(|event| event.global_seq == seq))
+    }
+
+    /// The position of the user message a prompt recorded.
+    ///
+    /// `SessionPromptResult` carries it so a client can line its own submission
+    /// up with the event stream. Found by looking forward from the position the
+    /// ledger was at before the turn, which is exactly the window the prompt
+    /// wrote into.
+    fn message_cursor(
+        &self,
+        session_id: SessionId,
+        before: Option<GlobalSeq>,
+    ) -> DaemonResult<EventCursor> {
+        let mut query = EventQuery::for_session(session_id).limit(CATCH_UP_BATCH);
+        query.after_global_seq = before;
+        let recorded = self
+            .events
+            .read(&query)?
+            .into_iter()
+            .find(|event| matches!(event.payload, DomainEvent::UserMessageReceived(_)));
+        Ok(recorded.map_or_else(
+            || before.map_or(EventCursor::BEGINNING, EventCursor::from_global_seq),
+            |event| EventCursor::from_global_seq(event.global_seq),
+        ))
+    }
+
+    /// Deliver durable events to one connection, and catch it up when it falls
+    /// behind or attaches.
+    async fn fan_out(
+        self: Arc<Self>,
+        connection: Arc<Connection>,
+        mut bus: tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+        mut attach: tokio::sync::mpsc::UnboundedReceiver<PostResponse>,
+    ) {
+        // Owned by this task alone, so an attach's catch-up and the live stream
+        // cannot interleave into the wrong order.
+        let mut attached: HashMap<SessionId, GlobalSeq> = HashMap::new();
+        loop {
+            tokio::select! {
+                action = attach.recv() => match action {
+                    Some(PostResponse::Attach { session_id, from }) => {
+                        let through = from.to_global_seq().unwrap_or(GlobalSeq::new(0));
+                        attached.insert(session_id, through);
+                        if !self.catch_up(&connection, &mut attached, session_id).await {
+                            connection.disconnect.notify_one();
+                            break;
+                        }
+                    }
+                    Some(PostResponse::Detach { session_id }) => {
+                        attached.remove(&session_id);
+                    }
+                    None => break,
+                },
+                event = bus.recv() => match event {
+                    Ok(envelope) => {
+                        let Some(session_id) = envelope.session_id else {
+                            // Which non-session events a client receives is a
+                            // subscription and authorization question leaves
+                            // open, so none are sent rather than all.
+                            continue;
+                        };
+                        let Some(through) = attached.get(&session_id).copied() else {
+                            continue;
+                        };
+                        if envelope.global_seq <= through {
+                            continue;
+                        }
+                        if let Some(frame) = frame_for(&envelope) {
+                            connection.send_frame(&frame).await;
+                        }
+                        attached.insert(session_id, envelope.global_seq);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        // The client is slow. It missed nothing durable: the
+                        // ledger has it all, and this reads the gap back.
+                        tracing::debug!(connection = connection.id, missed, "catching a client up");
+                        self.caught_up.fetch_add(1, Ordering::Relaxed);
+                        let mut whole = true;
+                        for session_id in attached.keys().copied().collect::<Vec<_>>() {
+                            whole &= self.catch_up(&connection, &mut attached, session_id).await;
+                        }
+                        if !whole {
+                            connection.disconnect.notify_one();
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+    }
+
+    /// Send everything the connection has not seen for one session.
+    ///
+    /// Returns whether the replay was completed. A partial replay must not be
+    /// followed by live delivery: the client would receive events after the gap,
+    /// advance its cursor past them, and the missing range would then be behind
+    /// a cursor the server still considers satisfiable, so no later attach could
+    /// ever recover it. `try_send_frame`'s own note names the same hazard from
+    /// the other direction, that "a durable event dropped here would be a gap no
+    /// replay could close". The caller ends the connection instead, which leaves
+    /// the client holding the last cursor it was actually sent.
+    #[must_use]
+    async fn catch_up(
+        &self,
+        connection: &Arc<Connection>,
+        attached: &mut HashMap<SessionId, GlobalSeq>,
+        session_id: SessionId,
+    ) -> bool {
+        loop {
+            let through = attached.get(&session_id).copied();
+            let mut query = EventQuery::for_session(session_id).limit(CATCH_UP_BATCH);
+            query.after_global_seq = through.filter(|seq| seq.get() > 0);
+            let batch = match self.events.read(&query) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    tracing::warn!(%error, "replaying the ledger for a client failed");
+                    return false;
+                }
+            };
+            let count = batch.len();
+            for envelope in batch {
+                if let Some(frame) = frame_for(&envelope) {
+                    connection.send_frame(&frame).await;
+                }
+                attached.insert(session_id, envelope.global_seq);
+            }
+            if count < CATCH_UP_BATCH as usize {
+                return true;
+            }
+        }
+    }
+}
+
+/// What a command changes about the connection once its response is queued.
+#[derive(Debug, Clone, Copy)]
+enum PostResponse {
+    Attach {
+        session_id: SessionId,
+        from: EventCursor,
+    },
+    Detach {
+        session_id: SessionId,
+    },
+}
+
+/// One client's outbound side.
+#[derive(Debug)]
+struct Connection {
+    id: u64,
+    outbound: tokio::sync::mpsc::Sender<serde_json::Value>,
+    attach: tokio::sync::mpsc::UnboundedSender<PostResponse>,
+    /// How many of this connection's requests may be in flight at once.
+    in_flight: Arc<tokio::sync::Semaphore>,
+    /// What the connection negotiated, once it has.
+    ///
+    /// Every connection negotiates protocol major, protocol minor, and both
+    /// sides' capabilities. Holding the client's half is what makes the
+    /// exchange an exchange rather than a discard; nothing consults it yet,
+    /// presentation stays a client's business either way.
+    negotiated: std::sync::Mutex<Option<Vec<ClientCapability>>>,
+    /// Raised when the host must end this connection itself.
+    ///
+    /// The only user is a replay that could not be completed. Ending the
+    /// connection is recovery, not a failure mode: the client still holds the
+    /// cursor of the last event it was actually sent, so reconnecting and
+    /// re-attaching replays the gap. Leaving it connected is what loses the
+    /// events, because every later frame moves its cursor past them.
+    disconnect: tokio::sync::Notify,
+}
+
+impl Connection {
+    async fn send_response(&self, response: &ResponseEnvelope) {
+        if let Ok(value) = serde_json::to_value(response) {
+            let _ = self.outbound.send(value).await;
+        }
+    }
+
+    /// Send a frame if the queue has room, and drop it if not.
+    ///
+    /// Only for frames that are not in the ledger: a durable event dropped here
+    /// would be a gap no replay could close, whereas a transient notice is
+    /// exactly what permits dropping for a slow client.
+    fn try_send_frame(&self, frame: &EventFrame) {
+        if let Ok(value) = serde_json::to_value(frame) {
+            let _ = self.outbound.try_send(value);
+        }
+    }
+
+    async fn send_frame(&self, frame: &EventFrame) {
+        if let Ok(value) = serde_json::to_value(frame) {
+            // Awaited rather than dropped: this backs up the fan-out task, not
+            // the runtime, and the bus is where the slow-client relief happens.
+            let _ = self.outbound.send(value).await;
+        }
+    }
+
+    fn after_response(&self, action: PostResponse) {
+        let _ = self.attach.send(action);
+    }
+
+    /// Whether this connection has completed handshake.
+    fn has_negotiated(&self) -> bool {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Record what the client said it can render.
+    fn negotiated(&self, capabilities: Vec<ClientCapability>) {
+        *self
+            .negotiated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(capabilities);
+    }
+}
+
+async fn write_loop(
+    mut writer: FrameWriter<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
+    mut outbound: tokio::sync::mpsc::Receiver<serde_json::Value>,
+) {
+    while let Some(frame) = outbound.recv().await {
+        match writer.write(&frame).await {
+            Ok(()) => {}
+            // One frame that will not fit is not a reason to stop writing every
+            // later one: that would leave a healthy client waiting on a socket
+            // nothing will ever arrive on. Responses are size-checked before they
+            // are queued, so reaching this means an event payload grew past what
+            // the design allows, which is a defect to see in the log rather than
+            // a connection to kill.
+            Err(oath_protocol::transport::TransportError::FrameTooLarge) => {
+                tracing::warn!("dropped a frame larger than the transport allows");
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// The wire frame for a durable event, if it has a public name.
+fn frame_for(envelope: &EventEnvelope) -> Option<EventFrame> {
+    let event = public_name(&envelope.payload)?;
+    // An exposed event with no body projection is a defect, not a frame to send
+    // with an empty object in it: `{}` would tell a client the event carried
+    // nothing, which is a claim rather than an absence. The registry check in
+    // `scripts/check_specification_conformance.py` makes this unreachable, and
+    // it says so out loud rather than degrading quietly if it ever is not.
+    let Some(data) = oath_protocol::event_body(&envelope.payload) else {
+        tracing::error!(%event, "an exposed event has no wire body; dropping the frame");
+        return None;
+    };
+    Some(EventFrame {
+        protocol: ProtocolVersion::CURRENT.major,
+        // A durable event, so it carries a cursor: that is how a client tells a
+        // replayable frame from a live delta.
+        cursor: Some(EventCursor::from_global_seq(envelope.global_seq)),
+        event: event.to_owned(),
+        session_id: envelope.session_id,
+        turn_id: envelope.turn_id,
+        recorded_at: Some(envelope.recorded_at),
+        data,
+    })
+}
+
+fn result_of(response: &Response) -> serde_json::Value {
+    serde_json::to_value(response).map_or(serde_json::Value::Null, |mut value| {
+        value
+            .get_mut("result")
+            .map_or(serde_json::Value::Null, serde_json::Value::take)
+    })
+}
+
+/// Whether a method starts work the host would have to finish.
+///
+/// First step is "stop accepting new work". A read is not new work: answering
+/// one while winding down is how a client learns what happened.
+const fn starts_work(method: Method) -> bool {
+    matches!(
+        method,
+        Method::SessionCreate | Method::SessionPrompt | Method::SessionFork
+    )
+}
+
+/// A response envelope, or a refusal if the result will not fit a frame.
+///
+/// A frame larger than the transport's limit cannot be written, and silently
+/// dropping it would leave the client waiting for an answer on a connection that
+/// is otherwise healthy. Refusing is something a client can act on: ask for less.
+fn bounded(id: &str, response: &Response) -> ResponseEnvelope {
+    let envelope = ResponseEnvelope {
+        protocol: ProtocolVersion::CURRENT.major,
+        id: id.to_owned(),
+        result: Some(result_of(response)),
+        error: None,
+    };
+    let fits = serde_json::to_vec(&envelope)
+        .is_ok_and(|bytes| bytes.len() + 1 < oath_protocol::transport::MAX_FRAME_BYTES);
+    if fits {
+        envelope
+    } else {
+        failure(
+            id,
+            ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "the result is too large to send; ask for a smaller part of it",
+            ),
+        )
+    }
+}
+
+/// The first line or so of a text artifact, for a client that will not fetch it.
+///
+/// Falls back to naming the type and size, which is all there is to say about
+/// something that is not text.
+fn preview_of(artifacts: &dyn ArtifactStore, artifact: &oath_core::artifact::Artifact) -> String {
+    let readable = artifact.mime_type.starts_with("text/")
+        || artifact.mime_type == "application/json"
+        || artifact.mime_type == "application/x-diff";
+    if readable
+        && let Ok(first) = artifacts.lines(artifact.id, 1, 1)
+        && let Some(line) = first.first()
+    {
+        let mut preview: String = line.text.chars().take(PREVIEW_CHARS).collect();
+        if line.text.chars().count() > PREVIEW_CHARS {
+            preview.push('…');
+        }
+        return preview;
+    }
+    format!("{}, {} bytes", artifact.mime_type, artifact.size)
+}
+
+/// How much of an artifact a preview shows.
+///
+/// **Provisional.** The design asks for a bounded representation and fixes no
+/// size; one terminal line is what a client can show in a list without
+/// wrapping.
+const PREVIEW_CHARS: usize = 120;
+
+fn failure(id: &str, error: ProtocolError) -> ResponseEnvelope {
+    let envelope = ResponseEnvelope {
+        protocol: ProtocolVersion::CURRENT.major,
+        id: id.to_owned(),
+        result: None,
+        error: Some(error),
+    };
+    // Size-checked like a result, and for a sharper reason: an error message can
+    // quote what the client sent, so a client that sends a megabyte-long method
+    // name could make its own answer too large to write. The frame would be
+    // dropped, the connection would stay healthy, and a client with no request
+    // timeout would wait for that id forever.
+    let fits = serde_json::to_vec(&envelope)
+        .is_ok_and(|bytes| bytes.len() + 1 < oath_protocol::transport::MAX_FRAME_BYTES);
+    if fits {
+        return envelope;
+    }
+    let code = envelope
+        .error
+        .map_or(ProtocolErrorCode::InvalidRequest, |error| error.code);
+    ResponseEnvelope {
+        protocol: ProtocolVersion::CURRENT.major,
+        id: id.chars().take(REFLECTED_CHARS).collect(),
+        result: None,
+        error: Some(ProtocolError::new(
+            code,
+            "the request could not be answered in full; it was too large to describe",
+        )),
+    }
+}
+
+/// How much of a client's own words an error message repeats back.
+///
+/// **Provisional.** Enough to recognise what was asked, short enough that the
+/// answer cannot be made unsendable by making the question long. No document
+/// fixes a size; what is that a client gets an answer.
+const REFLECTED_CHARS: usize = 200;
+
+/// A client-supplied string, bounded for use in a message back to it.
+fn reflected(text: &str) -> String {
+    if text.chars().count() <= REFLECTED_CHARS {
+        return text.to_owned();
+    }
+    text.chars().take(REFLECTED_CHARS).chain(['…']).collect()
+}
+
+/// Where a declared-but-unserved method arrives.
+///
+/// Makes `NOT_IMPLEMENTED` ordinary capability information rather than a
+/// defect, and a client probing for a feature deserves to be told which
+/// milestone owns it. Where one, it is named.
+const fn arrival(method: Method) -> &'static str {
+    match method {
+        Method::ApprovalResolve | Method::PolicyExplain => "a later version",
+        Method::AgentInspect | Method::AgentCancel => "a later version",
+        Method::MemoryInspect => "a later version",
+        Method::ContextInspect => "a later version",
+        _ => "a later milestone",
+    }
+}
