@@ -24,7 +24,7 @@
 //!
 //! This crate is at. Types listed ("Initial Schema Priority") are defined here.
 //! Memory-specific domain records are deliberately deferred; only [`ids::MemoryId`] and
-//! the locked epistemic [`authority::Authority`] ordering exist now.
+//! the locked epistemic [`authority::EvidenceAuthority`] ordering exist now.
 
 #![forbid(unsafe_code)]
 

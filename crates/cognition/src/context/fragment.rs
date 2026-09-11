@@ -5,7 +5,7 @@
 //! `build_situation` is. Keeping the compiler a pure function of its inputs is
 //! what makes a context assertion reproducible.
 
-use oath_core::authority::Authority;
+use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
     ContextAuthority, ContextPriority, Fidelity, FragmentKind, Freshness, SemanticRole,
 };
@@ -51,7 +51,7 @@ pub struct FragmentSource {
     /// Its standing relative to other fragments.
     pub context_authority: ContextAuthority,
     /// Where its content's support comes from, for fragments carrying a claim.
-    pub evidence_authority: Option<Authority>,
+    pub evidence_authority: Option<EvidenceAuthority>,
     /// Which priority class protects it.
     pub priority: ContextPriority,
     /// Where it came from.
@@ -97,7 +97,7 @@ impl FragmentSource {
 
     /// Record where the fragment's claim gets its support.
     #[must_use]
-    pub fn with_evidence(mut self, authority: Authority) -> Self {
+    pub fn with_evidence(mut self, authority: EvidenceAuthority) -> Self {
         self.evidence_authority = Some(authority);
         self
     }

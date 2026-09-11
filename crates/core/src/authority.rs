@@ -1,4 +1,13 @@
-//! Epistemic authority of a claim.
+//! Epistemic authority of a claim: where its support comes from.
+//!
+//! Named `EvidenceAuthority` rather than `Authority` because there is a second,
+//! unrelated authority in the domain. `context::ContextAuthority` orders
+//! fragments against each other when their contents conflict; this orders how
+//! well a claim is *supported*. A user instruction has the highest context
+//! authority and no evidence authority at all, and a reproduced test result has
+//! strong evidence authority and must not outrank the instruction. One type for
+//! both would make each of those sentences unsayable, both depend on saying
+//! them.
 //!
 //! The design fixes the illustrative ordering below and forbids treating a
 //! model's numeric self-report as authoritative. The design requires the data
@@ -17,7 +26,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Authority {
+pub enum EvidenceAuthority {
     /// Unsupported conjecture.
     Speculation,
     /// A child agent's reasoning.
@@ -42,7 +51,7 @@ pub enum Authority {
     UserExplicit,
 }
 
-impl Authority {
+impl EvidenceAuthority {
     /// Whether this authority is established by observation rather than reasoning.
     ///
     /// The design requires the distinction to survive in the data model: "cargo
@@ -123,26 +132,26 @@ mod tests {
 
     #[test]
     fn baseline_ordering_is_preserved() {
-        assert!(Authority::UserExplicit > Authority::ToolDirectObservation);
-        assert!(Authority::ToolDirectObservation > Authority::AgentInference);
-        assert!(Authority::AgentInference > Authority::SubagentInference);
-        assert!(Authority::SubagentInference > Authority::Speculation);
+        assert!(EvidenceAuthority::UserExplicit > EvidenceAuthority::ToolDirectObservation);
+        assert!(EvidenceAuthority::ToolDirectObservation > EvidenceAuthority::AgentInference);
+        assert!(EvidenceAuthority::AgentInference > EvidenceAuthority::SubagentInference);
+        assert!(EvidenceAuthority::SubagentInference > EvidenceAuthority::Speculation);
     }
 
     #[test]
     fn observation_and_inference_are_disjoint() {
         for a in [
-            Authority::Speculation,
-            Authority::SubagentInference,
-            Authority::AgentInference,
-            Authority::MultiAgentInference,
-            Authority::ExternalSource,
-            Authority::AuthoritativeExternal,
-            Authority::RepositoryDirect,
-            Authority::TestReproduced,
-            Authority::ToolDirectObservation,
-            Authority::UserConfirmed,
-            Authority::UserExplicit,
+            EvidenceAuthority::Speculation,
+            EvidenceAuthority::SubagentInference,
+            EvidenceAuthority::AgentInference,
+            EvidenceAuthority::MultiAgentInference,
+            EvidenceAuthority::ExternalSource,
+            EvidenceAuthority::AuthoritativeExternal,
+            EvidenceAuthority::RepositoryDirect,
+            EvidenceAuthority::TestReproduced,
+            EvidenceAuthority::ToolDirectObservation,
+            EvidenceAuthority::UserConfirmed,
+            EvidenceAuthority::UserExplicit,
         ] {
             assert!(
                 !(a.is_observational() && a.is_inferential()),

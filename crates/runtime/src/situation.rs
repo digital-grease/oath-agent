@@ -202,7 +202,7 @@ pub fn observation_fragment(source_ref: impl Into<String>, text: &str) -> Fragme
         source_ref,
         text,
     )
-    .with_evidence(oath_core::authority::Authority::ToolDirectObservation)
+    .with_evidence(oath_core::authority::EvidenceAuthority::ToolDirectObservation)
 }
 
 /// The recent conversational tail (P4).
@@ -326,7 +326,7 @@ mod tests {
         assert!(policy.context_authority > observation.context_authority);
         assert_eq!(
             observation.evidence_authority,
-            Some(oath_core::authority::Authority::ToolDirectObservation),
+            Some(oath_core::authority::EvidenceAuthority::ToolDirectObservation),
             "a tool observation records where it came from"
         );
     }

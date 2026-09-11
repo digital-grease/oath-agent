@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::authority::Authority;
+use crate::authority::EvidenceAuthority;
 use crate::ids::{AgentId, ArtifactId, BudgetId, EventId, SessionId, TaskConstraintId, TaskId};
 use crate::time::Timestamp;
 
@@ -358,7 +358,7 @@ pub struct TaskConstraint {
     /// The event that established it.
     pub source_event_id: EventId,
     /// How well supported it is.
-    pub authority: Authority,
+    pub authority: EvidenceAuthority,
     /// Whether it currently binds.
     pub status: TaskConstraintStatus,
     /// When it was established.
