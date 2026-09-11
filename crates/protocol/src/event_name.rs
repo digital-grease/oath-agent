@@ -1,0 +1,380 @@
+//! Which durable events reach a client, and what each is called on the wire.
+//!
+//! This is the exposure registry places here. Two rules from that section shape
+//! the file:
+//!
+//! > **Membership of the ledger's event catalog never implies public
+//! > exposure.**
+//!
+//! > `WITHHELD` is the default.
+//!
+//! A durable event is written because the host must be able to reconstruct
+//! itself. That is a different question from whether something outside the host
+//! should be told, and answering the first does not answer the second.
+//! The design says the same from the ledger's side: public protocol events
+//! "need not expose every internal event".
+//!
+//! # What `EXPOSED` means here
+//!
+//! Safe, and useful to a supported protocol client. Safe in the sense: no
+//! domain-internal state and no infrastructure identifier becomes a public
+//! contract value by the event's doing. Useful in the sense that some client of
+//! this protocol has a reason to receive it, which is not the same as the shell
+//! happening to render it today.
+//!
+//! The set below is that review, not the catalog copied. Five catalogued events
+//! are withheld, each for a reason recorded beside it in [`WITHHELD`]. The
+//! shell rendered all five before this review, which is how they came to be
+//! exposed in the first place: they were on the wire because they existed, and
+//! that is the reasoning exists to reject.
+//!
+//! # Changing it
+//!
+//! Moving a row from [`WITHHELD`] to [`public_name`] is additive and ordinary.
+//! Moving one the other way takes back a value a client may depend on, and
+//! after v1 that is a protocol major. The asymmetry is the reason the default
+//! is silence.
+//!
+//! `scripts/check_specification_conformance.py` compares both halves against
+//! the catalog: an identifier in neither fails the build, and so does one in
+//! both.
+
+use oath_core::event::DomainEvent;
+use serde::{Deserialize, Serialize};
+
+/// A public event name.
+///
+/// The complete set of names *this build* may emit, and an **open** vocabulary
+/// for anyone reading.
+///
+/// Those are two statements, and the distinction is the whole design. A server
+/// build emits nothing outside [`Self::ALL`], which is what makes the exposed
+/// set reviewable; governs what goes into it. A *consumer* must accept more than
+/// that, because promoting an event from withheld to exposed is additive, so a
+/// newer server sends names an older client has never heard of. Encoding `ALL`
+/// as a closed schema `enum` would turn that additive change into a breaking one
+/// for every client generated from the schema.
+///
+/// So the generated schema types the field as a string and publishes the known
+/// names as `x-known-event-names` metadata, and a read that meets an unknown
+/// name keeps it as [`Self::Unrecognised`] rather than failing.
+///
+/// One list, not two: [`public_name`] returns these values and the published
+/// metadata is generated from the same constant, so the registry and the schema
+/// cannot drift apart, and `just schema-check` still sees the set change. Adding
+/// a variant here without a [`public_name`] arm exposes nothing, and the
+/// conformance check compares this vocabulary against the catalog either way.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PublicEvent {
+    /// A session was created.
+    SessionCreated,
+    /// A person said something.
+    UserMessageReceived,
+    /// The agent finished an answer.
+    AssistantMessageCompleted,
+    /// A turn began.
+    TurnStarted,
+    /// A turn ended.
+    TurnCompleted,
+    /// The model asked for a tool.
+    ToolCallRequested,
+    /// An operation began.
+    OperationStarted,
+    /// An operation finished.
+    OperationCompleted,
+    /// An operation did not finish successfully.
+    OperationFailed,
+    /// A task's execution state changed.
+    TaskStateUpdated,
+    /// A model invocation finished.
+    InferenceInvocationCompleted,
+    /// Part of an answer, as it is produced.
+    ///
+    /// Transient: makes token and output deltas droppable marks them by the
+    /// absence of a cursor. Named here because as a wire name, and because a
+    /// vocabulary that could not express a frame the protocol describes would
+    /// push the first streaming milestone back to free strings. Nothing emits
+    /// it yet; nothing streams.
+    AgentOutputDelta,
+    /// The host is winding down.
+    ///
+    /// Not a durable event: clients to be notified and names no event, so this
+    /// is transient by construction and carries no cursor. **Provisional**,
+    /// registry governs durable events and this is not one.
+    DaemonStopping,
+    /// A name this build does not know.
+    ///
+    /// Deliberately tolerant, and only in this direction. The schema published
+    /// for a frame lists the names above and nothing else, because that is the
+    /// contract this build promises to *send*. What it will *accept* is wider:
+    /// a client that failed to parse a frame carrying a name it had not been
+    /// taught would drop the event entirely, which is worse than showing it
+    /// plainly, and it would make every additive server change a breaking one
+    /// for older clients. For unknown things to be safely ignorable rather than
+    /// fatal.
+    ///
+    /// Nothing in this build constructs one. It exists for what arrives.
+    Unrecognised(String),
+}
+
+impl PublicEvent {
+    /// The name as it appears on the wire.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SessionCreated => "session.created",
+            Self::UserMessageReceived => "session.user_message.received",
+            Self::AssistantMessageCompleted => "session.assistant_message.completed",
+            Self::TurnStarted => "turn.started",
+            Self::TurnCompleted => "turn.completed",
+            Self::ToolCallRequested => "tool.call.requested",
+            Self::OperationStarted => "operation.started",
+            Self::OperationCompleted => "operation.completed",
+            Self::OperationFailed => "operation.failed",
+            Self::TaskStateUpdated => "task.state.updated",
+            Self::InferenceInvocationCompleted => "inference.invocation.completed",
+            Self::AgentOutputDelta => "agent.output.delta",
+            Self::DaemonStopping => "daemon.stopping",
+            Self::Unrecognised(name) => name,
+        }
+    }
+
+    /// The variant for a wire name, or [`Self::Unrecognised`].
+    fn parse(name: &str) -> Self {
+        Self::ALL
+            .iter()
+            .find(|known| known.as_str() == name)
+            .cloned()
+            .unwrap_or_else(|| Self::Unrecognised(name.to_owned()))
+    }
+
+    /// Every name this build can send, for tests and for the conformance check.
+    pub const ALL: &'static [Self] = &[
+        Self::SessionCreated,
+        Self::UserMessageReceived,
+        Self::AssistantMessageCompleted,
+        Self::TurnStarted,
+        Self::TurnCompleted,
+        Self::ToolCallRequested,
+        Self::OperationStarted,
+        Self::OperationCompleted,
+        Self::OperationFailed,
+        Self::TaskStateUpdated,
+        Self::InferenceInvocationCompleted,
+        Self::AgentOutputDelta,
+        Self::DaemonStopping,
+    ];
+}
+
+impl Serialize for PublicEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::parse(&String::deserialize(deserializer)?))
+    }
+}
+
+/// What the generated schema says about an event name.
+///
+/// Kept out of the schema body so the sentence a client author reads is written
+/// as prose rather than as an escaped string literal folded by rustfmt.
+const DESCRIPTION: &str = "A public event name.\n\n\
+This vocabulary is OPEN. `x-known-event-names` lists the names this server build \
+may emit. A newer build may emit a name that is not in that list, because \
+promoting an event from withheld to exposed is an additive change. \
+A client MUST accept a name it \
+does not recognise and MUST NOT treat one as a protocol error. Narrowing the set \
+is the breaking direction and is a protocol major.";
+
+impl schemars::JsonSchema for PublicEvent {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PublicEvent")
+    }
+
+    // Open, and deliberately. `ALL` is the complete set *this build* may emit,
+    // and publishing it as a JSON-Schema `enum` would make it the complete set a
+    // consumer accepts, which is a different and wrong claim. Promotion from
+    // `WITHHELD` to `EXPOSED` is additive, so a newer server sends names an
+    // older client has never heard of, and a validator built from a closed enum
+    // would reject frames that are perfectly valid.
+    //
+    // So the type is `string` and the known values ride along as metadata: a
+    // generated annotation a reader or a code generator can use, and that no
+    // validator enforces. `x-` keeps it clear of JSON Schema's own vocabulary,
+    // where unknown keywords are ignored by design.
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": DESCRIPTION,
+            "type": "string",
+            "x-known-event-names": Self::ALL
+                .iter()
+                .map(|event| event.as_str())
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl std::fmt::Display for PublicEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Durable events deliberately withheld from clients.
+///
+/// Not a list of events nobody got to. Each of these was reviewed and kept off
+/// the wire, and the reason is the comment above it. The common thread is that
+/// they describe how the host reached an answer rather than what the answer was:
+/// publishing them would make the shape of this harness's own cognition a
+/// public contract, and freeze internals that are expected to move.
+pub const WITHHELD: &[&str] = &[
+    // The pre-route estimate: three token counts the context compiler produced
+    // for its own budgeting. A client cannot act on an estimate of work that
+    // has not been routed yet, and the numbers are meaningful only against a
+    // compiler that is expected to change how it makes them.
+    "context.demand.planned",
+    // Pairs a demand with a route decision and says nothing else. It marks an
+    // internal phase boundary.
+    "context.compilation.started",
+    // Fragment counts, an input budget and an output reserve: the context
+    // compiler's working numbers. The intended path for this material is
+    // `context.inspect`, on request, where redaction can apply; pushing it
+    // unasked would route around that. Note that `context.inspect` answers
+    // `NOT_IMPLEMENTED`, so today the material is not reachable by a client at
+    // all. That is a gap in the request path, not a reason to push it unasked.
+    "context.compiled",
+    // Names the selected model and, more to the point, the selected deployment.
+    // A deployment identifier is infrastructure: which endpoint in which region
+    // served a request is an operational fact about the host, is what it would
+    // become part of. Routing is policy and its decisions are expected to move.
+    // The snapshot's own route field is absent for the neighbouring reason,
+    // that a model cannot yet be named without a catalog.
+    "inference.route.selected",
+    // Pairs an invocation with the route and manifest that produced it: three
+    // internal identifiers and nothing renderable. A client that wants to know
+    // work is in progress has `turn.started`, and one that wants it token by
+    // token wants the transient delta path, not this.
+    "inference.invocation.started",
+    // ── Catalogued but not yet emitted ──────────────────────────────────────
+    // catalogues these; no `DomainEvent` variant writes one yet. They are
+    // listed because makes `WITHHELD` the default and makes the registry a
+    // decision about every catalogued event, not only the ones that happen to
+    // exist. Recording the default now is what stops the milestone that emits
+    // them from exposing them by not thinking about it. Each is a security
+    // event and each is a strong candidate for exposure once there is a client
+    // that acts on it; moving a row up is additive and ordinary.
+    "approval.requested",
+    "capability.grant.issued",
+    "sandbox.denied",
+    "secret.reveal.requested",
+];
+
+/// The wire name for a durable event, or `None` if it has none.
+///
+/// A table rather than a passthrough of
+/// [`DomainEvent::event_type`](oath_core::event::DomainEvent). `DomainEvent` is
+/// `#[non_exhaustive]`, so this cannot be a match the compiler proves total;
+/// what it can be is a match whose default *withholds*. An event nobody has
+/// reviewed is not published, which is the direction: a client can ignore a
+/// name it does not know, and a name it was never sent cannot leak a
+/// domain-internal state onto a public contract.
+///
+/// Every name here is the durable identifier the event. Nothing is coarsened.
+/// Coarsening is the third thing as available and unused: the events that would
+/// need a coarser public form are the ones this registry withholds outright.
+#[must_use]
+pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
+    match event {
+        // ── Session and conversation ────────────────────────────────────────
+        DomainEvent::SessionCreated(_) => Some(PublicEvent::SessionCreated),
+        DomainEvent::UserMessageReceived(_) => Some(PublicEvent::UserMessageReceived),
+        DomainEvent::AssistantMessageCompleted(_) => Some(PublicEvent::AssistantMessageCompleted),
+        // ── Turn lifecycle ──────────────────────────────────────────────────
+        DomainEvent::TurnStarted(_) => Some(PublicEvent::TurnStarted),
+        DomainEvent::TurnCompleted(_) => Some(PublicEvent::TurnCompleted),
+        // ── What the agent is doing, and what came of it ────────────────────
+        DomainEvent::ToolCallRequested(_) => Some(PublicEvent::ToolCallRequested),
+        DomainEvent::OperationStarted(_) => Some(PublicEvent::OperationStarted),
+        DomainEvent::OperationCompleted(_) => Some(PublicEvent::OperationCompleted),
+        DomainEvent::OperationFailed(_) => Some(PublicEvent::OperationFailed),
+        // ── Coordination state a client is meant to reflect ─────────────────
+        DomainEvent::TaskStateUpdated(_) => Some(PublicEvent::TaskStateUpdated),
+        // ── What an invocation cost ─────────────────────────────────────────
+        // The completion, not the start: it carries the finish reason and the
+        // usage, which is the part a client showing progress or spend needs.
+        DomainEvent::InferenceInvocationCompleted(_) => {
+            Some(PublicEvent::InferenceInvocationCompleted)
+        }
+        // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
+        // so a wildcard is mandatory, and withholding is the default.
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::event::{ContextDemandPlanned, SessionCreated, TurnStarted};
+    use oath_core::ids::{ContextDemandId, EventId, PrincipalId, SessionId, TurnId};
+
+    #[test]
+    fn a_reviewed_event_has_the_name_the_catalog_gives_it() {
+        // What this checks is the mapping's content. What it *cannot* check is
+        // the structural claim — that a name comes from a table rather than from
+        // `DomainEvent::type_name` — because the two agree for every exposed
+        // event by design. `scripts/check_specification_conformance.py` is what
+        // holds that: it fails on a catalogued event named in neither this table
+        // nor `WITHHELD`, which a passthrough would never do.
+        let event = DomainEvent::SessionCreated(SessionCreated {
+            session_id: SessionId::generate(),
+            principal_id: PrincipalId::generate(),
+            parent_session_id: None,
+            fork_cursor: None,
+        });
+        assert_eq!(public_name(&event), Some(PublicEvent::SessionCreated));
+    }
+
+    #[test]
+    fn an_exposed_name_is_the_durable_identifier_it_maps_from() {
+        // Nothing is coarsened (permits it, as unused; no case needs it yet).
+        // Stated as a test so a coarsened name, which would be a decision nobody
+        // has taken, shows up here rather than as a surprise on the wire.
+        let event = DomainEvent::TurnStarted(TurnStarted {
+            turn_id: TurnId::generate(),
+            trigger_event_id: EventId::generate(),
+        });
+        assert_eq!(
+            public_name(&event).map(|name| name.as_str().to_owned()),
+            Some(event.type_name().to_owned())
+        );
+    }
+
+    #[test]
+    fn a_catalogued_event_written_every_turn_is_still_not_published() {
+        // Catalog membership never implies exposure. This event is written to
+        // the ledger on every single turn and is still not published, which is
+        // the whole point of the registry being a review rather than a
+        // reflection of what exists.
+        //
+        // Note what this does *not* claim. `public_name` withholds through the
+        // wildcard, so mechanically this event is withheld by omission; the
+        // wildcard is unavoidable because `DomainEvent` is `#[non_exhaustive]`.
+        // What makes it a decision rather than an oversight is the `WITHHELD`
+        // row, which no Rust code reads and which
+        // `scripts/check_specification_conformance.py` compares against the
+        // catalog. Both halves are asserted here for that reason.
+        let event = DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
+            context_demand_id: ContextDemandId::generate(),
+            estimated_mandatory_tokens: 100,
+            estimated_desired_tokens: 200,
+            expected_output_tokens: 50,
+        });
+        assert_eq!(public_name(&event), None);
+        assert!(WITHHELD.contains(&event.type_name()));
+    }
+}

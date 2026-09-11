@@ -39,6 +39,14 @@ fn generate<T: JsonSchema>(name: &str) -> GeneratedSchema {
 /// The roots are the types that cross the wire on their own. Nested types are
 /// emitted as `$defs` within them, so adding a field to a DTO shows up in the
 /// diff of whichever roots actually carry it.
+///
+/// `vocabularies` is the exception, and deliberate. Makes every domain
+/// vocabulary crossing this boundary a converted wire vocabulary, puts the
+/// mapping in the generated schema. A vocabulary carried only inside an event
+/// body would not reach any root while event bodies remain untyped, so it would
+/// be a public contract with nothing published about it. This root exists so
+/// each one is published on its own terms, whether or not something currently
+/// carries it.
 #[must_use]
 pub fn all() -> BTreeMap<String, GeneratedSchema> {
     let documents = vec![
@@ -51,6 +59,7 @@ pub fn all() -> BTreeMap<String, GeneratedSchema> {
         generate::<crate::command::Request>("request"),
         generate::<crate::command::Response>("response"),
         generate::<crate::dto::SessionSnapshot>("session-snapshot"),
+        generate::<crate::dto::Vocabularies>("vocabularies"),
         generate::<crate::error::ProtocolError>("protocol-error"),
     ];
     documents

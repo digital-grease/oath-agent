@@ -1,0 +1,263 @@
+//! The exposure registry drives its own completeness.
+//!
+//! The design makes the exposed set a reviewed, versioned contract. An
+//! integration scenario can show that *some* events reach a client; it cannot
+//! show that *every* exposed one does, because a scenario only exercises the
+//! events it happens to provoke. Five of the eleven exposed events appear in no
+//! end-to-end wire test for exactly that reason.
+//!
+//! So the registry is the oracle here. Every name in
+//! [`PublicEvent::ALL`](oath_protocol::event_name::PublicEvent::ALL) must be
+//! accounted for: a durable one needs a sample, a projection, a schema entry and
+//! a round trip, and a transient one has to say so. Adding an exposed event
+//! without a sample fails this file, which is the point: the test cannot be
+//! satisfied by remembering.
+
+use oath_core::event::{
+    AssistantMessageCompleted, ContentRef, DomainEvent, InferenceInvocationCompleted,
+    OperationCompleted, OperationFailed, OperationStarted, SessionCreated, TaskStateUpdated,
+    ToolCallRequested, TurnCompleted, TurnStarted, UserMessageReceived,
+};
+use oath_core::ids::{EventId, InvocationId, OperationId, PrincipalId, SessionId, TaskId, TurnId};
+use oath_core::inference::{FinishReason, Usage};
+use oath_core::operation::{OperationStatus, RecoveryStrategy};
+use oath_core::session::{LoopOutcome, TurnStatus};
+use oath_core::task::{TaskStateField, TaskStatus};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::envelope::EventFrame;
+use oath_protocol::event_name::{PublicEvent, WITHHELD, public_name};
+
+/// The event names this build sends without a durable event behind them.
+///
+/// Transient by construction: they carry no cursor and are never replayed, so
+/// they have no `DomainEvent` and no ledger row. Listed so that the
+/// completeness check below can tell "transient" from "someone forgot", which
+/// is the distinction that makes the check worth having.
+const TRANSIENT: &[PublicEvent] = &[PublicEvent::AgentOutputDelta, PublicEvent::DaemonStopping];
+
+/// One durable event per exposed name.
+///
+/// Written out rather than generated: a sample is the thing that proves an event
+/// can actually be projected, and a generated one would prove only that the
+/// generator runs.
+fn samples() -> Vec<DomainEvent> {
+    vec![
+        DomainEvent::SessionCreated(SessionCreated {
+            session_id: SessionId::generate(),
+            principal_id: PrincipalId::generate(),
+            parent_session_id: None,
+            fork_cursor: None,
+        }),
+        DomainEvent::UserMessageReceived(UserMessageReceived {
+            content: ContentRef::inline("a question").expect("short enough to inline"),
+        }),
+        DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
+            content: ContentRef::inline("an answer").expect("short enough to inline"),
+        }),
+        DomainEvent::TurnStarted(TurnStarted {
+            turn_id: TurnId::generate(),
+            trigger_event_id: EventId::generate(),
+        }),
+        DomainEvent::TurnCompleted(TurnCompleted {
+            turn_id: TurnId::generate(),
+            status: TurnStatus::Completed,
+            outcome: LoopOutcome::TurnComplete,
+        }),
+        DomainEvent::ToolCallRequested(ToolCallRequested {
+            operation_id: OperationId::generate(),
+            tool_name: "workspace.patch".to_owned(),
+            arguments: ContentRef::inline("{}").expect("short enough to inline"),
+        }),
+        DomainEvent::OperationStarted(OperationStarted {
+            operation_id: OperationId::generate(),
+            kind: "filesystem.read".to_owned(),
+            recovery_strategy: RecoveryStrategy::SafeRetry,
+        }),
+        DomainEvent::OperationCompleted(OperationCompleted {
+            operation_id: OperationId::generate(),
+            observation: ContentRef::inline("done").expect("short enough to inline"),
+        }),
+        DomainEvent::OperationFailed(OperationFailed {
+            operation_id: OperationId::generate(),
+            status: OperationStatus::Unknown,
+            error: "the effect may or may not have happened".to_owned(),
+        }),
+        DomainEvent::TaskStateUpdated(TaskStateUpdated {
+            task_id: TaskId::generate(),
+            status: TaskStatus::Running,
+            version: 3,
+            changed: vec![TaskStateField::Status],
+        }),
+        DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+            invocation_id: InvocationId::generate(),
+            finish_reason: FinishReason::Stop,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                cost_micros: None,
+                provider_reported: true,
+            },
+        }),
+    ]
+}
+
+/// The known names the generated event-frame schema publishes for a frame's name.
+///
+/// Read from `x-known-event-names`, not from `enum`. The vocabulary is open: a
+/// newer server may emit a name this build has never heard of, so the schema
+/// types the field as a string and lists the known values as metadata. A test
+/// that demanded an `enum` here would be demanding the closed form back.
+fn published_names() -> Vec<String> {
+    let schemas = oath_protocol::schema::all();
+    let frame = schemas
+        .get("event-frame.schema.json")
+        .expect("the event frame is a published root");
+    let document: serde_json::Value =
+        serde_json::from_str(&frame.contents).expect("a generated schema is valid JSON");
+    let published = &document["$defs"]["PublicEvent"];
+    assert_eq!(
+        published["type"], "string",
+        "the event name is an open vocabulary, so the schema types it as a string"
+    );
+    assert!(
+        published.get("enum").is_none(),
+        "and does not close it with an `enum`, which would make an additive server \
+         change breaking for every client generated from this schema"
+    );
+    published["x-known-event-names"]
+        .as_array()
+        .expect("the known names are published as generated metadata")
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .expect("every published name is a string")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn every_exposed_name_is_accounted_for() {
+    // The completeness driver. A name in the registry is either transient or has
+    // a sample below; nothing is allowed to be neither.
+    let sampled: Vec<PublicEvent> = samples()
+        .iter()
+        .map(|event| public_name(event).expect("a sample is an exposed event"))
+        .collect();
+    for name in PublicEvent::ALL {
+        if TRANSIENT.contains(name) {
+            continue;
+        }
+        assert!(
+            sampled.contains(name),
+            "{name} is exposed but this file has no sample for it, so nothing checks that it \
+             projects, serializes, or appears in the schema"
+        );
+    }
+    assert_eq!(
+        sampled.len(),
+        PublicEvent::ALL.len() - TRANSIENT.len(),
+        "one sample per durable exposed name, no duplicates: {sampled:?}"
+    );
+}
+
+#[test]
+fn every_exposed_event_has_an_explicit_wire_projection() {
+    // `body` returns `None` for anything with no arm of its own. An exposed
+    // event that fell through would otherwise ship as `{}`, which tells a client
+    // the event happened and carried nothing.
+    for event in samples() {
+        let name = public_name(&event).expect("exposed");
+        let body = oath_protocol::event_body(&event);
+        assert!(
+            body.is_some(),
+            "{name} is exposed but has no body projection, so it would fall through"
+        );
+        assert!(
+            body.expect("checked").is_object(),
+            "{name} projects to an object, which is what a frame's `data` is"
+        );
+    }
+}
+
+#[test]
+fn every_exposed_name_is_in_the_generated_schema() {
+    // Calls the exposed set a versioned contract. A contract carried only in
+    // Rust is one a client cannot generate from, and one `just schema-check`
+    // cannot see change.
+    let published = published_names();
+    for name in PublicEvent::ALL {
+        assert!(
+            published.iter().any(|entry| entry == name.as_str()),
+            "{name} is a name this build sends but the published metadata does not list it: \
+             {published:?}"
+        );
+    }
+    assert_eq!(
+        published.len(),
+        PublicEvent::ALL.len(),
+        "and the metadata lists exactly what this build can send, no more: {published:?}"
+    );
+}
+
+#[test]
+fn every_exposed_event_round_trips_as_a_frame() {
+    for event in samples() {
+        let name = public_name(&event).expect("exposed");
+        let frame = EventFrame {
+            protocol: 1,
+            cursor: Some(EventCursor::from_global_seq(
+                oath_core::event::GlobalSeq::FIRST,
+            )),
+            event: name.clone(),
+            session_id: None,
+            turn_id: None,
+            recorded_at: None,
+            data: oath_protocol::event_body(&event).expect("projected"),
+        };
+        let wire = serde_json::to_value(&frame).expect("a frame serializes");
+        assert_eq!(
+            wire["event"],
+            name.as_str(),
+            "the name reaches the wire as itself"
+        );
+        let back: EventFrame = serde_json::from_value(wire).expect("and reads back");
+        assert_eq!(back, frame, "{name} round-trips unchanged");
+    }
+}
+
+#[test]
+fn a_withheld_event_is_not_in_the_published_vocabulary() {
+    // The other direction. `WITHHELD` is a decision to keep an event off the
+    // wire, and a name in the published metadata says this build may send it; an
+    // identifier in both would be the registry contradicting itself where a
+    // client can see it.
+    let published = published_names();
+    for withheld in WITHHELD {
+        assert!(
+            !published.iter().any(|entry| entry == withheld),
+            "{withheld} is withheld but the published metadata offers it to clients"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_name_is_kept_rather_than_dropped() {
+    // The tolerance the schema deliberately does not describe. A client that
+    // failed to parse a frame naming an event it had not been taught would drop
+    // it, turning every additive server change into a breaking one.
+    let wire = serde_json::json!({
+        "protocol": 1,
+        "event": "memory.promoted",
+        "data": {}
+    });
+    let frame: EventFrame = serde_json::from_value(wire).expect("an unknown name still parses");
+    assert_eq!(frame.event.as_str(), "memory.promoted");
+    assert!(
+        !frame.is_durable(),
+        "and carries no cursor, so it is not replayable"
+    );
+}

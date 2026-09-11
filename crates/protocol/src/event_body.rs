@@ -1,0 +1,199 @@
+//! What a durable event *says* on the wire.
+//!
+//! [`crate::event_name`] decides what an event is called; this decides what it
+//! carries. Both exist for the same rule:
+//!
+//! > Any domain vocabulary that crosses this boundary is a **wire vocabulary,
+//! > converted from the domain one.** It is not the domain enum itself.
+//! >
+//! > A domain-internal state added later MUST NOT silently become a public
+//! > contract value.
+//!
+//! Serializing a `DomainEvent` and sending its `data` half would satisfy neither
+//! sentence. Every payload struct's field names would be public the moment they
+//! compiled, every enum inside one would be the domain enum, and a field added
+//! to a payload in later work would reach every client with nobody having decided.
+//! `crate::dto` goes to some trouble to prevent exactly that for the *response* path,
+//! with copied vocabularies and exhaustive `From` impls; an unconverted event path would
+//! leave the boundary open at the other end.
+//!
+//! So each exposed event is projected by hand below. The projection is small on purpose:
+//! a client is told what happened and which durable objects it concerns, and the
+//! host keeps its bookkeeping. `TaskStateUpdated.version` is the sharpest case —
+//! it is the optimistic-concurrency counter, the same field `dto::SessionSummary`
+//! deliberately drops, and a client that reasoned about it would be reasoning
+//! about a host internal.
+//!
+//! # Vocabularies
+//!
+//! Nothing here invents one. Where a domain enum crosses, it crosses as the
+//! protocol-owned type in [`crate::dto`], through an exhaustive `From` that the
+//! compiler will not let drift, and it reaches the generated schema with every
+//! other published vocabulary. These used to be string literals chosen by
+//! matches in this file, which meant `TaskStatus` had two independent spellings
+//! on one wire, one of them in no schema and checked by nothing. For a converted
+//! vocabulary; it does not ask for two.
+//!
+//! Nor is there an arm for an event [`crate::event_name::WITHHELD`] withholds.
+//! A withheld event never reaches this function, so a body for one would be a
+//! projection nothing calls and no test covers, sitting ready to publish fields
+//! that were reviewed and kept off the wire. Exposing such an event later means
+//! writing its body then, deliberately, which is the same edit for anyway.
+
+use oath_core::event::{ContentRef, DomainEvent};
+use serde_json::{Value, json};
+
+/// The body of the wire frame for `event`, or `None` if it has no projection.
+///
+/// `None` rather than an empty object. An empty object is a body, and sending
+/// one under a real event name tells a client the event happened and carried
+/// nothing, which is a different claim from "this build has no projection for
+/// it". Returning `None` makes the missing arm something a caller has to handle
+/// and something the registry check in
+/// `scripts/check_specification_conformance.py` can see: an exposed event whose
+/// body fell through would otherwise ship silently.
+#[must_use]
+pub fn body(event: &DomainEvent) -> Option<Value> {
+    match event {
+        DomainEvent::SessionCreated(created) => Some(json!({
+            "session_id": created.session_id,
+            "principal_id": created.principal_id,
+            "forked_from": created.parent_session_id,
+        })),
+        DomainEvent::UserMessageReceived(received) => Some(json!({
+            "content": content(&received.content),
+        })),
+        DomainEvent::TurnStarted(started) => Some(json!({
+            "turn_id": started.turn_id,
+        })),
+        DomainEvent::InferenceInvocationCompleted(completed) => Some(json!({
+            "invocation_id": completed.invocation_id,
+            "finish_reason": crate::dto::FinishReason::from(completed.finish_reason),
+            "usage": {
+                "input_tokens": completed.usage.input_tokens,
+                "output_tokens": completed.usage.output_tokens,
+                "reasoning_tokens": completed.usage.reasoning_tokens,
+                "cost_micros": completed.usage.cost_micros,
+                "provider_reported": completed.usage.provider_reported,
+            },
+        })),
+        DomainEvent::ToolCallRequested(requested) => Some(json!({
+            "operation_id": requested.operation_id,
+            "tool_name": requested.tool_name,
+            "arguments": content(&requested.arguments),
+        })),
+        DomainEvent::OperationStarted(started) => Some(json!({
+            "operation_id": started.operation_id,
+            "kind": started.kind,
+        })),
+        DomainEvent::OperationCompleted(completed) => Some(json!({
+            "operation_id": completed.operation_id,
+            "observation": content(&completed.observation),
+        })),
+        DomainEvent::OperationFailed(failed) => Some(json!({
+            "operation_id": failed.operation_id,
+            // The status, not an assumption of failure: and the payload's own
+            // note keep `UNKNOWN` from collapsing into "failed", and a client
+            // that showed both the same way would be telling a person an
+            // ambiguous outcome had definitely not happened.
+            "status": crate::dto::OperationState::from(failed.status),
+            "error": failed.error,
+        })),
+        DomainEvent::TaskStateUpdated(updated) => Some(json!({
+            "task_id": updated.task_id,
+            "status": crate::dto::TaskState::from(updated.status),
+            "changed": updated.changed.iter().copied().map(crate::dto::TaskField::from).collect::<Vec<_>>(),
+        })),
+        DomainEvent::AssistantMessageCompleted(completed) => Some(json!({
+            "content": content(&completed.content),
+        })),
+        DomainEvent::TurnCompleted(completed) => Some(json!({
+            "turn_id": completed.turn_id,
+            // Both axes, because them as two: the lifecycle state the turn
+            // reached, and why it stopped. Sending one would collapse the
+            // distinction the decision exists to keep.
+            "status": crate::dto::TurnState::from(completed.status),
+            "outcome": crate::dto::TurnOutcome::from(completed.outcome),
+        })),
+        // Not a catch-all that invents a body: an event with no arm here has no
+        // wire projection, and the caller is told so rather than shown `{}`.
+        _ => None,
+    }
+}
+
+/// Content, inline or referenced.
+///
+/// Bulk content is an artifact id and a bounded description, never the content
+/// itself.
+fn content(reference: &ContentRef) -> Value {
+    match reference {
+        ContentRef::Inline { text, .. } => json!({ "text": text }),
+        ContentRef::Artifact {
+            artifact_id,
+            digest_text,
+            ..
+        } => json!({ "artifact_id": artifact_id, "preview": digest_text }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::event::{TaskStateUpdated, TurnCompleted};
+    use oath_core::ids::{TaskId, TurnId};
+    use oath_core::session::{LoopOutcome, TurnStatus};
+    use oath_core::task::{TaskStateField, TaskStatus};
+
+    #[test]
+    fn the_optimistic_version_does_not_reach_a_client() {
+        // The same field `dto::SessionSummary` drops, for the same reason: it is
+        // how the host detects a concurrent write, and a client reasoning about
+        // it would be reasoning about a host internal.
+        let event = DomainEvent::TaskStateUpdated(TaskStateUpdated {
+            task_id: TaskId::generate(),
+            status: TaskStatus::Running,
+            version: 7,
+            changed: vec![TaskStateField::Status],
+        });
+        let body = body(&event).expect("an exposed event has a body");
+        let object = body.as_object().unwrap();
+        assert!(!object.contains_key("version"));
+        assert_eq!(object["status"], "RUNNING");
+        assert_eq!(object["changed"][0], "STATUS");
+    }
+
+    #[test]
+    fn a_turn_carries_both_axes_of_how_it_ended() {
+        // A status and an outcome, never one standing in for the other.
+        let event = DomainEvent::TurnCompleted(TurnCompleted {
+            turn_id: TurnId::generate(),
+            status: TurnStatus::Failed,
+            outcome: LoopOutcome::BudgetExhausted,
+        });
+        let body = body(&event).expect("an exposed event has a body");
+        assert_eq!(body["status"], "FAILED");
+        assert_eq!(body["outcome"], "BUDGET_EXHAUSTED");
+    }
+
+    #[test]
+    fn a_payload_field_added_later_does_not_reach_a_client_by_itself() {
+        // The projection is by hand and by name. Serializing the domain payload
+        // would put every field it ever gains on the wire the moment it
+        // compiled, which is what the design forbids. Nothing here enumerates a
+        // struct, so nothing here can widen on its own.
+        let event = DomainEvent::TaskStateUpdated(TaskStateUpdated {
+            task_id: TaskId::generate(),
+            status: TaskStatus::Running,
+            version: 1,
+            changed: Vec::new(),
+        });
+        let body = body(&event).expect("an exposed event has a body");
+        let keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["task_id", "status", "changed"]);
+    }
+}
