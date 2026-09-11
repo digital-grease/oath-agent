@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use oath_core::ids::SessionId;
+use oath_core::ids::{SessionId, TurnId};
+use oath_core::time::Timestamp;
 
 use crate::command::Method;
 use crate::cursor::EventCursor;
@@ -134,7 +135,10 @@ pub struct CommandEnvelope {
     pub id: String,
     /// Which command.
     pub method: Method,
-    /// The command's parameters. Typed per method; see [`crate::command::Request`].
+    /// The command's parameters, shaped by the method.
+    //
+    // The typed forms are `crate::command::Request`; the schema a client reads
+    // has no business naming a Rust type.
     pub params: serde_json::Value,
 }
 
@@ -146,8 +150,13 @@ pub struct ResponseEnvelope {
     /// The request's identifier.
     pub id: String,
     /// The result, when the command succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     /// The error, when it did not. Exactly one of `result` and `error` is set.
+    ///
+    /// Omitted rather than sent as null, because shows a response carrying one
+    /// or the other and the struct's own promise is that exactly one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ProtocolError>,
 }
 
@@ -162,14 +171,42 @@ pub struct EventFrame {
     /// The protocol major version.
     pub protocol: u32,
     /// The client's new position, for durable events only.
+    ///
+    /// Omitted rather than sent as null: makes *presence* the way a client
+    /// tells a replayable frame from a live delta, and a key that is always
+    /// there with a null in it is not presence.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<EventCursor>,
     /// The public event name.
     ///
-    /// And event model: public event names map from internal ones but need not
-    /// expose every internal event.
-    pub event: String,
+    /// A reviewed vocabulary, and an open one. Makes the exposed set a versioned
+    /// contract on the sending side, so the generated schema carries the names
+    /// this build may emit as `x-known-event-names` metadata and narrowing that
+    /// set is a protocol major.
+    ///
+    /// It is not a closed enumeration, because promotion is additive: a newer
+    /// server sends names an older client has never heard of. A name this build
+    /// has not been taught is kept rather than rejected, so an additive server
+    /// change does not break an older client.
+    pub event: crate::event_name::PublicEvent,
     /// Which session the event concerns, when it concerns one.
+    ///
+    /// Omitted rather than null, for the reason above and because is about a
+    /// frame that *carries no session*.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// Which turn it belongs to, when it belongs to one.
+    ///
+    /// Lists UI grouping first among what turns are for, and a client cannot
+    /// group by something it is not told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// When the host committed the event.
+    ///
+    /// The commit time rather than the source time (has both): what a client
+    /// can order and display is when the host recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<Timestamp>,
     /// The event's payload.
     pub data: serde_json::Value,
 }
@@ -204,12 +241,43 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_field_is_absent_rather_than_null() {
+        // The design makes presence the discriminator between a replayable frame
+        // and a live delta, so a key that is always there carrying null defeats
+        // it for every client that does not happen to be written in Rust.
+        let transient = EventFrame {
+            protocol: 1,
+            cursor: None,
+            event: crate::event_name::PublicEvent::AgentOutputDelta,
+            session_id: None,
+            turn_id: None,
+            recorded_at: None,
+            data: serde_json::json!({}),
+        };
+        let json = serde_json::to_value(&transient).unwrap();
+        let object = json.as_object().unwrap();
+        assert!(!object.contains_key("cursor"));
+        assert!(!object.contains_key("session_id"));
+
+        let answered = ResponseEnvelope {
+            protocol: 1,
+            id: "cmd_1".into(),
+            result: Some(serde_json::json!({})),
+            error: None,
+        };
+        let json = serde_json::to_value(&answered).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("error"));
+    }
+
+    #[test]
     fn only_a_durable_frame_carries_a_cursor() {
         let transient = EventFrame {
             protocol: 1,
             cursor: None,
-            event: "agent.output.delta".into(),
+            event: crate::event_name::PublicEvent::AgentOutputDelta,
             session_id: None,
+            turn_id: None,
+            recorded_at: None,
             data: serde_json::json!({ "text": "part" }),
         };
         assert!(!transient.is_durable());
@@ -224,17 +292,19 @@ mod tests {
     }
 
     #[test]
-    fn event_names_carry_no_ui_semantics() {
-        // `ApprovalRequested(risk=HIGH)`, never `show_red_modal`.
-        let frame = EventFrame {
-            protocol: 1,
-            cursor: None,
-            event: "approval.requested".into(),
-            session_id: None,
-            data: serde_json::json!({ "risk": "HIGH" }),
-        };
-        for ui_word in ["modal", "color", "colour", "red", "toast", "dialog"] {
-            assert!(!frame.event.contains(ui_word));
+    fn a_frame_carries_a_domain_fact_and_no_instruction_about_showing_it() {
+        // `ApprovalRequested(risk=HIGH)`, never `show_red_modal`. A word list
+        // cannot prove the rule; what it can do is fail loudly if someone
+        // reaches for the obvious way to break it. Checked over the whole
+        // vocabulary rather than one fixture, because the rule is about every
+        // name this protocol can send.
+        for name in crate::event_name::PublicEvent::ALL {
+            for ui_word in ["modal", "color", "colour", "red", "toast", "dialog"] {
+                assert!(
+                    !name.as_str().contains(ui_word),
+                    "{name} reads as an instruction about showing it"
+                );
+            }
         }
     }
 }

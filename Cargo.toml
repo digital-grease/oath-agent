@@ -41,6 +41,8 @@ oath-extensions = { path = "crates/extensions" }
 oath-runtime = { path = "crates/runtime" }
 oath-protocol = { path = "crates/protocol" }
 oath-telemetry = { path = "crates/telemetry" }
+oath-daemon = { path = "apps/daemon" }
+oath-tui = { path = "apps/tui" }
 
 # --- external ---
 async-trait = "0.1"
@@ -66,6 +68,11 @@ tokio = { version = "1", features = [
     # wait, and draining two pipes without deadlocking needs concurrent reads.
     "process",
     "io-util",
+    # `net` is the Unix domain socket, `io-std` the stdio transport beside it, and
+    # `signal` is how the daemon hears a shutdown request (70).
+    "net",
+    "io-std",
+    "signal",
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

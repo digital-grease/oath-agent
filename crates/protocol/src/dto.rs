@@ -19,16 +19,20 @@ use crate::cursor::EventCursor;
 
 /// A session's lifecycle, as the wire describes it.
 ///
-/// A deliberate copy of [`oath_core::session::SessionStatus`] rather than a
-/// re-export. A status vocabulary is not an identity value type; it is exactly
-/// the semantics this projection exists to insulate. Sharing the domain enum
-/// would put every future domain-internal state — a scheduler admission state,
-/// say — onto a versioned public contract the moment it was added, and the
-/// schema drift check would pass, because the regenerated file would be
-/// "current".
-///
-/// The `From` impl below matches exhaustively, so adding a domain variant is a
-/// compile error here and someone has to decide whether clients should see it.
+/// This list is the whole of what a client may be told a session is doing. It
+/// widens only by a versioned protocol change.
+// Everything below this line stays out of the generated schema, which is a
+// public contract and no place for a note about this crate's internals.
+//
+// A deliberate copy of `oath_core::session::SessionStatus` rather than a
+// re-export. A status vocabulary is not an identity value type; it is exactly
+// the semantics this projection exists to insulate. Sharing the domain enum
+// would put every future domain-internal state — a scheduler admission state,
+// say — onto a versioned public contract the moment it was added, and the schema
+// drift check would pass, because the regenerated file would be "current".
+//
+// The `From` impl below matches exhaustively, so adding a domain variant is a
+// compile error here and someone has to decide whether clients should see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SessionState {
@@ -65,10 +69,13 @@ impl From<oath_core::session::SessionStatus> for SessionState {
 
 /// A task's lifecycle, as the wire describes it.
 ///
-/// A deliberate copy, for the reason given on [`SessionState`]. Note that the
-/// domain type it copies is `oath_core::task::TaskStatus`, which lives on
-/// `TaskState` rather than on `Task`; the name collision with the domain's own
-/// `TaskState` is why that import is aliased above.
+/// A deliberate copy, for the reason given on [`SessionState`].
+// The rustdoc above is copied verbatim into the generated JSON Schema, which is
+// a versioned public contract, so it says what the value *means* to a client and
+// nothing about how this crate is put together. For the record kept where it
+// belongs: the domain type this copies is `oath_core::task::TaskStatus`, which
+// lives on `TaskState` rather than on `Task`, and the name collision with the
+// domain's own `TaskState` is why that import is aliased above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TaskState {
@@ -105,6 +112,90 @@ impl From<oath_core::task::TaskStatus> for TaskState {
             S::Completed => Self::Completed,
             S::Failed => Self::Failed,
             S::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// An agent's lifecycle, as the wire describes it.
+///
+/// This list is the whole of what a client may be told an agent is doing. It
+/// widens only by a versioned protocol change.
+// A deliberate copy, for the reason given on `SessionState`: the `From` impl
+// below is exhaustive, so a domain variant added later is a compile error here
+// rather than a new public contract value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AgentState {
+    /// Recorded but not yet admitted.
+    Created,
+    /// Admitted; resources reserved.
+    Admitted,
+    /// Starting up.
+    Starting,
+    /// Actively reasoning or acting.
+    Running,
+    /// Awaiting an external result.
+    Waiting,
+    /// Cannot progress.
+    Blocked,
+    /// Finished successfully.
+    Completed,
+    /// Finished unsuccessfully.
+    Failed,
+    /// Stopped by request.
+    Cancelled,
+    /// The host can no longer confirm what it is doing. Not the same as failed:
+    /// nothing is known, so nothing may be assumed.
+    Lost,
+}
+
+impl From<oath_core::agent::AgentStatus> for AgentState {
+    fn from(status: oath_core::agent::AgentStatus) -> Self {
+        use oath_core::agent::AgentStatus as S;
+        match status {
+            S::Created => Self::Created,
+            S::Admitted => Self::Admitted,
+            S::Starting => Self::Starting,
+            S::Running => Self::Running,
+            S::Waiting => Self::Waiting,
+            S::Blocked => Self::Blocked,
+            S::Completed => Self::Completed,
+            S::Failed => Self::Failed,
+            S::Cancelled => Self::Cancelled,
+            S::Lost => Self::Lost,
+        }
+    }
+}
+
+/// An agent as a client sees it.
+///
+/// Both list the session's agents among what a snapshot carries. What a client
+/// needs is which agents exist, what each is doing, and how they are related;
+/// the grant, the budget and the workspace are host concerns and are not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentSummary {
+    /// Stable identity.
+    pub agent_id: AgentId,
+    /// The task it is working.
+    pub task_id: TaskId,
+    /// What it is doing.
+    pub status: AgentState,
+    /// Its parent, absent for the root agent.
+    pub parent_agent_id: Option<AgentId>,
+    /// Distance from the root. Zero for the root itself.
+    pub depth: u32,
+}
+
+impl AgentSummary {
+    /// Project a domain agent for a client.
+    #[must_use]
+    pub fn from_domain(agent: &oath_core::agent::AgentInstance) -> Self {
+        Self {
+            agent_id: agent.id,
+            task_id: agent.task_id,
+            status: agent.status.into(),
+            parent_agent_id: agent.lineage.parent_agent_id,
+            depth: agent.lineage.depth,
         }
     }
 }
@@ -182,6 +273,13 @@ impl TaskSummary {
 }
 
 /// Token and cost totals for a session.
+///
+/// A figure that nobody reported is absent rather than zero, because a session
+/// whose cost is unknown is not a session that cost nothing.
+// The rustdoc above is copied into the generated public schema, so it says what
+// the values mean rather than where they come from. Internally: this projects
+// the sum of `oath_core::inference::Usage`, whose optional fields carry the same
+// distinction.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -190,8 +288,17 @@ pub struct UsageSummary {
     pub input_tokens: u64,
     /// Total output tokens.
     pub output_tokens: u64,
-    /// Total cost in micro-units of the accounting currency.
-    pub cost_micros: u64,
+    /// Reasoning tokens, where the provider bills them separately.
+    pub reasoning_tokens: u64,
+    /// Total cost in micro-units of the accounting currency, when it is known.
+    ///
+    /// Absent means no contributing invocation reported a cost, which is not the
+    /// same as a session that cost nothing.
+    pub cost_micros: Option<u64>,
+    /// Whether every contributing invocation's figures came from the provider.
+    ///
+    /// False means at least one was the host's estimate.
+    pub provider_reported: bool,
     /// How many model invocations contributed.
     pub invocations: u64,
 }
@@ -213,6 +320,8 @@ pub struct SessionSnapshot {
     pub root_task: Option<TaskSummary>,
     /// Tasks currently in flight.
     pub active_tasks: Vec<TaskSummary>,
+    /// The agents working the session.
+    pub agents: Vec<AgentSummary>,
     /// Turn currently running, if any.
     pub current_turn_id: Option<TurnId>,
     /// Token and cost totals.
@@ -362,6 +471,7 @@ mod tests {
             session: SessionSummary::from_domain(&domain_session()),
             root_task: None,
             active_tasks: Vec::new(),
+            agents: Vec::new(),
             current_turn_id: None,
             usage: UsageSummary::default(),
             cursor: EventCursor::BEGINNING,
@@ -385,4 +495,291 @@ mod tests {
         let json = serde_json::to_string(&summary).unwrap();
         assert!(json.len() < 500, "a reference must not smuggle the content");
     }
+}
+
+// ─── Wire vocabularies for durable events ───────────────────────────────────
+//
+// "Any domain vocabulary that crosses this boundary is a **wire vocabulary,
+// converted from the domain one.** It is not the domain enum itself." The three
+// types above do that for the response path. These do it for the event path,
+// which previously reached the wire as string literals chosen inside
+// `crate::event_body` — a second, independent spelling of the same concepts, in
+// no schema and checked by nothing.
+//
+// `TaskState` above is deliberately reused rather than copied again: a client
+// must not be shown one vocabulary for a task in a snapshot and another for the
+// same task in an event.
+//
+// Every `From` below is exhaustive, so a domain variant added later is a compile
+// error and someone decides what clients see.
+
+/// Why a model invocation stopped, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FinishReason {
+    /// The model finished on its own.
+    Stop,
+    /// The output limit was reached.
+    Length,
+    /// The model asked for a tool.
+    ToolCall,
+    /// The model declined.
+    Refusal,
+    /// A provider content filter intervened.
+    ContentFilter,
+    /// The call was cancelled.
+    Cancelled,
+    /// The call failed.
+    Error,
+    /// The provider gave no reason this protocol recognises.
+    Unknown,
+}
+
+impl From<oath_core::inference::FinishReason> for FinishReason {
+    fn from(reason: oath_core::inference::FinishReason) -> Self {
+        use oath_core::inference::FinishReason as F;
+        match reason {
+            F::Stop => Self::Stop,
+            F::Length => Self::Length,
+            F::ToolCall => Self::ToolCall,
+            F::Refusal => Self::Refusal,
+            F::ContentFilter => Self::ContentFilter,
+            F::Cancelled => Self::Cancelled,
+            F::Error => Self::Error,
+            F::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// How an operation ended, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]. `UNKNOWN` is a
+/// value in its own right and not an absence: an ambiguous outcome
+/// distinguishable from a failed one, and a client that rendered them alike
+/// would be telling a person something did not happen when nobody knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationState {
+    /// Asked for, not yet authorized.
+    Requested,
+    /// Authorized, not yet started.
+    Authorized,
+    /// Running.
+    Started,
+    /// Finished successfully.
+    Completed,
+    /// Finished unsuccessfully.
+    Failed,
+    /// Stopped by request.
+    Cancelled,
+    /// The outcome is not known.
+    Unknown,
+}
+
+impl From<oath_core::operation::OperationStatus> for OperationState {
+    fn from(status: oath_core::operation::OperationStatus) -> Self {
+        use oath_core::operation::OperationStatus as S;
+        match status {
+            S::Requested => Self::Requested,
+            S::Authorized => Self::Authorized,
+            S::Started => Self::Started,
+            S::Completed => Self::Completed,
+            S::Failed => Self::Failed,
+            S::Cancelled => Self::Cancelled,
+            S::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Which part of a task's execution state changed, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskField {
+    /// The execution status.
+    Status,
+    /// The plan the task is following.
+    CurrentPlanRef,
+    /// The constraints in force.
+    ActiveConstraintIds,
+    /// What has been finished.
+    Completed,
+    /// What is being worked on.
+    Current,
+    /// What is blocked.
+    Blocked,
+    /// The files in play.
+    ActiveFiles,
+    /// The symbols in play.
+    ActiveSymbols,
+    /// The artifacts in play.
+    ActiveArtifacts,
+    /// What remains unresolved.
+    Unresolved,
+}
+
+impl From<oath_core::task::TaskStateField> for TaskField {
+    fn from(field: oath_core::task::TaskStateField) -> Self {
+        use oath_core::task::TaskStateField as F;
+        match field {
+            F::Status => Self::Status,
+            F::CurrentPlanRef => Self::CurrentPlanRef,
+            F::ActiveConstraintIds => Self::ActiveConstraintIds,
+            F::Completed => Self::Completed,
+            F::Current => Self::Current,
+            F::Blocked => Self::Blocked,
+            F::ActiveFiles => Self::ActiveFiles,
+            F::ActiveSymbols => Self::ActiveSymbols,
+            F::ActiveArtifacts => Self::ActiveArtifacts,
+            F::Unresolved => Self::Unresolved,
+        }
+    }
+}
+
+/// The lifecycle state a turn reached, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]. The design keeps
+/// this and [`TurnOutcome`] as two axes recorded beside each other: this answers
+/// "did it succeed", that answers "why did it stop". A client is sent both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnState {
+    /// Working.
+    Running,
+    /// Awaiting something outside the loop.
+    Waiting,
+    /// Finished successfully.
+    Completed,
+    /// Finished unsuccessfully.
+    Failed,
+    /// Stopped by request.
+    Cancelled,
+}
+
+impl From<oath_core::session::TurnStatus> for TurnState {
+    fn from(status: oath_core::session::TurnStatus) -> Self {
+        use oath_core::session::TurnStatus as S;
+        match status {
+            S::Running => Self::Running,
+            S::Waiting => Self::Waiting,
+            S::Completed => Self::Completed,
+            S::Failed => Self::Failed,
+            S::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// Why a turn's loop stopped, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]. The other axis;
+/// see [`TurnState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnOutcome {
+    /// The task's own goal was met.
+    TaskComplete,
+    /// This turn is done; the task is not.
+    TurnComplete,
+    /// Stopped pending something outside the loop.
+    Waiting,
+    /// A budget ran out.
+    BudgetExhausted,
+    /// Policy refused to let it continue.
+    PolicyBlocked,
+    /// Stopped by request.
+    Cancelled,
+    /// It could not continue.
+    Failed,
+}
+
+impl From<oath_core::session::LoopOutcome> for TurnOutcome {
+    fn from(outcome: oath_core::session::LoopOutcome) -> Self {
+        use oath_core::session::LoopOutcome as O;
+        match outcome {
+            O::TaskComplete => Self::TaskComplete,
+            O::TurnComplete => Self::TurnComplete,
+            O::Waiting => Self::Waiting,
+            O::BudgetExhausted => Self::BudgetExhausted,
+            O::PolicyBlocked => Self::PolicyBlocked,
+            O::Cancelled => Self::Cancelled,
+            O::Failed => Self::Failed,
+        }
+    }
+}
+
+/// How much reasoning a route asked for, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]. Not carried by
+/// any event this build exposes; published so that the vocabulary a route
+/// decision would cross with is decided here rather than at the moment one is
+/// first exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReasoningEffort {
+    /// None.
+    Off,
+    /// The least the model offers.
+    Minimal,
+    /// Low.
+    Low,
+    /// Medium.
+    Medium,
+    /// High.
+    High,
+    /// Higher than high.
+    Xhigh,
+    /// The most the model offers.
+    Max,
+}
+
+impl From<oath_core::inference::ReasoningIntensity> for ReasoningEffort {
+    fn from(level: oath_core::inference::ReasoningIntensity) -> Self {
+        use oath_core::inference::ReasoningIntensity as R;
+        match level {
+            R::Off => Self::Off,
+            R::Minimal => Self::Minimal,
+            R::Low => Self::Low,
+            R::Medium => Self::Medium,
+            R::High => Self::High,
+            R::Xhigh => Self::Xhigh,
+            R::Max => Self::Max,
+        }
+    }
+}
+
+/// Every wire vocabulary this protocol publishes, in one place.
+///
+/// Not sent: it exists so `schemas/vocabularies.schema.json` has a root that
+/// names each vocabulary, including the ones that today travel only inside an
+/// event body. Event bodies are not yet typed (defers that), so without this
+/// root those vocabularies would be public contract values with nothing
+/// published about them, and `just schema-check` would not see one widen.
+///
+/// Adding a vocabulary to the boundary means adding it here, which is a visible
+/// line in a generated file rather than a silent recompile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Vocabularies {
+    /// See [`SessionState`].
+    pub session_state: SessionState,
+    /// See [`TaskState`].
+    pub task_state: TaskState,
+    /// See [`AgentState`].
+    pub agent_state: AgentState,
+    /// See [`FinishReason`].
+    pub finish_reason: FinishReason,
+    /// See [`OperationState`].
+    pub operation_state: OperationState,
+    /// See [`TaskField`].
+    pub task_field: TaskField,
+    /// See [`TurnState`].
+    pub turn_state: TurnState,
+    /// See [`TurnOutcome`].
+    pub turn_outcome: TurnOutcome,
+    /// See [`ReasoningEffort`].
+    pub reasoning_effort: ReasoningEffort,
+    /// See [`crate::event_name::PublicEvent`].
+    pub public_event: crate::event_name::PublicEvent,
 }

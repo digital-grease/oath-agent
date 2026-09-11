@@ -11,6 +11,15 @@
 //!
 //! An [`EventCursor`] is opaque to clients: they store it and hand it back, and
 //! the server decides what it means.
+//!
+//! The design spells out what "opaque" costs a client: "A client MUST NOT parse
+//! it, order it, or do arithmetic on it; the only operations it needs are 'keep
+//! the newest one I was given' and 'give it back'." So the wire form is a tagged
+//! string rather than the number underneath it, and this type offers no ordering
+//! and no accessor for the number. A client that cannot compare two cursors
+//! cannot come to depend on their being comparable, and the tag is what lets the
+//! encoding change later without the change being silent — which is exactly the
+//! harm describes.
 
 use std::fmt;
 use std::str::FromStr;
@@ -23,9 +32,14 @@ use oath_core::event::GlobalSeq;
 ///
 /// Opaque by contract. The textual form is stable so a client can persist it
 /// across restarts, but its structure is the server's business.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventCursor(u64);
+
+/// The tag every cursor carries, naming the encoding that produced it.
+///
+/// A server that later changes what a cursor holds changes this with it, and a
+/// client handing back an older form is refused rather than misread.
+const ENCODING: &str = "c1";
 
 impl EventCursor {
     /// The position before any event, for a client attaching fresh.
@@ -53,24 +67,40 @@ impl EventCursor {
             Some(GlobalSeq::new(self.0))
         }
     }
-
-    /// The raw value, for logging and transport.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
 }
 
 impl fmt::Display for EventCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{ENCODING}_{}", self.0)
     }
 }
 
+/// Why a cursor could not be read back.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a cursor this server issued")]
+pub struct CursorParseError;
+
 impl FromStr for EventCursor {
-    type Err = std::num::ParseIntError;
+    type Err = CursorParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(Self)
+        s.strip_prefix(ENCODING)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .and_then(|value| value.parse().ok())
+            .map(Self)
+            .ok_or(CursorParseError)
+    }
+}
+
+impl Serialize for EventCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -80,10 +110,11 @@ impl schemars::JsonSchema for EventCursor {
     }
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "type": "integer",
-            "minimum": 0,
+            "type": "string",
+            "pattern": "^[a-z0-9]+_.+$",
             "description": "An opaque client position in the durable event stream. Store it and \
-                            hand it back on reconnect; its structure is not part of the contract.",
+                            hand it back on reconnect. Do not parse it, order it, or do \
+                            arithmetic on it: its structure is the server's and may change.",
         })
     }
 }
@@ -103,6 +134,32 @@ mod tests {
         let cursor = EventCursor::from_global_seq(seq);
         assert_eq!(cursor.to_global_seq(), Some(seq));
         assert_eq!(cursor.to_string().parse::<EventCursor>().unwrap(), cursor);
+    }
+
+    #[test]
+    fn the_wire_form_is_not_the_ledger_counter() {
+        // Publishing the counter directly would make a storage detail part of a
+        // versioned public contract. A client handed will compare it; one handed
+        // a tagged string has nothing to compare.
+        let cursor = EventCursor::from_global_seq(GlobalSeq::new(12));
+        let wire = serde_json::to_value(cursor).unwrap();
+        assert!(wire.is_string(), "the wire form is opaque, not a number");
+        assert_ne!(wire, serde_json::json!(12));
+        assert_eq!(
+            serde_json::from_value::<EventCursor>(wire).unwrap(),
+            cursor,
+            "and it round trips"
+        );
+    }
+
+    #[test]
+    fn a_cursor_from_another_encoding_is_refused_rather_than_misread() {
+        // The tag is what makes a change of encoding detectable instead of
+        // silent. A bare number is what a client would send if it had been
+        // treating the cursor as one.
+        assert!("12".parse::<EventCursor>().is_err());
+        assert!("c0_12".parse::<EventCursor>().is_err());
+        assert!("c1_12".parse::<EventCursor>().is_ok());
     }
 
     #[test]

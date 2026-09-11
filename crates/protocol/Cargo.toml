@@ -18,6 +18,9 @@ schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The transport and the client half of the protocol. `net` is the Unix domain
+# socket, `io-std` the stdio transport beside it.
+tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

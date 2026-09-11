@@ -241,8 +241,15 @@
       "type": "object",
       "properties": {
         "principal_id": {
-          "description": "Whose authority the session exercises.",
-          "$ref": "#/$defs/PrincipalId"
+          "description": "Whose authority the session exercises.\n\nOptional because a client connecting over a local socket has no principal id\nbefore it has one, makes local identity an OS question rather than something\na client asserts. Omitting it asks the host to mint one; naming one asks for\na principal that must already exist. A named principal is never created on\ndemand: a caller able to name a principal into existence could pick the\nsubject its work runs under, which is authority arriving from a request\nrather than from a grant.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "objective": {
           "description": "What the session is for.",
@@ -250,7 +257,6 @@
         }
       },
       "required": [
-        "principal_id",
         "objective"
       ]
     },
@@ -315,9 +321,9 @@
       "pattern": "^session_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
-      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
-      "type": "integer",
-      "minimum": 0
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+_.+$"
     },
     "SessionDetachParams": {
       "description": "Parameters for [`Method::SessionDetach`].",

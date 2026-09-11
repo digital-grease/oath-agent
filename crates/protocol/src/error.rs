@@ -33,9 +33,12 @@ pub enum ProtocolErrorCode {
     ArtifactUnavailable,
     /// The method is defined by the protocol but not implemented by this build.
     ///
-    /// The command vocabulary in [`crate::command::Method`] is fixed at
-    /// so the wire names are stable; most of them are answered with this until
-    /// the milestone that implements them lands.
+    /// Ordinary capability information, not a defect: the protocol declares its
+    /// whole command vocabulary and a build serves the part of it that exists.
+    // Kept out of the generated schema, which clients read: the vocabulary is
+    // `crate::command::Method`, fixed at so the wire names are stable, and most
+    // of it is answered with this until the milestone that implements each
+    // lands.
     NotImplemented,
 }
 

@@ -65,7 +65,7 @@
           "const": "ARTIFACT_UNAVAILABLE"
         },
         {
-          "description": "The method is defined by the protocol but not implemented by this build.\n\nThe command vocabulary in [`crate::command::Method`] is fixed at so the wire\nnames are stable; most of them are answered with this until the milestone\nthat implements them lands.",
+          "description": "The method is defined by the protocol but not implemented by this build.\n\nOrdinary capability information, not a defect: the protocol declares its\nwhole command vocabulary and a build serves the part of it that exists.",
           "type": "string",
           "const": "NOT_IMPLEMENTED"
         }

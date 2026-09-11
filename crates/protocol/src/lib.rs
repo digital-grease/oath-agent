@@ -24,29 +24,40 @@
 //!
 //! # Baseline
 //!
-//! * A frontend does not own canonical state. Every type here is a read model or
-//!   a request; none of them is authoritative.
+//! * A frontend does not own canonical state. Every type here is a read model or a
+//!   request; none of them is authoritative.
 //! * Frontends use versioned commands, responses, events, and snapshots.
 //! * The initial wire format is JSON with JSON-RPC-like semantics.
 //! * Bulk data is referenced by artifact id, never inlined.
 //!
 //! # Scope
 //!
-//! This is the schema skeleton for: envelopes, version negotiation, the error
-//! taxonomy, the cursor, the command-name vocabulary, and typed shapes for the
-//! commands whose semantics the design settles. There is no transport and no
-//! server — those arrive. Deterministic schema generation and its CI drift check
-//! exist now.
+//! Built the schema skeleton: envelopes, version negotiation, the error taxonomy,
+//! the cursor, the command-name vocabulary, and typed shapes for the commands whose
+//! semantics the design settles, with deterministic schema generation and its CI
+//! drift check.
+//!
+//! Added the wire itself: [`transport`] is where the protocol is spoken and how a
+//! frame is delimited, [`client`] is the client half, and [`event_name`] and
+//! [`mod@event_body`] are what a durable event is called and what it says once it
+//! leaves the host. The *server* half is `oath-daemon`, because serving requires the
+//! runtime this crate no edge to it. That split is deliberate: a frontend links the
+//! client and cannot reach canonical state at all.
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod command;
 pub mod cursor;
 pub mod dto;
 pub mod envelope;
 pub mod error;
+pub mod event_body;
+pub mod event_name;
 pub mod schema;
+pub mod transport;
 
+pub use client::{Client, ClientError, EventStream};
 pub use command::{Method, Request, Response};
 pub use cursor::EventCursor;
 pub use envelope::{
@@ -54,3 +65,6 @@ pub use envelope::{
     ResponseEnvelope, ServerCapability,
 };
 pub use error::ProtocolErrorCode;
+pub use event_body::body as event_body;
+pub use event_name::public_name;
+pub use transport::{Endpoint, TransportError};

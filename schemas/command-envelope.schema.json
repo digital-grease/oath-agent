@@ -19,7 +19,7 @@
       "$ref": "#/$defs/Method"
     },
     "params": {
-      "description": "The command's parameters. Typed per method; see [`crate::command::Request`]."
+      "description": "The command's parameters, shaped by the method."
     }
   },
   "required": [

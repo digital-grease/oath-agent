@@ -203,7 +203,15 @@ impl Method {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionCreateParams {
     /// Whose authority the session exercises.
-    pub principal_id: PrincipalId,
+    ///
+    /// Optional because a client connecting over a local socket has no
+    /// principal id before it has one, makes local identity an OS question
+    /// rather than something a client asserts. Omitting it asks the host to
+    /// mint one; naming one asks for a principal that must already exist. A
+    /// named principal is never created on demand: a caller able to name a
+    /// principal into existence could pick the subject its work runs under,
+    /// which is authority arriving from a request rather than from a grant.
+    pub principal_id: Option<PrincipalId>,
     /// What the session is for.
     pub objective: String,
 }
@@ -501,7 +509,7 @@ mod tests {
     fn every_typed_shape_is_declared_as_having_one() {
         for request in [
             Request::SessionCreate(SessionCreateParams {
-                principal_id: PrincipalId::generate(),
+                principal_id: Some(PrincipalId::generate()),
                 objective: "x".into(),
             }),
             Request::SessionList(SessionListParams::default()),

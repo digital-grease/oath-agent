@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vocabularies",
+  "description": "Every wire vocabulary this protocol publishes, in one place.\n\nNot sent: it exists so `schemas/vocabularies.schema.json` has a root that\nnames each vocabulary, including the ones that today travel only inside an\nevent body. Event bodies are not yet typed (defers that), so without this\nroot those vocabularies would be public contract values with nothing\npublished about them, and `just schema-check` would not see one widen.\n\nAdding a vocabulary to the boundary means adding it here, which is a visible\nline in a generated file rather than a silent recompile.",
+  "type": "object",
+  "properties": {
+    "session_state": {
+      "description": "See [`SessionState`].",
+      "$ref": "#/$defs/SessionState"
+    },
+    "task_state": {
+      "description": "See [`TaskState`].",
+      "$ref": "#/$defs/TaskState"
+    },
+    "agent_state": {
+      "description": "See [`AgentState`].",
+      "$ref": "#/$defs/AgentState"
+    },
+    "finish_reason": {
+      "description": "See [`FinishReason`].",
+      "$ref": "#/$defs/FinishReason"
+    },
+    "operation_state": {
+      "description": "See [`OperationState`].",
+      "$ref": "#/$defs/OperationState"
+    },
+    "task_field": {
+      "description": "See [`TaskField`].",
+      "$ref": "#/$defs/TaskField"
+    },
+    "turn_state": {
+      "description": "See [`TurnState`].",
+      "$ref": "#/$defs/TurnState"
+    },
+    "turn_outcome": {
+      "description": "See [`TurnOutcome`].",
+      "$ref": "#/$defs/TurnOutcome"
+    },
+    "reasoning_effort": {
+      "description": "See [`ReasoningEffort`].",
+      "$ref": "#/$defs/ReasoningEffort"
+    },
+    "public_event": {
+      "description": "See [`crate::event_name::PublicEvent`].",
+      "$ref": "#/$defs/PublicEvent"
+    }
+  },
+  "required": [
+    "session_state",
+    "task_state",
+    "agent_state",
+    "finish_reason",
+    "operation_state",
+    "task_field",
+    "turn_state",
+    "turn_outcome",
+    "reasoning_effort",
+    "public_event"
+  ],
+  "$defs": {
+    "SessionState": {
+      "description": "A session's lifecycle, as the wire describes it.\n\nThis list is the whole of what a client may be told a session is doing. It\nwidens only by a versioned protocol change.",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet started.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Currently able to make progress.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "Deliberately halted; resumable.",
+          "type": "string",
+          "const": "PAUSED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Retained for history, not resumable without explicit revival.",
+          "type": "string",
+          "const": "ARCHIVED"
+        }
+      ]
+    },
+    "TaskState": {
+      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet queued.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Awaiting admission.",
+          "type": "string",
+          "const": "QUEUED"
+        },
+        {
+          "description": "Assigned to an agent but not yet running.",
+          "type": "string",
+          "const": "ASSIGNED"
+        },
+        {
+          "description": "Actively progressing.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting an external result.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Cannot progress until a blocker clears.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        }
+      ]
+    },
+    "AgentState": {
+      "description": "An agent's lifecycle, as the wire describes it.\n\nThis list is the whole of what a client may be told an agent is doing. It\nwidens only by a versioned protocol change.",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet admitted.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Admitted; resources reserved.",
+          "type": "string",
+          "const": "ADMITTED"
+        },
+        {
+          "description": "Starting up.",
+          "type": "string",
+          "const": "STARTING"
+        },
+        {
+          "description": "Actively reasoning or acting.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting an external result.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Cannot progress.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "The host can no longer confirm what it is doing. Not the same as failed:\nnothing is known, so nothing may be assumed.",
+          "type": "string",
+          "const": "LOST"
+        }
+      ]
+    },
+    "FinishReason": {
+      "description": "Why a model invocation stopped, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The model finished on its own.",
+          "type": "string",
+          "const": "STOP"
+        },
+        {
+          "description": "The output limit was reached.",
+          "type": "string",
+          "const": "LENGTH"
+        },
+        {
+          "description": "The model asked for a tool.",
+          "type": "string",
+          "const": "TOOL_CALL"
+        },
+        {
+          "description": "The model declined.",
+          "type": "string",
+          "const": "REFUSAL"
+        },
+        {
+          "description": "A provider content filter intervened.",
+          "type": "string",
+          "const": "CONTENT_FILTER"
+        },
+        {
+          "description": "The call was cancelled.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "The call failed.",
+          "type": "string",
+          "const": "ERROR"
+        },
+        {
+          "description": "The provider gave no reason this protocol recognises.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
+    },
+    "OperationState": {
+      "description": "How an operation ended, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. `UNKNOWN` is a\nvalue in its own right and not an absence: an ambiguous outcome\ndistinguishable from a failed one, and a client that rendered them alike\nwould be telling a person something did not happen when nobody knows.",
+      "oneOf": [
+        {
+          "description": "Asked for, not yet authorized.",
+          "type": "string",
+          "const": "REQUESTED"
+        },
+        {
+          "description": "Authorized, not yet started.",
+          "type": "string",
+          "const": "AUTHORIZED"
+        },
+        {
+          "description": "Running.",
+          "type": "string",
+          "const": "STARTED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "The outcome is not known.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
+    },
+    "TaskField": {
+      "description": "Which part of a task's execution state changed, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The execution status.",
+          "type": "string",
+          "const": "STATUS"
+        },
+        {
+          "description": "The plan the task is following.",
+          "type": "string",
+          "const": "CURRENT_PLAN_REF"
+        },
+        {
+          "description": "The constraints in force.",
+          "type": "string",
+          "const": "ACTIVE_CONSTRAINT_IDS"
+        },
+        {
+          "description": "What has been finished.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "What is being worked on.",
+          "type": "string",
+          "const": "CURRENT"
+        },
+        {
+          "description": "What is blocked.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "The files in play.",
+          "type": "string",
+          "const": "ACTIVE_FILES"
+        },
+        {
+          "description": "The symbols in play.",
+          "type": "string",
+          "const": "ACTIVE_SYMBOLS"
+        },
+        {
+          "description": "The artifacts in play.",
+          "type": "string",
+          "const": "ACTIVE_ARTIFACTS"
+        },
+        {
+          "description": "What remains unresolved.",
+          "type": "string",
+          "const": "UNRESOLVED"
+        }
+      ]
+    },
+    "TurnState": {
+      "description": "The lifecycle state a turn reached, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. The design\nkeeps this and [`TurnOutcome`] as two axes recorded beside each other: this\nanswers \"did it succeed\", that answers \"why did it stop\". A client is sent\nboth.",
+      "oneOf": [
+        {
+          "description": "Working.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting something outside the loop.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        }
+      ]
+    },
+    "TurnOutcome": {
+      "description": "Why a turn's loop stopped, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. The other axis;\nsee [`TurnState`].",
+      "oneOf": [
+        {
+          "description": "The task's own goal was met.",
+          "type": "string",
+          "const": "TASK_COMPLETE"
+        },
+        {
+          "description": "This turn is done; the task is not.",
+          "type": "string",
+          "const": "TURN_COMPLETE"
+        },
+        {
+          "description": "Stopped pending something outside the loop.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "A budget ran out.",
+          "type": "string",
+          "const": "BUDGET_EXHAUSTED"
+        },
+        {
+          "description": "Policy refused to let it continue.",
+          "type": "string",
+          "const": "POLICY_BLOCKED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "It could not continue.",
+          "type": "string",
+          "const": "FAILED"
+        }
+      ]
+    },
+    "ReasoningEffort": {
+      "description": "How much reasoning a route asked for, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; published so that the vocabulary a route\ndecision would cross with is decided here rather than at the moment one is\nfirst exposed.",
+      "oneOf": [
+        {
+          "description": "None.",
+          "type": "string",
+          "const": "OFF"
+        },
+        {
+          "description": "The least the model offers.",
+          "type": "string",
+          "const": "MINIMAL"
+        },
+        {
+          "description": "Low.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "Medium.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "High.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "Higher than high.",
+          "type": "string",
+          "const": "XHIGH"
+        },
+        {
+          "description": "The most the model offers.",
+          "type": "string",
+          "const": "MAX"
+        }
+      ]
+    },
+    "PublicEvent": {
+      "description": "A public event name.\n\nThis vocabulary is OPEN. `x-known-event-names` lists the names this server\nbuild may emit. A newer build may emit a name that is not in that list,\nbecause promoting an event from withheld to exposed is an additive change. A\nclient MUST accept a name it does not recognise and MUST NOT treat one as a\nprotocol error. Narrowing the set is the breaking direction and is a\nprotocol major.",
+      "type": "string",
+      "x-known-event-names": [
+        "session.created",
+        "session.user_message.received",
+        "session.assistant_message.completed",
+        "turn.started",
+        "turn.completed",
+        "tool.call.requested",
+        "operation.started",
+        "operation.completed",
+        "operation.failed",
+        "task.state.updated",
+        "inference.invocation.completed",
+        "agent.output.delta",
+        "daemon.stopping"
+      ]
+    }
+  }
+}

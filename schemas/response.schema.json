@@ -286,7 +286,7 @@
       "pattern": "^principal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "SessionState": {
-      "description": "A session's lifecycle, as the wire describes it.\n\nA deliberate copy of [`oath_core::session::SessionStatus`] rather than a\nre-export. A status vocabulary is not an identity value type; it is exactly\nthe semantics this projection exists to insulate. Sharing the domain enum\nwould put every future domain-internal state — a scheduler admission state,\nsay — onto a versioned public contract the moment it was added, and the\nschema drift check would pass, because the regenerated file would be\n\"current\".\n\nThe `From` impl below matches exhaustively, so adding a domain variant is a\ncompile error here and someone has to decide whether clients should see it.",
+      "description": "A session's lifecycle, as the wire describes it.\n\nThis list is the whole of what a client may be told a session is doing. It\nwidens only by a versioned protocol change.",
       "oneOf": [
         {
           "description": "Recorded but not yet started.",
@@ -386,7 +386,7 @@
       "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "TaskState": {
-      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Note that the\ndomain type it copies is `oath_core::task::TaskStatus`, which lives on\n`TaskState` rather than on `Task`; the name collision with the domain's own\n`TaskState` is why that import is aliased above.",
+      "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
       "oneOf": [
         {
           "description": "Recorded but not yet queued.",
@@ -500,6 +500,13 @@
             "$ref": "#/$defs/TaskSummary"
           }
         },
+        "agents": {
+          "description": "The agents working the session.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentSummary"
+          }
+        },
         "current_turn_id": {
           "description": "Turn currently running, if any.",
           "anyOf": [
@@ -523,8 +530,105 @@
       "required": [
         "session",
         "active_tasks",
+        "agents",
         "usage",
         "cursor"
+      ]
+    },
+    "AgentSummary": {
+      "description": "An agent as a client sees it.\n\nBoth list the session's agents among what a snapshot carries. What a client\nneeds is which agents exist, what each is doing, and how they are related;\nthe grant, the budget and the workspace are host concerns and are not here.",
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "description": "Stable identity.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "task_id": {
+          "description": "The task it is working.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "status": {
+          "description": "What it is doing.",
+          "$ref": "#/$defs/AgentState"
+        },
+        "parent_agent_id": {
+          "description": "Its parent, absent for the root agent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "depth": {
+          "description": "Distance from the root. Zero for the root itself.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "agent_id",
+        "task_id",
+        "status",
+        "depth"
+      ]
+    },
+    "AgentState": {
+      "description": "An agent's lifecycle, as the wire describes it.\n\nThis list is the whole of what a client may be told an agent is doing. It\nwidens only by a versioned protocol change.",
+      "oneOf": [
+        {
+          "description": "Recorded but not yet admitted.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "Admitted; resources reserved.",
+          "type": "string",
+          "const": "ADMITTED"
+        },
+        {
+          "description": "Starting up.",
+          "type": "string",
+          "const": "STARTING"
+        },
+        {
+          "description": "Actively reasoning or acting.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Awaiting an external result.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Cannot progress.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "The host can no longer confirm what it is doing. Not the same as failed:\nnothing is known, so nothing may be assumed.",
+          "type": "string",
+          "const": "LOST"
+        }
       ]
     },
     "TurnId": {
@@ -533,7 +637,7 @@
       "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "UsageSummary": {
-      "description": "Token and cost totals for a session.",
+      "description": "Token and cost totals for a session.\n\nA figure that nobody reported is absent rather than zero, because a session\nwhose cost is unknown is not a session that cost nothing.",
       "type": "object",
       "properties": {
         "input_tokens": {
@@ -548,11 +652,24 @@
           "format": "uint64",
           "minimum": 0
         },
-        "cost_micros": {
-          "description": "Total cost in micro-units of the accounting currency.",
+        "reasoning_tokens": {
+          "description": "Reasoning tokens, where the provider bills them separately.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "cost_micros": {
+          "description": "Total cost in micro-units of the accounting currency, when it is known.\n\nAbsent means no contributing invocation reported a cost, which is not the\nsame as a session that cost nothing.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "provider_reported": {
+          "description": "Whether every contributing invocation's figures came from the provider.\n\nFalse means at least one was the host's estimate.",
+          "type": "boolean"
         },
         "invocations": {
           "description": "How many model invocations contributed.",
@@ -564,14 +681,15 @@
       "required": [
         "input_tokens",
         "output_tokens",
-        "cost_micros",
+        "reasoning_tokens",
+        "provider_reported",
         "invocations"
       ]
     },
     "EventCursor": {
-      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect; its structure is not part of the contract.",
-      "type": "integer",
-      "minimum": 0
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+_.+$"
     },
     "SessionPromptResult": {
       "description": "Result of [`Method::SessionPrompt`].",
