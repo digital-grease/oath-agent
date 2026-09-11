@@ -585,7 +585,12 @@ impl TurnRunner<'_> {
                 .record_usage(&result.usage)
                 .map_err(StopReason::Budget)?;
 
-            let interpreted = interpret(&result);
+            // A result that is not a shape permits ends the turn. Not a host
+            // failure (`RuntimeError`) — the host did its job and the provider
+            // answered — and not a budget or policy stop. The model's output
+            // could not be read, which is a failed turn.
+            let interpreted =
+                interpret(&result).map_err(|error| StopReason::Failed(error.to_string()))?;
             let acted = self
                 .execute(handle, turn_id, progress, budget, &interpreted)
                 .await?;
@@ -1051,8 +1056,13 @@ impl TurnRunner<'_> {
                     DomainEvent::InferenceInvocationCompleted(
                         oath_core::event::InferenceInvocationCompleted {
                             invocation_id,
+                            // The status is the fallback, not `Error`: a
+                            // cancelled invocation its own finish reason, and
+                            // recording one durably as an error would make a
+                            // cancellation indistinguishable from a provider
+                            // failure for the life of the ledger.
                             finish_reason: finish_reason
-                                .unwrap_or(oath_core::inference::FinishReason::Error),
+                                .unwrap_or_else(|| InvocationCompletion::reason_for(status)),
                             usage,
                         },
                     ),
@@ -1170,6 +1180,18 @@ impl InvocationCompletion {
             status: InvocationStatus::Completed,
             usage,
             finish_reason: Some(finish_reason),
+        }
+    }
+
+    /// The finish reason a completion with none of its own implies.
+    ///
+    /// Makes `finish_reason` a closed vocabulary that already distinguishes
+    /// these; flattening either into `ERROR` would lose the distinction in the
+    /// only record that keeps it.
+    const fn reason_for(status: InvocationStatus) -> oath_core::inference::FinishReason {
+        match status {
+            InvocationStatus::Cancelled => oath_core::inference::FinishReason::Cancelled,
+            _ => oath_core::inference::FinishReason::Error,
         }
     }
 

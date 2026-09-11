@@ -44,7 +44,7 @@ pub mod situation;
 pub mod tools;
 pub mod turn;
 
-pub use action::{HarnessAction, InterpretedOutput, interpret};
+pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
 pub use config::{ModelSource, RuntimeConfig, tool_capabilities};
 pub use error::{RuntimeError, RuntimeResult};

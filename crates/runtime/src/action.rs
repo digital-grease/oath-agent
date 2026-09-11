@@ -5,7 +5,9 @@
 //! `PythonExecutionRequest`, `AgentDelegationRequest`, `TaskStateProposal`, and
 //! `MemoryProposal` are things only this harness means.
 //!
-//! This module is the one place that converts between them.
+//! This module is the one place that converts between them, and the one place
+//! that checks the normalized result is a shape permits: at most one
+//! `StructuredOutput`, because an invocation requests at most one schema.
 //!
 //! # Why harness actions arrive as tool calls
 //!
@@ -159,9 +161,47 @@ impl InterpretedOutput {
     }
 }
 
+/// A provider result that does not satisfy the normalized contract.
+///
+/// Distinct from a provider *failure*, which is an
+/// [`oath_inference::error::ErrorClass`]: the call succeeded and returned items,
+/// and the items are not a shape permits. The loop cannot act on it and must not
+/// guess which part to believe.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NormalizationError {
+    /// More than one [`InferenceOutputItem::StructuredOutput`] in one result.
+    ///
+    /// An invocation requests at most one schema, so a second structured item
+    /// answers the same schema with nothing to tell the two apart. Keeping the
+    /// first, keeping the last, or merging them are three different guesses
+    /// about which one the model meant, and none of them is the reader's to
+    /// make.
+    #[error("the result carried {count} structured outputs; at most one is permitted")]
+    MultipleStructuredOutputs {
+        /// How many arrived.
+        count: usize,
+    },
+}
+
 /// Interpret a whole model result.
-#[must_use]
-pub fn interpret(result: &InferenceResult) -> InterpretedOutput {
+///
+/// # Errors
+///
+/// Returns [`NormalizationError`] when the items are not a shape permits. The
+/// cardinality is checked here rather than in the adapter because this is the
+/// layer makes responsible for reading the vocabulary, and checking it once is
+/// what keeps every future adapter from having to.
+pub fn interpret(result: &InferenceResult) -> Result<InterpretedOutput, NormalizationError> {
+    let structured = result
+        .items
+        .iter()
+        .filter(|item| matches!(item, InferenceOutputItem::StructuredOutput { .. }))
+        .count();
+    if structured > 1 {
+        return Err(NormalizationError::MultipleStructuredOutputs { count: structured });
+    }
+
     let mut output = InterpretedOutput::default();
     for item in &result.items {
         match item {
@@ -170,6 +210,8 @@ pub fn interpret(result: &InferenceResult) -> InterpretedOutput {
             InferenceOutputItem::ReasoningSummary { text } => {
                 output.reasoning_summaries.push(text.clone());
             }
+            // At most one, checked above, so `Option` is the shape rather than a
+            // narrowing: this assignment cannot overwrite an earlier value.
             InferenceOutputItem::StructuredOutput { value } => {
                 output.structured_output = Some(value.clone());
             }
@@ -182,7 +224,7 @@ pub fn interpret(result: &InferenceResult) -> InterpretedOutput {
             _ => {}
         }
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -276,10 +318,57 @@ mod tests {
                 text: "let me look".into(),
             },
             InferenceOutputItem::ToolCall(call("inspect.file")),
-        ]));
+        ]))
+        .expect("a well-formed result");
         assert!(interpreted.has_answer());
         assert!(interpreted.has_actions());
         assert_eq!(interpreted.assistant_text, "let me look");
+    }
+
+    #[test]
+    fn a_second_structured_output_is_refused_rather_than_resolved() {
+        // An invocation requests at most one schema, so two structured items
+        // answer the same schema. Keeping the first, keeping the last, or
+        // merging them are three guesses about which the model meant. The loop
+        // makes none of them.
+        let refused = interpret(&result(vec![
+            InferenceOutputItem::StructuredOutput {
+                value: serde_json::json!({ "answer": "first" }),
+            },
+            InferenceOutputItem::StructuredOutput {
+                value: serde_json::json!({ "answer": "second" }),
+            },
+        ]))
+        .expect_err("two structured outputs are not a shape the vocabulary permits");
+        assert_eq!(
+            refused,
+            NormalizationError::MultipleStructuredOutputs { count: 2 }
+        );
+        // And the message says what was wrong, not merely that something was.
+        assert!(refused.to_string().contains("at most one"));
+    }
+
+    #[test]
+    fn one_structured_output_beside_other_items_is_fine() {
+        // The cardinality rule is about `StructuredOutput` alone. "A single
+        // response may contain multiple compatible items."
+        let interpreted = interpret(&result(vec![
+            InferenceOutputItem::AssistantText {
+                text: "here it is".into(),
+            },
+            InferenceOutputItem::StructuredOutput {
+                value: serde_json::json!({ "answer": 42 }),
+            },
+            InferenceOutputItem::ToolCall(oath_inference::contract::ToolCall {
+                call_id: "1".into(),
+                name: "workspace.patch".into(),
+                arguments: "{}".into(),
+            }),
+        ]))
+        .expect("one structured output among others");
+        assert!(interpreted.structured_output.is_some());
+        assert!(interpreted.has_answer());
+        assert_eq!(interpreted.actions.len(), 1);
     }
 
     #[test]
@@ -288,7 +377,8 @@ mod tests {
         // call." Treating it as one would dispatch a deliverable.
         let interpreted = interpret(&result(vec![InferenceOutputItem::StructuredOutput {
             value: serde_json::json!({ "answer": 42 }),
-        }]));
+        }]))
+        .expect("a well-formed result");
         assert!(!interpreted.has_actions());
         assert_eq!(
             interpreted.structured_output,
@@ -302,7 +392,8 @@ mod tests {
         // either. Folding it into assistant text would lose both facts.
         let interpreted = interpret(&result(vec![InferenceOutputItem::Refusal {
             message: "I will not do that".into(),
-        }]));
+        }]))
+        .expect("a well-formed result");
         assert_eq!(interpreted.refusal.as_deref(), Some("I will not do that"));
         assert!(!interpreted.has_answer());
     }
@@ -318,7 +409,8 @@ mod tests {
             InferenceOutputItem::AssistantText {
                 text: "the answer".into(),
             },
-        ]));
+        ]))
+        .expect("a well-formed result");
         assert_eq!(interpreted.reasoning_summaries.len(), 1);
         assert_eq!(interpreted.assistant_text, "the answer");
     }
@@ -331,7 +423,8 @@ mod tests {
             InferenceOutputItem::ToolCall(call("inspect.file")),
             InferenceOutputItem::ToolCall(call("inspect.search")),
             InferenceOutputItem::ToolCall(call("task.update")),
-        ]));
+        ]))
+        .expect("a well-formed result");
         let names: Vec<&str> = interpreted
             .actions
             .iter()

@@ -1416,3 +1416,41 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
     // raised (20).
     assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
 }
+
+#[test]
+fn a_result_with_two_structured_outputs_fails_the_turn_rather_than_choosing_one() {
+    // An invocation requests at most one schema, so a result with two
+    // structured items is a normalization failure and not an ambiguity for the
+    // loop to resolve. `action::interpret` refuses it; this is the other half,
+    // that the refusal actually stops the turn instead of the loop carrying on
+    // with an empty interpretation.
+    //
+    // A failed turn, not a host failure: the host did its job and the provider
+    // answered (`crates/runtime/src/error.rs`).
+    let two = serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "STOP",
+        "items": [
+            { "kind": "STRUCTURED_OUTPUT", "value": { "answer": "first" } },
+            { "kind": "STRUCTURED_OUTPUT", "value": { "answer": "second" } }
+        ]
+    });
+    let h = Harness::with(&script(&[two]));
+    let session = open(&h, "answer a schema");
+    let outcome = run(&h, session, "produce the deliverable");
+
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert!(
+        outcome
+            .failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains("structured output")),
+        "and says which shape it refused: {:?}",
+        outcome.failure
+    );
+    assert!(
+        outcome.assistant_message.is_none(),
+        "nothing was interpreted out of a result that could not be read"
+    );
+}
