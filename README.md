@@ -21,7 +21,7 @@ Model        = replaceable reasoning engine
 ## Status
 
 **Of 14.** A single agent works one task in one workspace, end to end and
-durably.
+durably, and a client reaches it over a socket without owning any of it.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -45,12 +45,18 @@ What works today:
 - a deterministic scripted model implementing the provider-neutral inference
   contract;
 - the client protocol schema with deterministic generation and a CI drift check;
-- an `oath` binary with `version`, `schema`, `store`, `session`, `task`, and
-  `events` subcommands.
+- a daemon serving that protocol over a Unix socket, with a session registry,
+  per-session workers, snapshot and replay, and a slow client that cannot stall
+  the runtime;
+- a basic terminal shell that attaches, watches, and prompts: closing it leaves
+  the session running, and reopening it replays what it missed;
+- an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
+  `events`, and `daemon` subcommands, running each session either in process or
+  through the daemon.
 
-What deliberately does not exist yet: a live provider adapter, the daemon and
-client boundary, the OS sandbox, policy and approvals, persistent Python, memory,
-subagents, MCP, and multi-provider routing..
+What deliberately does not exist yet: a live provider adapter, the OS sandbox,
+policy and approvals, persistent Python, memory, subagents, MCP, and
+multi-provider routing..
 
 ## Building
 
