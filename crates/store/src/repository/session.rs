@@ -201,6 +201,27 @@ pub fn list_for_principal(
     Ok(out)
 }
 
+/// List every session, newest first.
+///
+/// `session.list` takes an optional principal; this is the unfiltered form. There
+/// is one local user until the multi-user service defers, so an unfiltered list
+/// is a person asking "what is running", not a tenancy hole.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_recent(connection: &Connection, limit: u32) -> StoreResult<Vec<Session>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM sessions ORDER BY created_at DESC, id DESC LIMIT ?1"
+    ))?;
+    let mut rows = statement.query(params![limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The sessions descended from `session_id` by forking.
 ///
 /// A fork stores lineage rather than copying history, so descendants are found by
