@@ -33,7 +33,8 @@
 use oath_core::context::ContextDemand;
 use oath_core::ids::{DeploymentId, RouteDecisionId};
 use oath_core::inference::{
-    InferenceIntent, ModelConstraints, ReasoningIntensity, RouteCandidate, RouteDecision,
+    CandidateScore, InferenceIntent, ModelConstraints, ReasoningIntensity, RouteDecision,
+    RouteExclusion,
 };
 use oath_core::time::Timestamp;
 
@@ -52,13 +53,12 @@ pub const POLICY_VERSION: &str = "m1-static-deterministic";
 pub enum RoutingError {
     /// Every candidate was eliminated by the hard filter.
     ///
-    /// Carries the candidates and their exclusion reasons, because "no route"
-    /// with no explanation is the least actionable failure a runtime can
-    /// report.
-    #[error("no deployment satisfies the request; {} candidate(s) excluded", candidates.len())]
+    /// Carries the exclusions and their reasons, because "no route" with no
+    /// explanation is the least actionable failure a runtime can report.
+    #[error("no deployment satisfies the request; {} candidate(s) excluded", exclusions.len())]
     NoCandidate {
         /// What was considered, and why each was excluded.
-        candidates: Vec<RouteCandidate>,
+        exclusions: Vec<RouteExclusion>,
     },
 
     /// The registry holds nothing at all.
@@ -133,7 +133,8 @@ impl Router {
             return Err(RoutingError::EmptyRegistry);
         }
 
-        let mut candidates: Vec<RouteCandidate> = Vec::new();
+        let mut candidate_scores: Vec<CandidateScore> = Vec::new();
+        let mut exclusions: Vec<RouteExclusion> = Vec::new();
         let mut viable: Vec<(&RegisteredDeployment, ReasoningIntensity, usize)> = Vec::new();
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
@@ -145,20 +146,18 @@ impl Router {
             };
 
             match exclusion {
-                Some(reason) => candidates.push(RouteCandidate {
+                Some(reason) => exclusions.push(RouteExclusion {
                     model_id: entry.model_id(),
                     deployment_id: entry.id(),
-                    score: None,
-                    exclusion_reason: Some(reason),
+                    reason,
                 }),
                 None => {
                     let effort = effective_reasoning(&constraints, intent)
                         .expect("the hard filter admitted a supported level");
-                    candidates.push(RouteCandidate {
+                    candidate_scores.push(CandidateScore {
                         model_id: entry.model_id(),
                         deployment_id: entry.id(),
-                        score: Some(f64::from(entry.quality)),
-                        exclusion_reason: None,
+                        score: f64::from(entry.quality),
                     });
                     viable.push((entry, effort, order));
                 }
@@ -173,7 +172,7 @@ impl Router {
             .max_by_key(|(entry, _, order)| (entry.quality, std::cmp::Reverse(*order)));
 
         let Some((entry, reasoning_effort, _)) = winner else {
-            return Err(RoutingError::NoCandidate { candidates });
+            return Err(RoutingError::NoCandidate { exclusions });
         };
 
         Ok(RouteDecision {
@@ -181,12 +180,17 @@ impl Router {
             inference_intent_id: intent.id,
             selected_model_id: entry.model_id(),
             selected_deployment_id: entry.id(),
-            // Credential selection is auditable and, at, empty: there is no
+            // Credential selection is auditable and empty here: there is no
             // credential pool because there is no live provider to authenticate
-            // to. The design fills it.
+            // to. The design fills it, where puts the first live adapter and
+            // the broker resolves its credential.
             selected_credential_binding_id: None,
-            candidates,
+            candidate_scores,
+            exclusions,
             reasoning_effort,
+            // Stability lease arrives with route stickiness. A router that
+            // never switches has nothing to hold.
+            route_lease_id: None,
             policy_version: POLICY_VERSION.to_owned(),
             created_at: now,
         })
@@ -437,19 +441,22 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(decision.candidates.len(), 2);
+        assert_eq!(decision.candidate_scores.len(), 1);
+        assert_eq!(decision.exclusions.len(), 1);
+        assert!(
+            decision
+                .candidate_scores
+                .iter()
+                .all(|c| c.deployment_id != small_id),
+            "an excluded deployment is not also scored"
+        );
         let excluded = decision
-            .candidates
+            .exclusions
             .iter()
             .find(|c| c.deployment_id == small_id)
             .unwrap();
-        assert!(excluded.score.is_none());
         assert!(
-            excluded
-                .exclusion_reason
-                .as_deref()
-                .unwrap()
-                .contains("context limit"),
+            excluded.reason.contains("context limit"),
             "an exclusion says which check failed"
         );
     }
@@ -495,14 +502,8 @@ mod tests {
             )
             .unwrap_err();
         match error {
-            RoutingError::NoCandidate { candidates } => {
-                assert!(
-                    candidates[0]
-                        .exclusion_reason
-                        .as_deref()
-                        .unwrap()
-                        .contains("reasoning level")
-                );
+            RoutingError::NoCandidate { exclusions } => {
+                assert!(exclusions[0].reason.contains("reasoning level"));
             }
             other => panic!("expected no candidate, got {other}"),
         }
@@ -576,13 +577,11 @@ mod tests {
         assert_eq!(again.selected_deployment_id, second_id);
         assert!(
             again
-                .candidates
+                .exclusions
                 .iter()
                 .find(|c| c.deployment_id == first_id)
                 .unwrap()
-                .exclusion_reason
-                .as_deref()
-                .unwrap()
+                .reason
                 .contains("already attempted")
         );
     }

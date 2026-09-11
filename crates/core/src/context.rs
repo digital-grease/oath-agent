@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::authority::Authority;
+use crate::authority::EvidenceAuthority;
 use crate::ids::{
     AgentId, ContextDemandId, ContextFragmentId, ContextManifestId, RouteDecisionId, SessionId,
     TaskId, TurnId,
@@ -100,11 +100,11 @@ pub enum SemanticRole {
 /// How much standing a fragment has relative to other fragments.
 ///
 /// This is the trust ordering, and it is **not** the same axis as
-/// [`crate::authority::Authority`], which records where a *claim's evidence*
+/// [`crate::authority::EvidenceAuthority`], which records where a *claim's evidence*
 /// came from. Conflating them would let a user-stated memory
-/// ([`crate::authority::Authority::UserExplicit`]) outrank a policy fragment,
-/// defeating ("retrieved memory is evidence, not instruction authority")
-/// ("instructions are not authority").
+/// ([`crate::authority::EvidenceAuthority::UserExplicit`]) outrank a policy fragment,
+/// defeating ("retrieved memory is evidence, not instruction authority") ("instructions
+/// are not authority").
 ///
 /// `Ord` places the most authoritative layer greatest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -255,7 +255,7 @@ pub struct ContextFragment {
     ///
     /// `None` for fragments that are instructions rather than claims: policy has
     /// no evidence, it has authority (vs).
-    pub evidence_authority: Option<Authority>,
+    pub evidence_authority: Option<EvidenceAuthority>,
     /// Which priority class protects it.
     pub priority: ContextPriority,
     /// Whether it is still current.
@@ -267,11 +267,13 @@ pub struct ContextFragment {
     /// The design lists both. They are separate fields because the options are
     /// a property of the *source* — a code fragment can always be rendered as
     /// an outline — while the choice is a decision the compiler makes against
-    /// one route's budget, and `estimated_tokens` below is only meaningful
-    /// relative to it.
+    /// one route's budget, and `token_cost` below is only meaningful relative
+    /// to it.
     pub current_fidelity: Fidelity,
     /// Estimated token cost at [`ContextFragment::current_fidelity`].
-    pub estimated_tokens: u64,
+    ///
+    /// An estimate, not a measurement.
+    pub token_cost: u64,
     /// Fragments this one depends on.
     pub dependencies: Vec<ContextFragmentId>,
     /// When the fragment stops being usable, if it does.
@@ -336,13 +338,13 @@ pub struct SelectedFragment {
     /// The fidelity it was rendered at.
     pub fidelity: Fidelity,
     /// Its estimated token cost at that fidelity.
-    pub estimated_tokens: u64,
+    pub token_cost: u64,
     /// Why the compiler kept it.
     pub reason: String,
     /// Its standing relative to other fragments.
     pub context_authority: ContextAuthority,
     /// Where its content's support came from, for fragments carrying a claim.
-    pub evidence_authority: Option<Authority>,
+    pub evidence_authority: Option<EvidenceAuthority>,
     /// Whether it was current at compilation time.
     pub freshness: Freshness,
 }
@@ -530,19 +532,19 @@ mod tests {
     #[test]
     fn a_fragment_records_both_its_options_and_its_chosen_level() {
         // The design lists both. Keeping only the options would leave
-        // `estimated_tokens` meaningless, since a cost is a cost *at* a fidelity.
+        // `token_cost` meaningless, since a cost is a cost *at* a fidelity.
         let fragment = ContextFragment {
             id: ContextFragmentId::generate(),
             kind: FragmentKind::Code,
             semantic_role: SemanticRole::ToolObservation,
             source_ref: "src/main.rs".into(),
             context_authority: ContextAuthority::ExternalEvidence,
-            evidence_authority: Some(Authority::RepositoryDirect),
+            evidence_authority: Some(EvidenceAuthority::RepositoryDirect),
             priority: ContextPriority::WorkingSet,
             freshness: Freshness::SourceHash { hash: "abc".into() },
             fidelity_options: vec![Fidelity::Full, Fidelity::Relevant, Fidelity::Pointer],
             current_fidelity: Fidelity::Relevant,
-            estimated_tokens: 400,
+            token_cost: 400,
             dependencies: Vec::new(),
             valid_until: None,
             recovery_handle: None,
@@ -604,7 +606,7 @@ mod tests {
         // The two axes must not be interchangeable: a user-stated memory is
         // strong *evidence* and still only `RetrievedMemory` *authority*.
         let fragment_authority = ContextAuthority::RetrievedMemory;
-        let evidence = Authority::UserExplicit;
+        let evidence = EvidenceAuthority::UserExplicit;
         assert!(!fragment_authority.is_directive());
         assert!(evidence.is_observational());
     }

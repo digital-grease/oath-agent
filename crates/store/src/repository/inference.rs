@@ -31,7 +31,8 @@ use oath_core::Timestamp;
 use oath_core::context::{ContextDemand, ContextManifest};
 use oath_core::ids::{
     AgentId, ContextDemandId, ContextManifestId, CredentialBindingId, DeploymentId,
-    InferenceIntentId, InvocationId, ModelId, RouteDecisionId, SessionId, TaskId, TurnId,
+    InferenceIntentId, InvocationId, ModelId, RouteDecisionId, RouteLeaseId, SessionId, TaskId,
+    TurnId,
 };
 use oath_core::inference::{
     FinishReason, InferenceInvocation, InvocationStatus, RouteDecision, Usage,
@@ -213,7 +214,8 @@ const ROUTE_ENTITY: &str = "route decision";
 
 const ROUTE_COLUMNS: &str = "id, inference_intent_id, selected_model_id, \
                              selected_deployment_id, selected_credential_binding_id, \
-                             candidates, reasoning_effort, policy_version, created_at";
+                             candidate_scores, exclusions, reasoning_effort, route_lease_id, \
+                             policy_version, created_at";
 
 /// Insert a route decision.
 ///
@@ -228,19 +230,22 @@ pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> Store
     let result = tx.execute(
         "INSERT INTO route_decisions (id, inference_intent_id, selected_model_id,
                                       selected_deployment_id, selected_credential_binding_id,
-                                      candidates, reasoning_effort, policy_version, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                      candidate_scores, exclusions, reasoning_effort,
+                                      route_lease_id, policy_version, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             route.id.to_string(),
             route.inference_intent_id.to_string(),
             route.selected_model_id.to_string(),
             route.selected_deployment_id.to_string(),
             credential_binding_id,
+            json_to_sql(ROUTE_TABLE, "candidate_scores", &route.candidate_scores)?,
             // The rejected candidates and their reasons are written alongside
             // the winner, because a decision that records only its outcome
             // cannot be audited afterwards.
-            json_to_sql(ROUTE_TABLE, "candidates", &route.candidates)?,
+            json_to_sql(ROUTE_TABLE, "exclusions", &route.exclusions)?,
             enum_to_sql(&route.reasoning_effort)?,
+            route.route_lease_id.map(|id| id.to_string()),
             route.policy_version.as_str(),
             route.created_at.to_rfc3339(),
         ],
@@ -290,14 +295,24 @@ fn route_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RouteDecision> {
             "selected_credential_binding_id",
             opt_text(row, 4)?,
         )?,
-        candidates: json_from_sql(ROUTE_TABLE, "candidates", &column::<String>(row, 5)?)?,
+        candidate_scores: json_from_sql(
+            ROUTE_TABLE,
+            "candidate_scores",
+            &column::<String>(row, 5)?,
+        )?,
+        exclusions: json_from_sql(ROUTE_TABLE, "exclusions", &column::<String>(row, 6)?)?,
         reasoning_effort: enum_from_sql(
             ROUTE_TABLE,
             "reasoning_effort",
-            &column::<String>(row, 6)?,
+            &column::<String>(row, 7)?,
         )?,
-        policy_version: column::<String>(row, 7)?,
-        created_at: timestamp_from_sql(ROUTE_TABLE, "created_at", &column::<String>(row, 8)?)?,
+        route_lease_id: opt_id_from_sql::<RouteLeaseId>(
+            ROUTE_TABLE,
+            "route_lease_id",
+            opt_text(row, 8)?,
+        )?,
+        policy_version: column::<String>(row, 9)?,
+        created_at: timestamp_from_sql(ROUTE_TABLE, "created_at", &column::<String>(row, 10)?)?,
     })
 }
 

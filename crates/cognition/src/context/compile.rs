@@ -181,7 +181,7 @@ impl<'a> Compiler<'a> {
                 semantic_role: fragment.semantic_role,
                 source_ref: fragment.source_ref.clone(),
                 fidelity: rendering.fidelity,
-                estimated_tokens: cost,
+                token_cost: cost,
                 reason: selection_reason(fragment.priority, rendering.fidelity, index),
                 context_authority: fragment.context_authority,
                 evidence_authority: fragment.evidence_authority,
@@ -471,15 +471,15 @@ mod tests {
 
     #[test]
     fn a_fragment_records_the_fidelity_it_was_actually_rendered_at() {
-        // `estimated_tokens` is a cost *at* a fidelity, so recording one
-        // without the other would make the manifest unreadable.
+        // `token_cost` is a cost *at* a fidelity, so recording one without the
+        // other would make the manifest unreadable.
         let bench = Bench::new();
         let compiled = bench
             .compile(vec![policy("p"), intent("fix it")], 128_000)
             .unwrap();
         for fragment in &compiled.manifest.selected_fragments {
             assert_eq!(fragment.fidelity, Fidelity::Full);
-            assert!(fragment.estimated_tokens > 0);
+            assert!(fragment.token_cost > 0);
             assert!(!fragment.reason.is_empty());
         }
     }

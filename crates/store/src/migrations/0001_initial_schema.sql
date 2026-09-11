@@ -325,9 +325,16 @@ CREATE TABLE route_decisions (
     selected_deployment_id        TEXT NOT NULL,
     selected_credential_binding_id TEXT,
     -- Candidate scores and exclusions are an audit record read whole; they are
-    -- never joined against.
-    candidates                    TEXT NOT NULL,
+    -- never joined against. Two columns rather than one list of
+    -- optionally-scored candidates, because 52 eliminates before anything is
+    -- scored: a candidate is scored or excluded, never both.
+    candidate_scores              TEXT NOT NULL,
+    exclusions                    TEXT NOT NULL,
     reasoning_effort              TEXT NOT NULL,
+    -- The stability lease of 52. Unset until routing gains stickiness; present
+    -- now because an audited decision cannot acquire the reference afterwards
+    -- (02).
+    route_lease_id                TEXT,
     policy_version                TEXT NOT NULL,
     created_at                    TEXT NOT NULL
 ) STRICT;

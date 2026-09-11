@@ -11,7 +11,7 @@ mod common;
 
 use common::{Bootstrap, Harness};
 
-use oath_core::authority::Authority;
+use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
     ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate, Fidelity, FragmentKind,
     Freshness, SelectedFragment, SemanticRole,
@@ -22,8 +22,8 @@ use oath_core::event::{
 };
 use oath_core::ids::{DeploymentId, InvocationId, ModelId, RouteDecisionId, TurnId};
 use oath_core::inference::{
-    FinishReason, InferenceInvocation, InvocationStatus, Modality, ProviderStateRef,
-    ReasoningIntensity, RouteCandidate, RouteDecision, Usage,
+    CandidateScore, FinishReason, InferenceInvocation, InvocationStatus, Modality,
+    ProviderStateRef, ReasoningIntensity, RouteDecision, RouteExclusion, Usage,
 };
 use oath_store::repository::{inference, projection};
 use oath_store::{EventStore, SqliteEventStore, StateMutation, StoreError, StoreResult};
@@ -83,21 +83,20 @@ fn a_route(h: &Harness) -> RouteDecision {
         selected_model_id: chosen_model,
         selected_deployment_id: chosen_deployment,
         selected_credential_binding_id: Some(h.world.next_id()),
-        candidates: vec![
-            RouteCandidate {
-                model_id: chosen_model,
-                deployment_id: chosen_deployment,
-                score: Some(0.87),
-                exclusion_reason: None,
-            },
-            RouteCandidate {
-                model_id: rejected_model,
-                deployment_id: rejected_deployment,
-                score: None,
-                exclusion_reason: Some("deployment does not serve the image modality".into()),
-            },
-        ],
+        candidate_scores: vec![CandidateScore {
+            model_id: chosen_model,
+            deployment_id: chosen_deployment,
+            score: 0.87,
+        }],
+        exclusions: vec![RouteExclusion {
+            model_id: rejected_model,
+            deployment_id: rejected_deployment,
+            reason: "deployment does not serve the image modality".into(),
+        }],
         reasoning_effort: ReasoningIntensity::High,
+        // 52 lease arrives with route stickiness; the column is nullable
+        // precisely so a decision taken without one is representable.
+        route_lease_id: None,
         policy_version: "routing/2026-02-01".into(),
         created_at: h.now(),
     }
@@ -130,7 +129,7 @@ fn a_manifest(
                 semantic_role: SemanticRole::SystemPolicy,
                 source_ref: "policy://runtime/base".into(),
                 fidelity: Fidelity::Full,
-                estimated_tokens: 900,
+                token_cost: 900,
                 reason: "P0 policy is never evicted".into(),
                 context_authority: ContextAuthority::AdminSystemPolicy,
                 evidence_authority: None,
@@ -142,10 +141,10 @@ fn a_manifest(
                 semantic_role: SemanticRole::MemoryEvidence,
                 source_ref: "memory://canonical/42".into(),
                 fidelity: Fidelity::Gist,
-                estimated_tokens: 120,
+                token_cost: 120,
                 reason: "recalled for the current objective, compressed to fit".into(),
                 context_authority: ContextAuthority::RetrievedMemory,
-                evidence_authority: Some(Authority::UserExplicit),
+                evidence_authority: Some(EvidenceAuthority::UserExplicit),
                 freshness: Freshness::SourceHash {
                     hash: "blake3:aa".into(),
                 },
@@ -501,34 +500,43 @@ fn a_route_decision_keeps_the_candidate_it_chose_and_the_one_it_excluded() {
 
     assert_eq!(stored, route, "every field of the decision round trips");
     assert_eq!(
-        stored.candidates.len(),
-        2,
-        "the audit list holds both candidates"
+        stored.candidate_scores.len(),
+        1,
+        "the scored candidate survives the round trip"
+    );
+    assert_eq!(
+        stored.exclusions.len(),
+        1,
+        "so does the one that never reached scoring"
     );
 
-    let scored = &stored.candidates[0];
+    let scored = &stored.candidate_scores[0];
     assert_eq!(
         scored.model_id, stored.selected_model_id,
         "the winner is in the audit list"
     );
-    assert_eq!(
-        scored.score,
-        Some(0.87),
+    assert!(
+        (scored.score - 0.87).abs() < f64::EPSILON,
         "its score survives as a number, not a rounding"
     );
-    assert_eq!(scored.exclusion_reason, None);
 
-    let excluded = &stored.candidates[1];
+    let excluded = &stored.exclusions[0];
     assert_eq!(
-        excluded.score, None,
-        "an excluded candidate never got a score"
-    );
-    assert_eq!(
-        excluded.exclusion_reason.as_deref(),
-        Some("deployment does not serve the image modality"),
+        excluded.reason, "deployment does not serve the image modality",
         "why it lost is what makes the decision auditable"
     );
     assert_ne!(excluded.deployment_id, stored.selected_deployment_id);
+    assert!(
+        stored
+            .candidate_scores
+            .iter()
+            .all(|c| c.deployment_id != excluded.deployment_id),
+        "the two lists are disjoint, so nothing is both scored and excluded"
+    );
+    assert_eq!(
+        stored.route_lease_id, None,
+        "a build with no stability lease stores none rather than inventing one"
+    );
     assert_eq!(
         stored.selected_credential_binding_id, route.selected_credential_binding_id,
         "credential selection is audited too"
@@ -621,7 +629,7 @@ fn a_context_manifest_round_trips_what_was_kept_and_what_was_dropped() {
     assert_eq!(memory.context_authority, ContextAuthority::RetrievedMemory);
     assert_eq!(
         memory.evidence_authority,
-        Some(Authority::UserExplicit),
+        Some(EvidenceAuthority::UserExplicit),
         "the two authority axes stay apart across storage"
     );
     assert_eq!(

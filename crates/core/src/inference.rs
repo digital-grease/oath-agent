@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AgentId, BudgetId, ContextDemandId, ContextManifestId, CredentialBindingId, CredentialPoolId,
-    DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId, RouteDecisionId, TaskId,
+    DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId, RouteDecisionId,
+    RouteLeaseId, TaskId,
 };
 use crate::time::Timestamp;
 
@@ -281,21 +282,36 @@ pub struct InferenceIntent {
     pub created_at: Timestamp,
 }
 
-/// One candidate considered during routing, with its score or exclusion reason.
+/// One candidate that survived the hard filter, with its score.
 ///
-/// Each route decision records excluded candidates *and why*, so routing is
-/// inspectable rather than opaque.
+/// Domain model. Scores and exclusions are two lists rather than one list of
+/// optionally-scored candidates: eliminates before anything is scored, so a
+/// candidate is scored or excluded and never both, and a single list would make
+/// "scored and excluded" and "neither" representable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct RouteCandidate {
+pub struct CandidateScore {
     /// The model considered.
     pub model_id: ModelId,
     /// The deployment considered.
     pub deployment_id: DeploymentId,
-    /// The score, when the candidate survived hard filtering.
-    pub score: Option<f64>,
-    /// Why the candidate was excluded, when it was.
-    pub exclusion_reason: Option<String>,
+    /// What it scored.
+    pub score: f64,
+}
+
+/// One candidate the hard filter eliminated, and why.
+///
+/// Each route decision records excluded candidates *and why*, so routing is
+/// inspectable rather than opaque.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteExclusion {
+    /// The model considered.
+    pub model_id: ModelId,
+    /// The deployment considered.
+    pub deployment_id: DeploymentId,
+    /// Why it was eliminated.
+    pub reason: String,
 }
 
 /// The audited outcome of routing one inference.
@@ -312,10 +328,20 @@ pub struct RouteDecision {
     pub selected_deployment_id: DeploymentId,
     /// The credential chosen, making credential selection auditable.
     pub selected_credential_binding_id: Option<CredentialBindingId>,
-    /// Everything considered, scored or excluded.
-    pub candidates: Vec<RouteCandidate>,
+    /// Everything that survived the hard filter, with its score.
+    pub candidate_scores: Vec<CandidateScore>,
+    /// Everything the hard filter eliminated, with the reason.
+    pub exclusions: Vec<RouteExclusion>,
     /// The effort actually requested of the provider.
     pub reasoning_effort: ReasoningIntensity,
+    /// The stability lease this decision was taken under.
+    ///
+    /// `RouteLease` is what keeps a route from switching on a tiny score
+    /// difference. Nothing mints one until routing gains stickiness, so this is
+    /// `None` in every decision this build makes; it is carried because the
+    /// durable schema, and a column added later cannot be backfilled onto
+    /// decisions already audited.
+    pub route_lease_id: Option<RouteLeaseId>,
     /// The policy version in force when the decision was made.
     pub policy_version: String,
     /// When the decision was made.
@@ -430,7 +456,10 @@ pub struct Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[non_exhaustive]
+// Not `#[non_exhaustive]`: declares this list closed, and a closed vocabulary
+// that downstream crates must still match with a wildcard is closed in the
+// document only. The wildcard is what lets a variant added here reach the wire
+// without anyone deciding, so the compiler is left able to refuse.
 pub enum FinishReason {
     /// The model finished its output.
     Stop,

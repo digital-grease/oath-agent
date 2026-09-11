@@ -275,6 +275,15 @@ define_id!(
     RouteDecisionId => "route"
 );
 define_id!(
+    /// A routing stability lease.
+    ///
+    /// A `RouteLease` is what stops a route switching on a tiny score difference.
+    /// Nothing mints one until routing gains stickiness; the identity exists now because
+    /// `RouteDecision.route_lease_id` is durable schema and an audited decision cannot
+    /// gain the reference afterwards.
+    RouteLeaseId => "lease"
+);
+define_id!(
     /// One model invocation.
     InvocationId => "invocation"
 );
