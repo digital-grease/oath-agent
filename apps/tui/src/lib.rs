@@ -7,11 +7,32 @@
 //! protocol entirely — the server emits `ApprovalRequested(risk=HIGH)`, and what
 //! that looks like is decided here.
 //!
-//! # Milestone status
+//! The crate is allowed to depend on `oath-core`, `oath-protocol` and
+//! `oath-telemetry` and on nothing else. That is not a technical detail: a
+//! presentation client that cannot reach the runtime or the store is a
+//! presentation client that *cannot* become a second owner of state, whatever
+//! anyone later tries to do in it.
 //!
-//! Empty at, and deliberately so: Phase A says "do not begin with a
-//! sophisticated TUI", puts a basic TUI shell. Also leaves the TUI library
-//! unresolved — Ratatui is the current direction, not a locked dependency — so
-//! this crate takes no UI dependency yet.
+//! # No UI library
+//!
+//! The design leaves the TUI library unresolved, for a "basic TUI shell" rather
+//! than a finished interface. Taking a dependency on Ratatui to draw a line of
+//! text would settle an `OPEN` decision for convenience, which the design
+//! forbids, so the shell writes lines and reads lines. [`Renderer`] is the seam
+//! a real interface replaces: everything the shell knows how to say goes through
+//! it, and none of it assumes a cursor position, a colour, or a frame rate.
+//!
+//! # What it demonstrates
+//!
+//! Criterion, which is a statement about the *host* rather than about the
+//! interface: close the client, reopen it, and the session is where it was. The
+//! shell hands its cursor back on reattach, so the second run replays what the
+//! first one missed instead of starting blank.
 
 #![forbid(unsafe_code)]
+
+pub mod render;
+pub mod shell;
+
+pub use render::{LineRenderer, Renderer};
+pub use shell::{Shell, ShellError, ShellOutcome};

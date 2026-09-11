@@ -1,0 +1,246 @@
+//! The basic shell: attach, watch, prompt, leave.
+//!
+//! Roadmap for a "basic TUI shell" Phase A says not to begin with a
+//! sophisticated one. What is not optional is the behaviour criterion checks:
+//! closing this and reopening it leaves the session exactly where it was, and
+//! the second run picks up the history the first one missed.
+//!
+//! The shell is generic over its input and its renderer so that behaviour can be
+//! tested without a terminal. A test drives it with a byte slice and reads back
+//! what it drew; a person drives it with stdin.
+
+use std::sync::Arc;
+
+use oath_core::ids::SessionId;
+use oath_protocol::client::{Client, ClientError, EventStream};
+use oath_protocol::command::{
+    Request, Response, SessionAttachParams, SessionDetachParams, SessionPromptParams,
+};
+use oath_protocol::cursor::EventCursor;
+use tokio::io::AsyncBufReadExt;
+
+use crate::render::Renderer;
+
+/// Why the shell stopped.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShellError {
+    /// The host could not be reached, or answered an error.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+
+    /// The input could not be read.
+    #[error("reading input: {0}")]
+    Input(#[from] std::io::Error),
+}
+
+/// What one shell session leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellOutcome {
+    /// The last durable position the shell saw.
+    ///
+    /// Handed back on the next attach, which is what turns a reopened client
+    /// into a continuation rather than a fresh start.
+    pub cursor: Option<EventCursor>,
+    /// How many durable events were shown.
+    pub events_seen: u64,
+    /// How many prompts were sent.
+    pub prompts_sent: u64,
+    /// Whether the shell's view of history has a hole in it.
+    ///
+    /// Set when [`EventStream::missed`](oath_protocol::client::EventStream::missed)
+    /// reports a dropped frame. While it is set, [`Self::cursor`] deliberately
+    /// stops advancing, so the position handed back on the next attach is still
+    /// *before* the gap replay can close it.
+    pub incomplete: bool,
+}
+
+/// The presentation client.
+#[derive(Debug)]
+pub struct Shell {
+    client: Arc<Client>,
+    session_id: SessionId,
+}
+
+impl Shell {
+    /// A shell over an established connection.
+    #[must_use]
+    pub const fn new(client: Arc<Client>, session_id: SessionId) -> Self {
+        Self { client, session_id }
+    }
+
+    /// Attach, then render events and send what is typed until input ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellError::Client`] if the attach fails. A failed *prompt* is
+    /// shown and the shell continues: one refused command is not a reason to
+    /// throw away a person's session.
+    pub async fn run<I, R>(
+        &self,
+        mut events: EventStream,
+        input: I,
+        renderer: &mut R,
+        resume_from: Option<EventCursor>,
+    ) -> Result<ShellOutcome, ShellError>
+    where
+        I: tokio::io::AsyncRead + Unpin + Send,
+        R: Renderer,
+    {
+        let attached = self
+            .client
+            .call(Request::SessionAttach(SessionAttachParams {
+                session_id: self.session_id,
+                cursor: resume_from,
+            }))
+            .await?;
+        let mut outcome = ShellOutcome {
+            cursor: resume_from,
+            events_seen: 0,
+            prompts_sent: 0,
+            incomplete: false,
+        };
+        if let Response::SessionAttach(result) = attached {
+            renderer.snapshot(&result.snapshot, result.replay_available);
+            if !result.replay_available && resume_from.is_some() {
+                // When replay was not satisfiable the client discards its
+                // cached view and rebuilds from the snapshot. Saying so is the
+                // difference between a gap and a decision.
+                renderer.line("(history could not be replayed from the saved position)");
+            }
+            if !result.replay_available {
+                // The client's saved position is no longer usable, so the
+                // snapshot's is where this run continues from. When replay *was*
+                // satisfiable the saved position stands, and the replayed frames
+                // advance it.
+                outcome.cursor = Some(result.snapshot.cursor);
+            }
+        }
+
+        let mut lines = tokio::io::BufReader::new(input).lines();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
+        let mut input_open = true;
+        // A prompt sent but not yet answered. Input ending does not end the
+        // shell while one is outstanding: the person asked for something, and
+        // the events it produces are what they asked to see.
+        let mut awaiting = 0u64;
+
+        loop {
+            tokio::select! {
+                // Events first: a shell that answered input before drawing what
+                // already happened would show a stale session to type into.
+                biased;
+
+                frame = events.next() => match frame {
+                    Some(frame) => {
+                        let mine = frame.session_id.is_none_or(|id| id == self.session_id);
+                        // The position advances only for *this* session's
+                        // frames. A cursor is a position in the history of the
+                        // session it came, so adopting one from another session
+                        // and handing it back on the next attach would ask the
+                        // host to resolve a number this session's history
+                        // cannot explain. A frame the client dropped is a hole
+                        // in this view. Checked *before* the cursor moves,
+                        // because moving it past a hole is what makes the hole
+                        // permanent: the host would then consider the newer
+                        // position satisfiable and replay only after it, so the
+                        // recovery `EventStream::missed` prescribes could never
+                        // recover anything. Frames keep being shown; only the
+                        // position stops, and the person is told once.
+                        if !outcome.incomplete && events.missed() > 0 {
+                            outcome.incomplete = true;
+                            renderer.line(
+                                "(this client fell behind and some events were dropped; \
+                                 the position is held before the gap, so reattaching \
+                                 replays what is missing)",
+                            );
+                        }
+                        if let Some(cursor) = frame.cursor
+                            && frame.session_id == Some(self.session_id)
+                        {
+                            // Kept, not compared: a client's only operations on a
+                            // cursor are "keep the newest one I was given" and
+                            // "give it back", and frames arrive in committed
+                            // order, so the newest is the last.
+                            if !outcome.incomplete {
+                                outcome.cursor = Some(cursor);
+                            }
+                            outcome.events_seen += 1;
+                            renderer.event(&frame);
+                            continue;
+                        }
+                        if mine {
+                            // A frame may carry no session, and a client must
+                            // not discard one that does not.
+                            renderer.event(&frame);
+                        }
+                    }
+                    None => {
+                        renderer.line("(the host closed the connection)");
+                        break;
+                    }
+                },
+
+                Some(result) = sent_rx.recv() => {
+                    awaiting = awaiting.saturating_sub(1);
+                    if let Err(message) = result {
+                        renderer.line(&format!("(the prompt was refused: {message})"));
+                    }
+                    if !input_open && awaiting == 0 {
+                        break;
+                    }
+                },
+
+                line = lines.next_line(), if input_open => match line? {
+                    Some(line) => {
+                        let line = line.trim().to_owned();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if matches!(line.as_str(), ":quit" | ":q") {
+                            break;
+                        }
+                        outcome.prompts_sent += 1;
+                        awaiting += 1;
+                        // Sent from its own task so the session keeps rendering
+                        // while the turn runs.
+                        let client = Arc::clone(&self.client);
+                        let session_id = self.session_id;
+                        let sent = sent_tx.clone();
+                        tokio::spawn(async move {
+                            let call = client
+                                .call(Request::SessionPrompt(SessionPromptParams {
+                                    session_id,
+                                    text: line,
+                                    attachments: Vec::new(),
+                                }))
+                                .await;
+                            let _ = sent
+                                .send(call.map(|_| ()).map_err(|error| error.to_string()))
+                                .await;
+                        });
+                    }
+                    None => {
+                        // End of input is a person leaving, not a session
+                        // ending. Closing a client does not cancel a session,
+                        // makes detaching a subscription change.
+                        input_open = false;
+                        if awaiting == 0 {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+
+        // Best effort: the session is unaffected either way, and a client that
+        // died without detaching is the ordinary case the host already handles.
+        let _ = self
+            .client
+            .call(Request::SessionDetach(SessionDetachParams {
+                session_id: self.session_id,
+            }))
+            .await;
+        Ok(outcome)
+    }
+}

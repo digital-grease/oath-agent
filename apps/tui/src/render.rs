@@ -1,0 +1,242 @@
+//! Turning protocol frames into something a person can read.
+//!
+//! The server emits domain events and the client decides what they look like.
+//! Every decision about *appearance* is in this file, and every decision about
+//! *meaning* is in the protocol. A renderer that needed to know what a
+//! `turn.completed` implies for the session would be reimplementing domain
+//! logic in a frontend ("no app should reimplement domain logic").
+
+use oath_protocol::dto::SessionSnapshot;
+use oath_protocol::envelope::EventFrame;
+
+/// Where the shell's output goes.
+///
+/// The seam a real interface replaces. It deliberately has no notion of a
+/// cursor, a region, or a colour: a `Renderer` that did would make the shell's
+/// logic un-testable without a terminal, and would bake in the library
+/// has not chosen.
+pub trait Renderer: Send {
+    /// Show one line.
+    fn line(&mut self, text: &str);
+
+    /// Show what a session looks like on attach.
+    ///
+    /// A snapshot is a projection, not history: what it can say is what the
+    /// session *is* right now.
+    fn snapshot(&mut self, snapshot: &SessionSnapshot, replayed: bool) {
+        self.line(&format!("session   {}", snapshot.session.session_id));
+        self.line(&format!("status    {:?}", snapshot.session.status));
+        match &snapshot.root_task {
+            Some(task) => {
+                self.line(&format!("task      {} {:?}", task.task_id, task.status));
+                self.line(&format!("objective {}", task.objective));
+            }
+            None => self.line("task      none"),
+        }
+        if snapshot.usage.invocations > 0 {
+            self.line(&format!(
+                "usage     {} in / {} out over {} invocation(s)",
+                snapshot.usage.input_tokens,
+                snapshot.usage.output_tokens,
+                snapshot.usage.invocations
+            ));
+        }
+        self.line(&format!(
+            "cursor    {}{}",
+            snapshot.cursor,
+            if replayed {
+                " (history replayed)"
+            } else {
+                " (starting from this snapshot)"
+            }
+        ));
+    }
+
+    /// Show one event frame.
+    fn event(&mut self, frame: &EventFrame) {
+        self.line(&describe(frame));
+    }
+}
+
+/// How one frame reads.
+///
+/// Kept a free function so it can be tested without a renderer, and written as a
+/// lookup on the wire name rather than on a domain type: a frontend sees names,
+/// the wire vocabulary is not the domain one. An unrecognised name still prints,
+/// because a client that silently swallowed events it had not been taught would
+/// hide exactly the events a new milestone adds.
+#[must_use]
+pub fn describe(frame: &EventFrame) -> String {
+    let detail = match frame.event.as_str() {
+        "session.user_message.received" => {
+            text_of(frame, "content").map(|text| format!("> {text}"))
+        }
+        "session.assistant_message.completed" => {
+            text_of(frame, "content").map(|text| format!("< {text}"))
+        }
+        "tool.call.requested" => frame
+            .data
+            .get("tool_name")
+            .and_then(|value| value.as_str())
+            .map(|tool| format!("  tool {tool}")),
+        "operation.completed" => Some(format!(
+            "  ok{}",
+            text_of(frame, "observation").map_or_else(String::new, |seen| format!(": {seen}"))
+        )),
+        // The status, not the event name. Keep an ambiguous outcome from
+        // collapsing into "failed": showing `UNKNOWN` as a failure would tell a
+        // person the effect definitely did not happen, which is the one thing
+        // nobody knows.
+        "operation.failed" => {
+            let status = frame
+                .data
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("FAILED");
+            let detail = frame
+                .data
+                .get("error")
+                .and_then(|value| value.as_str())
+                .map_or_else(String::new, |why| format!(": {why}"));
+            Some(match status {
+                "UNKNOWN" => format!("  outcome unknown{detail}"),
+                "CANCELLED" => format!("  cancelled{detail}"),
+                _ => format!("  failed{detail}"),
+            })
+        }
+        "turn.completed" => frame
+            .data
+            .get("outcome")
+            .and_then(|value| value.as_str())
+            .map(|outcome| format!("  turn {outcome}")),
+        _ => None,
+    };
+    detail.unwrap_or_else(|| format!("  {}", frame.event))
+}
+
+/// A content reference's inline text, when it has one.
+///
+/// A message may be inline or an artifact id, and a client that assumed the
+/// first would show nothing for the second.
+fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
+    let content = frame.data.get(field)?;
+    content
+        .get("text")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            content
+                .get("artifact_id")
+                .and_then(|value| value.as_str())
+                .map(|id| format!("[artifact {id}]"))
+        })
+}
+
+/// A renderer that writes lines to a sink.
+#[derive(Debug)]
+pub struct LineRenderer<W> {
+    out: W,
+}
+
+impl<W: std::io::Write + Send> LineRenderer<W> {
+    /// Write to `out`.
+    pub const fn new(out: W) -> Self {
+        Self { out }
+    }
+}
+
+impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
+    fn line(&mut self, text: &str) {
+        // A frontend that cannot write to its own terminal has nothing useful to
+        // do about it, and must not take the session down over it.
+        let _ = writeln!(self.out, "{text}");
+        let _ = self.out.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_protocol::event_name::PublicEvent;
+
+    fn frame(event: PublicEvent, data: serde_json::Value) -> EventFrame {
+        EventFrame {
+            protocol: 1,
+            cursor: None,
+            event,
+            session_id: None,
+            turn_id: None,
+            recorded_at: None,
+            data,
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_still_appears() {
+        // A frontend that hid what it had not been taught would hide precisely
+        // the events the next milestone adds.
+        let rendered = describe(&frame(
+            PublicEvent::Unrecognised("memory.promoted".to_owned()),
+            serde_json::json!({}),
+        ));
+        assert!(rendered.contains("memory.promoted"));
+    }
+
+    #[test]
+    fn a_message_held_in_an_artifact_is_shown_as_a_reference() {
+        // Content is inline or an artifact id, and the second is not an absence
+        // of content.
+        let rendered = describe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": { "artifact_id": "artifact_abc" } }),
+        ));
+        assert!(rendered.contains("artifact_abc"));
+    }
+
+    #[test]
+    fn the_client_decides_the_wording_from_what_the_wire_said() {
+        // The design puts the presentation decision here and the fact on the
+        // wire. The frame carried a tool name; the sentence a person reads is
+        // this file's to choose, and choosing it here is what keeps it out of
+        // the protocol.
+        let rendered = describe(&frame(
+            PublicEvent::ToolCallRequested,
+            serde_json::json!({ "tool_name": "inspect.file" }),
+        ));
+        assert_eq!(rendered, "  tool inspect.file");
+    }
+
+    #[test]
+    fn an_ambiguous_outcome_is_not_shown_as_a_failure() {
+        // UNKNOWN is not a failure and not a success, and it must not be
+        // collapsed into either. A person shown "failed" would believe the
+        // effect did not happen.
+        let unknown = describe(&frame(
+            PublicEvent::OperationFailed,
+            serde_json::json!({ "status": "UNKNOWN", "error": "the child outlived the timeout" }),
+        ));
+        assert!(unknown.contains("unknown"), "{unknown}");
+        assert!(!unknown.contains("failed"), "{unknown}");
+
+        let failed = describe(&frame(
+            PublicEvent::OperationFailed,
+            serde_json::json!({ "status": "FAILED", "error": "no such file" }),
+        ));
+        assert!(failed.contains("failed: no such file"), "{failed}");
+    }
+
+    #[test]
+    fn a_renderer_writes_where_it_is_told() {
+        let mut buffer = Vec::new();
+        {
+            let mut renderer = LineRenderer::new(&mut buffer);
+            renderer.line("hello");
+            renderer.event(&frame(
+                PublicEvent::TurnCompleted,
+                serde_json::json!({ "outcome": "TURN_COMPLETE" }),
+            ));
+        }
+        let written = String::from_utf8(buffer).unwrap();
+        assert_eq!(written, "hello\n  turn TURN_COMPLETE\n");
+    }
+}
