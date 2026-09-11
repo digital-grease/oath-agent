@@ -56,6 +56,32 @@ use oath_store::repository::{agent as agent_repo, session as session_repo, task 
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation};
 
 use crate::config::{ModelSource, RuntimeConfig};
+
+/// The label shown for the principal a host acts for.
+///
+/// "a principal is not ... a session". A fresh principal per session would make
+/// the two one-to-one, so a principal could never own anything across sessions
+/// and `session.list --principal` could only ever return one row. There is one
+/// local user behind a `0600` socket, so there is one local principal.
+///
+/// A label only. What identifies it is
+/// [`oath_core::principal::LOCAL_USER`](oath_core::principal::LOCAL_USER), a
+/// fixed identity, which is why the primary key enforces the singleton and this
+/// string does not have to. Renaming it changes what a person is shown and
+/// nothing else, which is what means by a display name that is "never used for
+/// authorization". The milestone that adds peer identity replaces the label with
+/// something the operating system says.
+const LOCAL_PRINCIPAL: &str = "local";
+
+/// The name and version of the profile every root agent runs under.
+///
+/// One reusable definition, not one per session: makes a profile a "reusable,
+/// versioned behavioral definition", immutable once activated, whose changes
+/// create a new version. Minted a fresh row per session, which collided with
+/// the `(name, version)` uniqueness the schema enforces the moment a second
+/// session was created in one database.
+const ROOT_PROFILE_NAME: &str = "root";
+const ROOT_PROFILE_VERSION: u32 = 1;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::tools::ToolCatalog;
 use crate::turn::{Cancellation, TurnOutcome, TurnRunner};
@@ -81,11 +107,10 @@ pub struct SessionHandle {
 
 /// A session's durable records, read together.
 ///
-/// Deliberately **not** named `SessionRecords`: `oath_protocol::dto::SessionRecords`
-/// is the client-attach projection that own, and it carries summaries, a cursor and
-/// usage rather than domain records. Two same-named types either side of the
-/// projection has to write is the confusion means by "protocol DTOs are not the
-/// domain model".
+/// The domain records themselves. The client-facing projection of the same
+/// session is `oath_protocol::dto::SessionSnapshot`, which own and which
+/// carries summaries, a cursor and usage instead. Keeping the two visibly
+/// different types is what means by "protocol DTOs are not the domain model".
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRecords {
     /// The session record.
@@ -99,12 +124,34 @@ pub struct SessionRecords {
 /// A running agent session.
 #[async_trait::async_trait]
 pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
-    /// Create a session, its root agent, and the task contract it works to.
+    /// Create a session under `principal_id`, with its root agent and the task
+    /// contract it works to.
+    ///
+    /// `None` mints a principal for the session. That is what an embedded caller
+    /// and a first-run client both want, and it is the only case where a
+    /// principal is created here: a named principal must already exist, because
+    /// a caller that can name a principal into existence can grant itself a
+    /// subject to work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::PrincipalNotFound`] if `principal_id` names one
+    /// that does not exist, and [`RuntimeError::Store`] if the records cannot be
+    /// committed.
+    async fn create_session_as(
+        &self,
+        principal_id: Option<PrincipalId>,
+        objective: &str,
+    ) -> RuntimeResult<SessionId>;
+
+    /// Create a session under a freshly minted principal.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Store`] if the records cannot be committed.
-    async fn create_session(&self, objective: &str) -> RuntimeResult<SessionId>;
+    async fn create_session(&self, objective: &str) -> RuntimeResult<SessionId> {
+        self.create_session_as(None, objective).await
+    }
 
     /// Run one continuation against `instruction`.
     ///
@@ -301,118 +348,25 @@ impl InProcessSessionRuntime {
 
 #[async_trait::async_trait]
 impl SessionRuntime for InProcessSessionRuntime {
-    async fn create_session(&self, objective: &str) -> RuntimeResult<SessionId> {
-        let session_id = SessionId::generate();
-        let task_id = TaskId::generate();
-        let principal_id = PrincipalId::generate();
-        let profile_id = AgentProfileId::generate();
-        let agent_id = AgentId::generate();
-        let workspace_id = WorkspaceId::generate();
-        let now = self.clock.now();
-
-        let principal = Principal {
-            id: principal_id,
-            kind: PrincipalKind::User,
-            display_name: None,
-            tenant_scope: None,
-            status: PrincipalStatus::Active,
-            created_at: now,
-        };
-        let session = Session {
-            id: session_id,
-            principal_id,
-            root_agent_id: Some(agent_id),
-            status: SessionStatus::Active,
-            lifecycle: SessionLifecycle::HostOwned,
-            parent_session_id: None,
-            fork_cursor: None,
-            current_task_id: Some(task_id),
-            active_worker_id: None,
-            created_at: now,
-            updated_at: now,
-            version: 1,
-        };
-        let task = Task {
-            id: task_id,
-            session_id,
-            parent_task_id: None,
-            assigned_agent_id: Some(agent_id),
-            objective: objective.to_owned(),
-            deliverable: None,
-            success_criteria: Vec::new(),
-            initial_constraints: Vec::new(),
-            budget_id: None,
-            result_schema: None,
-            contract_version: 1,
-            created_at: now,
-            amended_at: None,
-        };
-        let profile = AgentProfile {
-            id: profile_id,
-            name: "root".to_owned(),
-            version: 1,
-            role: "Works one task in one workspace".to_owned(),
-            epistemic_role: EpistemicRole::Implementer,
-            // A profile asks for capabilities, never for a model. The design
-            // registers one deployment, so it asks for nothing in particular
-            // and the router picks the only candidate.
-            inference_requirements: InferenceRequirements::default(),
-            // A ceiling is not a grant. The empty default bounds an intersection
-            // that will compute; the authority this agent actually holds is the
-            // grant set, and nothing here widens it.
-            capability_ceiling: CapabilityCeiling::default(),
-            status: ProfileStatus::Active,
-            created_at: now,
-        };
-        let agent = AgentInstance {
-            id: agent_id,
-            profile_id,
-            principal_id,
-            session_id,
-            task_id,
-            // The root agent is an ordinary instance. It differs by lineage and
-            // grant scope, not by implementation.
-            lineage: AgentLineage::root(agent_id),
-            status: AgentStatus::Running,
-            effective_grant_id: None,
-            budget_id: None,
-            // The workspace view's identity, recorded where it survives a
-            // restart. There is no `workspaces` table.
-            workspace_id: Some(workspace_id),
-            created_at: now,
-            completed_at: None,
-        };
-
-        self.writer.commit(
-            NewEvent::builder(
-                StreamRef::session(session_id),
-                now,
-                DomainEvent::SessionCreated(oath_core::event::SessionCreated {
-                    session_id,
-                    principal_id,
-                    parent_session_id: None,
-                    fork_cursor: None,
-                }),
-            )
-            .principal(principal_id)
-            .session(session_id)
-            .task(task_id)
-            .agent(agent_id)
-            .workspace(workspace_id)
-            .build(),
-            vec![
-                StateMutation::InsertPrincipal(Box::new(principal)),
-                StateMutation::InsertSession(Box::new(session)),
-                StateMutation::InsertTask(Box::new(task)),
-                StateMutation::InsertTaskState(Box::new(TaskState::initial(task_id, now))),
-                StateMutation::InsertAgentProfile(Box::new(profile)),
-                StateMutation::InsertAgent(Box::new(agent)),
-            ],
-        )?;
-
-        Ok(session_id)
+    async fn create_session_as(
+        &self,
+        principal_id: Option<PrincipalId>,
+        objective: &str,
+    ) -> RuntimeResult<SessionId> {
+        // The reusable records this reads — the local principal and the root
+        // profile — are resolved on a reader and inserted by the writer, so two
+        // creations racing on a fresh database can both decide to insert one.
+        // The commit is atomic, so the loser wrote nothing at all and its retry
+        // finds what the winner made. Retrying is what keeps this correct across
+        // *processes* too, where a lock in this one would not (the embedded
+        // path).
+        match self.try_create_session(principal_id, objective).await {
+            Err(RuntimeError::Store(oath_store::StoreError::AlreadyExists { .. })) => {
+                self.try_create_session(principal_id, objective).await
+            }
+            outcome => outcome,
+        }
     }
-
     async fn prompt(
         &self,
         session_id: SessionId,
@@ -494,6 +448,179 @@ impl SessionRuntime for InProcessSessionRuntime {
             task,
             state,
         })
+    }
+}
+
+impl InProcessSessionRuntime {
+    /// One attempt at creating a session and the records it needs.
+    ///
+    /// Separate from the trait method so that method can retry it: the
+    /// reusable records are resolved on a reader and written by the writer,
+    /// and a concurrent creation can win the gap between the two.
+    async fn try_create_session(
+        &self,
+        principal_id: Option<PrincipalId>,
+        objective: &str,
+    ) -> RuntimeResult<SessionId> {
+        // Resolved before anything is generated: a named principal that does not
+        // exist is a refusal, not a row to create.
+        let (existing, existing_profile) = {
+            let reader = self.db.reader()?;
+            let principal = match principal_id {
+                Some(id) => Some(
+                    oath_store::repository::principal::get(&reader, id)?
+                        .ok_or(RuntimeError::PrincipalNotFound(id))?,
+                ),
+                // Looked up by identity, not searched for by label: the local
+                // user has a fixed id (`oath_core::principal::LOCAL_USER`), so
+                // this is a primary-key read and the singleton is enforced by
+                // the same key rather than by a constraint on presentation data.
+                None => oath_store::repository::principal::get(
+                    &reader,
+                    oath_core::principal::LOCAL_USER,
+                )?,
+            };
+            // A profile is a *reusable* versioned definition, and `(name,
+            // version)` is its second identity. A fresh row per session would
+            // both contradict that and collide, since the schema makes the pair
+            // unique.
+            let profile =
+                agent_repo::get_profile_by_name(&reader, ROOT_PROFILE_NAME, ROOT_PROFILE_VERSION)?;
+            (principal, profile)
+        };
+        let session_id = SessionId::generate();
+        let task_id = TaskId::generate();
+        // The fixed identity when this call is minting the local user, so a
+        // concurrent creation collides on the primary key and the retry above
+        // resolves it. A generated id would let both inserts succeed and leave
+        // one person with two identities.
+        let principal_id = existing
+            .as_ref()
+            .map_or(oath_core::principal::LOCAL_USER, |p| p.id);
+        let profile_id = existing_profile
+            .as_ref()
+            .map_or_else(AgentProfileId::generate, |profile| profile.id);
+        let agent_id = AgentId::generate();
+        let workspace_id = WorkspaceId::generate();
+        let now = self.clock.now();
+
+        let principal = Principal {
+            id: principal_id,
+            kind: PrincipalKind::User,
+            display_name: Some(LOCAL_PRINCIPAL.to_owned()),
+            tenant_scope: None,
+            status: PrincipalStatus::Active,
+            created_at: now,
+        };
+        let new_principal = existing.is_none();
+        let new_profile = existing_profile.is_none();
+        let session = Session {
+            id: session_id,
+            principal_id,
+            root_agent_id: Some(agent_id),
+            status: SessionStatus::Active,
+            lifecycle: SessionLifecycle::HostOwned,
+            parent_session_id: None,
+            fork_cursor: None,
+            current_task_id: Some(task_id),
+            active_worker_id: None,
+            created_at: now,
+            updated_at: now,
+            version: 1,
+        };
+        let task = Task {
+            id: task_id,
+            session_id,
+            parent_task_id: None,
+            assigned_agent_id: Some(agent_id),
+            objective: objective.to_owned(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            initial_constraints: Vec::new(),
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: now,
+            amended_at: None,
+        };
+        let profile = AgentProfile {
+            id: profile_id,
+            name: ROOT_PROFILE_NAME.to_owned(),
+            version: ROOT_PROFILE_VERSION,
+            role: "Works one task in one workspace".to_owned(),
+            epistemic_role: EpistemicRole::Implementer,
+            // A profile asks for capabilities, never for a model. The design
+            // registers one deployment, so it asks for nothing in particular
+            // and the router picks the only candidate.
+            inference_requirements: InferenceRequirements::default(),
+            // A ceiling is not a grant. The empty default bounds an intersection
+            // that will compute; the authority this agent actually holds is the
+            // grant set, and nothing here widens it.
+            capability_ceiling: CapabilityCeiling::default(),
+            status: ProfileStatus::Active,
+            created_at: now,
+        };
+        let agent = AgentInstance {
+            id: agent_id,
+            profile_id,
+            principal_id,
+            session_id,
+            task_id,
+            // The root agent is an ordinary instance. It differs by lineage and
+            // grant scope, not by implementation.
+            lineage: AgentLineage::root(agent_id),
+            status: AgentStatus::Running,
+            effective_grant_id: None,
+            budget_id: None,
+            // The workspace view's identity, recorded where it survives a
+            // restart. There is no `workspaces` table.
+            workspace_id: Some(workspace_id),
+            created_at: now,
+            completed_at: None,
+        };
+
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                now,
+                DomainEvent::SessionCreated(oath_core::event::SessionCreated {
+                    session_id,
+                    principal_id,
+                    parent_session_id: None,
+                    fork_cursor: None,
+                }),
+            )
+            .principal(principal_id)
+            .session(session_id)
+            .task(task_id)
+            .agent(agent_id)
+            .workspace(workspace_id)
+            .build(),
+            vec![
+                // Only for a principal this call is minting. Reinserting an
+                // existing one would fail the transaction and take the session
+                // with it.
+                StateMutation::InsertPrincipal(Box::new(principal)),
+            ]
+            .into_iter()
+            .take(usize::from(new_principal))
+            .chain(
+                // Likewise: the root profile is written once and reused by every
+                // session after the first.
+                [StateMutation::InsertAgentProfile(Box::new(profile))]
+                    .into_iter()
+                    .take(usize::from(new_profile)),
+            )
+            .chain([
+                StateMutation::InsertSession(Box::new(session)),
+                StateMutation::InsertTask(Box::new(task)),
+                StateMutation::InsertTaskState(Box::new(TaskState::initial(task_id, now))),
+                StateMutation::InsertAgent(Box::new(agent)),
+            ])
+            .collect(),
+        )?;
+
+        Ok(session_id)
     }
 }
 

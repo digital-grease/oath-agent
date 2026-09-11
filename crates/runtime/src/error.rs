@@ -8,7 +8,7 @@
 //! What is left is the set of things that mean the host itself could not do its
 //! job.
 
-use oath_core::ids::{SessionId, TaskId};
+use oath_core::ids::{PrincipalId, SessionId, TaskId};
 
 /// A host failure.
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +29,14 @@ pub enum RuntimeError {
     /// The session does not exist.
     #[error("session {0} not found")]
     SessionNotFound(SessionId),
+
+    /// The principal a caller named does not exist.
+    ///
+    /// Creating one implicitly would let a caller name any principal into
+    /// existence and work under it, which is authority arriving from a request
+    /// rather than from a grant.
+    #[error("principal {0} not found")]
+    PrincipalNotFound(PrincipalId),
 
     /// The session has no task to work on.
     #[error("session {0} has no current task")]
