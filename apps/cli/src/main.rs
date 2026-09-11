@@ -18,6 +18,23 @@
 //! against a workspace, and reading back the durable record — which is
 //! acceptance scenario, driven by hand.
 //!
+//! The design adds the daemon and the client side of the boundary. `daemon run`
+//! serves the client protocol; `--socket` sends a session command through a
+//! running daemon instead of opening the database in this process; and `session
+//! attach` is the basic shell that watches a session and prompts it.
+//!
+//! # Two paths, one meaning
+//!
+//! The design requires both an embedded runtime and a daemon-oriented one, the
+//! two to implement the same semantic contract. That is why the same subcommands
+//! serve both: a person types the same thing either way, and the flag decides
+//! which side of the socket the work happens on.
+//!
+//! `session show` and `events` deliberately read the database directly whichever
+//! mode is in use. Calls the CLI a thin runtime client "plus emergency/embedded
+//! commands", and being able to read durable state when no daemon is running is
+//! the point of those.
+//!
 //! # Every session says what it authorized
 //!
 //! `session prompt` prints the capabilities it granted before it runs anything.
@@ -43,6 +60,10 @@ use clap::{Parser, Subcommand};
 
 use oath_core::ids::{SessionId, TaskId};
 use oath_core::time::SystemClock;
+use oath_protocol::client::Client;
+use oath_protocol::command::{Request, Response, SessionCreateParams, SessionPromptParams};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::transport::Endpoint;
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
     tool_capabilities,
@@ -62,8 +83,11 @@ const FAILURE: u8 = 1;
     about = "Agent harness host runtime",
     long_about = "The host runtime for a model-agnostic persistent agent harness.\n\n\
                   `session` runs an agent loop against a workspace and `events` reads back \
-                  what it did. There is no live provider adapter yet, so a session is driven \
-                  by a model script."
+                  what it did. `daemon run` serves the same sessions to clients over a \
+                  socket, and `--socket` or `--daemon` sends a session command there \
+                  instead of running it here.\n\n\
+                  There is no live provider adapter yet, so a session is driven by a \
+                  model script."
 )]
 struct Cli {
     /// Override the data directory holding the database and artifact store.
@@ -73,6 +97,18 @@ struct Cli {
     /// Log filter, e.g. `info` or `oath_store=debug`.
     #[arg(long, global = true, default_value = "warn", value_name = "FILTER")]
     log: String,
+
+    /// Send session commands to a running daemon over this socket.
+    ///
+    /// Without it, a session command opens the database in this process
+    /// (embedded mode). With it, the work happens in the daemon and this
+    /// process is a protocol client.
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Use the daemon at its default socket.
+    #[arg(long, global = true, conflicts_with = "socket")]
+    daemon: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -101,6 +137,21 @@ enum Command {
 
     /// Read the durable event ledger.
     Events(EventArgs),
+
+    /// Run and inspect the host service.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Serve the client protocol until interrupted.
+    Run {
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Report whether a daemon is reachable, and what it negotiated.
+    Status,
 }
 
 /// What `session new` needs: somewhere to work, and nothing else.
@@ -126,9 +177,10 @@ struct RunArgs {
     /// A model script, in the scripted-model file form.
     ///
     /// There is no live provider adapter yet; this is how a person drives the
-    /// loop until one lands.
+    /// loop until one lands. Required wherever this process hosts the runtime,
+    /// and unused with `--socket`, where the daemon holds the model.
     #[arg(long, value_name = "FILE")]
-    model_script: PathBuf,
+    model_script: Option<PathBuf>,
 
     /// Capabilities to grant this turn, as `namespace.action`.
     ///
@@ -166,6 +218,19 @@ enum SessionCommand {
     Show {
         /// The session.
         session: SessionId,
+    },
+    /// Watch a session and prompt it, through a daemon.
+    ///
+    /// The basic shell. Closing it leaves the session running, and reopening it
+    /// hands back the position it left at, so the second run continues rather
+    /// than starting blank.
+    Attach {
+        /// The session.
+        session: SessionId,
+
+        /// Attach from the beginning of the session's history.
+        #[arg(long)]
+        from_start: bool,
     },
 }
 
@@ -235,6 +300,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
+    // Resolved once: every session command needs to know whether it is a client
+    // of a daemon or the host itself, and the two must not disagree within one
+    // invocation.
+    let remote = connection(cli)?;
     match &cli.command {
         Command::Version => {
             let protocol = oath_protocol::ProtocolVersion::CURRENT;
@@ -279,7 +348,53 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Session(SessionCommand::New { objective, run }) if remote.is_some() => {
+            let endpoint = remote.clone().expect("guarded above");
+            let created = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionCreate(SessionCreateParams {
+                        // No principal is named: this client has none to name,
+                        // and the host mints one rather than letting a request
+                        // choose the subject its work runs.
+                        principal_id: None,
+                        objective: objective.clone(),
+                    }))
+                    .await
+            })?;
+            if let Response::SessionCreate(result) = created {
+                println!("{}", result.session.session_id);
+            }
+            let _ = run;
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Prompt {
+            session,
+            instruction,
+            run,
+        }) if remote.is_some() => {
+            let endpoint = remote.clone().expect("guarded above");
+            // Authority is the daemon's to decide and to print: it is the
+            // process that will hold the grants. `--allow` and `--workspace`
+            // configure a daemon at `daemon run`, not one command at a time.
+            let _ = run;
+            let prompted = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionPrompt(SessionPromptParams {
+                        session_id: *session,
+                        text: instruction.clone(),
+                        attachments: Vec::new(),
+                    }))
+                    .await
+            })?;
+            if let Response::SessionPrompt(result) = prompted {
+                println!("recorded at {}", result.cursor);
+            }
+            Ok(())
+        }
+
         Command::Session(SessionCommand::New { objective, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
             // Creating a session records a principal, a root agent, a workspace
             // identity and a task contract. It invokes no model, so it is given
             // an empty script and no authority: neither would be used, and
@@ -288,7 +403,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 cli,
                 &RunArgs {
                     workspace: run.workspace.clone(),
-                    model_script: PathBuf::new(),
+                    model_script: None,
                     allow: vec!["filesystem.read".to_owned()],
                 },
             )?;
@@ -302,6 +417,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             instruction,
             run,
         }) => {
+            // This process is about to host the runtime, so it needs a model,
+            // and it must not be the second host writing the same state.
+            required_script(run)?;
+            refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
 
             // Printed before anything runs. Authorization auditable, and the
@@ -338,6 +457,64 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
         }
 
+        Command::Session(SessionCommand::Show { session }) if remote.is_some() => {
+            // Through the daemon: attach for the snapshot defines, then detach.
+            // Makes a detach a subscription change and nothing else, so this
+            // reads a session without touching what it is doing.
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            let snapshot = block_on_multi(async move {
+                let (client, _events) =
+                    Client::connect(&endpoint, "oath session show", Vec::new()).await?;
+                let attached = client
+                    .call(Request::SessionAttach(
+                        oath_protocol::command::SessionAttachParams {
+                            session_id,
+                            cursor: None,
+                        },
+                    ))
+                    .await?;
+                client
+                    .call(Request::SessionDetach(
+                        oath_protocol::command::SessionDetachParams { session_id },
+                    ))
+                    .await?;
+                match attached {
+                    Response::SessionAttach(result) => Ok(result.snapshot),
+                    other => Err(CliError::UnexpectedResponse {
+                        method: other.method().as_str(),
+                    }),
+                }
+            })?;
+            print_snapshot(&snapshot);
+            Ok(())
+        }
+
+        Command::Task(TaskCommand::Show { task }) if remote.is_some() => {
+            let endpoint = remote.clone().expect("guarded above");
+            let task_id = *task;
+            let inspected = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::TaskInspect(
+                        oath_protocol::command::TaskInspectParams { task_id },
+                    ))
+                    .await
+            })?;
+            if let Response::TaskInspect(result) = inspected {
+                println!("task      {}", result.task.task_id);
+                println!("objective {}", result.task.objective);
+                println!("status    {:?}", result.task.status);
+                match result.assigned_agent_id {
+                    Some(agent) => println!("agent     {agent}"),
+                    None => println!("agent     none"),
+                }
+                for child in &result.children {
+                    println!("child     {} {:?}", child.task_id, child.status);
+                }
+            }
+            Ok(())
+        }
+
         Command::Session(SessionCommand::Show { session }) => {
             let db = Arc::new(open_database(cli)?);
             let reader = db.reader().map_err(CliError::Store)?;
@@ -364,6 +541,110 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => println!("task      none"),
             }
             Ok(())
+        }
+
+        Command::Session(SessionCommand::Attach {
+            session,
+            from_start,
+        }) => {
+            let endpoint = match remote.clone() {
+                Some(endpoint) => endpoint,
+                None => default_endpoint(cli)?,
+            };
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            // `BEGINNING`, not `None`. They are different requests: a
+            // missing cursor asks for no replay at all and the server answers
+            // with the snapshot alone, which is the opposite of what this flag
+            // says it does.
+            let resume = if *from_start {
+                Some(oath_protocol::cursor::EventCursor::BEGINNING)
+            } else {
+                read_cursor(&data_dir, *session)
+            };
+            let outcome = block_on_multi(async move {
+                let (client, events) = Client::connect(
+                    &endpoint,
+                    "oath session attach",
+                    vec![oath_protocol::envelope::ClientCapability::SupportsMarkdown],
+                )
+                .await?;
+                let shell = oath_tui::Shell::new(Arc::new(client), *session);
+                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
+                shell
+                    .run(events, tokio::io::stdin(), &mut renderer, resume)
+                    .await
+                    .map_err(CliError::from)
+            })?;
+            // The position is the client's own state, kept beside the client
+            // rather than in the ledger: puts nothing a frontend owns into
+            // canonical state, makes the cursor opaque to us.
+            if let Some(cursor) = outcome.cursor {
+                write_cursor(&data_dir, *session, cursor)?;
+            }
+            Ok(())
+        }
+
+        Command::Daemon(DaemonCommand::Run { run }) => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let endpoint = match remote.clone() {
+                Some(endpoint) => endpoint,
+                None => default_endpoint(cli)?,
+            };
+            let config = oath_daemon::DaemonConfig::new(
+                endpoint.clone(),
+                data_dir,
+                runtime_config(&run.workspace, Some(required_script(run)?), &run.allow)?,
+            );
+            println!("serving {}", endpoint.describe());
+            block_on_multi(async move {
+                let daemon = oath_daemon::Daemon::open(&config)?;
+                let shutdown = oath_daemon::Shutdown::new();
+                let interrupt = shutdown.clone();
+                // A graceful stop notifies clients and winds the workers down.
+                // Both the interactive stop and the one a service manager sends
+                // are graceful; only an unhandled kill is not, and the operation
+                // journal is what covers that.
+                tokio::spawn(async move {
+                    wait_for_stop().await;
+                    interrupt.trigger();
+                });
+                daemon.serve(&config.endpoint, shutdown).await?;
+                Ok(())
+            })
+        }
+
+        Command::Daemon(DaemonCommand::Status) => {
+            let endpoint = match remote.clone() {
+                Some(endpoint) => endpoint,
+                None => default_endpoint(cli)?,
+            };
+            match block_on_multi(async move {
+                let (client, _events) =
+                    Client::connect(&endpoint, "oath daemon status", Vec::new()).await?;
+                let negotiated = client.negotiated().clone();
+                client.close().await;
+                Ok(negotiated)
+            }) {
+                Ok(negotiated) => {
+                    println!("server   {}", negotiated.server_name);
+                    println!(
+                        "protocol {}.{}",
+                        negotiated.protocol.major, negotiated.protocol.minor
+                    );
+                    for capability in &negotiated.capabilities {
+                        println!("offers   {capability:?}");
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    // Not reachable is an answer, not a crash: asking whether a
+                    // daemon is running is the point of the command.
+                    println!("not running ({error})");
+                    Ok(())
+                }
+            }
         }
 
         Command::Task(TaskCommand::Show { task }) => {
@@ -409,6 +690,167 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
+/// Print the snapshot defines.
+fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
+    println!("session   {}", snapshot.session.session_id);
+    println!("principal {}", snapshot.session.principal_id);
+    println!("status    {:?}", snapshot.session.status);
+    for agent in &snapshot.agents {
+        println!("agent     {} {:?}", agent.agent_id, agent.status);
+    }
+    match &snapshot.root_task {
+        Some(task) => {
+            println!("task      {}", task.task_id);
+            println!("objective {}", task.objective);
+            println!("progress  {:?}", task.status);
+        }
+        None => println!("task      none"),
+    }
+    for task in &snapshot.active_tasks {
+        if snapshot
+            .root_task
+            .as_ref()
+            .is_none_or(|root| root.task_id != task.task_id)
+        {
+            println!("active    {} {:?}", task.task_id, task.status);
+        }
+    }
+    if let Some(turn) = snapshot.current_turn_id {
+        println!("turn      {turn}");
+    }
+    println!(
+        "usage     {} in / {} out over {} invocation(s){}",
+        snapshot.usage.input_tokens,
+        snapshot.usage.output_tokens,
+        snapshot.usage.invocations,
+        match snapshot.usage.cost_micros {
+            Some(cost) => format!(", {cost} micro-units"),
+            None => ", cost not reported".to_owned(),
+        }
+    );
+    println!("cursor    {}", snapshot.cursor);
+}
+
+/// Refuse an embedded command while a daemon is serving the same state.
+///
+/// Two hosts writing one database is not a race the store loses — `TaskState`
+/// carries an optimistic version, so the loser is refused rather than
+/// overwritten — but it is a session running under two supervisors, with the
+/// daemon's clients told nothing about half of it. The daemon the canonical
+/// writer; this is the CLI declining to be a second one by accident.
+fn refuse_if_a_daemon_is_serving(cli: &Cli) -> Result<(), CliError> {
+    let Ok(endpoint) = default_endpoint(cli) else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    if let oath_protocol::transport::Endpoint::UnixSocket(path) = &endpoint
+        && std::os::unix::net::UnixStream::connect(path).is_ok()
+    {
+        return Err(CliError::DaemonIsServing {
+            endpoint: endpoint.describe(),
+        });
+    }
+    Ok(())
+}
+
+/// The endpoint a session command should use, if any.
+///
+/// Absent means embedded: the command opens the database in this process.
+/// `--socket` names one explicitly; `--daemon` asks for the default one, which
+/// is the same endpoint `daemon run` binds when nobody says otherwise.
+fn connection(cli: &Cli) -> Result<Option<Endpoint>, CliError> {
+    if let Some(path) = cli.socket.clone() {
+        return Ok(Some(Endpoint::UnixSocket(path)));
+    }
+    if cli.daemon {
+        return default_endpoint(cli).map(Some);
+    }
+    Ok(None)
+}
+
+/// Where a daemon listens when nobody said.
+///
+/// Puts the socket in the user runtime directory, which is where a thing that
+/// dies with the process belongs.
+fn default_endpoint(cli: &Cli) -> Result<Endpoint, CliError> {
+    let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    let runtime_dir = paths::runtime_dir(None, &data_dir);
+    Ok(Endpoint::UnixSocket(paths::socket_path(&runtime_dir)))
+}
+
+/// Where a client keeps the position it left off at.
+///
+/// One file per session, beside the client's own state rather than in the
+/// ledger. A cursor is opaque to a client: this stores the text the server gave
+/// and hands the same text back, and a stored form the server no longer issues
+/// fails to parse and is treated as no position at all.
+fn cursor_path(data_dir: &std::path::Path, session: SessionId) -> PathBuf {
+    data_dir.join("clients").join(format!("{session}.cursor"))
+}
+
+fn read_cursor(data_dir: &std::path::Path, session: SessionId) -> Option<EventCursor> {
+    std::fs::read_to_string(cursor_path(data_dir, session))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn write_cursor(
+    data_dir: &std::path::Path,
+    session: SessionId,
+    cursor: EventCursor,
+) -> Result<(), CliError> {
+    let path = cursor_path(data_dir, session);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| CliError::Io {
+            what: parent.display().to_string(),
+            source,
+        })?;
+    }
+    std::fs::write(&path, cursor.to_string()).map_err(|source| CliError::Io {
+        what: path.display().to_string(),
+        source,
+    })
+}
+
+/// The runtime configuration a host-side command supplies.
+///
+/// `model_script` is `None` only for a command that invokes no model: an empty
+/// script makes an unplanned model call fail loudly, which is what the scripted
+/// model is for.
+fn runtime_config(
+    workspace: &std::path::Path,
+    model_script: Option<&std::path::Path>,
+    allow: &[String],
+) -> Result<RuntimeConfig, CliError> {
+    let script = match model_script {
+        Some(path) => std::fs::read_to_string(path).map_err(|source| CliError::Io {
+            what: path.display().to_string(),
+            source,
+        })?,
+        None => "{\"turns\":[]}".to_owned(),
+    };
+    // The default is the set tools need. It is a default the *host* applies,
+    // not one the runtime assumes: `RuntimeConfig` grants nothing until
+    // something asks.
+    let allow: Vec<String> = if allow.is_empty() {
+        tool_capabilities().into_iter().map(str::to_owned).collect()
+    } else {
+        allow.to_vec()
+    };
+    RuntimeConfig::new(workspace, ModelSource::Scripted { script })
+        .granting(allow)
+        .map_err(CliError::Runtime)
+}
+
+/// The model script a command that hosts the runtime must have been given.
+fn required_script(run: &RunArgs) -> Result<&std::path::Path, CliError> {
+    run.model_script
+        .as_deref()
+        .ok_or(CliError::ModelScriptRequired)
+}
+
 fn open_database(cli: &Cli) -> Result<Database, CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
     Database::open(DatabaseConfig::new(paths::database_path(&data_dir))).map_err(CliError::Store)
@@ -433,29 +875,72 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         .map_err(CliError::Store)?,
     );
 
-    // An empty path means no model is needed for this command.
-    let script = if run.model_script.as_os_str().is_empty() {
-        "{\"turns\":[]}".to_owned()
-    } else {
-        std::fs::read_to_string(&run.model_script).map_err(|source| CliError::Io {
-            what: run.model_script.display().to_string(),
-            source,
-        })?
-    };
-    // The default is the set tools need. It is a default the *host* applies,
-    // not one the runtime assumes: `RuntimeConfig` grants nothing until
-    // something asks.
-    let allow: Vec<String> = if run.allow.is_empty() {
-        tool_capabilities().into_iter().map(str::to_owned).collect()
-    } else {
-        run.allow.clone()
-    };
-
-    let config = RuntimeConfig::new(&run.workspace, ModelSource::Scripted { script })
-        .granting(allow)
-        .map_err(CliError::Runtime)?;
+    let config = runtime_config(&run.workspace, run.model_script.as_deref(), &run.allow)?;
 
     InProcessSessionRuntime::new(db, writer, artifacts, clock, config).map_err(CliError::Runtime)
+}
+
+/// Wait for whichever stop signal arrives first.
+///
+/// `SIGINT` is a person at a terminal; `SIGTERM` is a service manager. Treating
+/// only the first as graceful would make every managed shutdown look like a
+/// crash to the recovery pass.
+async fn wait_for_stop() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(stream) => stream,
+                // Without a handler the default disposition still stops the
+                // process; what is lost is the graceful path, not the stop.
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Run a future to completion on a multi-threaded runtime.
+///
+/// The daemon and the shell both need one: a turn does synchronous SQLite work
+/// inside an async call, and on a single-threaded runtime that would stall every
+/// other connection while it ran — which is exactly what and its invariant 3
+/// forbid.
+fn block_on_multi<T>(
+    future: impl std::future::Future<Output = Result<T, CliError>>,
+) -> Result<T, CliError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| CliError::Io {
+            what: "async runtime".to_owned(),
+            source,
+        })?
+        .block_on(future)
+}
+
+/// Connect, run one call, and close.
+fn block_on_client<F, Fut>(endpoint: &Endpoint, call: F) -> Result<Response, CliError>
+where
+    F: FnOnce(Arc<Client>) -> Fut,
+    Fut: std::future::Future<Output = Result<Response, oath_protocol::ClientError>>,
+{
+    let endpoint = endpoint.clone();
+    block_on_multi(async move {
+        let (client, _events) = Client::connect(&endpoint, "oath", Vec::new()).await?;
+        let client = Arc::new(client);
+        let response = call(Arc::clone(&client)).await?;
+        Ok(response)
+    })
 }
 
 /// Run a future to completion on a single-threaded runtime.
@@ -558,6 +1043,30 @@ enum CliError {
 
     #[error("the turn ended {outcome} rather than completing")]
     TurnDidNotComplete { outcome: String },
+
+    #[error(
+        "this command runs the agent in this process and needs --model-script; \
+         with --socket the daemon supplies the model"
+    )]
+    ModelScriptRequired,
+
+    #[error(
+        "a daemon is already serving this state at {endpoint}; run the command with --daemon, \
+         or stop the daemon to work in this process"
+    )]
+    DaemonIsServing { endpoint: String },
+
+    #[error("the host answered {method} to a different request")]
+    UnexpectedResponse { method: &'static str },
+
+    #[error(transparent)]
+    Client(#[from] oath_protocol::ClientError),
+
+    #[error(transparent)]
+    Daemon(#[from] oath_daemon::DaemonError),
+
+    #[error(transparent)]
+    Shell(#[from] oath_tui::ShellError),
 }
 
 #[cfg(test)]

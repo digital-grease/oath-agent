@@ -19,10 +19,12 @@ workspace = true
 
 [dependencies]
 oath-core = { workspace = true }
+oath-daemon = { workspace = true }
 oath-protocol = { workspace = true }
 oath-runtime = { workspace = true }
 oath-store = { workspace = true }
 oath-telemetry = { workspace = true }
+oath-tui = { workspace = true }
 
 clap = { workspace = true }
 thiserror = { workspace = true }
