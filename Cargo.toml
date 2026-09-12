@@ -79,6 +79,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 zstd = "0.13"
 
+# JSON Schema validation for structured output.
+#
+# `default-features = false` is load-bearing, not tidiness. The default feature
+# set pulls in `resolve-http`, `resolve-file` and `reqwest`, which would give the
+# validator implicit network and filesystem `$ref` resolution: a schema could
+# reach out to a URL, or read a local path, at validation time. The design
+# forbids that, and external schema resources, if they are ever supported, come
+# through an explicit host-controlled resolver instead.
+#
+# The crate is an implementation choice and is deliberately replaceable. What is
+# decided at the architecture layer is Draft 2020-12 and the validation
+# behaviour, not this dependency; `oath_inference::validation` is the seam.
+jsonschema = { version = "0.56", default-features = false }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

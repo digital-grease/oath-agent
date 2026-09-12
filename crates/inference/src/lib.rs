@@ -49,6 +49,7 @@ pub mod error;
 pub mod routing;
 pub mod script;
 pub mod scripted;
+pub mod validation;
 
 pub use catalog::{ModelRegistry, RegisteredDeployment};
 pub use contract::{

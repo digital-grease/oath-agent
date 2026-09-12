@@ -90,6 +90,44 @@ FORBIDDEN_IN_CORE: dict[str, str] = {
 }
 
 
+# Dependencies that must never be declared with their default features, and why.
+#
+# A feature flag is not a style choice when the defaults change what the code is
+# allowed to reach. `jsonschema`'s defaults include `resolve-http`,
+# `resolve-file` and `reqwest`: with them on, validating a schema can fetch a URL
+# or read a path chosen by whoever wrote the schema, from inside the host, at
+# validation time. The design forbids that, and a schema crossing a provider
+# boundary is untrusted input, so the flag is the difference between a validator
+# and a request-forgery primitive. Checked here because `cargo add` restores
+# defaults silently.
+NO_DEFAULT_FEATURES: dict[str, str] = {
+    'jsonschema': 'default features add HTTP and filesystem $ref resolution',
+}
+
+
+def check_no_default_features(problems: list[str]) -> None:
+    # The workspace root included: that is where a workspace dependency is
+    # actually declared, and it is the manifest `crate_manifests()` leaves out.
+    for manifest in [REPO / 'Cargo.toml', *crate_manifests()]:
+        text = manifest.read_text()
+        for name, why in NO_DEFAULT_FEATURES.items():
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped.startswith(f'{name} ') and not stripped.startswith(f'{name}='):
+                    continue
+                if '=' not in stripped:
+                    continue
+                # A workspace re-export carries the setting at the workspace root,
+                # which this same loop checks when it reaches the root manifest.
+                if 'workspace = true' in stripped:
+                    continue
+                if 'default-features = false' not in stripped:
+                    problems.append(
+                        f'{manifest}: `{name}` must be declared with '
+                        f'default-features = false ({why})'
+                    )
+
+
 def crate_manifests() -> list[Path]:
     return sorted(
         [*(REPO / "crates").glob("*/Cargo.toml"), *(REPO / "apps").glob("*/Cargo.toml")]
@@ -168,6 +206,8 @@ def main() -> int:
 
     for missing in sorted(set(ALLOWED) - seen):
         problems.append(f"{missing}: named in the dependency policy but no crate was found")
+
+    check_no_default_features(problems)
 
     if problems:
         print("dependency direction violations:", file=sys.stderr)
