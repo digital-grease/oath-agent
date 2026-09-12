@@ -182,6 +182,30 @@ pub enum NormalizationError {
         /// How many arrived.
         count: usize,
     },
+    /// More than one [`InferenceOutputItem::Refusal`] in one result.
+    ///
+    /// A result carries at most one refusal, for the same reason it carries at
+    /// most one structured output. Two accounts of declining are two answers to
+    /// one question.
+    #[error("the result carried {count} refusals; at most one is permitted")]
+    MultipleRefusals {
+        /// How many arrived.
+        count: usize,
+    },
+    /// A refusal beside work the refusal contradicts.
+    ///
+    /// A refusal to sit beside `AssistantText` and a `ReasoningSummary`, which
+    /// explain a declining rather than contradict it. It does not allow one
+    /// beside a `ToolCall` or a `StructuredOutput`: the model has both declined
+    /// and produced the thing it declined to produce, and acting on either half
+    /// is a guess about which it meant. Dispatching the tool call would be the
+    /// worse guess, because a refusal is the one signal that should stop an
+    /// effect.
+    #[error("the result carried a refusal beside {beside}; the two are never permitted together")]
+    RefusalBesideWork {
+        /// What the refusal arrived with.
+        beside: &'static str,
+    },
 }
 
 /// Interpret a whole model result.
@@ -198,6 +222,32 @@ pub fn interpret(result: &InferenceResult) -> Result<InterpretedOutput, Normaliz
         .iter()
         .filter(|item| matches!(item, InferenceOutputItem::StructuredOutput { .. }))
         .count();
+    let refusals = result
+        .items
+        .iter()
+        .filter(|item| matches!(item, InferenceOutputItem::Refusal { .. }))
+        .count();
+    let tool_calls = result
+        .items
+        .iter()
+        .filter(|item| matches!(item, InferenceOutputItem::ToolCall(_)))
+        .count();
+    if refusals > 1 {
+        return Err(NormalizationError::MultipleRefusals { count: refusals });
+    }
+    // Checked before the structured-output cardinality, so a refusal arriving
+    // beside two structured outputs is reported as the contradiction it is
+    // rather than as a counting problem.
+    if refusals > 0 && tool_calls > 0 {
+        return Err(NormalizationError::RefusalBesideWork {
+            beside: "a tool call",
+        });
+    }
+    if refusals > 0 && structured > 0 {
+        return Err(NormalizationError::RefusalBesideWork {
+            beside: "a structured output",
+        });
+    }
     if structured > 1 {
         return Err(NormalizationError::MultipleStructuredOutputs { count: structured });
     }

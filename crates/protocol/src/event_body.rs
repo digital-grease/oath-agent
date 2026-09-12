@@ -76,6 +76,13 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "cost_micros": completed.usage.cost_micros,
                 "provider_reported": completed.usage.provider_reported,
             },
+            // Absent from the frame when absent from the event: a client that
+            // sees no mechanism is being told no structured value was produced,
+            // which is different from being told one was produced some default
+            // way.
+            "structured_output_mechanism": completed
+                .structured_output_mechanism
+                .map(crate::dto::StructuredOutputMechanism::from),
         })),
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,
@@ -173,6 +180,45 @@ mod tests {
         let body = body(&event).expect("an exposed event has a body");
         assert_eq!(body["status"], "FAILED");
         assert_eq!(body["outcome"], "BUDGET_EXHAUSTED");
+    }
+
+    #[test]
+    fn the_structured_output_mechanism_crosses_as_a_wire_vocabulary() {
+        // The design exposes provenance so a consumer can tell how a value was
+        // produced. Crosses as a converted vocabulary, not as the domain enum,
+        // which is why `dto::StructuredOutputMechanism` exists and why adding a
+        // domain variant is a compile error over there.
+        let completed = |mechanism| {
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id: oath_core::ids::InvocationId::generate(),
+                    finish_reason: oath_core::inference::FinishReason::Stop,
+                    usage: oath_core::inference::Usage::default(),
+                    structured_output_mechanism: mechanism,
+                },
+            )
+        };
+
+        let parsed = body(&completed(Some(
+            oath_core::inference::StructuredOutputMechanism::FallbackParsed,
+        )))
+        .expect("an exposed event has a body");
+        assert_eq!(parsed["structured_output_mechanism"], "FALLBACK_PARSED");
+
+        let constrained = body(&completed(Some(
+            oath_core::inference::StructuredOutputMechanism::ProviderConstrained,
+        )))
+        .expect("an exposed event has a body");
+        assert_eq!(
+            constrained["structured_output_mechanism"],
+            "PROVIDER_CONSTRAINED"
+        );
+
+        // Absent, not defaulted. A client seeing no mechanism is being told no
+        // structured value was produced, which is a different claim from one
+        // produced some default way.
+        let none = body(&completed(None)).expect("an exposed event has a body");
+        assert!(none["structured_output_mechanism"].is_null());
     }
 
     #[test]

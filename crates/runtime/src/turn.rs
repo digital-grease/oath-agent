@@ -504,6 +504,15 @@ impl TurnRunner<'_> {
                             provider_request_id: None,
                             provider_response_id: None,
                             provider_state_ref: None,
+                            // Absent at the start and, in this build, at the
+                            // end: nothing requests a schema yet, and the
+                            // validation path describes lands with the first
+                            // live adapter. They are on the record now so that
+                            // milestone fills a decided field rather than
+                            // deciding one.
+                            structured_output_mechanism: None,
+                            output_schema_artifact_ref: None,
+                            output_schema_digest: None,
                         },
                     ))],
                 )?
@@ -625,8 +634,19 @@ impl TurnRunner<'_> {
             }
 
             // A refusal is provider output, not a harness action. It ends the
-            // turn because there is nothing to continue from, and it is not an
-            // availability failure so it must not look like one.
+            // turn because there is nothing to continue from.
+            //
+            // `REFUSED`, not `TURN_COMPLETE`: the loop stopped because the model
+            // declined, and a reader who cannot tell that apart from a turn that
+            // answered has lost the distinction turns on. It is not `FAILED`
+            // either. Nothing malfunctioned, the provider answered, the
+            // invocation is `COMPLETED`, and `LoopOutcome::Refused` maps to
+            // `TurnStatus::Completed` for exactly that reason.
+            //
+            // `interpret` has already refused a refusal beside a tool call, so
+            // reaching here with actions outstanding is impossible; the guard
+            // stays because this function must not depend on the order of
+            // checks in another.
             if let Some(message) = &interpreted.refusal
                 && !interpreted.has_actions()
             {
@@ -637,7 +657,10 @@ impl TurnRunner<'_> {
                 if !interpreted.has_answer() {
                     progress.assistant_message = Some(message.clone());
                 }
-                return Ok(LoopOutcome::TurnComplete);
+                // The task is deliberately not touched. A refusal leaves it
+                // exactly as it was, unsatisfied, and what happens next is task
+                // policy rather than this loop's guess.
+                return Ok(LoopOutcome::Refused);
             }
 
             if acted.every_action_refused && !interpreted.has_answer() {
@@ -1064,6 +1087,12 @@ impl TurnRunner<'_> {
                             finish_reason: finish_reason
                                 .unwrap_or_else(|| InvocationCompletion::reason_for(status)),
                             usage,
+                            // Nothing requests a schema in this build, so no
+                            // structured value is produced and there is no
+                            // mechanism to record. The field exists now so the
+                            // milestone that lands the validator fills a decided
+                            // one rather than deciding it.
+                            structured_output_mechanism: None,
                         },
                     ),
                 )

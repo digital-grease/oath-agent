@@ -693,6 +693,12 @@ pub enum TurnOutcome {
     Cancelled,
     /// It could not continue.
     Failed,
+    /// The model declined to answer.
+    ///
+    /// Not a failure and not an outage: the provider answered, and the answer
+    /// was a refusal. A client that rendered this as an error would be telling a
+    /// person the system broke when it worked.
+    Refused,
 }
 
 impl From<oath_core::session::LoopOutcome> for TurnOutcome {
@@ -706,6 +712,33 @@ impl From<oath_core::session::LoopOutcome> for TurnOutcome {
             O::PolicyBlocked => Self::PolicyBlocked,
             O::Cancelled => Self::Cancelled,
             O::Failed => Self::Failed,
+            O::Refused => Self::Refused,
+        }
+    }
+}
+
+/// How a structured value was produced, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]. Not two levels
+/// of trust: puts both production paths through the same host validation, so a
+/// value a client is shown satisfied its schema whichever produced it. What
+/// this supports is diagnosis and review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StructuredOutputMechanism {
+    /// The provider constrained its own output to the requested schema.
+    ProviderConstrained,
+    /// The provider could not, policy permitted a fallback, and the host
+    /// extracted the value by deterministic parsing.
+    FallbackParsed,
+}
+
+impl From<oath_core::inference::StructuredOutputMechanism> for StructuredOutputMechanism {
+    fn from(mechanism: oath_core::inference::StructuredOutputMechanism) -> Self {
+        use oath_core::inference::StructuredOutputMechanism as M;
+        match mechanism {
+            M::ProviderConstrained => Self::ProviderConstrained,
+            M::FallbackParsed => Self::FallbackParsed,
         }
     }
 }
@@ -780,6 +813,8 @@ pub struct Vocabularies {
     pub turn_outcome: TurnOutcome,
     /// See [`ReasoningEffort`].
     pub reasoning_effort: ReasoningEffort,
+    /// See [`StructuredOutputMechanism`].
+    pub structured_output_mechanism: StructuredOutputMechanism,
     /// See [`crate::event_name::PublicEvent`].
     pub public_event: crate::event_name::PublicEvent,
 }

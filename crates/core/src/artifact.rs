@@ -306,6 +306,14 @@ pub enum ArtifactRole {
     Input,
     /// The referencing record's serialized output.
     Output,
+    /// The output schema an inference was validated against.
+    ///
+    /// Distinct from [`Self::Input`]: the schema is not what the model was
+    /// given, it is the contract its answer had to satisfy. An invocation that
+    /// names one is retaining it, and ordinary artifact collection must not take
+    /// it while that invocation is retained, because a validation nobody can
+    /// reproduce is a validation nobody can audit.
+    InferenceOutputSchema,
 }
 
 /// A typed reference from a durable record to an artifact.

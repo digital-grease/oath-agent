@@ -143,6 +143,22 @@ pub enum LoopOutcome {
     /// Not a failure of the work either: the same continuation may proceed once
     /// the missing authority is granted.
     PolicyBlocked,
+    /// The model declined to answer.
+    ///
+    /// A semantic outcome of inference, not an availability failure and not a
+    /// runtime failure (`LOCKED`). The provider answered, the invocation is
+    /// `COMPLETED`, and the turn reached [`TurnStatus::Completed`]: nothing
+    /// malfunctioned, and the answer was a declining to answer.
+    ///
+    /// Distinct from [`Self::PolicyBlocked`], which is *this host's* authority
+    /// refusing an action, and from [`Self::Failed`], which is something not
+    /// working. Collapsing any of the three into another would make a refusal
+    /// look like an outage, the consequence: cycling models to obtain a
+    /// different answer.
+    ///
+    /// A refused turn produces no successful task deliverable. What the task
+    /// does next is task policy, not this outcome's business.
+    Refused,
 }
 
 impl LoopOutcome {
@@ -155,7 +171,11 @@ impl LoopOutcome {
     #[must_use]
     pub const fn turn_status(self) -> TurnStatus {
         match self {
-            Self::TurnComplete | Self::TaskComplete => TurnStatus::Completed,
+            // `Refused` completes: the provider answered and the loop did what
+            // it was asked. A declining answer is a result, and recording it as
+            // a failed turn would put a working system's ordinary output in the
+            // same bucket as an outage.
+            Self::TurnComplete | Self::TaskComplete | Self::Refused => TurnStatus::Completed,
             Self::Waiting => TurnStatus::Waiting,
             Self::Cancelled => TurnStatus::Cancelled,
             Self::Failed | Self::BudgetExhausted | Self::PolicyBlocked => TurnStatus::Failed,
@@ -179,6 +199,7 @@ impl LoopOutcome {
             Self::Failed,
             Self::BudgetExhausted,
             Self::PolicyBlocked,
+            Self::Refused,
         ]
     }
 }
@@ -270,7 +291,7 @@ mod tests {
         }
         assert_eq!(
             LoopOutcome::all().len(),
-            7,
+            8,
             "this list is closed"
         );
     }

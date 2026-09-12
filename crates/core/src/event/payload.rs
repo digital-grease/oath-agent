@@ -22,7 +22,7 @@ use crate::ids::{
     ArtifactId, ContextDemandId, ContextManifestId, DeploymentId, EventId, InferenceIntentId,
     InvocationId, ModelId, OperationId, PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId,
 };
-use crate::inference::{FinishReason, ReasoningIntensity, Usage};
+use crate::inference::{FinishReason, ReasoningIntensity, StructuredOutputMechanism, Usage};
 use crate::operation::{OperationStatus, RecoveryStrategy};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
@@ -235,6 +235,14 @@ pub struct InferenceInvocationCompleted {
     pub finish_reason: FinishReason,
     /// Token and cost accounting.
     pub usage: Usage,
+    /// How a structured value was produced, if one was.
+    ///
+    /// Absent when the invocation produced no structured output, which is the
+    /// ordinary case. Recorded on the completion rather than left to be inferred
+    /// from a capability claim later: a claim says what a deployment *can* do,
+    /// and this says what happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output_mechanism: Option<StructuredOutputMechanism>,
 }
 
 /// The model asked for a tool.
@@ -512,6 +520,7 @@ mod tests {
                 invocation_id: InvocationId::generate(),
                 finish_reason: FinishReason::Stop,
                 usage: Usage::default(),
+                structured_output_mechanism: None,
             }),
             DomainEvent::ToolCallRequested(ToolCallRequested {
                 operation_id: OperationId::generate(),

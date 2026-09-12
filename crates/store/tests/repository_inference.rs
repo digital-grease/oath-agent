@@ -11,6 +11,7 @@ mod common;
 
 use common::{Bootstrap, Harness};
 
+use oath_core::artifact::ArtifactKind;
 use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
     ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate, Fidelity, FragmentKind,
@@ -20,11 +21,14 @@ use oath_core::event::{
     ContextCompiled, ContextDemandPlanned, DomainEvent, EventEnvelope, GlobalSeq,
     InferenceInvocationCompleted, InferenceInvocationStarted, NewEvent, RouteSelected, StreamRef,
 };
+use oath_core::ids::ArtifactId;
 use oath_core::ids::{DeploymentId, InvocationId, ModelId, RouteDecisionId, TurnId};
 use oath_core::inference::{
     CandidateScore, FinishReason, InferenceInvocation, InvocationStatus, Modality,
-    ProviderStateRef, ReasoningIntensity, RouteDecision, RouteExclusion, Usage,
+    ProviderStateRef, ReasoningIntensity, RouteDecision, RouteExclusion, StructuredOutputMechanism,
+    Usage,
 };
+use oath_store::artifact::{ArtifactCatalog, ArtifactStore, PutRequest, SqliteArtifactCatalog};
 use oath_store::repository::{inference, projection};
 use oath_store::{EventStore, SqliteEventStore, StateMutation, StoreError, StoreResult};
 
@@ -182,6 +186,9 @@ fn an_invocation(
             route_decision_id: route.id,
             handle: handle.to_owned(),
         }),
+        structured_output_mechanism: None,
+        output_schema_artifact_ref: None,
+        output_schema_digest: None,
     }
 }
 
@@ -305,6 +312,7 @@ fn commit_completion(
                 invocation_id,
                 finish_reason,
                 usage: Usage::default(),
+                structured_output_mechanism: None,
             }),
         )
         .id(h.world.next_id())
@@ -844,6 +852,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                     invocation_id: pass.invocation.id,
                     finish_reason: FinishReason::ToolCall,
                     usage,
+                    structured_output_mechanism: None,
                 }),
             )
             .id(h.world.next_id())
@@ -890,6 +899,138 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
         stored.provider_state_ref, pass.invocation.provider_state_ref,
         "completing an invocation leaves the non-authoritative handle alone"
     );
+}
+
+#[test]
+fn the_structured_output_contract_survives_a_round_trip() {
+    // The mechanism that produced a structured value, and the exact schema it
+    // was validated against, are durable. A digest alone would not do, because
+    // it establishes identity and cannot be validated against, so the artifact
+    // reference and the digest are stored together and read back together.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let pass = commit_pass(&h, &b, turn_id, None);
+
+    let reader = h.db.reader().expect("open a reader");
+    let stored = inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read the invocation back")
+        .expect("the invocation was committed");
+
+    // The ordinary case first: no schema was requested, so all three are absent
+    // together rather than one of them carrying a default.
+    assert_eq!(
+        stored.structured_output_mechanism, None,
+        "an invocation that asked for no schema records no mechanism"
+    );
+    assert_eq!(stored.output_schema_artifact_ref, None);
+    assert_eq!(stored.output_schema_digest, None);
+
+    // And the case the fields exist for.
+    let schema = ArtifactId::generate();
+    let recorded = InferenceInvocation {
+        id: h.world.next_id(),
+        structured_output_mechanism: Some(StructuredOutputMechanism::FallbackParsed),
+        output_schema_artifact_ref: Some(schema),
+        output_schema_digest: Some("blake3:0123456789abcdef".to_owned()),
+        ..stored
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(recorded.id),
+                h.now(),
+                DomainEvent::InferenceInvocationStarted(
+                    oath_core::event::InferenceInvocationStarted {
+                        invocation_id: recorded.id,
+                        route_decision_id: recorded.route_decision_id,
+                        context_manifest_id: recorded.context_manifest_id,
+                    },
+                ),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .agent(b.agent_id)
+            .build(),
+            vec![StateMutation::InsertInferenceInvocation(Box::new(
+                recorded.clone(),
+            ))],
+        )
+        .expect("commit a second invocation carrying a schema contract");
+
+    let back = inference::get_invocation(&reader, recorded.id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(
+        back.structured_output_mechanism,
+        Some(StructuredOutputMechanism::FallbackParsed),
+        "how the value was produced is durable, not inferred later from a capability claim"
+    );
+    assert_eq!(
+        back.output_schema_artifact_ref,
+        Some(schema),
+        "and so is the exact contract it was validated against"
+    );
+    assert_eq!(
+        back.output_schema_digest.as_deref(),
+        Some("blake3:0123456789abcdef"),
+        "with the digest beside it, for identity and integrity"
+    );
+}
+
+#[test]
+fn every_structured_output_mechanism_survives_a_round_trip() {
+    // The closed vocabulary, each value through storage. A mechanism that came
+    // back as the other one would make an old invocation claim a provider had
+    // constrained output it had only parsed.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    for mechanism in [
+        StructuredOutputMechanism::ProviderConstrained,
+        StructuredOutputMechanism::FallbackParsed,
+    ] {
+        let turn_id = common::turn_id(&h.world);
+        let pass = commit_pass(&h, &b, turn_id, None);
+        let reader = h.db.reader().expect("open a reader");
+        let started = inference::get_invocation(&reader, pass.invocation.id)
+            .expect("read")
+            .expect("there");
+        let recorded = InferenceInvocation {
+            id: h.world.next_id(),
+            structured_output_mechanism: Some(mechanism),
+            ..started
+        };
+        h.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::inference(recorded.id),
+                    h.now(),
+                    DomainEvent::InferenceInvocationStarted(
+                        oath_core::event::InferenceInvocationStarted {
+                            invocation_id: recorded.id,
+                            route_decision_id: recorded.route_decision_id,
+                            context_manifest_id: recorded.context_manifest_id,
+                        },
+                    ),
+                )
+                .id(h.world.next_id())
+                .session(b.session_id)
+                .agent(b.agent_id)
+                .build(),
+                vec![StateMutation::InsertInferenceInvocation(Box::new(
+                    recorded.clone(),
+                ))],
+            )
+            .expect("recorded");
+        let back = inference::get_invocation(&reader, recorded.id)
+            .expect("read")
+            .expect("there");
+        assert_eq!(
+            back.structured_output_mechanism,
+            Some(mechanism),
+            "{mechanism:?} survives storage as itself"
+        );
+    }
 }
 
 #[test]
@@ -1079,6 +1220,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                     invocation_id: missing,
                     finish_reason: FinishReason::Stop,
                     usage: Usage::default(),
+                    structured_output_mechanism: None,
                 }),
             )
             .id(h.world.next_id())
@@ -1319,4 +1461,153 @@ fn the_provider_diagnostic_identifiers_round_trip_and_stay_optional() {
         .expect("it was committed");
     assert_eq!(stored_plain.provider_request_id, None);
     assert_eq!(stored_plain.provider_response_id, None);
+}
+
+/// A plain-text artifact request, for the schema blobs below.
+fn text(kind: ArtifactKind) -> PutRequest {
+    PutRequest::new(kind, "application/schema+json")
+}
+
+/// Record an invocation that was validated against `schema`.
+///
+/// The whole chain, because an invocation has a route decision and a context
+/// manifest behind it and the retention invariant is about the real row.
+fn record_invocation_with_schema(
+    h: &Harness,
+    b: &Bootstrap,
+    turn_id: TurnId,
+    schema: ArtifactId,
+) -> InvocationId {
+    let pass = commit_pass(h, b, turn_id, None);
+    let reader = h.db.reader().unwrap();
+    let started = inference::get_invocation(&reader, pass.invocation.id)
+        .unwrap()
+        .unwrap();
+    let validated = InferenceInvocation {
+        id: h.world.next_id(),
+        structured_output_mechanism: Some(StructuredOutputMechanism::ProviderConstrained),
+        output_schema_artifact_ref: Some(schema),
+        output_schema_digest: Some("blake3:feedface".to_owned()),
+        ..started
+    };
+    let id = validated.id;
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(id),
+                h.now(),
+                DomainEvent::InferenceInvocationStarted(
+                    oath_core::event::InferenceInvocationStarted {
+                        invocation_id: id,
+                        route_decision_id: validated.route_decision_id,
+                        context_manifest_id: validated.context_manifest_id,
+                    },
+                ),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .agent(b.agent_id)
+            .build(),
+            vec![StateMutation::InsertInferenceInvocation(Box::new(
+                validated,
+            ))],
+        )
+        .expect("record an invocation validated against a schema");
+    id
+}
+
+#[test]
+fn an_output_schema_an_invocation_was_validated_against_is_not_collectable() {
+    // Re-validating an old invocation is the reason the reference exists, so
+    // collecting the schema out from under it would leave a record claiming a
+    // validation nobody can reproduce. The invariant is stated about the
+    // invocation being retained, so this drives it through the invocation row
+    // rather than through the completion event's reference.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+
+    let orphan = h
+        .artifacts
+        .put(b"{\"type\":\"object\"}", text(ArtifactKind::Blob))
+        .unwrap();
+    let schema = h
+        .artifacts
+        .put(
+            b"{\"type\":\"object\",\"required\":[\"answer\"]}",
+            text(ArtifactKind::Blob),
+        )
+        .unwrap();
+
+    let before: Vec<_> = catalog
+        .collectable(100)
+        .unwrap()
+        .iter()
+        .map(|c| c.artifact_id)
+        .collect();
+    assert!(
+        before.contains(&schema.id),
+        "with no invocation naming it, a schema blob is an ordinary orphan"
+    );
+
+    let turn_id = common::turn_id(&h.world);
+    record_invocation_with_schema(&h, &b, turn_id, schema.id);
+
+    let ids: Vec<_> = catalog
+        .collectable(100)
+        .unwrap()
+        .iter()
+        .map(|c| c.artifact_id)
+        .collect();
+    assert!(
+        ids.contains(&orphan.id),
+        "an unreferenced blob is still collectable"
+    );
+    assert!(
+        !ids.contains(&schema.id),
+        "but the one an invocation was validated against is retained"
+    );
+}
+
+#[test]
+fn purging_an_output_schema_leaves_the_invocation_and_its_reference_intact() {
+    // Explicit deletion and retention policy may still take the artifact. What
+    // must not happen is a cascade: the invocation stays, its reference and
+    // digest stay as historical metadata saying what it *was* validated against,
+    // and the schema simply reports as unavailable. Losing the record would be
+    // worse than losing the schema, because the record is the evidence that an
+    // invocation happened at all.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+    let schema = h
+        .artifacts
+        .put(b"{\"type\":\"object\"}", text(ArtifactKind::Blob))
+        .unwrap();
+    let turn_id = common::turn_id(&h.world);
+    let invocation_id = record_invocation_with_schema(&h, &b, turn_id, schema.id);
+
+    catalog
+        .forget(schema.id)
+        .expect("an explicit purge succeeds");
+
+    let reader = h.db.reader().unwrap();
+    let stored = inference::get_invocation(&reader, invocation_id)
+        .expect("read")
+        .expect("the invocation survives its schema");
+    assert_eq!(
+        stored.output_schema_artifact_ref,
+        Some(schema.id),
+        "the reference is kept as historical metadata, not nulled out"
+    );
+    assert!(
+        stored.output_schema_digest.is_some(),
+        "and so is the digest, which is what still identifies the contract"
+    );
+    assert!(
+        ArtifactCatalog::get(&catalog, schema.id)
+            .expect("a lookup succeeds")
+            .is_none(),
+        "the artifact itself reports as unavailable rather than as an error"
+    );
 }

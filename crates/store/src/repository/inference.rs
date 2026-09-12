@@ -30,7 +30,7 @@ use rusqlite::{Connection, Transaction, params};
 use oath_core::Timestamp;
 use oath_core::context::{ContextDemand, ContextManifest};
 use oath_core::ids::{
-    AgentId, ContextDemandId, ContextManifestId, CredentialBindingId, DeploymentId,
+    AgentId, ArtifactId, ContextDemandId, ContextManifestId, CredentialBindingId, DeploymentId,
     InferenceIntentId, InvocationId, ModelId, RouteDecisionId, RouteLeaseId, SessionId, TaskId,
     TurnId,
 };
@@ -475,7 +475,8 @@ const INVOCATION_ENTITY: &str = "inference invocation";
 const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, status, \
                                   started_at, completed_at, usage, finish_reason, \
                                   provider_request_id, provider_response_id, \
-                                  provider_state_ref";
+                                  provider_state_ref, structured_output_mechanism, \
+                                  output_schema_artifact_ref, output_schema_digest";
 
 /// Insert an invocation as it starts.
 ///
@@ -496,12 +497,19 @@ pub(crate) fn insert_invocation(
         .as_ref()
         .map(|state| json_to_sql(INVOCATION_TABLE, "provider_state_ref", state))
         .transpose()?;
+    // Absent together when the invocation asked for no schema, which is the
+    // ordinary case.
+    let mechanism = invocation
+        .structured_output_mechanism
+        .map(|m| enum_to_sql(&m))
+        .transpose()?;
     let result = tx.execute(
         "INSERT INTO inference_invocations (id, route_decision_id, context_manifest_id, status,
                                             started_at, completed_at, usage, finish_reason,
                                             provider_request_id, provider_response_id,
-                                            provider_state_ref)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                            provider_state_ref, structured_output_mechanism,
+                                            output_schema_artifact_ref, output_schema_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -514,6 +522,11 @@ pub(crate) fn insert_invocation(
             invocation.provider_request_id.as_deref(),
             invocation.provider_response_id.as_deref(),
             provider_state_ref,
+            mechanism,
+            invocation
+                .output_schema_artifact_ref
+                .map(|id| id.to_string()),
+            invocation.output_schema_digest.as_deref(),
         ],
     );
     match result {
@@ -593,6 +606,9 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
     let provider_state_ref = opt_text(row, 10)?
         .map(|raw| json_from_sql(INVOCATION_TABLE, "provider_state_ref", &raw))
         .transpose()?;
+    let mechanism = opt_text(row, 11)?
+        .map(|raw| enum_from_sql(INVOCATION_TABLE, "structured_output_mechanism", &raw))
+        .transpose()?;
     Ok(InferenceInvocation {
         id: id_from_sql::<InvocationId>(INVOCATION_TABLE, "id", &column::<String>(row, 0)?)?,
         route_decision_id: id_from_sql::<RouteDecisionId>(
@@ -613,5 +629,12 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
         provider_request_id: opt_text(row, 8)?,
         provider_response_id: opt_text(row, 9)?,
         provider_state_ref,
+        structured_output_mechanism: mechanism,
+        output_schema_artifact_ref: opt_text(row, 12)?
+            .map(|raw| {
+                id_from_sql::<ArtifactId>(INVOCATION_TABLE, "output_schema_artifact_ref", &raw)
+            })
+            .transpose()?,
+        output_schema_digest: opt_text(row, 13)?,
     })
 }

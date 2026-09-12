@@ -21,9 +21,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AgentId, BudgetId, ContextDemandId, ContextManifestId, CredentialBindingId, CredentialPoolId,
-    DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId, RouteDecisionId,
-    RouteLeaseId, TaskId,
+    AgentId, ArtifactId, BudgetId, ContextDemandId, ContextManifestId, CredentialBindingId,
+    CredentialPoolId, DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId,
+    RouteDecisionId, RouteLeaseId, TaskId,
 };
 use crate::time::Timestamp;
 
@@ -452,6 +452,33 @@ pub struct Usage {
     pub provider_reported: bool,
 }
 
+/// How a structured value was produced.
+///
+/// Two facts about production, not two levels of trust. The design puts both
+/// through the same host validation, so a value that became a
+/// `StructuredOutput` satisfied its schema whichever produced it. What this
+/// supports is diagnosis, routing analysis and policy review.
+///
+/// There is deliberately no `MODEL_REPAIRED`: V1 fallback parsing is
+/// deterministic host-side extraction only, because a second inference to fix
+/// the first has the same failure mode as the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StructuredOutputMechanism {
+    /// The provider constrained its own output to the requested schema.
+    ProviderConstrained,
+    /// The provider could not, policy permitted a fallback, and the host
+    /// extracted the value from an unconstrained response by deterministic
+    /// parsing.
+    ///
+    /// Never recorded for a provider that *claimed* constrained output and
+    /// returned something invalid. No fallback occurred there; that is an
+    /// output-contract failure, and recording it here would turn a provider
+    /// defect into a quiet change of mechanism.
+    FallbackParsed,
+}
+
 /// Why a model invocation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -536,6 +563,22 @@ pub struct InferenceInvocation {
     pub provider_response_id: Option<String>,
     /// Optional, non-authoritative provider continuation handle.
     pub provider_state_ref: Option<ProviderStateRef>,
+    /// How a structured value was produced, if one was.
+    ///
+    /// Absent when the invocation produced no structured output, including when
+    /// a schema was requested and the result did not satisfy it.
+    pub structured_output_mechanism: Option<StructuredOutputMechanism>,
+    /// The exact schema a structured value was validated against.
+    ///
+    /// Stored as an artifact rather than inline: a schema is bounded-but-large
+    /// content that out of records. Re-validating an old invocation needs the
+    /// schema itself, which is why a digest alone would not do.
+    pub output_schema_artifact_ref: Option<ArtifactId>,
+    /// The digest of that schema, for identity and integrity.
+    ///
+    /// Kept beside the reference so two invocations can be compared without
+    /// fetching either.
+    pub output_schema_digest: Option<String>,
 }
 
 #[cfg(test)]

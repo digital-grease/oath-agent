@@ -40,6 +40,10 @@
       "description": "See [`ReasoningEffort`].",
       "$ref": "#/$defs/ReasoningEffort"
     },
+    "structured_output_mechanism": {
+      "description": "See [`StructuredOutputMechanism`].",
+      "$ref": "#/$defs/StructuredOutputMechanism"
+    },
     "public_event": {
       "description": "See [`crate::event_name::PublicEvent`].",
       "$ref": "#/$defs/PublicEvent"
@@ -55,6 +59,7 @@
     "turn_state",
     "turn_outcome",
     "reasoning_effort",
+    "structured_output_mechanism",
     "public_event"
   ],
   "$defs": {
@@ -410,6 +415,11 @@
           "description": "It could not continue.",
           "type": "string",
           "const": "FAILED"
+        },
+        {
+          "description": "The model declined to answer.\n\nNot a failure and not an outage: the provider answered, and the answer was a\nrefusal. A client that rendered this as an error would be telling a person\nthe system broke when it worked.",
+          "type": "string",
+          "const": "REFUSED"
         }
       ]
     },
@@ -450,6 +460,21 @@
           "description": "The most the model offers.",
           "type": "string",
           "const": "MAX"
+        }
+      ]
+    },
+    "StructuredOutputMechanism": {
+      "description": "How a structured value was produced, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not two levels\nof trust: puts both production paths through the same host validation, so a\nvalue a client is shown satisfied its schema whichever produced it. What\nthis supports is diagnosis and review.",
+      "oneOf": [
+        {
+          "description": "The provider constrained its own output to the requested schema.",
+          "type": "string",
+          "const": "PROVIDER_CONSTRAINED"
+        },
+        {
+          "description": "The provider could not, policy permitted a fallback, and the host\nextracted the value by deterministic parsing.",
+          "type": "string",
+          "const": "FALLBACK_PARSED"
         }
       ]
     },

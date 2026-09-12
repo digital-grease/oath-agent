@@ -1097,12 +1097,24 @@ fn a_model_refusal_ends_the_turn_and_is_not_a_failure() {
     let session = open(&h, "ask for something refused");
     let outcome = run(&h, session, "do the thing");
 
-    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
-    assert_eq!(outcome.status, TurnStatus::Completed);
+    // `REFUSED`, not `TURN_COMPLETE`: a turn that stopped because the model
+    // declined is not the same event as a turn that answered, the three
+    // outcomes a reader needs apart.
+    assert_eq!(outcome.outcome, LoopOutcome::Refused);
+    assert_eq!(
+        outcome.status,
+        TurnStatus::Completed,
+        "the provider answered and the loop did its job; nothing malfunctioned"
+    );
     assert_ne!(
         outcome.outcome,
         LoopOutcome::Failed,
         "a refusal is not a failure"
+    );
+    assert_ne!(
+        outcome.outcome,
+        LoopOutcome::PolicyBlocked,
+        "nor is it this host's authority refusing something"
     );
     assert_eq!(outcome.tool_calls, 0, "a refusal dispatches nothing");
     assert_eq!(
@@ -1111,6 +1123,49 @@ fn a_model_refusal_ends_the_turn_and_is_not_a_failure() {
         "and the user is told what the model said"
     );
     assert!(outcome.failure.is_none());
+    assert_eq!(
+        outcome.task_status,
+        TaskStatus::Running,
+        "a refusal leaves the task unsatisfied rather than completing it"
+    );
+}
+
+#[test]
+fn a_refusal_beside_a_tool_call_fails_normalization_rather_than_dispatching_it() {
+    // A refusal may sit beside text or a reasoning summary, which explain a
+    // declining. Beside a tool call it contradicts one, and the loop must not
+    // pick a half. Dispatching would be the worse guess of the two, because a
+    // refusal is the one signal that should stop an effect.
+    let contradictory = serde_json::json!({
+        "turns": [{
+            "kind": "RESPOND",
+            "finish_reason": "REFUSAL",
+            "items": [
+                { "kind": "REFUSAL", "message": "I will not do that" },
+                { "kind": "TOOL_CALL", "call_id": "call_1", "name": "inspect.file",
+                  "arguments": "{\"path\":\"README.md\"}" }
+            ]
+        }]
+    })
+    .to_string();
+    let h = Harness::with(&contradictory);
+    let session = open(&h, "ask for something contradictory");
+    let outcome = run(&h, session, "do the thing");
+
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(
+        outcome.tool_calls, 0,
+        "nothing was dispatched from a result the loop could not read"
+    );
+    assert!(
+        outcome
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("refusal") && why.contains("tool call")),
+        "and it says what it refused to guess about: {:?}",
+        outcome.failure
+    );
 }
 
 #[test]

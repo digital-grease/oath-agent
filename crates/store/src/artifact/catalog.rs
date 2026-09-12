@@ -180,6 +180,15 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
         // `PINNED` artifacts are never collected automatically; an artifact
         // referenced by any event is retained because that event is evidence
         // and would otherwise point at nothing.
+        //
+        // The third clause is the one: an output schema an invocation was
+        // validated against is retained for as long as that invocation is.
+        // Re-validating an old invocation is the reason the reference exists,
+        // and collecting the schema out from under it would leave a record
+        // claiming a validation nobody can reproduce. Stated against
+        // `inference_invocations` directly rather than relying on the
+        // completion event's reference, because the invariant is about the
+        // invocation being retained and this is what says so.
         let mut statement = connection.prepare(
             "SELECT a.id, a.storage_key, a.retention_class,
                     (SELECT COUNT(*) FROM artifacts b WHERE b.storage_key = a.storage_key) AS shares
@@ -192,6 +201,10 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
                    SELECT 1 FROM operations o
                    WHERE (o.input_ref = a.id OR o.output_ref = a.id)
                      AND o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED', 'UNKNOWN')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM inference_invocations i
+                   WHERE i.output_schema_artifact_ref = a.id
                )
              ORDER BY a.created_at
              LIMIT ?1",

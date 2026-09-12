@@ -100,6 +100,7 @@ fn samples() -> Vec<DomainEvent> {
                 cost_micros: None,
                 provider_reported: true,
             },
+            structured_output_mechanism: None,
         }),
     ]
 }
