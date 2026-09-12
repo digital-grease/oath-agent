@@ -24,11 +24,18 @@ pub struct Migration {
 }
 
 /// Every migration this build knows, in ascending version order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: include_str!("migrations/0001_initial_schema.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: include_str!("migrations/0001_initial_schema.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "structured_output_contract",
+        sql: include_str!("migrations/0002_structured_output_contract.sql"),
+    },
+];
 
 /// The schema version this build expects after migrating.
 #[must_use]
@@ -185,6 +192,64 @@ mod tests {
     #[test]
     fn an_unmigrated_database_reports_version_zero() {
         assert_eq!(current_version(&connection()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_database_at_an_earlier_version_upgrades_in_place() {
+        // The upgrade path a shipped database actually takes. `0002` exists as
+        // its own file rather than as an edit to `0001` because migration 1 has
+        // shipped and its checksum is recorded wherever it ran;
+        // `a_tampered_migration_is_refused` is what proves changing it in place
+        // would be refused rather than silently applied. This test proves the
+        // other half, that adding a migration upgrades such a database instead
+        // of breaking it: build one that has only ever seen migration 1, put a
+        // row in it, and run the rest over the top.
+        let connection = connection();
+        let first = MIGRATIONS[0];
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        connection.execute_batch(first.sql).unwrap();
+        connection
+            .execute(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z')",
+                rusqlite::params![first.version, first.name, checksum(first.sql)],
+            )
+            .unwrap();
+        assert_eq!(current_version(&connection).unwrap(), 1);
+
+        // A row written under the old schema, so the upgrade is not merely
+        // checked against an empty database.
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');",
+            )
+            .expect("a row under v1");
+
+        apply_all(&connection).expect("the database upgrades rather than being refused");
+        assert_eq!(current_version(&connection).unwrap(), target_version());
+
+        // The column `0002` adds is queryable afterwards.
+        connection
+            .prepare("SELECT structured_output_mechanism FROM inference_invocations")
+            .expect("the new column exists");
+
+        let survived: String = connection
+            .query_row("SELECT display_name FROM principals", [], |row| row.get(0))
+            .expect("the row written under v1 is still there");
+        assert_eq!(
+            survived, "local",
+            "upgrading does not disturb existing rows"
+        );
     }
 
     #[test]
