@@ -179,7 +179,7 @@ impl CapabilityBroker for GrantSetBroker {
         let mut reason = DenialReason::NoMatchingGrant;
         for grant in &self.grants {
             match self.mismatch(grant, request) {
-                None => return AuthorizationDecision::Allowed { grant_id: grant.id },
+                None => return AuthorizationDecision::Authorized { grant_id: grant.id },
                 // An unenforceable bound is more specific than "nothing matched"
                 // and is worth surfacing: it means a grant *would* have applied.
                 Some(specific @ DenialReason::UnenforceableConstraint { .. }) => reason = specific,
@@ -228,17 +228,17 @@ mod tests {
                     workspace_id: self.workspace_id,
                 },
                 constraints: GrantConstraints::default(),
-                lifetime: GrantLifetime::Session,
-                delegation: DelegationPolicy::default(),
-                issuer: GrantIssuer::Policy {
+                issued_by: GrantIssuer::Policy {
                     rule_id: PolicyRuleId::generate(),
                 },
-                parent_grant_id: None,
                 reason: Some("milestone 1 session bootstrap".into()),
-                status: GrantStatus::Active,
+                parent_grant_id: None,
+                lifetime: GrantLifetime::Session,
+                delegation_policy: DelegationPolicy::default(),
                 created_at: Timestamp::UNIX_EPOCH,
                 expires_at: None,
                 consumed_at: None,
+                status: GrantStatus::Active,
             }
         }
 
@@ -280,7 +280,7 @@ mod tests {
         let broker = w.broker(vec![grant]);
         assert_eq!(
             broker.authorize(&w.request("filesystem.read")),
-            AuthorizationDecision::Allowed { grant_id: expected }
+            AuthorizationDecision::Authorized { grant_id: expected }
         );
     }
 
@@ -463,7 +463,7 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(
                 broker.authorize(&w.request("filesystem.read")),
-                AuthorizationDecision::Allowed { grant_id: expected }
+                AuthorizationDecision::Authorized { grant_id: expected }
             );
         }
     }

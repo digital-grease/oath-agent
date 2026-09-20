@@ -58,7 +58,10 @@ impl CapabilityContext {
     ///
     /// # Errors
     ///
-    /// Returns [`CapabilityError::Denied`] carrying the broker's own reason.
+    /// Returns [`CapabilityError::Denied`] carrying the broker's own reason,
+    /// or [`CapabilityError::ApprovalRequired`] or
+    /// [`CapabilityError::Unsupported`] for the two outcomes that are answers
+    /// rather than refusals.
     pub fn authorize(
         &self,
         broker: &dyn CapabilityBroker,
@@ -74,10 +77,16 @@ impl CapabilityContext {
             },
         };
         match broker.authorize(&request) {
-            AuthorizationDecision::Allowed { grant_id } => Ok(grant_id),
+            AuthorizationDecision::Authorized { grant_id } => Ok(grant_id),
             AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
                 capability: capability.clone(),
                 reason,
+            }),
+            AuthorizationDecision::ApprovalRequired => Err(CapabilityError::ApprovalRequired {
+                capability: capability.clone(),
+            }),
+            AuthorizationDecision::Unsupported => Err(CapabilityError::Unsupported {
+                capability: capability.clone(),
             }),
         }
     }

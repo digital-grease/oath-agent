@@ -282,20 +282,21 @@ impl InProcessSessionRuntime {
                     workspace_id: identity.workspace_id,
                 },
                 constraints: GrantConstraints::default(),
-                lifetime: GrantLifetime::Session,
-                delegation: DelegationPolicy::default(),
                 // Host-configured authority is policy-issued. There is no
-                // `PolicyRule` record behind the id: table arrives. The design
-                // requires an issuer and a reason, and both are here.
-                issuer: GrantIssuer::Policy {
+                // `PolicyRule` record behind the id: record arrives policy
+                // engine. The design requires an issuer and a reason, and both
+                // are here.
+                issued_by: GrantIssuer::Policy {
                     rule_id: PolicyRuleId::generate(),
                 },
-                parent_grant_id: None,
                 reason: Some("granted by the host at session start".to_owned()),
-                status: GrantStatus::Active,
+                parent_grant_id: None,
+                lifetime: GrantLifetime::Session,
+                delegation_policy: DelegationPolicy::default(),
                 created_at: self.clock.now(),
                 expires_at: None,
                 consumed_at: None,
+                status: GrantStatus::Active,
             })
             .collect()
     }

@@ -126,17 +126,17 @@ fn grant(context: &CapabilityContext, capability: &str, id: GrantId) -> Capabili
             workspace_id: context.workspace_id,
         },
         constraints: GrantConstraints::default(),
-        lifetime: GrantLifetime::Session,
-        delegation: DelegationPolicy::default(),
-        issuer: GrantIssuer::Policy {
+        issued_by: GrantIssuer::Policy {
             rule_id: PolicyRuleId::generate(),
         },
-        parent_grant_id: None,
         reason: Some("capability sdk test".into()),
-        status: GrantStatus::Active,
+        parent_grant_id: None,
+        lifetime: GrantLifetime::Session,
+        delegation_policy: DelegationPolicy::default(),
         created_at: Timestamp::UNIX_EPOCH,
         expires_at: None,
         consumed_at: None,
+        status: GrantStatus::Active,
     }
 }
 

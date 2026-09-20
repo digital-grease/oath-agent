@@ -50,6 +50,26 @@ pub struct SupervisorIdentity {
     pub handle: String,
 }
 
+/// Which supervisor owns a process.
+///
+/// PROVISIONAL. The field; the topologies as a conceptual list ("may be"), so this is
+/// an open list read from open language, not a closed vocabulary. The three below are
+/// that list and nothing more. Which of them this build actually offers is settled by
+/// the process supervisor when it lands, and a fourth arriving is a change to this
+/// enum rather than to a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum SupervisorBackend {
+    /// A global service inside the `<daemon>`.
+    DaemonService,
+    /// A service the session worker is delegated.
+    WorkerDelegated,
+    /// A separate execution service.
+    ExecutionService,
+}
+
 /// Lifecycle of a supervised process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -92,20 +112,24 @@ pub struct Process {
     /// Stable identity.
     pub id: ProcessId,
     /// The agent that owns it.
-    pub owner_agent_id: Option<AgentId>,
+    pub owner_agent_id: AgentId,
     /// The task it belongs to.
-    pub task_id: Option<TaskId>,
+    pub task_id: TaskId,
     /// The workspace it runs against.
-    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_id: WorkspaceId,
     /// The sandbox confining it.
     ///
-    /// `None` only the runtime a sandbox to name; once there is one, an
-    /// effectful process without it is a bug, not a default.
-    pub sandbox_id: Option<SandboxId>,
+    /// Required, like the three above it. A registered `Process` is run for an
+    /// agent, on a task, against a workspace, inside a sandbox. The permissive
+    /// case is not a `Process` with fields unset: a raw descendant is an
+    /// unregistered `EPHEMERAL_DESCENDANT` child with no handle.
+    pub sandbox_id: SandboxId,
     /// What was run.
     pub command: CommandLine,
     /// How durable it is.
     pub lifecycle_class: ProcessLifecycleClass,
+    /// Which supervisor owns it.
+    pub supervisor_backend: Option<SupervisorBackend>,
     /// How the supervisor identifies it, for durable processes.
     pub supervisor_identity: Option<SupervisorIdentity>,
     /// Lifecycle state.

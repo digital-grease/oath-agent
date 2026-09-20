@@ -415,24 +415,27 @@ pub struct CapabilityGrant {
     pub resource_scope: ResourceScope,
     /// How much it may be exercised.
     pub constraints: GrantConstraints,
+    /// Who issued it.
+    pub issued_by: GrantIssuer,
+    /// Why it was issued. Audit only; never consulted for authorization.
+    ///
+    /// The design lists a reason among what a grant includes, which is why this
+    /// is here rather than left to the issuing rule or approval to explain.
+    pub reason: Option<String>,
+    /// The grant it was attenuated from, if any.
+    pub parent_grant_id: Option<GrantId>,
     /// How long it lasts.
     pub lifetime: GrantLifetime,
     /// Whether it may be passed on.
-    pub delegation: DelegationPolicy,
-    /// Who issued it.
-    pub issuer: GrantIssuer,
-    /// The grant it was attenuated from, if any.
-    pub parent_grant_id: Option<GrantId>,
-    /// Why it was issued. Audit only; never consulted for authorization.
-    pub reason: Option<String>,
-    /// Lifecycle state.
-    pub status: GrantStatus,
+    pub delegation_policy: DelegationPolicy,
     /// When it was issued.
     pub created_at: Timestamp,
     /// When it expires, for time-leased grants.
     pub expires_at: Option<Timestamp>,
     /// When a one-use grant was spent.
     pub consumed_at: Option<Timestamp>,
+    /// Lifecycle state.
+    pub status: GrantStatus,
 }
 
 /// What a policy rule does when it matches.
@@ -446,6 +449,53 @@ pub enum PolicyEffect {
     Deny,
     /// Escalate to the user.
     RequireApproval,
+}
+
+/// Which authority layer a policy rule speaks.
+///
+/// The order is the precedence the restrictive merge applies, strongest first,
+/// which is why the vocabulary is both closed and ordered: a weaker layer
+/// cannot override a hard deny from a stronger one, and `Ord` here is what lets
+/// that be checked rather than asserted.
+///
+/// Read the derived `Ord` carefully: declaration order is strongest to
+/// weakest, so the STRONGEST layer is the SMALLEST value and
+/// `CompiledSafety < SessionOverride`. Comparing layers with `>` to mean
+/// "wins" is backwards. [`PolicyLayer::outranks`] says it in the direction
+/// the documents use.
+///
+/// Not to be confused with configuration provenance, which records where a
+/// setting was read from and includes rungs that carry no authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyLayer {
+    /// Compiled hard safety constraints. Nothing overrides these.
+    CompiledSafety,
+    /// System or administrator policy.
+    System,
+    /// The user's own policy.
+    User,
+    /// Workspace or project policy.
+    Workspace,
+    /// Profile policy.
+    Profile,
+    /// Task policy.
+    Task,
+    /// A session override, the weakest layer.
+    SessionOverride,
+}
+
+impl PolicyLayer {
+    /// Whether `self` speaks with more authority than `other`.
+    ///
+    /// Exists so callers never have to remember which way the derived `Ord`
+    /// points: orders the vocabulary strongest first, so the comparison that
+    /// reads correctly is the reverse of the numeric one.
+    #[must_use]
+    pub fn outranks(self, other: Self) -> bool {
+        self < other
+    }
 }
 
 /// How an approval request was resolved.
@@ -500,6 +550,26 @@ pub enum ApprovalRisk {
     Unknown,
 }
 
+/// Where a request got to.
+///
+/// Distinct from [`ApprovalResolution`], which is what a decider decided. An
+/// approval that expired unanswered, or that was cancelled with its task, is
+/// not the same fact as one a person denied, and deriving the three from an
+/// absent resolution would lose that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalStatus {
+    /// Raised, nobody has answered.
+    Pending,
+    /// A decider answered. The resolution is present.
+    Resolved,
+    /// Nobody answered in time.
+    Expired,
+    /// Withdrawn before an answer, normally because its task ended.
+    Cancelled,
+}
+
 /// A request to escalate authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -522,12 +592,15 @@ pub struct ApprovalRequest {
     pub reason: String,
     /// How much is at stake, for presentation and policy.
     pub risk: ApprovalRisk,
-    /// The decision, once made.
-    pub resolution: Option<ApprovalResolution>,
+    /// Where the request got to.
+    pub status: ApprovalStatus,
     /// When it was raised.
     pub created_at: Timestamp,
-    /// When it was decided.
+    /// When it was decided. Set with `resolution`, and only when
+    /// [`ApprovalStatus::Resolved`].
     pub resolved_at: Option<Timestamp>,
+    /// The decision, once made.
+    pub resolution: Option<ApprovalResolution>,
 }
 
 #[cfg(test)]
@@ -616,5 +689,53 @@ mod tests {
             Some(GrantLifetime::Task)
         );
         assert_eq!(ApprovalResolution::Denied.minted_lifetime(), None);
+    }
+
+    #[test]
+    fn the_strongest_policy_layer_is_the_smallest_value() {
+        // Orders the vocabulary strongest first, so the derived `Ord` runs
+        // opposite to intuition. Pinned here because a later `#[derive]`
+        // reshuffle or an alphabetised enum would invert which layer wins a
+        // restrictive merge, and nothing else in the type would complain.
+        assert!(PolicyLayer::CompiledSafety < PolicyLayer::System);
+        assert!(PolicyLayer::System < PolicyLayer::User);
+        assert!(PolicyLayer::User < PolicyLayer::Workspace);
+        assert!(PolicyLayer::Workspace < PolicyLayer::Profile);
+        assert!(PolicyLayer::Profile < PolicyLayer::Task);
+        assert!(PolicyLayer::Task < PolicyLayer::SessionOverride);
+
+        assert!(PolicyLayer::CompiledSafety.outranks(PolicyLayer::SessionOverride));
+        assert!(!PolicyLayer::SessionOverride.outranks(PolicyLayer::CompiledSafety));
+        assert!(!PolicyLayer::User.outranks(PolicyLayer::User));
+    }
+
+    #[test]
+    fn an_unanswered_approval_is_not_a_denial() {
+        // The reason `status` exists at all. Before it, all three of these were
+        // "resolution is None" and a caller could only read that as undecided,
+        // so an expiry and a cancellation were indistinguishable from a request
+        // still waiting for a person.
+        for status in [
+            ApprovalStatus::Pending,
+            ApprovalStatus::Expired,
+            ApprovalStatus::Cancelled,
+        ] {
+            assert_ne!(status, ApprovalStatus::Resolved);
+        }
+        assert_ne!(ApprovalStatus::Expired, ApprovalStatus::Cancelled);
+    }
+
+    #[test]
+    fn the_approval_vocabularies_keep_their_documented_spelling() {
+        // Converts durable vocabularies at the boundary, so the
+        // SCREAMING_SNAKE_CASE spelling is part of the record rather than a
+        // serde default nobody chose.
+        let json = serde_json::to_string(&ApprovalStatus::Cancelled).expect("serializes");
+        assert_eq!(json, "\"CANCELLED\"");
+        let back: ApprovalStatus = serde_json::from_str(&json).expect("round trips");
+        assert_eq!(back, ApprovalStatus::Cancelled);
+
+        let json = serde_json::to_string(&PolicyLayer::CompiledSafety).expect("serializes");
+        assert_eq!(json, "\"COMPILED_SAFETY\"");
     }
 }

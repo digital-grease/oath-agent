@@ -19,16 +19,42 @@ use crate::broker::DenialReason;
 pub enum CapabilityError {
     /// Authority refused the request.
     ///
-    /// Covers `CapabilityMissing`, `PolicyDenied`, and `ApprovalRequired` as
-    /// one variant carrying the broker's own [`DenialReason`], because the
-    /// broker is the only thing that can tell them apart and re-deriving the
-    /// distinction here would create a second, drifting opinion about it.
+    /// Covers `CapabilityMissing` and `PolicyDenied` as one variant carrying
+    /// the broker's own [`DenialReason`], because the broker is the only thing
+    /// that can tell them apart and re-deriving the distinction here would
+    /// create a second, drifting opinion about it.
+    ///
+    /// `ApprovalRequired` is deliberately no longer one of them: makes it an
+    /// outcome rather than a reason, so it has its own variant below and a
+    /// caller can route it without inspecting a refusal.
     #[error("{capability} was refused: {reason:?}")]
     Denied {
         /// What was asked for.
         capability: Capability,
         /// Why it was refused.
         reason: DenialReason,
+    },
+
+    /// The capability could be granted, but a person must decide first.
+    ///
+    /// Not a refusal. A caller that treats this as one turns "ask the user"
+    /// into "no", which is the distinction exists to preserve.
+    #[error("{capability} needs an approval before it can proceed")]
+    ApprovalRequired {
+        /// What was asked for.
+        capability: Capability,
+    },
+
+    /// This build cannot enforce the capability on this platform at all.
+    ///
+    /// Invariant 8: an unsupported platform capability must not become
+    /// implicitly allowed. Distinct from [`Self::Denied`] carrying
+    /// [`DenialReason::UnenforceableConstraint`], which is a grant whose bound
+    /// this build cannot yet account for.
+    #[error("{capability} is not enforceable on this platform")]
+    Unsupported {
+        /// What was asked for.
+        capability: Capability,
     },
 
     /// The path does not exist.
