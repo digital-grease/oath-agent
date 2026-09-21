@@ -509,6 +509,13 @@ pub enum ApprovalResolution {
     AllowedOnce,
     /// Mints a [`GrantLifetime::Task`] grant.
     AllowedTask,
+    /// Mints a [`GrantLifetime::Session`] grant.
+    ///
+    /// The widest choice that is still a grant, and the only one that outlives
+    /// the task that asked for it: cancelling the task leaves it standing. The
+    /// design names the one-use and task cases; this one is `SESSION` lifetime
+    /// reached through an approval rather than through host configuration.
+    AllowedSession,
     /// Creates a reusable policy rule.
     AllowedPolicy,
 }
@@ -525,6 +532,7 @@ impl ApprovalResolution {
             Self::Denied | Self::AllowedPolicy => None,
             Self::AllowedOnce => Some(GrantLifetime::OneUse),
             Self::AllowedTask => Some(GrantLifetime::Task),
+            Self::AllowedSession => Some(GrantLifetime::Session),
         }
     }
 }
@@ -689,6 +697,30 @@ mod tests {
             Some(GrantLifetime::Task)
         );
         assert_eq!(ApprovalResolution::Denied.minted_lifetime(), None);
+    }
+
+    #[test]
+    fn a_session_approval_outlives_the_task_that_asked() {
+        // In the second round of the pre-Milestone-3 reconciliation. The point
+        // of the variant is that it is NOT the task lifetime: if this ever
+        // mints `Task`, the widest non-policy choice silently becomes the
+        // middle one and a decider who chose "for this session" gets something
+        // narrower than they were shown.
+        assert_eq!(
+            ApprovalResolution::AllowedSession.minted_lifetime(),
+            Some(GrantLifetime::Session)
+        );
+        assert_ne!(
+            ApprovalResolution::AllowedSession.minted_lifetime(),
+            ApprovalResolution::AllowedTask.minted_lifetime()
+        );
+        // Still not policy: is about standing rules, and a session grant
+        // expires with the session.
+        assert!(
+            ApprovalResolution::AllowedSession
+                .minted_lifetime()
+                .is_some()
+        );
     }
 
     #[test]
