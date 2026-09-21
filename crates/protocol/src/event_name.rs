@@ -269,7 +269,14 @@ pub const WITHHELD: &[&str] = &[
     // event and each is a strong candidate for exposure once there is a client
     // that acts on it; moving a row up is additive and ordinary.
     "approval.requested",
+    "approval.granted",
+    "approval.denied",
     "capability.grant.issued",
+    "capability.grant.consumed",
+    "capability.grant.revoked",
+    "capability.denied",
+    "capability.approval_required",
+    "policy.rule.created",
     "sandbox.denied",
     "secret.reveal.requested",
 ];
