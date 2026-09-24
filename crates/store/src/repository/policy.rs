@@ -1,0 +1,182 @@
+//! The policy rule store.
+//!
+//! Owns `policy_rules`. A rule here is standing policy: it lets the host mint
+//! grants and it authorizes nothing itself. How rules combine is restrictive
+//! merge, which lives in `oath-execution` and reads rules through this module;
+//! nothing here ranks, merges, or discounts one.
+//!
+//! Rules are inserted and never updated. A rule no status and no revocation
+//! field, `PolicyRuleRevoked` no identifier yet, because nothing revokes one in
+//! this milestone. When revocation lands it arrives with its own field and its
+//! own row in the catalog, rather than as an update this module could make today
+//! with no event to record it.
+
+use rusqlite::{Connection, Transaction, params};
+
+use oath_core::capability::{Capability, PolicyRule, PolicyScope, ResourceMatch};
+use oath_core::ids::{PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
+
+use super::grant::constraints_from_row;
+use super::{
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_text, timestamp_from_sql, u64_to_sql,
+};
+use crate::error::{StoreError, StoreResult};
+
+const TABLE: &str = "policy_rules";
+const ENTITY: &str = "policy rule";
+
+const COLUMNS: &str = "id, scope_kind, scope_id, effect, capability, resource_match, \
+                       max_bytes, max_operations, read_only, rate_limit_per_minute, \
+                       source, priority, trusted, created_at";
+
+/// Record a policy rule.
+///
+/// # Errors
+///
+/// Returns [`StoreError::AlreadyExists`] if the rule is already recorded, and
+/// [`StoreError::Sqlite`] for any other failure.
+pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()> {
+    let (scope_kind, scope_id) = scope_to_sql(rule.scope)?;
+    let constraints = rule.constraints;
+    let result = tx.execute(
+        &format!(
+            "INSERT INTO policy_rules ({COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+        ),
+        params![
+            rule.id.to_string(),
+            scope_kind,
+            scope_id,
+            enum_to_sql(&rule.effect)?,
+            rule.matcher.capability.to_string(),
+            json_to_sql(TABLE, "resource_match", &rule.matcher.resource)?,
+            constraints
+                .max_bytes
+                .map(|v| u64_to_sql(TABLE, "max_bytes", v))
+                .transpose()?,
+            constraints
+                .max_operations
+                .map(|v| u64_to_sql(TABLE, "max_operations", v))
+                .transpose()?,
+            constraints.read_only,
+            constraints.rate_limit_per_minute,
+            enum_to_sql(&rule.source)?,
+            rule.priority,
+            rule.trusted,
+            rule.created_at.to_rfc3339(),
+        ],
+    );
+    result
+        .map(|_| ())
+        .map_err(|e| classify_insert_error(ENTITY, rule.id.to_string(), e))
+}
+
+/// Read one rule.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get(connection: &Connection, rule_id: PolicyRuleId) -> StoreResult<Option<PolicyRule>> {
+    let mut statement =
+        connection.prepare(&format!("SELECT {COLUMNS} FROM policy_rules WHERE id = ?1"))?;
+    let mut rows = statement.query([rule_id.to_string()])?;
+    rows.next()?.map(from_row).transpose()
+}
+
+/// Every rule that speaks about `capability`, in any scope, oldest first.
+///
+/// All of them, trusted or not and whatever their scope. Which ones bind a
+/// given request, and what each is worth, is the merge's question; a store
+/// that pre-filtered would decide part of it out of sight, explain needs to see
+/// the rules that matched and were discounted as well as the ones that won.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_capability(
+    connection: &Connection,
+    capability: &Capability,
+) -> StoreResult<Vec<PolicyRule>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM policy_rules WHERE capability = ?1 ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([capability.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<PolicyRule> {
+    let effect_raw: String = column(row, 3)?;
+    let capability_raw: String = column(row, 4)?;
+    let source_raw: String = column(row, 10)?;
+    Ok(PolicyRule {
+        id: id_from_sql::<PolicyRuleId>(TABLE, "id", &column::<String>(row, 0)?)?,
+        scope: scope_from_sql(&column::<String>(row, 1)?, opt_text(row, 2)?)?,
+        effect: enum_from_sql(TABLE, "effect", &effect_raw)?,
+        matcher: oath_core::capability::PolicyMatcher {
+            capability: capability_raw
+                .parse()
+                .map_err(|e| StoreError::corrupt(TABLE, "capability", e))?,
+            resource: json_from_sql::<ResourceMatch>(
+                TABLE,
+                "resource_match",
+                &column::<String>(row, 5)?,
+            )?,
+        },
+        constraints: constraints_from_row(TABLE, row, 6)?,
+        source: enum_from_sql(TABLE, "source", &source_raw)?,
+        priority: column(row, 11)?,
+        trusted: column(row, 12)?,
+        created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 13)?)?,
+    })
+}
+
+/// The stored `(kind, id)` pair for a scope. `GLOBAL` names no instance.
+fn scope_to_sql(scope: PolicyScope) -> StoreResult<(&'static str, Option<String>)> {
+    Ok(match scope {
+        PolicyScope::Global => ("GLOBAL", None),
+        PolicyScope::Principal { principal_id } => ("PRINCIPAL", Some(principal_id.to_string())),
+        PolicyScope::Workspace { workspace_id } => ("WORKSPACE", Some(workspace_id.to_string())),
+        PolicyScope::Task { task_id } => ("TASK", Some(task_id.to_string())),
+        PolicyScope::Session { session_id } => ("SESSION", Some(session_id.to_string())),
+    })
+}
+
+fn scope_from_sql(kind: &str, id: Option<String>) -> StoreResult<PolicyScope> {
+    let required = |id: Option<String>| {
+        id.ok_or_else(|| {
+            StoreError::corrupt(TABLE, "scope_id", format!("{kind} names no instance"))
+        })
+    };
+    match kind {
+        "GLOBAL" => match id {
+            None => Ok(PolicyScope::Global),
+            Some(id) => Err(StoreError::corrupt(
+                TABLE,
+                "scope_id",
+                format!("GLOBAL names no instance, found {id:?}"),
+            )),
+        },
+        "PRINCIPAL" => Ok(PolicyScope::Principal {
+            principal_id: id_from_sql::<PrincipalId>(TABLE, "scope_id", &required(id)?)?,
+        }),
+        "WORKSPACE" => Ok(PolicyScope::Workspace {
+            workspace_id: id_from_sql::<WorkspaceId>(TABLE, "scope_id", &required(id)?)?,
+        }),
+        "TASK" => Ok(PolicyScope::Task {
+            task_id: id_from_sql::<TaskId>(TABLE, "scope_id", &required(id)?)?,
+        }),
+        "SESSION" => Ok(PolicyScope::Session {
+            session_id: id_from_sql::<SessionId>(TABLE, "scope_id", &required(id)?)?,
+        }),
+        other => Err(StoreError::corrupt(
+            TABLE,
+            "scope_kind",
+            format!("unknown scope kind {other:?}"),
+        )),
+    }
+}

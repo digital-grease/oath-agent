@@ -212,6 +212,40 @@ pub enum StateMutation {
         /// Why it stopped.
         finish_reason: Option<oath_core::inference::FinishReason>,
     },
+    /// Record a grant the host minted.
+    ///
+    /// Commits with `capability.grant.issued`. Build both from one
+    /// [`oath_core::capability::CapabilityGrant`] (the event payload has a
+    /// `From` conversion for it) so the row and the event cannot disagree.
+    InsertCapabilityGrant(Box<oath_core::capability::CapabilityGrant>),
+    /// Spend a one-use grant, stamped with the commit's time.
+    ///
+    /// Refused with [`StoreError::InvalidTransition`] unless the grant is an
+    /// active one-use grant, so two commits cannot spend it twice.
+    ConsumeCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+    },
+    /// Withdraw an active grant.
+    RevokeCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+    },
+    /// Record a policy rule. Commits with `policy.rule.created`.
+    InsertPolicyRule(Box<oath_core::capability::PolicyRule>),
+    /// Record a request raised to a principal. Commits with `approval.requested`.
+    InsertApprovalRequest(Box<oath_core::capability::ApprovalRequest>),
+    /// Record a decider's answer, stamped with the commit's time.
+    ///
+    /// Refused with [`StoreError::InvalidTransition`] unless the request is
+    /// still pending, so a second answer cannot overwrite a first that may
+    /// already have minted authority.
+    ResolveApprovalRequest {
+        /// Which request.
+        approval_id: oath_core::ids::ApprovalRequestId,
+        /// What was decided.
+        resolution: oath_core::capability::ApprovalResolution,
+    },
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -501,7 +535,9 @@ fn apply_mutation(
     mutation: &StateMutation,
     now: Timestamp,
 ) -> StoreResult<()> {
-    use repository::{agent, inference, operation, principal, projection, session, task};
+    use repository::{
+        agent, approval, grant, inference, operation, policy, principal, projection, session, task,
+    };
 
     match mutation {
         StateMutation::InsertPrincipal(p) => principal::insert(tx, p)?,
@@ -600,6 +636,15 @@ fn apply_mutation(
                 operation::set_status(tx, *operation_id, *status, error.as_deref(), finished_at)?;
             }
         }
+        StateMutation::InsertCapabilityGrant(g) => grant::insert(tx, g)?,
+        StateMutation::ConsumeCapabilityGrant { grant_id } => grant::consume(tx, *grant_id, now)?,
+        StateMutation::RevokeCapabilityGrant { grant_id } => grant::revoke(tx, *grant_id)?,
+        StateMutation::InsertPolicyRule(r) => policy::insert(tx, r)?,
+        StateMutation::InsertApprovalRequest(a) => approval::insert(tx, a)?,
+        StateMutation::ResolveApprovalRequest {
+            approval_id,
+            resolution,
+        } => approval::resolve(tx, *approval_id, *resolution, now)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

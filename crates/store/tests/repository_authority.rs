@@ -1,0 +1,606 @@
+//! The grant, policy rule, and approval stores (–, migration 0003).
+//!
+//! Every write here goes through [`EventWriter::commit`] with the event the
+//! catalog gives it, because that is the only way a write reaches these tables.
+//! The tests that matter most are the refusals: a one-use grant spent twice, an
+//! approval answered twice, a lease with no end. Each of those is an authority
+//! bug if storage lets it through, and each is checked with the event that
+//! tried to accompany it, because a refused transition must take its event down
+//! with it.
+
+mod common;
+
+use common::{Bootstrap, Harness};
+use oath_core::capability::{
+    ApprovalRequest, ApprovalResolution, ApprovalRisk, ApprovalStatus, CapabilityGrant,
+    DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject,
+    PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+    ResourceScope,
+};
+use oath_core::event::{
+    ApprovalDenied, ApprovalGranted, ApprovalRequested, CapabilityGrantConsumed,
+    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleCreated,
+    StreamRef,
+};
+use oath_core::ids::{
+    AgentId, ApprovalRequestId, GrantId, PolicyRuleId, ProcessId, SessionId, TaskId, WorkspaceId,
+};
+use oath_store::repository::{approval, grant, policy};
+use oath_store::{StateMutation, StoreError};
+
+// ── Fixtures ───────────────────────────────────────────────────────────────
+
+fn a_grant(h: &Harness, b: &Bootstrap, lifetime: GrantLifetime) -> CapabilityGrant {
+    CapabilityGrant {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        subject: GrantSubject::Agent(b.agent_id),
+        capability: "filesystem.read".parse().unwrap(),
+        resource_scope: ResourceScope::Task { task_id: b.task_id },
+        constraints: GrantConstraints::default(),
+        issued_by: GrantIssuer::Policy {
+            rule_id: h.world.next_id(),
+        },
+        reason: "the user allowed reading this task's files".into(),
+        parent_grant_id: None,
+        lifetime,
+        delegation_policy: DelegationPolicy::default(),
+        created_at: h.now(),
+        expires_at: None,
+        consumed_at: None,
+        status: GrantStatus::Active,
+    }
+}
+
+fn issue(h: &Harness, grant: &CapabilityGrant) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant.id),
+                h.now(),
+                DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(grant)),
+            )
+            .id(h.world.next_id())
+            .principal(grant.principal_id)
+            .build(),
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                grant.clone(),
+            ))],
+        )
+        .map(|_| ())
+}
+
+fn consume(h: &Harness, grant_id: GrantId) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant_id),
+                h.now(),
+                DomainEvent::CapabilityGrantConsumed(CapabilityGrantConsumed { grant_id }),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::ConsumeCapabilityGrant { grant_id }],
+        )
+        .map(|_| ())
+}
+
+fn revoke(h: &Harness, grant_id: GrantId) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant_id),
+                h.now(),
+                DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                    grant_id,
+                    reason: "task cancelled".into(),
+                }),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant { grant_id }],
+        )
+        .map(|_| ())
+}
+
+fn a_rule(h: &Harness, scope: PolicyScope, effect: PolicyEffect) -> PolicyRule {
+    PolicyRule {
+        id: h.world.next_id(),
+        scope,
+        effect,
+        matcher: PolicyMatcher {
+            capability: "network.connect".parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        created_at: h.now(),
+    }
+}
+
+fn create_rule(h: &Harness, rule: &PolicyRule) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                h.now(),
+                DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(rule)),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
+        )
+        .map(|_| ())
+}
+
+fn an_approval(h: &Harness, b: &Bootstrap) -> ApprovalRequest {
+    ApprovalRequest {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        requesting_agent_id: b.agent_id,
+        task_id: b.task_id,
+        operation_id: None,
+        capability: "network.connect".parse().unwrap(),
+        resource_scope: ResourceScope::Task { task_id: b.task_id },
+        reason: "cargo fetch wants outbound HTTPS to crates.io".into(),
+        risk: ApprovalRisk::Medium,
+        status: ApprovalStatus::Pending,
+        created_at: h.now(),
+        resolved_at: None,
+        resolution: None,
+    }
+}
+
+fn request_approval(h: &Harness, request: &ApprovalRequest) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::task(request.task_id),
+                h.now(),
+                DomainEvent::ApprovalRequested(ApprovalRequested::from(request)),
+            )
+            .id(h.world.next_id())
+            .principal(request.principal_id)
+            .task(request.task_id)
+            .build(),
+            vec![StateMutation::InsertApprovalRequest(Box::new(
+                request.clone(),
+            ))],
+        )
+        .map(|_| ())
+}
+
+fn answer(
+    h: &Harness,
+    task_id: TaskId,
+    approval_id: ApprovalRequestId,
+    resolution: ApprovalResolution,
+) -> Result<(), StoreError> {
+    let payload = if resolution == ApprovalResolution::Denied {
+        DomainEvent::ApprovalDenied(ApprovalDenied { approval_id })
+    } else {
+        DomainEvent::ApprovalGranted(ApprovalGranted {
+            approval_id,
+            resolution,
+        })
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(StreamRef::task(task_id), h.now(), payload)
+                .id(h.world.next_id())
+                .task(task_id)
+                .build(),
+            vec![StateMutation::ResolveApprovalRequest {
+                approval_id,
+                resolution,
+            }],
+        )
+        .map(|_| ())
+}
+
+fn event_count(h: &Harness) -> i64 {
+    h.db.reader()
+        .unwrap()
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .unwrap()
+}
+
+// ── Grants ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_grant_survives_a_storage_round_trip_field_for_field() {
+    // Every field, with the sum types in their non-default variants and every
+    // bound set, so a column that is written and not read back, or read into
+    // the wrong field, fails here rather than in the broker.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut parent = a_grant(&h, &b, GrantLifetime::Session);
+    parent.delegation_policy = DelegationPolicy {
+        allowed: true,
+        max_depth: 2,
+    };
+    issue(&h, &parent).unwrap();
+
+    let process: ProcessId = h.world.next_id();
+    let child = CapabilityGrant {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        subject: GrantSubject::Process(process),
+        capability: "process.exec".parse().unwrap(),
+        resource_scope: ResourceScope::Workspace {
+            workspace_id: h.world.next_id::<WorkspaceId>(),
+        },
+        constraints: GrantConstraints {
+            max_bytes: Some(4096),
+            max_operations: Some(3),
+            read_only: true,
+            rate_limit_per_minute: Some(10),
+        },
+        issued_by: GrantIssuer::Delegation {
+            parent_grant_id: parent.id,
+        },
+        reason: "attenuated for the build step".into(),
+        parent_grant_id: Some(parent.id),
+        lifetime: GrantLifetime::TimeLease,
+        delegation_policy: DelegationPolicy {
+            allowed: true,
+            max_depth: 1,
+        },
+        created_at: h.now(),
+        expires_at: Some(h.now()),
+        consumed_at: None,
+        status: GrantStatus::Active,
+    };
+    issue(&h, &child).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        grant::get(&connection, child.id).unwrap(),
+        Some(child.clone())
+    );
+    assert_eq!(
+        grant::get(&connection, parent.id).unwrap(),
+        Some(parent.clone())
+    );
+    assert_eq!(
+        grant::list_children(&connection, parent.id).unwrap(),
+        vec![child]
+    );
+}
+
+#[test]
+fn a_one_use_grant_can_be_spent_exactly_once() {
+    // Sixth invariant, held by storage. The second spend changes no row, is
+    // refused, and takes its event down with it: a ledger saying a grant was
+    // consumed twice would be an audit record of a use that the state tables
+    // say never happened.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let once = a_grant(&h, &b, GrantLifetime::OneUse);
+    issue(&h, &once).unwrap();
+
+    consume(&h, once.id).unwrap();
+    let spent = grant::get(&h.db.reader().unwrap(), once.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spent.status, GrantStatus::Consumed);
+    assert!(spent.consumed_at.is_some(), "a spent grant says when");
+
+    let before = event_count(&h);
+    let err = consume(&h, once.id).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { ref actual, target: "CONSUMED", .. } if actual == "CONSUMED"),
+        "{err:?}"
+    );
+    assert_eq!(
+        event_count(&h),
+        before,
+        "the refused spend left no event behind"
+    );
+}
+
+#[test]
+fn only_a_one_use_grant_can_be_consumed() {
+    // Consuming a task grant would quietly revoke it under a status that
+    // claims it was spent. The refusal names the lifetime, so the caller learns
+    // it was never spendable rather than that someone got there first.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let task_grant = a_grant(&h, &b, GrantLifetime::Task);
+    issue(&h, &task_grant).unwrap();
+
+    let err = consume(&h, task_grant.id).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { ref actual, .. } if actual.contains("TASK")),
+        "{err:?}"
+    );
+    let unchanged = grant::get(&h.db.reader().unwrap(), task_grant.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.status, GrantStatus::Active);
+}
+
+#[test]
+fn spending_or_revoking_an_unrecorded_grant_is_not_found() {
+    let h = Harness::new();
+    h.bootstrap();
+    let nobody: GrantId = h.world.next_id();
+    assert!(matches!(
+        consume(&h, nobody).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+    assert!(matches!(
+        revoke(&h, nobody).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+}
+
+#[test]
+fn a_spent_grant_cannot_be_revoked_after_the_fact() {
+    // Revocation is a withdrawal of authority that still stands. Writing it
+    // over a consumption would replace the record of a use with the record of
+    // a withdrawal that never took effect.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let once = a_grant(&h, &b, GrantLifetime::OneUse);
+    issue(&h, &once).unwrap();
+    consume(&h, once.id).unwrap();
+    assert!(matches!(
+        revoke(&h, once.id).unwrap_err(),
+        StoreError::InvalidTransition {
+            target: "REVOKED",
+            ..
+        }
+    ));
+
+    let standing = a_grant(&h, &b, GrantLifetime::Session);
+    issue(&h, &standing).unwrap();
+    revoke(&h, standing.id).unwrap();
+    assert_eq!(
+        grant::get(&h.db.reader().unwrap(), standing.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        GrantStatus::Revoked
+    );
+    assert!(
+        revoke(&h, standing.id).is_err(),
+        "and a revocation is not repeatable"
+    );
+}
+
+#[test]
+fn a_time_lease_with_no_end_is_refused_by_storage() {
+    // A lease nobody bounded is the immortal grant out, and it must not become
+    // one by reaching the table.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut lease = a_grant(&h, &b, GrantLifetime::TimeLease);
+    lease.expires_at = None;
+    assert!(issue(&h, &lease).is_err());
+    assert_eq!(grant::get(&h.db.reader().unwrap(), lease.id).unwrap(), None);
+}
+
+#[test]
+fn a_delegated_grant_must_name_its_issuer_as_its_parent() {
+    // `GrantIssuer::Delegation` and `parent_grant_id` state one fact twice. A
+    // row where they disagree has two parents and no answer to which revocation
+    // should propagate from.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let real_parent = a_grant(&h, &b, GrantLifetime::Session);
+    let other_parent = a_grant(&h, &b, GrantLifetime::Session);
+    issue(&h, &real_parent).unwrap();
+    issue(&h, &other_parent).unwrap();
+
+    let mut child = a_grant(&h, &b, GrantLifetime::Session);
+    child.parent_grant_id = Some(real_parent.id);
+    child.issued_by = GrantIssuer::Delegation {
+        parent_grant_id: other_parent.id,
+    };
+    assert!(issue(&h, &child).is_err());
+}
+
+#[test]
+fn a_grant_for_an_unknown_principal_is_a_missing_reference() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut orphan = a_grant(&h, &b, GrantLifetime::Session);
+    orphan.principal_id = h.world.next_id();
+    assert!(matches!(
+        issue(&h, &orphan).unwrap_err(),
+        StoreError::MissingReference { .. }
+    ));
+}
+
+#[test]
+fn the_active_grants_of_a_subject_are_its_own_and_only_the_active_ones() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let first = a_grant(&h, &b, GrantLifetime::Session);
+    let revoked = a_grant(&h, &b, GrantLifetime::Session);
+    let second = a_grant(&h, &b, GrantLifetime::Task);
+    let mut someone_else = a_grant(&h, &b, GrantLifetime::Session);
+    someone_else.subject = GrantSubject::Agent(h.world.next_id::<AgentId>());
+    for g in [&first, &revoked, &second, &someone_else] {
+        issue(&h, g).unwrap();
+    }
+    revoke(&h, revoked.id).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    let held = grant::list_active_for_subject(&connection, GrantSubject::Agent(b.agent_id))
+        .unwrap()
+        .into_iter()
+        .map(|g| g.id)
+        .collect::<Vec<_>>();
+    assert_eq!(held, vec![first.id, second.id], "mint order, active only");
+
+    let everyone = grant::list_active(&connection)
+        .unwrap()
+        .into_iter()
+        .map(|g| g.id)
+        .collect::<Vec<_>>();
+    assert_eq!(everyone, vec![first.id, second.id, someone_else.id]);
+}
+
+// ── Policy rules ───────────────────────────────────────────────────────────
+
+#[test]
+fn a_policy_rule_survives_a_storage_round_trip_in_every_scope() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let scopes = [
+        PolicyScope::Global,
+        PolicyScope::Principal {
+            principal_id: b.principal_id,
+        },
+        PolicyScope::Workspace {
+            workspace_id: h.world.next_id(),
+        },
+        PolicyScope::Task { task_id: b.task_id },
+        PolicyScope::Session {
+            session_id: h.world.next_id::<SessionId>(),
+        },
+    ];
+    let connection = h.db.reader().unwrap();
+    for (i, scope) in scopes.into_iter().enumerate() {
+        let mut rule = a_rule(&h, scope, PolicyEffect::RequireApproval);
+        rule.priority = -3 + i32::try_from(i).unwrap();
+        rule.source = PolicyLayer::Workspace;
+        rule.trusted = i % 2 == 0;
+        rule.constraints = GrantConstraints {
+            max_bytes: None,
+            max_operations: Some(1),
+            read_only: true,
+            rate_limit_per_minute: None,
+        };
+        rule.matcher.resource = ResourceMatch::Scope {
+            resource_scope: ResourceScope::Task { task_id: b.task_id },
+        };
+        create_rule(&h, &rule).unwrap();
+        assert_eq!(policy::get(&connection, rule.id).unwrap(), Some(rule));
+    }
+}
+
+#[test]
+fn rules_are_listed_by_capability_including_the_untrusted_ones() {
+    // Explain has to be able to say a rule matched and was discounted, so the
+    // store hands back untrusted rules along with the rest and leaves
+    // discounting to the merge.
+    let h = Harness::new();
+    h.bootstrap();
+    let trusted = a_rule(&h, PolicyScope::Global, PolicyEffect::Deny);
+    let mut untrusted = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
+    untrusted.trusted = false;
+    untrusted.source = PolicyLayer::Workspace;
+    let mut other = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
+    other.matcher.capability = "filesystem.read".parse().unwrap();
+    for rule in [&trusted, &untrusted, &other] {
+        create_rule(&h, rule).unwrap();
+    }
+
+    let connection = h.db.reader().unwrap();
+    let found = policy::list_for_capability(&connection, &"network.connect".parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<Vec<PolicyRuleId>>();
+    assert_eq!(found, vec![trusted.id, untrusted.id]);
+}
+
+// ── Approvals ──────────────────────────────────────────────────────────────
+
+#[test]
+fn an_approval_is_answered_once_and_its_answer_is_kept() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let request = an_approval(&h, &b);
+    request_approval(&h, &request).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        approval::get(&connection, request.id).unwrap(),
+        Some(request.clone())
+    );
+    assert_eq!(
+        approval::list_pending(&connection).unwrap(),
+        vec![request.clone()]
+    );
+
+    answer(&h, b.task_id, request.id, ApprovalResolution::AllowedOnce).unwrap();
+    let answered = approval::get(&connection, request.id).unwrap().unwrap();
+    assert_eq!(answered.status, ApprovalStatus::Resolved);
+    assert_eq!(answered.resolution, Some(ApprovalResolution::AllowedOnce));
+    assert!(
+        answered.resolved_at.is_some(),
+        "set together with the resolution"
+    );
+    assert!(approval::list_pending(&connection).unwrap().is_empty());
+
+    // A second answer may be a different one, and the first may already have
+    // minted a grant. Overwriting it would leave that grant with an issuer
+    // whose recorded decision no longer says what authorized it.
+    let before = event_count(&h);
+    let err = answer(&h, b.task_id, request.id, ApprovalResolution::Denied).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { ref actual, target: "RESOLVED", .. } if actual == "RESOLVED"),
+        "{err:?}"
+    );
+    assert_eq!(event_count(&h), before);
+    assert_eq!(
+        approval::get(&connection, request.id)
+            .unwrap()
+            .unwrap()
+            .resolution,
+        Some(ApprovalResolution::AllowedOnce),
+        "the first answer stands"
+    );
+    assert_eq!(
+        approval::list_for_task(&connection, b.task_id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn storage_refuses_a_resolution_without_a_resolved_status() {
+    // `resolution?` and `resolved_at?` are set together and only when RESOLVED.
+    // A pending request carrying an answer would read as undecided to one
+    // caller and decided to another.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let mut answered_but_pending = an_approval(&h, &b);
+    answered_but_pending.resolution = Some(ApprovalResolution::AllowedTask);
+    answered_but_pending.resolved_at = Some(h.now());
+    assert!(request_approval(&h, &answered_but_pending).is_err());
+
+    let mut resolved_without_a_time = an_approval(&h, &b);
+    resolved_without_a_time.status = ApprovalStatus::Resolved;
+    resolved_without_a_time.resolution = Some(ApprovalResolution::Denied);
+    assert!(request_approval(&h, &resolved_without_a_time).is_err());
+
+    // An expiry carries no answer at all, and is not refused.
+    let mut expired = an_approval(&h, &b);
+    expired.status = ApprovalStatus::Expired;
+    request_approval(&h, &expired).unwrap();
+    assert!(matches!(
+        answer(&h, b.task_id, expired.id, ApprovalResolution::AllowedOnce).unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+}
+
+#[test]
+fn an_approval_for_an_unknown_agent_is_a_missing_reference() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut request = an_approval(&h, &b);
+    request.requesting_agent_id = h.world.next_id();
+    assert!(matches!(
+        request_approval(&h, &request).unwrap_err(),
+        StoreError::MissingReference { .. }
+    ));
+}

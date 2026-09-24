@@ -17,8 +17,11 @@
 //! behind it — exactly the thing exists to prevent.
 
 pub mod agent;
+pub mod approval;
+pub mod grant;
 pub mod inference;
 pub mod operation;
+pub mod policy;
 pub mod principal;
 pub mod projection;
 pub mod session;

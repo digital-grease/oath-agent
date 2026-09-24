@@ -413,3 +413,123 @@ fn the_schema_is_at_the_version_this_build_expects() {
     );
     h.db.check_integrity().unwrap();
 }
+
+#[test]
+fn authority_history_is_never_cascaded_away() {
+    // Storage schema, and the audit questions: a revoked grant, an answered
+    // approval, and withdrawn trust are all history. No cascade may reach them
+    // from the rows they mention.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    for table in [
+        "capability_grants",
+        "policy_rules",
+        "approval_requests",
+        "workspace_trust",
+    ] {
+        let sql = schema_sql(&connection)
+            .into_iter()
+            .find(|(kind, name, _)| kind == "table" && name == table)
+            .map(|(_, _, sql)| sql)
+            .unwrap_or_else(|| panic!("{table} exists"));
+        assert!(
+            !sql.to_uppercase().contains("CASCADE"),
+            "{table} must not cascade"
+        );
+    }
+}
+
+#[test]
+fn a_grant_cannot_be_stored_without_its_reason_or_its_issuer() {
+    // The design names both among what a grant includes, that the reason is
+    // required. The migration fixed the column's nullability before any row
+    // existed, so nothing ever has to decide what to backfill.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    let columns = columns_of(&connection, "capability_grants");
+    for required in [
+        "reason",
+        "issuer_kind",
+        "issuer_id",
+        "subject_kind",
+        "subject_id",
+    ] {
+        let (_, _, notnull) = columns
+            .iter()
+            .find(|(name, _, _)| name == required)
+            .unwrap_or_else(|| panic!("capability_grants.{required} exists"));
+        assert!(notnull, "capability_grants.{required} must be NOT NULL");
+    }
+}
+
+#[test]
+fn a_rule_s_origin_trust_has_no_default_to_fall_back_on() {
+    // `trusted` is recorded when the rule is loaded. A default in either
+    // direction would let a loader that forgot to record it get an answer
+    // anyway: trusted, which is broken, or untrusted, which hides the omission
+    // behind a plausible value.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    let mut statement = connection
+        .prepare("SELECT \"notnull\", dflt_value FROM pragma_table_info('policy_rules') WHERE name = 'trusted'")
+        .unwrap();
+    let (notnull, default): (i64, Option<String>) = statement
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(notnull, 1);
+    assert_eq!(default, None);
+}
+
+#[test]
+fn a_repository_has_at_most_one_trust_in_force_and_keeps_the_ones_withdrawn() {
+    // Keyed by the repository subject, and a revoked record is kept rather than
+    // deleted. The two together need the uniqueness to be over unrevoked rows
+    // only, or re-trusting a repository would mean erasing that it was ever
+    // trusted before.
+    //
+    // Raw SQL, because nothing writes this table through the event writer yet:
+    // has no identifier for a trust change, and a row with no event behind it
+    // is what the design forbids the writer to make.
+    let h = Harness::new();
+    let connection = Connection::open(h.dir.path().join("state.db")).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+             VALUES ('principal_1', 'USER', NULL, NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+             INSERT INTO workspace_trust (id, subject_kind, subject_value, granted_by, granted_at)
+             VALUES ('trust_1', 'REPOSITORY_PATH', '/repo', 'principal_1', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+    let second = connection.execute(
+        "INSERT INTO workspace_trust (id, subject_kind, subject_value, granted_by, granted_at)
+         VALUES ('trust_2', 'REPOSITORY_PATH', '/repo', 'principal_1', '2026-01-02T00:00:00Z')",
+        [],
+    );
+    assert!(second.is_err(), "two records in force for one repository");
+
+    connection
+        .execute(
+            "UPDATE workspace_trust SET revoked_at = '2026-01-03T00:00:00Z' WHERE id = 'trust_1'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO workspace_trust (id, subject_kind, subject_value, granted_by, granted_at)
+             VALUES ('trust_3', 'REPOSITORY_PATH', '/repo', 'principal_1', '2026-01-04T00:00:00Z')",
+            [],
+        )
+        .expect("trusted again once the first was withdrawn");
+    let kept: i64 = connection
+        .query_row("SELECT count(*) FROM workspace_trust", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 2, "the withdrawn record is still there");
+
+    let blank = connection.execute(
+        "INSERT INTO workspace_trust (id, subject_kind, subject_value, granted_by, granted_at)
+         VALUES ('trust_4', 'REPOSITORY_IDENTITY', '  ', 'principal_1', '2026-01-05T00:00:00Z')",
+        [],
+    );
+    assert!(blank.is_err(), "a subject that names nothing");
+}

@@ -35,6 +35,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "structured_output_contract",
         sql: include_str!("migrations/0002_structured_output_contract.sql"),
     },
+    Migration {
+        version: 3,
+        name: "capability_policy_approval_trust",
+        sql: include_str!("migrations/0003_capability_policy_approval_trust.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.
@@ -242,6 +247,17 @@ mod tests {
         connection
             .prepare("SELECT structured_output_mechanism FROM inference_invocations")
             .expect("the new column exists");
+        // And so are the tables `0003` adds.
+        for table in [
+            "capability_grants",
+            "policy_rules",
+            "approval_requests",
+            "workspace_trust",
+        ] {
+            connection
+                .prepare(&format!("SELECT count(*) FROM {table}"))
+                .unwrap_or_else(|e| panic!("{table} exists after upgrading: {e}"));
+        }
 
         let survived: String = connection
             .query_row("SELECT display_name FROM principals", [], |row| row.get(0))

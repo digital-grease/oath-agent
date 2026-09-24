@@ -76,6 +76,27 @@ pub enum StoreError {
         id: String,
     },
 
+    /// A lifecycle transition was refused because the record is not in the
+    /// state it must leave from.
+    ///
+    /// Distinct from [`StoreError::VersionConflict`]: the records that raise it
+    /// carry no version, because their transitions are one-way and a
+    /// conditional update on the current status is already atomic. What the
+    /// caller learns is the same, that someone else moved first, and what it
+    /// must not do is the same too: treat the transition as having happened. A
+    /// one-use grant consumed twice is sixth invariant broken.
+    #[error("{entity} {id} is {actual}, so it cannot become {target}")]
+    InvalidTransition {
+        /// Which kind of record.
+        entity: &'static str,
+        /// Which record.
+        id: String,
+        /// The state the record is actually in.
+        actual: String,
+        /// The state the writer tried to move it to.
+        target: &'static str,
+    },
+
     /// A record that must be unique already exists.
     #[error("{entity} {id} already exists")]
     AlreadyExists {
