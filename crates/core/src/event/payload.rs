@@ -18,14 +18,21 @@
 use serde::{Deserialize, Serialize};
 
 use super::envelope::{EventType, SchemaVersion};
+use crate::capability::{
+    ApprovalRequest, ApprovalResolution, ApprovalRisk, Capability, CapabilityGrant,
+    DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantSubject, PolicyEffect,
+    PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceScope,
+};
 use crate::ids::{
-    ArtifactId, ContextDemandId, ContextManifestId, DeploymentId, EventId, InferenceIntentId,
-    InvocationId, ModelId, OperationId, PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId,
+    AgentId, ApprovalRequestId, ArtifactId, ContextDemandId, ContextManifestId, DeploymentId,
+    EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId, PolicyRuleId,
+    PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId,
 };
 use crate::inference::{FinishReason, ReasoningIntensity, StructuredOutputMechanism, Usage};
 use crate::operation::{OperationStatus, RecoveryStrategy};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
+use crate::time::Timestamp;
 
 /// The largest text an event payload may carry inline.
 ///
@@ -347,6 +354,217 @@ pub struct TurnCompleted {
     pub outcome: LoopOutcome,
 }
 
+// ── Authority ─────────────────────────────────────────────────
+//
+// Seven of the security rows gave identifiers to in the second round of the
+// pre-Milestone-3 reconciliation: the ones whose state they describe is written
+// in the same commit. The broker's two decision events, `capability.denied` and
+// `capability.approval_required`, arrive with the broker that emits them.
+//
+// Each payload spells its fields out rather than embedding the domain record.
+// An embedded record would make every later change to `CapabilityGrant` or
+// `PolicyRule` a silent change to a v1 event's schema, versions event schemas
+// independently of the records they describe. The `From` conversions are what
+// keep the two from drifting in the other direction: an event and the row it
+// commits with are built from one value.
+//
+// **Provisional stream placement.** Every event one primary stream and no
+// document says which one these take. A grant's events go on its own
+// `CAPABILITY` stream, which `StreamRef::capability` already keys by grant. An
+// approval's go on its task's stream, because the task and an approval is part
+// of that task's history. A policy rule has no stream kind of its own, and
+// until one is decided `policy.rule.created` goes on the host's `SYSTEM`
+// stream, which is for events with no narrower subject.
+
+/// Host authority minted a grant.
+///
+/// Everything the grant says for itself at issuance. `created_at` is the
+/// event's own `occurred_at`, and a new grant is `ACTIVE` with nothing
+/// consumed, so none of the three is repeated here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantIssued {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// Whose authority it instantiates.
+    pub principal_id: PrincipalId,
+    /// Who may exercise it.
+    pub subject: GrantSubject,
+    /// What operation class it authorizes.
+    pub capability: Capability,
+    /// What it applies to.
+    pub resource_scope: ResourceScope,
+    /// How much it may be exercised.
+    pub constraints: GrantConstraints,
+    /// The rule, approval, or parent that authorized it.
+    pub issued_by: GrantIssuer,
+    /// Why it was issued. Audit only.
+    pub reason: String,
+    /// The grant it was attenuated from, if any.
+    pub parent_grant_id: Option<GrantId>,
+    /// How long it lasts.
+    pub lifetime: GrantLifetime,
+    /// Whether it may be passed on.
+    pub delegation_policy: DelegationPolicy,
+    /// When it lapses, for a time lease.
+    pub expires_at: Option<Timestamp>,
+}
+
+impl From<&CapabilityGrant> for CapabilityGrantIssued {
+    fn from(grant: &CapabilityGrant) -> Self {
+        Self {
+            grant_id: grant.id,
+            principal_id: grant.principal_id,
+            subject: grant.subject,
+            capability: grant.capability.clone(),
+            resource_scope: grant.resource_scope.clone(),
+            constraints: grant.constraints,
+            issued_by: grant.issued_by,
+            reason: grant.reason.clone(),
+            parent_grant_id: grant.parent_grant_id,
+            lifetime: grant.lifetime,
+            delegation_policy: grant.delegation_policy,
+            expires_at: grant.expires_at,
+        }
+    }
+}
+
+/// A one-use grant was spent.
+///
+/// Consumption is atomic with the use it pays for: the operation that spent it
+/// is this event's causation, sixth invariant is that nothing spends it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantConsumed {
+    /// The grant.
+    pub grant_id: GrantId,
+}
+
+/// A grant was withdrawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantRevoked {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// Why, in the revoker's words. Audit only.
+    ///
+    /// Free text rather than a vocabulary. Lists the causes of revocation in
+    /// open language ("may occur due to"), and a closed enum written here would
+    /// be this payload deciding what has not.
+    pub reason: String,
+}
+
+/// A policy rule came into force.
+///
+/// That approval events link to what they produced. A rule created by an
+/// `ALLOWED_POLICY` resolution is caused by that approval's `approval.granted`,
+/// and the envelope's `causation_id` is the link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PolicyRuleCreated {
+    /// The rule.
+    pub rule_id: PolicyRuleId,
+    /// Which instance it binds to.
+    pub scope: PolicyScope,
+    /// What it does when it matches.
+    pub effect: PolicyEffect,
+    /// What it applies to.
+    pub matcher: PolicyMatcher,
+    /// How a grant minted under it is narrowed.
+    pub constraints: GrantConstraints,
+    /// Which authority layer it speaks with.
+    pub source: PolicyLayer,
+    /// Its order within that layer.
+    pub priority: i32,
+    /// Whether its origin was trusted when it was loaded.
+    pub trusted: bool,
+}
+
+impl From<&PolicyRule> for PolicyRuleCreated {
+    fn from(rule: &PolicyRule) -> Self {
+        Self {
+            rule_id: rule.id,
+            scope: rule.scope,
+            effect: rule.effect,
+            matcher: rule.matcher.clone(),
+            constraints: rule.constraints,
+            source: rule.source,
+            priority: rule.priority,
+            trusted: rule.trusted,
+        }
+    }
+}
+
+/// A principal was asked to decide.
+///
+/// Everything a decider is shown. A new request is `PENDING` with no
+/// resolution, and `created_at` is the event's `occurred_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalRequested {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+    /// Whose authority is being asked for.
+    pub principal_id: PrincipalId,
+    /// The agent that needs it.
+    pub requesting_agent_id: AgentId,
+    /// The task it is for.
+    pub task_id: TaskId,
+    /// The operation that stalled, if any.
+    pub operation_id: Option<OperationId>,
+    /// The capability asked for.
+    pub capability: Capability,
+    /// What it would apply to.
+    pub resource_scope: ResourceScope,
+    /// Why it is asked for.
+    pub reason: String,
+    /// How much is at stake.
+    pub risk: ApprovalRisk,
+}
+
+impl From<&ApprovalRequest> for ApprovalRequested {
+    fn from(request: &ApprovalRequest) -> Self {
+        Self {
+            approval_id: request.id,
+            principal_id: request.principal_id,
+            requesting_agent_id: request.requesting_agent_id,
+            task_id: request.task_id,
+            operation_id: request.operation_id,
+            capability: request.capability.clone(),
+            resource_scope: request.resource_scope.clone(),
+            reason: request.reason.clone(),
+            risk: request.risk,
+        }
+    }
+}
+
+/// A decider allowed a request.
+///
+/// `resolution` is one of the four allowing resolutions and says what was
+/// minted. The grant it produced names this approval as its issuer
+/// ([`GrantIssuer::Approval`]), and a rule it produced is caused by this
+/// event, which between them are the link for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalGranted {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+    /// What was chosen. Never [`ApprovalResolution::Denied`], which is
+    /// [`ApprovalDenied`].
+    pub resolution: ApprovalResolution,
+}
+
+/// A decider refused a request.
+///
+/// Not an expiry and not a cancellation. Those are different facts and neither
+/// is this event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalDenied {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -401,6 +619,27 @@ pub enum DomainEvent {
     /// See [`TurnCompleted`].
     #[serde(rename = "turn.completed")]
     TurnCompleted(TurnCompleted),
+    /// See [`CapabilityGrantIssued`].
+    #[serde(rename = "capability.grant.issued")]
+    CapabilityGrantIssued(CapabilityGrantIssued),
+    /// See [`CapabilityGrantConsumed`].
+    #[serde(rename = "capability.grant.consumed")]
+    CapabilityGrantConsumed(CapabilityGrantConsumed),
+    /// See [`CapabilityGrantRevoked`].
+    #[serde(rename = "capability.grant.revoked")]
+    CapabilityGrantRevoked(CapabilityGrantRevoked),
+    /// See [`PolicyRuleCreated`].
+    #[serde(rename = "policy.rule.created")]
+    PolicyRuleCreated(PolicyRuleCreated),
+    /// See [`ApprovalRequested`].
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested(ApprovalRequested),
+    /// See [`ApprovalGranted`].
+    #[serde(rename = "approval.granted")]
+    ApprovalGranted(ApprovalGranted),
+    /// See [`ApprovalDenied`].
+    #[serde(rename = "approval.denied")]
+    ApprovalDenied(ApprovalDenied),
 }
 
 impl DomainEvent {
@@ -436,6 +675,13 @@ impl DomainEvent {
             Self::TaskStateUpdated(_) => "task.state.updated",
             Self::AssistantMessageCompleted(_) => "session.assistant_message.completed",
             Self::TurnCompleted(_) => "turn.completed",
+            Self::CapabilityGrantIssued(_) => "capability.grant.issued",
+            Self::CapabilityGrantConsumed(_) => "capability.grant.consumed",
+            Self::CapabilityGrantRevoked(_) => "capability.grant.revoked",
+            Self::PolicyRuleCreated(_) => "policy.rule.created",
+            Self::ApprovalRequested(_) => "approval.requested",
+            Self::ApprovalGranted(_) => "approval.granted",
+            Self::ApprovalDenied(_) => "approval.denied",
         }
     }
 
@@ -555,13 +801,72 @@ mod tests {
                 status: TurnStatus::Completed,
                 outcome: LoopOutcome::TurnComplete,
             }),
+            DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued {
+                grant_id: GrantId::generate(),
+                principal_id: PrincipalId::generate(),
+                subject: GrantSubject::Agent(AgentId::generate()),
+                capability: "filesystem.read".parse().unwrap(),
+                resource_scope: ResourceScope::Task {
+                    task_id: TaskId::generate(),
+                },
+                constraints: GrantConstraints::default(),
+                issued_by: GrantIssuer::Approval {
+                    approval_id: ApprovalRequestId::generate(),
+                },
+                reason: "allowed once by the user".into(),
+                parent_grant_id: None,
+                lifetime: GrantLifetime::OneUse,
+                delegation_policy: DelegationPolicy::default(),
+                expires_at: None,
+            }),
+            DomainEvent::CapabilityGrantConsumed(CapabilityGrantConsumed {
+                grant_id: GrantId::generate(),
+            }),
+            DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                grant_id: GrantId::generate(),
+                reason: "task cancelled".into(),
+            }),
+            DomainEvent::PolicyRuleCreated(PolicyRuleCreated {
+                rule_id: PolicyRuleId::generate(),
+                scope: PolicyScope::Global,
+                effect: PolicyEffect::Deny,
+                matcher: PolicyMatcher {
+                    capability: "network.connect".parse().unwrap(),
+                    resource: crate::capability::ResourceMatch::Any,
+                },
+                constraints: GrantConstraints::default(),
+                source: PolicyLayer::User,
+                priority: 0,
+                trusted: true,
+            }),
+            DomainEvent::ApprovalRequested(ApprovalRequested {
+                approval_id: ApprovalRequestId::generate(),
+                principal_id: PrincipalId::generate(),
+                requesting_agent_id: AgentId::generate(),
+                task_id: TaskId::generate(),
+                operation_id: Some(OperationId::generate()),
+                capability: "network.connect".parse().unwrap(),
+                resource_scope: ResourceScope::Task {
+                    task_id: TaskId::generate(),
+                },
+                reason: "cargo fetch wants crates.io".into(),
+                risk: ApprovalRisk::Medium,
+            }),
+            DomainEvent::ApprovalGranted(ApprovalGranted {
+                approval_id: ApprovalRequestId::generate(),
+                resolution: ApprovalResolution::AllowedOnce,
+            }),
+            DomainEvent::ApprovalDenied(ApprovalDenied {
+                approval_id: ApprovalRequestId::generate(),
+            }),
         ]
     }
 
     #[test]
-    fn the_initial_event_set_is_complete() {
-        // Event model lists sixteen events as the minimum useful set.
-        assert_eq!(all_variants().len(), 16);
+    fn the_emitted_event_set_is_complete() {
+        // Event model: the sixteen events, and the seven security rows whose
+        // state now writes.
+        assert_eq!(all_variants().len(), 23);
     }
 
     #[test]
@@ -585,13 +890,20 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_specification_exactly() {
-        // Event model closes set. These sixteen strings are the durable `type`
-        // column values; changing one is a ledger migration, not a rename.
+        // Event model closes set and gives the security rows their identifiers.
+        // These strings are the durable `type` column values; changing one is a
+        // ledger migration, not a rename.
         let mut names: Vec<&str> = all_variants().iter().map(DomainEvent::type_name).collect();
         names.sort_unstable();
         assert_eq!(
             names,
             [
+                "approval.denied",
+                "approval.granted",
+                "approval.requested",
+                "capability.grant.consumed",
+                "capability.grant.issued",
+                "capability.grant.revoked",
                 "context.compilation.started",
                 "context.compiled",
                 "context.demand.planned",
@@ -601,6 +913,7 @@ mod tests {
                 "operation.completed",
                 "operation.failed",
                 "operation.started",
+                "policy.rule.created",
                 "session.assistant_message.completed",
                 "session.created",
                 "session.user_message.received",
@@ -625,7 +938,16 @@ mod tests {
             assert!(
                 matches!(
                     ty.namespace(),
-                    "session" | "turn" | "task" | "context" | "inference" | "tool" | "operation"
+                    "session"
+                        | "turn"
+                        | "task"
+                        | "context"
+                        | "inference"
+                        | "tool"
+                        | "operation"
+                        | "capability"
+                        | "approval"
+                        | "policy"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

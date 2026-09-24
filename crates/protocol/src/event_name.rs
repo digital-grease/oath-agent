@@ -260,23 +260,29 @@ pub const WITHHELD: &[&str] = &[
     // work is in progress has `turn.started`, and one that wants it token by
     // token wants the transient delta path, not this.
     "inference.invocation.started",
-    // ── Catalogued but not yet emitted ──────────────────────────────────────
-    // catalogues these; no `DomainEvent` variant writes one yet. They are
-    // listed because makes `WITHHELD` the default and makes the registry a
-    // decision about every catalogued event, not only the ones that happen to
-    // exist. Recording the default now is what stops the milestone that emits
-    // them from exposing them by not thinking about it. Each is a security
-    // event and each is a strong candidate for exposure once there is a client
-    // that acts on it; moving a row up is additive and ordinary.
+    // ── Authority, emitted ───────────────────────────────── Written now, with
+    // the grant, rule and approval rows they commit beside. Withheld because no
+    // client acts on them yet, and the first one that does, an approval
+    // presenter answering `approval.requested`, is the client that should
+    // decide what it is shown: a raw grant carries its subject, issuer and
+    // resource scope, which are host identifiers and policy internals that off
+    // the wire until someone has reviewed the projection. Each is a strong
+    // candidate for exposure; moving a row up is additive and ordinary.
     "approval.requested",
     "approval.granted",
     "approval.denied",
     "capability.grant.issued",
     "capability.grant.consumed",
     "capability.grant.revoked",
+    "policy.rule.created",
+    // ── Catalogued but not yet emitted ──────────────────────────────────────
+    // catalogues these; no `DomainEvent` variant writes one yet. They are
+    // listed because makes `WITHHELD` the default and makes the registry a
+    // decision about every catalogued event, not only the ones that happen to
+    // exist. Recording the default now is what stops the work that emits them
+    // from exposing them by not thinking about it.
     "capability.denied",
     "capability.approval_required",
-    "policy.rule.created",
     "sandbox.denied",
     "secret.reveal.requested",
 ];

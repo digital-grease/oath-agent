@@ -21,9 +21,11 @@ pub use envelope::{
     SchemaVersion, StreamSeq,
 };
 pub use payload::{
-    AssistantMessageCompleted, ContentRef, ContextCompilationStarted, ContextCompiled,
-    ContextDemandPlanned, DomainEvent, InferenceInvocationCompleted, InferenceInvocationStarted,
-    MAX_INLINE_CONTENT_BYTES, OperationCompleted, OperationFailed, OperationStarted, RouteSelected,
+    ApprovalDenied, ApprovalGranted, ApprovalRequested, AssistantMessageCompleted,
+    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ContentRef,
+    ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
+    InferenceInvocationCompleted, InferenceInvocationStarted, MAX_INLINE_CONTENT_BYTES,
+    OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated, RouteSelected,
     SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
     UserMessageReceived,
 };
