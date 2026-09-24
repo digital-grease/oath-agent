@@ -289,7 +289,7 @@ impl InProcessSessionRuntime {
                 issued_by: GrantIssuer::Policy {
                     rule_id: PolicyRuleId::generate(),
                 },
-                reason: Some("granted by the host at session start".to_owned()),
+                reason: "granted by the host at session start".to_owned(),
                 parent_grant_id: None,
                 lifetime: GrantLifetime::Session,
                 delegation_policy: DelegationPolicy::default(),

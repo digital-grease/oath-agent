@@ -129,7 +129,7 @@ fn grant(context: &CapabilityContext, capability: &str, id: GrantId) -> Capabili
         issued_by: GrantIssuer::Policy {
             rule_id: PolicyRuleId::generate(),
         },
-        reason: Some("capability sdk test".into()),
+        reason: "capability sdk test".into(),
         parent_grant_id: None,
         lifetime: GrantLifetime::Session,
         delegation_policy: DelegationPolicy::default(),

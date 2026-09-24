@@ -231,7 +231,7 @@ mod tests {
                 issued_by: GrantIssuer::Policy {
                     rule_id: PolicyRuleId::generate(),
                 },
-                reason: Some("milestone 1 session bootstrap".into()),
+                reason: "milestone 1 session bootstrap".into(),
                 parent_grant_id: None,
                 lifetime: GrantLifetime::Session,
                 delegation_policy: DelegationPolicy::default(),

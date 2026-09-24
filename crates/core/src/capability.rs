@@ -419,9 +419,12 @@ pub struct CapabilityGrant {
     pub issued_by: GrantIssuer,
     /// Why it was issued. Audit only; never consulted for authorization.
     ///
-    /// The design lists a reason among what a grant includes, which is why this
-    /// is here rather than left to the issuing rule or approval to explain.
-    pub reason: Option<String>,
+    /// Required, not optional. The design lists a reason among what a grant
+    /// includes, unqualified and beside the issuer. The minting authority knows
+    /// why it is minting; making the field optional would let that be dropped
+    /// at the one moment it is free to record, and leave an audit with a grant
+    /// that says nothing for itself.
+    pub reason: String,
     /// The grant it was attenuated from, if any.
     pub parent_grant_id: Option<GrantId>,
     /// How long it lasts.
