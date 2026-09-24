@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
 use crate::ids::{
-    AgentId, ApprovalRequestId, GrantId, OperationId, PolicyRuleId, PrincipalId, ProcessId, TaskId,
-    WorkspaceId,
+    AgentId, ApprovalRequestId, GrantId, OperationId, PolicyRuleId, PrincipalId, ProcessId,
+    SessionId, TaskId, WorkspaceId,
 };
 use crate::time::Timestamp;
 
@@ -501,6 +501,234 @@ impl PolicyLayer {
     }
 }
 
+/// Which instance a policy rule binds.
+///
+/// A different question from [`PolicyLayer`]. The layer says whose authority a
+/// rule speaks with; the scope says which instance it applies to. A
+/// workspace-layer rule names the workspace whose configuration it came from,
+/// and a user-layer rule is normally [`PolicyScope::Global`].
+///
+/// Closes the list. Every value but `GLOBAL` names one instance of the thing it
+/// is spelled after, which is what makes task and session-override layers
+/// expressible at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum PolicyScope {
+    /// Every request the rule's matcher matches.
+    Global,
+    /// Requests made with one principal's authority.
+    Principal {
+        /// The principal.
+        principal_id: PrincipalId,
+    },
+    /// Requests made in one workspace.
+    Workspace {
+        /// The workspace.
+        workspace_id: WorkspaceId,
+    },
+    /// Requests made for one task.
+    Task {
+        /// The task.
+        task_id: TaskId,
+    },
+    /// Requests made in one session.
+    Session {
+        /// The session.
+        session_id: SessionId,
+    },
+}
+
+/// Which resources a policy rule's matcher covers.
+///
+/// **Provisional**. For matchers "typed per capability where feasible" for
+/// resource scopes that are typed rather than "one universal string pattern",
+/// both in open language. The design implements the smallest typed matcher it
+/// needs, a capability plus the existing typed [`ResourceScope`], rather than
+/// inventing a per-namespace taxonomy nobody has asked for.
+///
+/// `Any` exists because the rule uses as its worked example cannot be written
+/// without it: a user who denies `network.connect` denies it everywhere, not for
+/// one workspace. It is safe in the direction that matters because a rule never
+/// becomes authority by itself. An `ALLOW` that matches mints a grant for the
+/// *requested* resource, never for "any", so the authority it produces is as
+/// narrow as the request (third invariant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ResourceMatch {
+    /// Every resource the capability can apply to.
+    Any,
+    /// Exactly this resource.
+    ///
+    /// [`ResourceScope::Nothing`] here matches nothing, for the reason it is
+    /// the grant default: a half-built rule must not become a broad one.
+    Scope {
+        /// The resource.
+        resource_scope: ResourceScope,
+    },
+}
+
+impl ResourceMatch {
+    /// Whether a request for `requested` falls under this matcher.
+    ///
+    /// A request scoped to [`ResourceScope::Nothing`] asks for nothing, so
+    /// nothing matches it, `Any` included. That keeps an unscoped request from
+    /// collecting an `ALLOW` it could then be minted a grant for.
+    #[must_use]
+    pub fn covers(&self, requested: &ResourceScope) -> bool {
+        if *requested == ResourceScope::Nothing {
+            return false;
+        }
+        match self {
+            Self::Any => true,
+            Self::Scope { resource_scope } => {
+                *resource_scope != ResourceScope::Nothing && resource_scope == requested
+            }
+        }
+    }
+}
+
+/// What a policy rule applies.
+///
+/// **Provisional**, for the reason [`ResourceMatch`] gives. The capability is
+/// matched exactly: `filesystem.read` does not match `filesystem.write`, and no
+/// wildcard over actions exists, because a namespace-wide rule is a broader
+/// authority decision than anything the documents have asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PolicyMatcher {
+    /// The capability the rule speaks about.
+    pub capability: Capability,
+    /// Which resources it covers.
+    pub resource: ResourceMatch,
+}
+
+impl PolicyMatcher {
+    /// Whether a request for `capability` over `resource_scope` falls under
+    /// this matcher.
+    #[must_use]
+    pub fn matches(&self, capability: &Capability, resource_scope: &ResourceScope) -> bool {
+        self.capability == *capability && self.resource.covers(resource_scope)
+    }
+}
+
+/// A rule that influences whether grants may be issued.
+///
+/// A rule is policy, not authority. The design keeps the two apart:
+/// "Permissions describe authority. Capability grants instantiate authority."
+/// An `ALLOW` that matches a request lets the host mint a [`CapabilityGrant`]
+/// for it; the rule itself authorizes nothing, is why a persistent approval
+/// becomes one of these rather than an immortal grant.
+///
+/// The restrictive merge that combines rules is, and it lives in
+/// `oath-execution`. What this record carries is what that merge needs to be
+/// explained afterwards: whose authority the rule spoke with
+/// ([`PolicyRule::source`]), which instance it bound to
+/// ([`PolicyRule::scope`]), and whether its origin was trusted when it was
+/// loaded ([`PolicyRule::trusted`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PolicyRule {
+    /// Stable identity.
+    pub id: PolicyRuleId,
+    /// Which instance the rule binds to.
+    pub scope: PolicyScope,
+    /// What the rule does when it matches.
+    pub effect: PolicyEffect,
+    /// What the rule applies to.
+    pub matcher: PolicyMatcher,
+    /// How a grant minted under the rule is narrowed.
+    ///
+    /// Only an `ALLOW` mints, so only an `ALLOW`'s constraints reach a grant.
+    /// They intersect with any other matching `ALLOW`'s rather than replacing
+    /// them, because a narrowing is a restriction and restrictions accumulate.
+    pub constraints: GrantConstraints,
+    /// Which authority layer the rule speaks with.
+    pub source: PolicyLayer,
+    /// Orders rules within one layer.
+    ///
+    /// **Provisional.** Only that priority "orders rules within one layer"; it
+    /// gives neither a type nor a direction. Higher is considered first. It
+    /// decides which of several matching rules with the same effect is cited,
+    /// as the minting rule and in an explanation, and nothing else: it can
+    /// never make an `ALLOW` beat a `DENY`, because second invariant is that
+    /// deny dominates allow, and a priority able to override that would make
+    /// the invariant depend on how rules happened to be numbered.
+    pub priority: i32,
+    /// Whether the rule's origin was trusted when the rule was loaded.
+    ///
+    /// Origin trust, not belief. Configuration read from a workspace with no
+    /// trust record loads untrusted, is then applied once, in the merge: an
+    /// untrusted rule's `DENY` is honoured and any other effect is ignored.
+    /// Recording it here rather than re-deciding it at each evaluation is what
+    /// lets an explanation say a rule matched and was discounted, rather than
+    /// appearing not to match.
+    pub trusted: bool,
+    /// When the rule was created.
+    pub created_at: Timestamp,
+}
+
+impl PolicyRule {
+    /// Whether this rule applies to a request at all.
+    ///
+    /// Scope and matcher only. Trust is deliberately not consulted: an
+    /// untrusted rule still *applies*, and the merge decides what its effect
+    /// is worth. Filtering it out here would lose the fact that it matched.
+    ///
+    /// A scope naming an instance the request does not carry cannot be
+    /// evaluated, and the answer then depends on the effect. An `ALLOW` does
+    /// not apply, because authority nobody can show belongs here is not
+    /// authority. A `DENY` or `REQUIRE_APPROVAL` does, because a restriction
+    /// that silently lapsed whenever a caller omitted a field would be a
+    /// restriction any caller could opt out of. That over-restricts a request
+    /// that happens to be unrelated, which is the failure fail-closed asks for:
+    /// a default that cannot evaluate policy denies.
+    #[must_use]
+    pub fn applies_to(&self, request: &PolicySubject<'_>) -> bool {
+        fn binds<T: PartialEq>(named: T, carried: Option<T>, restrictive: bool) -> bool {
+            carried.map_or(restrictive, |carried| carried == named)
+        }
+        let restrictive = self.effect != PolicyEffect::Allow;
+        let in_scope = match self.scope {
+            PolicyScope::Global => true,
+            PolicyScope::Principal { principal_id } => principal_id == request.principal_id,
+            PolicyScope::Workspace { workspace_id } => {
+                binds(workspace_id, request.workspace_id, restrictive)
+            }
+            PolicyScope::Task { task_id } => binds(task_id, request.task_id, restrictive),
+            PolicyScope::Session { session_id } => {
+                binds(session_id, request.session_id, restrictive)
+            }
+        };
+        in_scope
+            && self
+                .matcher
+                .matches(request.capability, request.resource_scope)
+    }
+}
+
+/// What a policy rule is matched against.
+///
+/// The instances a request belongs to, so that a scoped rule can tell whether
+/// it binds. An instance the caller does not know is `None`; what a scoped rule
+/// does with that is [`PolicyRule::applies_to`]'s to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicySubject<'a> {
+    /// Whose authority is being exercised.
+    pub principal_id: PrincipalId,
+    /// The session the request is made in, if known.
+    pub session_id: Option<SessionId>,
+    /// The task the request is made for, if known.
+    pub task_id: Option<TaskId>,
+    /// The workspace the request is made in, if known.
+    pub workspace_id: Option<WorkspaceId>,
+    /// What operation class is asked for.
+    pub capability: &'a Capability,
+    /// What it would apply to.
+    pub resource_scope: &'a ResourceScope,
+}
+
 /// How an approval request was resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -758,6 +986,204 @@ mod tests {
             assert_ne!(status, ApprovalStatus::Resolved);
         }
         assert_ne!(ApprovalStatus::Expired, ApprovalStatus::Cancelled);
+    }
+
+    fn rule(scope: PolicyScope, effect: PolicyEffect, resource: ResourceMatch) -> PolicyRule {
+        PolicyRule {
+            id: PolicyRuleId::generate(),
+            scope,
+            effect,
+            matcher: PolicyMatcher {
+                capability: "network.connect".parse().unwrap(),
+                resource,
+            },
+            constraints: GrantConstraints::default(),
+            source: PolicyLayer::User,
+            priority: 0,
+            trusted: true,
+            created_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    struct Asking {
+        principal_id: PrincipalId,
+        task_id: TaskId,
+        workspace_id: WorkspaceId,
+        capability: Capability,
+        resource_scope: ResourceScope,
+    }
+
+    impl Asking {
+        fn new() -> Self {
+            let workspace_id = WorkspaceId::generate();
+            Self {
+                principal_id: PrincipalId::generate(),
+                task_id: TaskId::generate(),
+                workspace_id,
+                capability: "network.connect".parse().unwrap(),
+                resource_scope: ResourceScope::Workspace { workspace_id },
+            }
+        }
+
+        fn subject(&self) -> PolicySubject<'_> {
+            PolicySubject {
+                principal_id: self.principal_id,
+                session_id: None,
+                task_id: Some(self.task_id),
+                workspace_id: Some(self.workspace_id),
+                capability: &self.capability,
+                resource_scope: &self.resource_scope,
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_matches_only_the_capability_it_names() {
+        // Matchers are typed per capability. No action wildcard exists, so a
+        // rule about network.connect is silent about network.listen.
+        let asking = Asking::new();
+        let deny = rule(PolicyScope::Global, PolicyEffect::Deny, ResourceMatch::Any);
+        assert!(deny.applies_to(&asking.subject()));
+
+        let listen: Capability = "network.listen".parse().unwrap();
+        let other = PolicySubject {
+            capability: &listen,
+            ..asking.subject()
+        };
+        assert!(!deny.applies_to(&other));
+    }
+
+    #[test]
+    fn an_unscoped_request_collects_no_rule_not_even_an_any_matcher() {
+        // `ResourceMatch::Any` must not turn a request that names nothing into
+        // one that matched an ALLOW, or the host would mint a grant over
+        // `ResourceScope::Nothing` on its strength.
+        let asking = Asking::new();
+        let nothing = ResourceScope::Nothing;
+        let unscoped = PolicySubject {
+            resource_scope: &nothing,
+            ..asking.subject()
+        };
+        for effect in [
+            PolicyEffect::Allow,
+            PolicyEffect::Deny,
+            PolicyEffect::RequireApproval,
+        ] {
+            assert!(!rule(PolicyScope::Global, effect, ResourceMatch::Any).applies_to(&unscoped));
+        }
+    }
+
+    #[test]
+    fn a_matcher_scoped_to_nothing_matches_nothing() {
+        let asking = Asking::new();
+        let half_built = rule(
+            PolicyScope::Global,
+            PolicyEffect::Allow,
+            ResourceMatch::Scope {
+                resource_scope: ResourceScope::Nothing,
+            },
+        );
+        assert!(!half_built.applies_to(&asking.subject()));
+    }
+
+    #[test]
+    fn a_rule_scoped_to_another_task_does_not_bind_this_one() {
+        let asking = Asking::new();
+        for effect in [
+            PolicyEffect::Allow,
+            PolicyEffect::Deny,
+            PolicyEffect::RequireApproval,
+        ] {
+            let elsewhere = rule(
+                PolicyScope::Task {
+                    task_id: TaskId::generate(),
+                },
+                effect,
+                ResourceMatch::Any,
+            );
+            assert!(!elsewhere.applies_to(&asking.subject()), "{effect:?}");
+            let here = rule(
+                PolicyScope::Task {
+                    task_id: asking.task_id,
+                },
+                effect,
+                ResourceMatch::Any,
+            );
+            assert!(here.applies_to(&asking.subject()), "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn a_restriction_cannot_be_escaped_by_omitting_the_instance_it_names() {
+        // Fail closed: a default that cannot evaluate policy denies. A session
+        // override that denies, asked about by a caller that did not say which
+        // session it is in, still binds; an ALLOW in the same position does
+        // not, because authority nobody can show belongs here is not authority.
+        let asking = Asking::new();
+        let scope = PolicyScope::Session {
+            session_id: SessionId::generate(),
+        };
+        let subject = asking.subject();
+        assert_eq!(subject.session_id, None);
+        assert!(rule(scope, PolicyEffect::Deny, ResourceMatch::Any).applies_to(&subject));
+        assert!(
+            rule(scope, PolicyEffect::RequireApproval, ResourceMatch::Any).applies_to(&subject)
+        );
+        assert!(!rule(scope, PolicyEffect::Allow, ResourceMatch::Any).applies_to(&subject));
+    }
+
+    #[test]
+    fn a_principal_scoped_rule_binds_only_that_principal() {
+        let asking = Asking::new();
+        let mine = rule(
+            PolicyScope::Principal {
+                principal_id: asking.principal_id,
+            },
+            PolicyEffect::Allow,
+            ResourceMatch::Any,
+        );
+        let theirs = rule(
+            PolicyScope::Principal {
+                principal_id: PrincipalId::generate(),
+            },
+            PolicyEffect::Allow,
+            ResourceMatch::Any,
+        );
+        assert!(mine.applies_to(&asking.subject()));
+        assert!(!theirs.applies_to(&asking.subject()));
+    }
+
+    #[test]
+    fn an_untrusted_rule_still_applies_so_its_discounting_can_be_explained() {
+        // `trusted` is origin trust recorded at load, is applied in the merge.
+        // If applying a rule consulted trust, explain could never say "matched
+        // and was discounted".
+        let asking = Asking::new();
+        let mut untrusted = rule(PolicyScope::Global, PolicyEffect::Allow, ResourceMatch::Any);
+        untrusted.trusted = false;
+        untrusted.source = PolicyLayer::Workspace;
+        assert!(untrusted.applies_to(&asking.subject()));
+    }
+
+    #[test]
+    fn a_policy_rule_round_trips_through_its_documented_spelling() {
+        let original = rule(
+            PolicyScope::Workspace {
+                workspace_id: WorkspaceId::generate(),
+            },
+            PolicyEffect::RequireApproval,
+            ResourceMatch::Any,
+        );
+        let json = serde_json::to_value(&original).expect("serializes");
+        assert_eq!(json["scope"]["kind"], "WORKSPACE");
+        assert_eq!(json["effect"], "REQUIRE_APPROVAL");
+        assert_eq!(json["source"], "USER");
+        assert_eq!(json["matcher"]["resource"]["kind"], "ANY");
+        let back: PolicyRule = serde_json::from_value(json).expect("round trips");
+        assert_eq!(back, original);
+
+        let global = serde_json::to_value(PolicyScope::Global).expect("serializes");
+        assert_eq!(global, serde_json::json!({ "kind": "GLOBAL" }));
     }
 
     #[test]

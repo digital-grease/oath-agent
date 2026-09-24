@@ -47,6 +47,15 @@ pub enum DomainError {
     #[error("invalid timestamp: {0}")]
     InvalidTimestamp(String),
 
+    /// A value is present but not of the form the domain requires.
+    #[error("{field} is malformed: {reason}")]
+    Malformed {
+        /// The field that was malformed.
+        field: &'static str,
+        /// What the domain requires of it.
+        reason: &'static str,
+    },
+
     /// An enum value read back from storage or the wire is not known.
     #[error("unknown {kind} value {value:?}")]
     UnknownVariant {
