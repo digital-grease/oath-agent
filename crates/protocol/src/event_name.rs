@@ -271,10 +271,18 @@ pub const WITHHELD: &[&str] = &[
     "approval.requested",
     "approval.granted",
     "approval.denied",
+    "approval.expired",
+    "approval.cancelled",
     "capability.grant.issued",
     "capability.grant.consumed",
     "capability.grant.revoked",
     "policy.rule.created",
+    // Trust changes. Withheld for the same reason and one more: a path subject
+    // is a location on the host's filesystem, which is infrastructure out of
+    // the public contract until a projection decides how much of it a client
+    // needs.
+    "workspace.trust.granted",
+    "workspace.trust.revoked",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a

@@ -26,13 +26,14 @@ use crate::capability::{
 use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextDemandId, ContextManifestId, DeploymentId,
     EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId, PolicyRuleId,
-    PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId,
+    PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId, WorkspaceTrustId,
 };
 use crate::inference::{FinishReason, ReasoningIntensity, StructuredOutputMechanism, Usage};
 use crate::operation::{OperationStatus, RecoveryStrategy};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
+use crate::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
 
 /// The largest text an event payload may carry inline.
 ///
@@ -565,6 +566,73 @@ pub struct ApprovalDenied {
     pub approval_id: ApprovalRequestId,
 }
 
+/// Nobody answered a request in time.
+///
+/// Not a denial. The request carries no resolution and never acquires one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalExpired {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+}
+
+/// A request was withdrawn before anyone answered, normally because its task
+/// ended.
+///
+/// Not a denial, for the reason [`ApprovalExpired`] gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalCancelled {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+}
+
+// ── Workspace trust ───────────────────────────────────────────
+//
+// Two events, one per act: granting creates a record and revoking stamps
+// `revoked_at` on one (answered 2026-09-23).
+//
+// **Provisional stream placement.** Trust is granted to a repository, which
+// has no stream kind, and it outlives every workspace view, so neither the
+// `WORKSPACE` stream nor any session's fits. Both events go on the host's
+// `SYSTEM` stream until a trust stream is decided.
+
+/// A principal trusted a repository.
+///
+/// Trust lets the repository's configuration take part in authorization
+/// within higher-level ceilings. It grants no authority by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceTrustGranted {
+    /// The record.
+    pub trust_id: WorkspaceTrustId,
+    /// What is trusted.
+    pub subject: WorkspaceTrustSubject,
+    /// Who trusted it.
+    pub granted_by: PrincipalId,
+}
+
+impl From<&WorkspaceTrust> for WorkspaceTrustGranted {
+    fn from(trust: &WorkspaceTrust) -> Self {
+        Self {
+            trust_id: trust.id,
+            subject: trust.subject.clone(),
+            granted_by: trust.granted_by,
+        }
+    }
+}
+
+/// Trust in a repository was withdrawn.
+///
+/// The record is kept with `revoked_at` set, not deleted: who trusted what and
+/// when is the audit question it exists to answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceTrustRevoked {
+    /// The record.
+    pub trust_id: WorkspaceTrustId,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -640,6 +708,18 @@ pub enum DomainEvent {
     /// See [`ApprovalDenied`].
     #[serde(rename = "approval.denied")]
     ApprovalDenied(ApprovalDenied),
+    /// See [`ApprovalExpired`].
+    #[serde(rename = "approval.expired")]
+    ApprovalExpired(ApprovalExpired),
+    /// See [`ApprovalCancelled`].
+    #[serde(rename = "approval.cancelled")]
+    ApprovalCancelled(ApprovalCancelled),
+    /// See [`WorkspaceTrustGranted`].
+    #[serde(rename = "workspace.trust.granted")]
+    WorkspaceTrustGranted(WorkspaceTrustGranted),
+    /// See [`WorkspaceTrustRevoked`].
+    #[serde(rename = "workspace.trust.revoked")]
+    WorkspaceTrustRevoked(WorkspaceTrustRevoked),
 }
 
 impl DomainEvent {
@@ -682,6 +762,10 @@ impl DomainEvent {
             Self::ApprovalRequested(_) => "approval.requested",
             Self::ApprovalGranted(_) => "approval.granted",
             Self::ApprovalDenied(_) => "approval.denied",
+            Self::ApprovalExpired(_) => "approval.expired",
+            Self::ApprovalCancelled(_) => "approval.cancelled",
+            Self::WorkspaceTrustGranted(_) => "workspace.trust.granted",
+            Self::WorkspaceTrustRevoked(_) => "workspace.trust.revoked",
         }
     }
 
@@ -859,14 +943,28 @@ mod tests {
             DomainEvent::ApprovalDenied(ApprovalDenied {
                 approval_id: ApprovalRequestId::generate(),
             }),
+            DomainEvent::ApprovalExpired(ApprovalExpired {
+                approval_id: ApprovalRequestId::generate(),
+            }),
+            DomainEvent::ApprovalCancelled(ApprovalCancelled {
+                approval_id: ApprovalRequestId::generate(),
+            }),
+            DomainEvent::WorkspaceTrustGranted(WorkspaceTrustGranted {
+                trust_id: WorkspaceTrustId::generate(),
+                subject: WorkspaceTrustSubject::repository_path("/home/user/project").unwrap(),
+                granted_by: PrincipalId::generate(),
+            }),
+            DomainEvent::WorkspaceTrustRevoked(WorkspaceTrustRevoked {
+                trust_id: WorkspaceTrustId::generate(),
+            }),
         ]
     }
 
     #[test]
     fn the_emitted_event_set_is_complete() {
-        // Event model: the sixteen events, and the seven security rows whose
-        // state now writes.
-        assert_eq!(all_variants().len(), 23);
+        // Event model: the sixteen events, and the eleven authority and trust
+        // rows whose state now writes.
+        assert_eq!(all_variants().len(), 27);
     }
 
     #[test]
@@ -898,7 +996,9 @@ mod tests {
         assert_eq!(
             names,
             [
+                "approval.cancelled",
                 "approval.denied",
+                "approval.expired",
                 "approval.granted",
                 "approval.requested",
                 "capability.grant.consumed",
@@ -921,6 +1021,8 @@ mod tests {
                 "tool.call.requested",
                 "turn.completed",
                 "turn.started",
+                "workspace.trust.granted",
+                "workspace.trust.revoked",
             ]
         );
     }
@@ -948,6 +1050,7 @@ mod tests {
                         | "capability"
                         | "approval"
                         | "policy"
+                        | "workspace"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()
