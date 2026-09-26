@@ -246,6 +246,32 @@ pub enum StateMutation {
         /// What was decided.
         resolution: oath_core::capability::ApprovalResolution,
     },
+    /// Record that nobody answered a request in time. Commits with
+    /// `approval.expired`.
+    ///
+    /// Refused unless the request is still pending: an answered request
+    /// cannot expire afterwards.
+    ExpireApprovalRequest {
+        /// Which request.
+        approval_id: oath_core::ids::ApprovalRequestId,
+    },
+    /// Record that a request was withdrawn before an answer. Commits with
+    /// `approval.cancelled`.
+    CancelApprovalRequest {
+        /// Which request.
+        approval_id: oath_core::ids::ApprovalRequestId,
+    },
+    /// Record trust in a repository. Commits with `workspace.trust.granted`.
+    ///
+    /// Refused with [`StoreError::AlreadyExists`] if the repository already
+    /// has a record in force.
+    InsertWorkspaceTrust(Box<oath_core::workspace::WorkspaceTrust>),
+    /// Withdraw trust, stamped with the commit's time. Commits with
+    /// `workspace.trust.revoked`.
+    RevokeWorkspaceTrust {
+        /// Which record.
+        trust_id: oath_core::ids::WorkspaceTrustId,
+    },
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -537,6 +563,7 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, approval, grant, inference, operation, policy, principal, projection, session, task,
+        trust,
     };
 
     match mutation {
@@ -645,6 +672,18 @@ fn apply_mutation(
             approval_id,
             resolution,
         } => approval::resolve(tx, *approval_id, *resolution, now)?,
+        StateMutation::ExpireApprovalRequest { approval_id } => approval::end_unanswered(
+            tx,
+            *approval_id,
+            oath_core::capability::ApprovalStatus::Expired,
+        )?,
+        StateMutation::CancelApprovalRequest { approval_id } => approval::end_unanswered(
+            tx,
+            *approval_id,
+            oath_core::capability::ApprovalStatus::Cancelled,
+        )?,
+        StateMutation::InsertWorkspaceTrust(t) => trust::insert(tx, t)?,
+        StateMutation::RevokeWorkspaceTrust { trust_id } => trust::revoke(tx, *trust_id, now)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

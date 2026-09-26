@@ -26,6 +26,7 @@ pub mod principal;
 pub mod projection;
 pub mod session;
 pub mod task;
+pub mod trust;
 
 use rusqlite::types::FromSql;
 use rusqlite::{OptionalExtension, Params, Transaction};

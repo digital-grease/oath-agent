@@ -98,6 +98,60 @@ pub(crate) fn resolve(
     if changed == 1 {
         return Ok(());
     }
+    Err(refused(tx, id, "RESOLVED")?)
+}
+
+/// End a pending request without an answer: it expired, or it was cancelled.
+///
+/// Neither carries a resolution, and neither ever acquires one, so this writes
+/// the status and nothing else. `ending` must be [`ApprovalStatus::Expired`] or
+/// [`ApprovalStatus::Cancelled`]; the state mutations that reach this are one
+/// per ending, so the other two statuses cannot arrive here from outside the
+/// crate.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if the request is not recorded, and
+/// [`StoreError::InvalidTransition`] if it is no longer `PENDING`. An answered
+/// request cannot expire afterwards: the answer may already have minted
+/// authority, and an expiry written over it would say nobody decided.
+pub(crate) fn end_unanswered(
+    tx: &Transaction<'_>,
+    approval_id: ApprovalRequestId,
+    ending: ApprovalStatus,
+) -> StoreResult<()> {
+    let target = match ending {
+        ApprovalStatus::Expired => "EXPIRED",
+        ApprovalStatus::Cancelled => "CANCELLED",
+        // A writer bug, not a race: nothing outside this crate can ask for
+        // it. Refused rather than written, because a "resolved" request with
+        // no resolution is the state the table's checks exist to forbid.
+        other => {
+            return Err(StoreError::InvalidTransition {
+                entity: ENTITY,
+                id: approval_id.to_string(),
+                actual: format!("asked to end as {other:?}"),
+                target: "EXPIRED or CANCELLED",
+            });
+        }
+    };
+    let id = approval_id.to_string();
+    let changed = tx.execute(
+        "UPDATE approval_requests SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![
+            enum_to_sql(&ending)?,
+            &id,
+            enum_to_sql(&ApprovalStatus::Pending)?
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(refused(tx, id, target)?)
+}
+
+/// The error for a transition that changed no row: absent, or not pending.
+fn refused(tx: &Transaction<'_>, id: String, target: &'static str) -> StoreResult<StoreError> {
     let status: Option<String> = {
         let mut statement = tx.prepare("SELECT status FROM approval_requests WHERE id = ?1")?;
         let mut rows = statement.query([&id])?;
@@ -106,13 +160,13 @@ pub(crate) fn resolve(
             None => None,
         }
     };
-    Err(match status {
+    Ok(match status {
         None => StoreError::NotFound { entity: ENTITY, id },
         Some(actual) => StoreError::InvalidTransition {
             entity: ENTITY,
             id,
             actual,
-            target: "RESOLVED",
+            target,
         },
     })
 }

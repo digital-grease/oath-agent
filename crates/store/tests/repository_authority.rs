@@ -18,14 +18,16 @@ use oath_core::capability::{
     ResourceScope,
 };
 use oath_core::event::{
-    ApprovalDenied, ApprovalGranted, ApprovalRequested, CapabilityGrantConsumed,
-    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleCreated,
-    StreamRef,
+    ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
+    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent,
+    PolicyRuleCreated, StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{
     AgentId, ApprovalRequestId, GrantId, PolicyRuleId, ProcessId, SessionId, TaskId, WorkspaceId,
+    WorkspaceTrustId,
 };
-use oath_store::repository::{approval, grant, policy};
+use oath_core::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
+use oath_store::repository::{approval, grant, policy, trust};
 use oath_store::{StateMutation, StoreError};
 
 // ── Fixtures ───────────────────────────────────────────────────────────────
@@ -603,4 +605,239 @@ fn an_approval_for_an_unknown_agent_is_a_missing_reference() {
         request_approval(&h, &request).unwrap_err(),
         StoreError::MissingReference { .. }
     ));
+}
+
+fn end_unanswered(
+    h: &Harness,
+    task_id: TaskId,
+    approval_id: ApprovalRequestId,
+    expire: bool,
+) -> Result<(), StoreError> {
+    let (payload, mutation) = if expire {
+        (
+            DomainEvent::ApprovalExpired(ApprovalExpired { approval_id }),
+            StateMutation::ExpireApprovalRequest { approval_id },
+        )
+    } else {
+        (
+            DomainEvent::ApprovalCancelled(ApprovalCancelled { approval_id }),
+            StateMutation::CancelApprovalRequest { approval_id },
+        )
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(StreamRef::task(task_id), h.now(), payload)
+                .id(h.world.next_id())
+                .task(task_id)
+                .build(),
+            vec![mutation],
+        )
+        .map(|_| ())
+}
+
+#[test]
+fn an_unanswered_request_ends_without_acquiring_an_answer() {
+    // An expiry and a cancellation carry no resolution and never acquire one.
+    // Both leave the request's resolution and resolved_at empty, which is what
+    // keeps "nobody answered" distinct from "somebody said no".
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let connection = h.db.reader().unwrap();
+    for (expire, status) in [
+        (true, ApprovalStatus::Expired),
+        (false, ApprovalStatus::Cancelled),
+    ] {
+        let request = an_approval(&h, &b);
+        request_approval(&h, &request).unwrap();
+        end_unanswered(&h, b.task_id, request.id, expire).unwrap();
+        let ended = approval::get(&connection, request.id).unwrap().unwrap();
+        assert_eq!(ended.status, status);
+        assert_eq!(ended.resolution, None);
+        assert_eq!(ended.resolved_at, None);
+
+        // And nobody can answer it afterwards.
+        assert!(matches!(
+            answer(&h, b.task_id, request.id, ApprovalResolution::AllowedOnce).unwrap_err(),
+            StoreError::InvalidTransition { .. }
+        ));
+    }
+}
+
+#[test]
+fn an_answered_request_cannot_expire_afterwards() {
+    // The answer may already have minted a grant. An expiry written over it
+    // would leave that grant's issuer saying nobody decided.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let request = an_approval(&h, &b);
+    request_approval(&h, &request).unwrap();
+    answer(&h, b.task_id, request.id, ApprovalResolution::AllowedTask).unwrap();
+
+    let before = event_count(&h);
+    for expire in [true, false] {
+        assert!(matches!(
+            end_unanswered(&h, b.task_id, request.id, expire).unwrap_err(),
+            StoreError::InvalidTransition { ref actual, .. } if actual == "RESOLVED"
+        ));
+    }
+    assert_eq!(event_count(&h), before);
+    let nobody: ApprovalRequestId = h.world.next_id();
+    assert!(matches!(
+        end_unanswered(&h, b.task_id, nobody, true).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+}
+
+// ── Workspace trust ────────────────────────────────────────────────────────
+
+fn a_trust(h: &Harness, b: &Bootstrap, subject: WorkspaceTrustSubject) -> WorkspaceTrust {
+    WorkspaceTrust {
+        id: h.world.next_id(),
+        subject,
+        granted_by: b.principal_id,
+        granted_at: h.now(),
+        revoked_at: None,
+    }
+}
+
+fn grant_trust(h: &Harness, record: &WorkspaceTrust) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                h.now(),
+                DomainEvent::WorkspaceTrustGranted(WorkspaceTrustGranted::from(record)),
+            )
+            .id(h.world.next_id())
+            .principal(record.granted_by)
+            .build(),
+            vec![StateMutation::InsertWorkspaceTrust(Box::new(
+                record.clone(),
+            ))],
+        )
+        .map(|_| ())
+}
+
+fn revoke_trust(h: &Harness, trust_id: WorkspaceTrustId) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                h.now(),
+                DomainEvent::WorkspaceTrustRevoked(WorkspaceTrustRevoked { trust_id }),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::RevokeWorkspaceTrust { trust_id }],
+        )
+        .map(|_| ())
+}
+
+#[test]
+fn an_untrusted_repository_is_one_with_no_record_in_force() {
+    // Absence is untrusted, not undecided.
+    let h = Harness::new();
+    h.bootstrap();
+    let connection = h.db.reader().unwrap();
+    let subject = WorkspaceTrustSubject::repository_path("/home/user/project").unwrap();
+    assert_eq!(trust::find_in_force(&connection, &subject).unwrap(), None);
+}
+
+#[test]
+fn trust_survives_a_storage_round_trip_for_every_subject_kind() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let connection = h.db.reader().unwrap();
+    for subject in [
+        WorkspaceTrustSubject::repository_path("/home/user/project").unwrap(),
+        WorkspaceTrustSubject::repository_identity("forge.example/team/project").unwrap(),
+        WorkspaceTrustSubject::repository_revision("0123abcd").unwrap(),
+    ] {
+        let record = a_trust(&h, &b, subject.clone());
+        grant_trust(&h, &record).unwrap();
+        assert_eq!(
+            trust::get(&connection, record.id).unwrap(),
+            Some(record.clone())
+        );
+        assert_eq!(
+            trust::find_in_force(&connection, &subject).unwrap(),
+            Some(record)
+        );
+    }
+}
+
+#[test]
+fn a_repository_is_trusted_once_at_a_time_and_its_history_is_kept() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let connection = h.db.reader().unwrap();
+    let subject = WorkspaceTrustSubject::repository_identity("forge.example/team/project").unwrap();
+
+    let first = a_trust(&h, &b, subject.clone());
+    grant_trust(&h, &first).unwrap();
+    let duplicate = a_trust(&h, &b, subject.clone());
+    assert!(matches!(
+        grant_trust(&h, &duplicate).unwrap_err(),
+        StoreError::AlreadyExists { .. }
+    ));
+
+    revoke_trust(&h, first.id).unwrap();
+    assert_eq!(trust::find_in_force(&connection, &subject).unwrap(), None);
+    let revoked = trust::get(&connection, first.id).unwrap().unwrap();
+    assert!(revoked.revoked_at.is_some(), "kept, with the date it ended");
+
+    // A second revocation would overwrite the date trust actually ended.
+    assert!(matches!(
+        revoke_trust(&h, first.id).unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+
+    let again = a_trust(&h, &b, subject.clone());
+    grant_trust(&h, &again).unwrap();
+    assert_eq!(
+        trust::find_in_force(&connection, &subject)
+            .unwrap()
+            .map(|t| t.id),
+        Some(again.id)
+    );
+    assert_eq!(
+        trust::history(&connection, &subject)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![first.id, again.id]
+    );
+
+    let nobody: WorkspaceTrustId = h.world.next_id();
+    assert!(matches!(
+        revoke_trust(&h, nobody).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+}
+
+#[test]
+fn trust_in_one_revision_is_not_trust_in_another() {
+    // A revision trust names one revision and does not carry to a later one,
+    // which is the point of offering it.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    grant_trust(
+        &h,
+        &a_trust(
+            &h,
+            &b,
+            WorkspaceTrustSubject::repository_revision("aaaa").unwrap(),
+        ),
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        trust::find_in_force(
+            &connection,
+            &WorkspaceTrustSubject::repository_revision("bbbb").unwrap()
+        )
+        .unwrap(),
+        None
+    );
 }

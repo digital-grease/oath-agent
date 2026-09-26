@@ -487,9 +487,9 @@ fn a_repository_has_at_most_one_trust_in_force_and_keeps_the_ones_withdrawn() {
     // only, or re-trusting a repository would mean erasing that it was ever
     // trusted before.
     //
-    // Raw SQL, because nothing writes this table through the event writer yet:
-    // has no identifier for a trust change, and a row with no event behind it
-    // is what the design forbids the writer to make.
+    // Raw SQL on purpose, although the writer can now record trust: this
+    // checks what the *schema* refuses, including a blank subject the domain
+    // constructors would never produce, so it goes around them.
     let h = Harness::new();
     let connection = Connection::open(h.dir.path().join("state.db")).unwrap();
     connection
