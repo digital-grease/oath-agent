@@ -856,6 +856,7 @@ impl TurnRunner<'_> {
             principal_id: handle.principal_id,
             agent_id: handle.agent_id,
             task_id: progress.task.id,
+            session_id: handle.session_id,
             workspace_id: handle.workspace_id,
         };
         let outcome = self.catalog.dispatch(operation_id, &context, call).await;

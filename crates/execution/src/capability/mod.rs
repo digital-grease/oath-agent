@@ -29,7 +29,7 @@ pub mod process;
 use std::sync::Arc;
 
 use oath_core::capability::{Capability, ResourceScope};
-use oath_core::ids::{AgentId, ArtifactId, PrincipalId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest};
@@ -48,6 +48,8 @@ pub struct CapabilityContext {
     pub agent_id: AgentId,
     /// The task it is doing.
     pub task_id: TaskId,
+    /// The session it is working in, so session-scoped policy can bind.
+    pub session_id: SessionId,
     /// The workspace view it operates against.
     pub workspace_id: WorkspaceId,
 }
@@ -71,6 +73,8 @@ impl CapabilityContext {
             principal_id: self.principal_id,
             agent_id: self.agent_id,
             task_id: self.task_id,
+            session_id: Some(self.session_id),
+            workspace_id: Some(self.workspace_id),
             capability: capability.clone(),
             resource_scope: ResourceScope::Workspace {
                 workspace_id: self.workspace_id,

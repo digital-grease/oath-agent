@@ -1,0 +1,422 @@
+//! The capability broker: grants and policy, decided together.
+//!
+//! The design gives the broker one job, to evaluate a request "against current
+//! grants and policy", answers with exactly one of four outcomes.
+//! [`PolicyBroker`] is that broker.
+//!
+//! # The order of the questions
+//!
+//! 1. **Can this build enforce the capability at all?** If not, the answer is
+//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which
+//!    capabilities count is [`SupportedCapabilities`].
+//! 2. **What does policy say?** The restrictive merge of every stored rule for
+//!    the capability ([`crate::policy::evaluate`]).
+//! 3. **Which grants may answer, given that?**
+//!    * `DENY`: none. The answer is `DENIED`, naming the decisive rule, and a
+//!      grant already held does not survive it: "Authority is checked against
+//!      current policy at use time".
+//!    * `REQUIRE_APPROVAL`: only a grant an approval minted. Anything else
+//!      would let authority obtained without asking satisfy a rule that says
+//!      ask. With none, the answer is `APPROVAL_REQUIRED`.
+//!    * `ALLOW`: any grant; with none, the broker mints one under the
+//!      decisive rule ("future matching requests can then mint ordinary runtime
+//!      grants").
+//!    * no applicable rule: any grant except one policy minted, since the
+//!      rule that justified it no longer says so. With none, `DENIED`.
+//!
+//! Silence is never permission. No rule and no grant is a denial.
+//!
+//! # Effects are committed by the broker
+//!
+//! Minting a grant and spending a one-use grant are both committed here, with
+//! their events, before the broker answers `AUTHORIZED`. Spending is a
+//! conditional update (`oath_store` refuses to spend a grant twice), so two
+//! requests racing for one one-use grant cannot both be authorized by it: the
+//! loser moves on to the next candidate. If the effect the grant paid for then
+//! fails, the grant stays spent. That is at most one use, which is the direction
+//! a failure to fall.
+//!
+//! # Host grants
+//!
+//! The grants the host configures for a session are held in memory, held them,
+//! and are not stored. They stay that way until policy has a configuration
+//! source, at which point they become rules. They take part in every decision
+//! exactly as a stored grant does, except that one cannot be spent, so a one-use
+//! host grant is refused rather than honoured forever.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use oath_core::capability::{
+    Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+    GrantStatus, GrantSubject, PolicySubject,
+};
+use oath_core::event::{
+    CapabilityGrantConsumed, CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef,
+};
+use oath_core::ids::{GrantId, PolicyRuleId};
+use oath_core::time::Clock;
+use oath_store::repository::{approval, grant as grant_repo, policy, task};
+use oath_store::{Database, EventWriter, StateMutation, StoreError};
+
+use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason};
+use crate::grant::mismatch;
+use crate::policy::{PolicyVerdict, evaluate};
+
+/// The capabilities this build can enforce.
+///
+/// `UNSUPPORTED` means the build cannot enforce the capability on this platform
+/// at all. A capability is supported when this build has an implementation that
+/// enforces it, and nothing else is. The set grows as the sandbox, the network
+/// gateway, and the rest land, each adding what it enforces in the same change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportedCapabilities(BTreeSet<Capability>);
+
+impl SupportedCapabilities {
+    /// What this build enforces: the filesystem family and `process.exec`,
+    /// the capabilities [`crate::capability`] authorizes before it acts.
+    #[must_use]
+    pub fn this_build() -> Self {
+        Self::of(&[
+            "filesystem.read",
+            "filesystem.create",
+            "filesystem.write",
+            "filesystem.delete",
+            "filesystem.rename",
+            "process.exec",
+        ])
+    }
+
+    /// Exactly `capabilities`, for a build or a test that enforces a
+    /// different set.
+    ///
+    /// # Panics
+    ///
+    /// If a name is not a valid capability. The set is written by the build,
+    /// not read from anywhere a user could put a typo.
+    #[must_use]
+    pub fn of(capabilities: &[&str]) -> Self {
+        Self(
+            capabilities
+                .iter()
+                .map(|name| name.parse().expect("a built-in capability name is valid"))
+                .collect(),
+        )
+    }
+
+    /// Whether `capability` can be enforced.
+    #[must_use]
+    pub fn contains(&self, capability: &Capability) -> bool {
+        self.0.contains(capability)
+    }
+}
+
+/// The broker that decides from stored policy, stored grants, and the host's
+/// session grants.
+#[derive(Debug)]
+pub struct PolicyBroker {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+    host_grants: Vec<CapabilityGrant>,
+    supported: SupportedCapabilities,
+}
+
+/// One grant that might answer a request, and whether it is stored.
+struct Candidate<'a> {
+    grant: &'a CapabilityGrant,
+    stored: bool,
+}
+
+/// Why a candidate could not answer, if it could not.
+enum Refusal {
+    /// It does not cover the request at all.
+    NotApplicable,
+    /// It would have applied, and carries something this build cannot honour.
+    Specific(DenialReason),
+    /// Reading or writing the authority state failed.
+    Store,
+}
+
+impl PolicyBroker {
+    /// A broker over `db`, writing through `writer`, with `host_grants` held
+    /// for the session.
+    #[must_use]
+    pub fn new(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        clock: Arc<dyn Clock>,
+        host_grants: Vec<CapabilityGrant>,
+        supported: SupportedCapabilities,
+    ) -> Self {
+        Self {
+            db,
+            writer,
+            clock,
+            host_grants,
+            supported,
+        }
+    }
+
+    fn decide(&self, request: &CapabilityRequest) -> Result<AuthorizationDecision, StoreError> {
+        let reader = self.db.reader()?;
+        let rules = policy::list_for_capability(&reader, &request.capability)?;
+        let evaluation = evaluate(
+            &rules,
+            &PolicySubject {
+                principal_id: request.principal_id,
+                session_id: request.session_id,
+                task_id: Some(request.task_id),
+                workspace_id: request.workspace_id,
+                capability: &request.capability,
+                resource_scope: &request.resource_scope,
+            },
+        );
+
+        // A denial does not look at grants: none survives it.
+        if let PolicyVerdict::Deny { rule_id } = evaluation.verdict {
+            return Ok(AuthorizationDecision::Denied {
+                reason: DenialReason::PolicyDenied { rule_id },
+            });
+        }
+
+        let stored =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let mut candidates: Vec<Candidate<'_>> = self
+            .host_grants
+            .iter()
+            .map(|grant| Candidate {
+                grant,
+                stored: false,
+            })
+            .chain(stored.iter().map(|grant| Candidate {
+                grant,
+                stored: true,
+            }))
+            .filter(|c| eligible(c.grant, &evaluation.verdict))
+            .collect();
+        // Spend nothing that need not be spent: a standing grant answers
+        // before a one-use grant is consumed for the same request. Stable, so
+        // otherwise host grants first and stored grants in mint order.
+        candidates.sort_by_key(|c| c.grant.lifetime == GrantLifetime::OneUse);
+
+        let mut refusal = DenialReason::NoMatchingGrant;
+        for candidate in &candidates {
+            match self.try_use(candidate, request) {
+                Ok(grant_id) => return Ok(AuthorizationDecision::Authorized { grant_id }),
+                Err(Refusal::NotApplicable) => {}
+                Err(Refusal::Specific(reason)) => refusal = reason,
+                Err(Refusal::Store) => {
+                    return Ok(AuthorizationDecision::Denied {
+                        reason: DenialReason::StoreUnavailable,
+                    });
+                }
+            }
+        }
+
+        Ok(match evaluation.verdict {
+            PolicyVerdict::RequireApproval { .. } => AuthorizationDecision::ApprovalRequired,
+            PolicyVerdict::Allow {
+                rule_id,
+                constraints,
+            } => self.mint(request, rule_id, constraints)?,
+            PolicyVerdict::NoApplicableRule | PolicyVerdict::Deny { .. } => {
+                AuthorizationDecision::Denied { reason: refusal }
+            }
+        })
+    }
+
+    /// Use `candidate` for `request`, spending it if it is one-use.
+    fn try_use(
+        &self,
+        candidate: &Candidate<'_>,
+        request: &CapabilityRequest,
+    ) -> Result<GrantId, Refusal> {
+        let grant = candidate.grant;
+        match mismatch(grant, request, self.clock.now()) {
+            None => {}
+            Some(DenialReason::NoMatchingGrant) => return Err(Refusal::NotApplicable),
+            Some(other) => return Err(Refusal::Specific(other)),
+        }
+        match grant.lifetime {
+            // Bounded by the session the subject agent works in, and by
+            // `expires_at`, which `mismatch` has already checked.
+            GrantLifetime::Session | GrantLifetime::TimeLease => Ok(grant.id),
+            // Reached only under an ALLOW (`eligible`), so the rule it was
+            // minted under, or a stronger one, still says yes.
+            GrantLifetime::PersistentPolicyDerived => Ok(grant.id),
+            GrantLifetime::Task => self.task_grant_is_live(grant, request),
+            GrantLifetime::OneUse if candidate.stored => self.spend(grant, request),
+            // A one-use grant held only in memory cannot be spent durably, so
+            // honouring it would honour it forever. An operation or turn grant
+            // names no operation or turn to be bounded by.
+            _ => Err(Refusal::Specific(DenialReason::UnenforceableConstraint {
+                constraint: "lifetime",
+            })),
+        }
+    }
+
+    /// A task grant lives while the task it was approved for does.
+    ///
+    /// "Task cancellation/completion invalidates it." a grant no task field, so
+    /// the binding is read from the approval that minted it
+    /// (`ApprovalRequest.task_id` is required). A task grant with no approval
+    /// behind it names no task, and is refused.
+    fn task_grant_is_live(
+        &self,
+        grant: &CapabilityGrant,
+        request: &CapabilityRequest,
+    ) -> Result<GrantId, Refusal> {
+        let GrantIssuer::Approval { approval_id } = grant.issued_by else {
+            return Err(Refusal::Specific(DenialReason::UnenforceableConstraint {
+                constraint: "lifetime",
+            }));
+        };
+        let reader = self.db.reader().map_err(|_| Refusal::Store)?;
+        let approved_for = approval::get(&reader, approval_id)
+            .map_err(|_| Refusal::Store)?
+            .map(|a| a.task_id);
+        if approved_for != Some(request.task_id) {
+            return Err(Refusal::NotApplicable);
+        }
+        let live = task::get_state(&reader, request.task_id)
+            .map_err(|_| Refusal::Store)?
+            .is_some_and(|state| !state.status.is_terminal());
+        if live {
+            Ok(grant.id)
+        } else {
+            Err(Refusal::NotApplicable)
+        }
+    }
+
+    /// Spend a stored one-use grant, or learn that someone else already did.
+    fn spend(
+        &self,
+        grant: &CapabilityGrant,
+        request: &CapabilityRequest,
+    ) -> Result<GrantId, Refusal> {
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::capability(grant.id),
+                self.clock.now(),
+                DomainEvent::CapabilityGrantConsumed(CapabilityGrantConsumed {
+                    grant_id: grant.id,
+                }),
+            ),
+            request,
+        );
+        match self.writer.commit(
+            event,
+            vec![StateMutation::ConsumeCapabilityGrant { grant_id: grant.id }],
+        ) {
+            Ok(_) => Ok(grant.id),
+            // Lost the race: another request spent it first. Not this one's
+            // authority any more, and not a failure of the store.
+            Err(StoreError::InvalidTransition { .. } | StoreError::NotFound { .. }) => {
+                Err(Refusal::NotApplicable)
+            }
+            Err(_) => Err(Refusal::Store),
+        }
+    }
+
+    /// Mint a grant under an `ALLOW` for exactly what was requested.
+    ///
+    /// Narrow by construction (invariant 3): the grant covers the requested
+    /// resource, not the rule's matcher, is not delegable, and carries the
+    /// intersection of every honoured allow's constraints.
+    fn mint(
+        &self,
+        request: &CapabilityRequest,
+        rule_id: PolicyRuleId,
+        constraints: GrantConstraints,
+    ) -> Result<AuthorizationDecision, StoreError> {
+        let minted = CapabilityGrant {
+            id: GrantId::generate(),
+            principal_id: request.principal_id,
+            subject: GrantSubject::Agent(request.agent_id),
+            capability: request.capability.clone(),
+            resource_scope: request.resource_scope.clone(),
+            constraints,
+            issued_by: GrantIssuer::Policy { rule_id },
+            reason: format!("minted on use under policy rule {rule_id}"),
+            parent_grant_id: None,
+            lifetime: GrantLifetime::PersistentPolicyDerived,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: self.clock.now(),
+            expires_at: None,
+            consumed_at: None,
+            status: GrantStatus::Active,
+        };
+        // A bound the rule set carries and this build cannot enforce would make
+        // the minted grant one that authorizes nothing. Refuse now, saying so,
+        // rather than store a grant that can never be used.
+        if let Some(reason) = mismatch(&minted, request, self.clock.now()) {
+            return Ok(AuthorizationDecision::Denied { reason });
+        }
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::capability(minted.id),
+                minted.created_at,
+                DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&minted)),
+            ),
+            request,
+        );
+        self.writer.commit(
+            event,
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                minted.clone(),
+            ))],
+        )?;
+        Ok(AuthorizationDecision::Authorized {
+            grant_id: minted.id,
+        })
+    }
+}
+
+/// Whether a grant may answer at all under `verdict`.
+fn eligible(grant: &CapabilityGrant, verdict: &PolicyVerdict) -> bool {
+    let policy_minted = grant.lifetime == GrantLifetime::PersistentPolicyDerived;
+    match verdict {
+        PolicyVerdict::Deny { .. } => false,
+        PolicyVerdict::RequireApproval { .. } => {
+            matches!(grant.issued_by, GrantIssuer::Approval { .. }) && !policy_minted
+        }
+        PolicyVerdict::Allow { .. } => true,
+        PolicyVerdict::NoApplicableRule => !policy_minted,
+    }
+}
+
+/// Attach a request's identities to an event about it.
+fn attribute(builder: oath_core::event::NewEventBuilder, request: &CapabilityRequest) -> NewEvent {
+    let builder = builder
+        .principal(request.principal_id)
+        .task(request.task_id)
+        .agent(request.agent_id);
+    let builder = match request.session_id {
+        Some(session_id) => builder.session(session_id),
+        None => builder,
+    };
+    match request.workspace_id {
+        Some(workspace_id) => builder.workspace(workspace_id),
+        None => builder,
+    }
+    .build()
+}
+
+impl CapabilityBroker for PolicyBroker {
+    fn authorize(&self, request: &CapabilityRequest) -> AuthorizationDecision {
+        if !self.supported.contains(&request.capability) {
+            return AuthorizationDecision::Unsupported;
+        }
+        match self.decide(request) {
+            Ok(decision) => decision,
+            Err(error) => {
+                tracing::warn!(%error, capability = %request.capability,
+                    "authority state unavailable; refusing");
+                AuthorizationDecision::Denied {
+                    reason: DenialReason::StoreUnavailable,
+                }
+            }
+        }
+    }
+}

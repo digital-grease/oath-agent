@@ -47,7 +47,7 @@ use oath_core::task::{Task, TaskState};
 use oath_core::time::Clock;
 use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
-use oath_execution::{GrantSetBroker, WorkspaceRoot};
+use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
 use oath_inference::catalog::{ModelRegistry, RegisteredDeployment};
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::{Router, ScriptFile, ScriptedModel};
@@ -233,10 +233,9 @@ impl InProcessSessionRuntime {
     ///
     /// Minted here rather than stored, and minted per session, because a grant
     /// names its subject: authority issued to one agent is not authority
-    /// another holds. Persisting them is, together with the revalidation after
-    /// a restart — a stored grant is not trusted merely because it existed
-    /// before a crash, and there is no policy layer yet to revalidate it
-    /// against.
+    /// another holds. They stay in memory, until policy has a configuration
+    /// source and they become rules. Stored policy still governs them: a
+    /// denying rule overrides one at use time, in the broker.
     ///
     /// # Errors
     ///
@@ -303,9 +302,12 @@ impl InProcessSessionRuntime {
 
     /// The tool catalogue one session's agent may use.
     fn catalog_for(&self, identity: &SessionIdentity) -> ToolCatalog {
-        let broker = Arc::new(GrantSetBroker::new(
-            self.mint_grants(identity),
+        let broker = Arc::new(PolicyBroker::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
             Arc::clone(&self.clock),
+            self.mint_grants(identity),
+            SupportedCapabilities::this_build(),
         ));
         ToolCatalog::new(
             Arc::new(LocalFilesystem::new(

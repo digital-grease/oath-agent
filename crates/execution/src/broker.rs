@@ -9,9 +9,14 @@
 //! one would be the bug.
 
 use oath_core::capability::{Capability, ResourceScope};
-use oath_core::ids::{AgentId, GrantId, PrincipalId, TaskId};
+use oath_core::ids::{AgentId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
 
 /// A request to exercise authority.
+///
+/// In-flight request, not a durable record. The session and the workspace are
+/// here so a policy rule scoped to either can tell whether it binds; either may
+/// be unknown, and a restrictive rule scoped to an unknown instance then
+/// applies anyway (`PolicyRule::applies_to`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityRequest {
     /// Whose authority is being exercised.
@@ -20,6 +25,10 @@ pub struct CapabilityRequest {
     pub agent_id: AgentId,
     /// The task it is doing.
     pub task_id: TaskId,
+    /// The session it is working in, if known.
+    pub session_id: Option<SessionId>,
+    /// The workspace it is working in, if known.
+    pub workspace_id: Option<WorkspaceId>,
     /// What operation class it wants.
     pub capability: Capability,
     /// What it wants to affect.
@@ -34,9 +43,16 @@ pub enum DenialReason {
     NoMatchingGrant,
     /// A policy rule denies it outright. Denial dominates.
     PolicyDenied {
-        /// Which rule.
-        rule: String,
+        /// The decisive rule: the strongest-layer rule that denied.
+        rule_id: PolicyRuleId,
     },
+    /// The authority state could not be read or written, so nothing could be
+    /// decided.
+    ///
+    /// Fail closed. A broker that cannot see its rules or record a spent
+    /// grant has no basis for yes, and answering as though no rule existed
+    /// would be the permissive stub `AGENTS.md` forbids.
+    StoreUnavailable,
     /// The subject's profile ceiling does not permit it.
     AboveProfileCeiling,
     /// The parent's grant does not permit delegating this.
@@ -138,6 +154,8 @@ mod tests {
             principal_id: PrincipalId::generate(),
             agent_id: AgentId::generate(),
             task_id: TaskId::generate(),
+            session_id: None,
+            workspace_id: None,
             capability: capability.parse().unwrap(),
             resource_scope: ResourceScope::Nothing,
         }

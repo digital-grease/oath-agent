@@ -4,7 +4,7 @@
 //! capability implementation, makes "direct tools do not bypass the broker"
 //! invariant 1. These tests are how that is checked rather than asserted: every
 //! one of them runs the real [`LocalFilesystem`] and [`LocalProcess`] against a
-//! real [`GrantSetBroker`](oath_execution::GrantSetBroker), so removing an
+//! real [`PolicyBroker`](oath_execution::PolicyBroker), so removing an
 //! authorization call would fail them.
 //!
 //! Deterministic: identifiers come from a seeded generator, time from a fixed
@@ -16,7 +16,7 @@ use oath_core::capability::{
     Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
     GrantStatus, GrantSubject, ResourceScope,
 };
-use oath_core::ids::{AgentId, GrantId, PolicyRuleId, PrincipalId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
 use oath_core::testing::DeterministicWorld;
 use oath_core::time::{Clock, FixedClock, Timestamp};
 use oath_execution::capability::filesystem::{
@@ -24,11 +24,11 @@ use oath_execution::capability::filesystem::{
 };
 use oath_execution::capability::process::{ExecRequest, LocalProcess, ProcessCapability};
 use oath_execution::{
-    CapabilityBroker, CapabilityContext, CapabilityError, GrantSetBroker, ResultPayload,
-    WorkspaceRoot,
+    CapabilityBroker, CapabilityContext, CapabilityError, PolicyBroker, ResultPayload,
+    SupportedCapabilities, WorkspaceRoot,
 };
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
-use oath_store::{Database, DatabaseConfig};
+use oath_store::{Database, DatabaseConfig, EventWriter};
 
 /// A workspace, an artifact store, and a broker holding exactly `capabilities`.
 struct Fixture {
@@ -37,6 +37,8 @@ struct Fixture {
     broker: Arc<dyn CapabilityBroker>,
     artifacts: Arc<dyn ArtifactStore>,
     context: CapabilityContext,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
 }
 
 impl Fixture {
@@ -58,14 +60,20 @@ impl Fixture {
         );
         let clock: Arc<FixedClock> = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
         let artifacts: Arc<dyn ArtifactStore> = Arc::new(
-            LocalCasArtifactStore::open(dir.path().join("artifacts"), db, clock.clone())
+            LocalCasArtifactStore::open(dir.path().join("artifacts"), db.clone(), clock.clone())
                 .expect("artifact store"),
         );
+        let writer = Arc::new(EventWriter::new(
+            db.clone(),
+            clock.clone() as Arc<dyn Clock>,
+            16,
+        ));
 
         let context = CapabilityContext {
             principal_id: world.next_id::<PrincipalId>(),
             agent_id: world.next_id::<AgentId>(),
             task_id: world.next_id::<TaskId>(),
+            session_id: world.next_id::<SessionId>(),
             workspace_id: world.next_id::<WorkspaceId>(),
         };
         let grants: Vec<CapabilityGrant> = capabilities
@@ -75,7 +83,15 @@ impl Fixture {
 
         Self {
             root: WorkspaceRoot::open(&workspace).expect("open workspace"),
-            broker: Arc::new(GrantSetBroker::new(grants, clock as Arc<dyn Clock>)),
+            broker: Arc::new(PolicyBroker::new(
+                db.clone(),
+                writer.clone(),
+                clock as Arc<dyn Clock>,
+                grants,
+                SupportedCapabilities::this_build(),
+            )),
+            db,
+            writer,
             artifacts,
             context,
             _dir: dir,
@@ -1039,14 +1055,19 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
     ] {
         let mut bounded = grant(&f.context, "filesystem.read", GrantId::generate());
         bounded.lifetime = lifetime;
-        let broker = GrantSetBroker::new(
-            vec![bounded],
+        let broker = PolicyBroker::new(
+            f.db.clone(),
+            f.writer.clone(),
             Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 0)) as Arc<dyn Clock>,
+            vec![bounded],
+            SupportedCapabilities::this_build(),
         );
         let decision = broker.authorize(&oath_execution::CapabilityRequest {
             principal_id: f.context.principal_id,
             agent_id: f.context.agent_id,
             task_id: f.context.task_id,
+            session_id: Some(f.context.session_id),
+            workspace_id: Some(f.context.workspace_id),
             capability: "filesystem.read".parse().unwrap(),
             resource_scope: ResourceScope::Workspace {
                 workspace_id: f.context.workspace_id,
