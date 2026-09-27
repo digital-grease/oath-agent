@@ -118,6 +118,7 @@ fn a_rule(h: &Harness, scope: PolicyScope, effect: PolicyEffect) -> PolicyRule {
         source: PolicyLayer::User,
         priority: 0,
         trusted: true,
+        approved_by: None,
         created_at: h.now(),
     }
 }
@@ -840,4 +841,30 @@ fn trust_in_one_revision_is_not_trust_in_another() {
         .unwrap(),
         None
     );
+}
+
+#[test]
+fn a_standing_rule_keeps_the_approval_that_created_it() {
+    // `approved_by?`, and the foreign key behind it: a rule claiming an
+    // approval that does not exist would be a standing answer to a question
+    // nobody asked.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let request = an_approval(&h, &b);
+    request_approval(&h, &request).unwrap();
+
+    let mut answered = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
+    answered.approved_by = Some(request.id);
+    create_rule(&h, &answered).unwrap();
+    assert_eq!(
+        policy::get(&h.db.reader().unwrap(), answered.id).unwrap(),
+        Some(answered)
+    );
+
+    let mut invented = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
+    invented.approved_by = Some(h.world.next_id());
+    assert!(matches!(
+        create_rule(&h, &invented).unwrap_err(),
+        StoreError::MissingReference { .. }
+    ));
 }

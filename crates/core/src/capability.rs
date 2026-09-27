@@ -665,6 +665,14 @@ pub struct PolicyRule {
     /// lets an explanation say a rule matched and was discounted, rather than
     /// appearing not to match.
     pub trusted: bool,
+    /// The approval whose `ALLOWED_POLICY` resolution created the rule, if one
+    /// did.
+    ///
+    /// What lets a persistent approval take effect at all. The merge ranks
+    /// `REQUIRE_APPROVAL` above `ALLOW`, so an allow that records its approval
+    /// is what answers the rule that asked, standing; limits that to a
+    /// requirement from its own layer or a weaker one, and never a denial.
+    pub approved_by: Option<ApprovalRequestId>,
     /// When the rule was created.
     pub created_at: Timestamp,
 }
@@ -1001,6 +1009,7 @@ mod tests {
             source: PolicyLayer::User,
             priority: 0,
             trusted: true,
+            approved_by: None,
             created_at: Timestamp::UNIX_EPOCH,
         }
     }

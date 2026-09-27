@@ -25,7 +25,16 @@
 //!    higher priority, then the earlier rule. That is what means by "which
 //!    higher-level rule overrode workspace config": the answer is the strongest
 //!    rule that said so, not whichever was read first.
-//! 4. **An allow's constraints accumulate.** Every honoured `ALLOW` narrows the
+//! 4. **An approved allow answers a requirement.** An `ALLOW` that records the
+//!    approval that created it (`PolicyRule::approved_by`) satisfies a
+//!    `REQUIRE_APPROVAL` from its own layer or a weaker one: the question that
+//!    rule asks was answered, standing. It answers nothing from a stronger
+//!    layer, because a user's standing choice cannot waive an administrator's
+//!    "ask every time", and it never outranks a `DENY`. An allow nobody approved
+//!    answers no requirement at all. When every honoured requirement is
+//!    answered, the verdict is the allow; otherwise the strongest requirement
+//!    left unanswered decides.
+//! 5. **An allow's constraints accumulate.** Every honoured `ALLOW` narrows the
 //!    grant it would mint, so the verdict carries the intersection of all of
 //!    them rather than the decisive rule's alone.
 //!
@@ -92,6 +101,11 @@ pub enum Standing {
     },
     /// Ignored because its origin was untrusted and it did not deny.
     Discounted,
+    /// A requirement for approval that a standing approval answered.
+    Satisfied {
+        /// The approved `ALLOW` that answered it.
+        by: PolicyRuleId,
+    },
 }
 
 /// One matching rule, and what became of it.
@@ -121,25 +135,35 @@ pub struct PolicyEvaluation {
     pub considered: Vec<Consideration>,
 }
 
-impl PolicyEvaluation {
+impl PolicyVerdict {
     /// The decisive rule, if one decided.
     #[must_use]
-    pub fn decisive(&self) -> Option<PolicyRuleId> {
-        match &self.verdict {
-            PolicyVerdict::Allow { rule_id, .. }
-            | PolicyVerdict::Deny { rule_id }
-            | PolicyVerdict::RequireApproval { rule_id } => Some(*rule_id),
-            PolicyVerdict::NoApplicableRule => None,
+    pub const fn decisive(&self) -> Option<PolicyRuleId> {
+        match self {
+            Self::Allow { rule_id, .. }
+            | Self::Deny { rule_id }
+            | Self::RequireApproval { rule_id } => Some(*rule_id),
+            Self::NoApplicableRule => None,
+        }
+    }
+
+    /// The effect the verdict carries, if a rule decided it.
+    #[must_use]
+    pub const fn effect(&self) -> Option<PolicyEffect> {
+        match self {
+            Self::Allow { .. } => Some(PolicyEffect::Allow),
+            Self::Deny { .. } => Some(PolicyEffect::Deny),
+            Self::RequireApproval { .. } => Some(PolicyEffect::RequireApproval),
+            Self::NoApplicableRule => None,
         }
     }
 }
 
-/// How restrictive an effect is. Higher is more restrictive.
-const fn restrictiveness(effect: PolicyEffect) -> u8 {
-    match effect {
-        PolicyEffect::Allow => 0,
-        PolicyEffect::RequireApproval => 1,
-        PolicyEffect::Deny => 2,
+impl PolicyEvaluation {
+    /// The decisive rule, if one decided.
+    #[must_use]
+    pub const fn decisive(&self) -> Option<PolicyRuleId> {
+        self.verdict.decisive()
     }
 }
 
@@ -169,35 +193,42 @@ pub fn evaluate(rules: &[PolicyRule], subject: &PolicySubject<'_>) -> PolicyEval
     let mut matching: Vec<&PolicyRule> = rules.iter().filter(|r| r.applies_to(subject)).collect();
     matching.sort_by(|a, b| citation_order(a, b));
 
-    let winning = matching
-        .iter()
-        .filter(|rule| honoured(rule))
-        .map(|rule| rule.effect)
-        .max_by_key(|effect| restrictiveness(*effect));
-
-    let decisive = winning.and_then(|effect| {
+    let honoured_with = |effect: PolicyEffect| {
         matching
             .iter()
-            .find(|rule| honoured(rule) && rule.effect == effect)
-            .map(|rule| rule.id)
-    });
+            .copied()
+            .filter(move |rule| honoured(rule) && rule.effect == effect)
+    };
 
-    let verdict = match (winning, decisive) {
-        (Some(PolicyEffect::Deny), Some(rule_id)) => PolicyVerdict::Deny { rule_id },
-        (Some(PolicyEffect::RequireApproval), Some(rule_id)) => {
-            PolicyVerdict::RequireApproval { rule_id }
+    // The approved allow that answers `requirement`, if one does: the
+    // strongest one from its own layer or a stronger one.
+    let answer_to = |requirement: &PolicyRule| {
+        honoured_with(PolicyEffect::Allow)
+            .find(|allow| allow.approved_by.is_some() && !requirement.source.outranks(allow.source))
+            .map(|allow| allow.id)
+    };
+
+    let verdict = if let Some(deny) = honoured_with(PolicyEffect::Deny).next() {
+        PolicyVerdict::Deny { rule_id: deny.id }
+    } else if let Some(unanswered) =
+        honoured_with(PolicyEffect::RequireApproval).find(|r| answer_to(r).is_none())
+    {
+        PolicyVerdict::RequireApproval {
+            rule_id: unanswered.id,
         }
-        (Some(PolicyEffect::Allow), Some(rule_id)) => PolicyVerdict::Allow {
-            rule_id,
-            constraints: matching
-                .iter()
-                .filter(|rule| honoured(rule) && rule.effect == PolicyEffect::Allow)
+    } else if let Some(allow) = honoured_with(PolicyEffect::Allow).next() {
+        PolicyVerdict::Allow {
+            rule_id: allow.id,
+            constraints: honoured_with(PolicyEffect::Allow)
                 .fold(GrantConstraints::default(), |acc, rule| {
                     acc.intersect(rule.constraints)
                 }),
-        },
-        _ => PolicyVerdict::NoApplicableRule,
+        }
+    } else {
+        PolicyVerdict::NoApplicableRule
     };
+    let decisive = verdict.decisive();
+    let winning = verdict.effect();
 
     let considered = matching
         .iter()
@@ -210,13 +241,19 @@ pub fn evaluate(rules: &[PolicyRule], subject: &PolicySubject<'_>) -> PolicyEval
                 Standing::Discounted
             } else if Some(rule.id) == decisive {
                 Standing::Decisive
+            } else if winning != Some(PolicyEffect::Deny)
+                && rule.effect == PolicyEffect::RequireApproval
+                && let Some(by) = answer_to(rule)
+            {
+                Standing::Satisfied { by }
             } else if Some(rule.effect) == winning {
                 Standing::Concurring
             } else {
-                // Honoured and not the winning effect means less restrictive
-                // than it, so there is a decisive rule to name.
+                // Honoured, not answered, and not the winning effect: a less
+                // restrictive rule than the verdict, so there is a decisive
+                // rule to name.
                 Standing::Overridden {
-                    by: decisive.expect("a winning effect has a decisive rule"),
+                    by: decisive.expect("a verdict with a winning effect has a decisive rule"),
                 }
             },
         })
@@ -285,6 +322,7 @@ mod tests {
                 source,
                 priority: 0,
                 trusted,
+                approved_by: None,
                 created_at: Timestamp::UNIX_EPOCH,
             }
         }
@@ -405,6 +443,98 @@ mod tests {
         );
     }
 
+    fn approved(mut rule: PolicyRule, f: &Fixture) -> PolicyRule {
+        rule.approved_by = Some(f.world.next_id());
+        rule
+    }
+
+    #[test]
+    fn a_standing_approval_answers_the_requirement_that_asked() {
+        // Second example, and the reason `approved_by` exists: "allow from now
+        // on" must stop the asking.
+        let f = Fixture::new();
+        let asks = f.rule(PolicyLayer::User, PolicyEffect::RequireApproval, true);
+        let answer = approved(f.rule(PolicyLayer::User, PolicyEffect::Allow, true), &f);
+        let evaluation = evaluate(&[asks.clone(), answer.clone()], &f.subject());
+        assert!(matches!(
+            evaluation.verdict,
+            PolicyVerdict::Allow { rule_id, .. } if rule_id == answer.id
+        ));
+        assert_eq!(
+            standing_of(&evaluation, &asks),
+            Standing::Satisfied { by: answer.id },
+            "and the explanation says the question was answered, not overridden"
+        );
+    }
+
+    #[test]
+    fn a_user_s_standing_approval_does_not_waive_an_administrator_s_question() {
+        // First example. A system requirement is a stronger layer's.
+        let f = Fixture::new();
+        let admin_asks = f.rule(PolicyLayer::System, PolicyEffect::RequireApproval, true);
+        let user_answer = approved(f.rule(PolicyLayer::User, PolicyEffect::Allow, true), &f);
+        let evaluation = evaluate(&[admin_asks.clone(), user_answer.clone()], &f.subject());
+        assert_eq!(
+            evaluation.verdict,
+            PolicyVerdict::RequireApproval {
+                rule_id: admin_asks.id
+            }
+        );
+        assert_eq!(
+            standing_of(&evaluation, &user_answer),
+            Standing::Overridden { by: admin_asks.id }
+        );
+    }
+
+    #[test]
+    fn a_standing_approval_never_outranks_a_denial() {
+        // Third example.
+        let f = Fixture::new();
+        let deny = f.rule(PolicyLayer::User, PolicyEffect::Deny, true);
+        let asks = f.rule(PolicyLayer::User, PolicyEffect::RequireApproval, true);
+        let answer = approved(f.rule(PolicyLayer::User, PolicyEffect::Allow, true), &f);
+        let evaluation = evaluate(&[deny.clone(), asks.clone(), answer], &f.subject());
+        assert_eq!(evaluation.verdict, PolicyVerdict::Deny { rule_id: deny.id });
+        assert_eq!(
+            standing_of(&evaluation, &asks),
+            Standing::Overridden { by: deny.id },
+            "under a denial nothing is 'answered'; the question no longer arises"
+        );
+    }
+
+    #[test]
+    fn an_allow_nobody_approved_answers_no_requirement() {
+        let f = Fixture::new();
+        let asks = f.rule(PolicyLayer::Task, PolicyEffect::RequireApproval, true);
+        let plain = f.rule(PolicyLayer::CompiledSafety, PolicyEffect::Allow, true);
+        assert_eq!(
+            evaluate(&[asks.clone(), plain], &f.subject()).verdict,
+            PolicyVerdict::RequireApproval { rule_id: asks.id }
+        );
+    }
+
+    #[test]
+    fn an_answer_must_cover_every_requirement_not_just_one() {
+        let f = Fixture::new();
+        let user_asks = f.rule(PolicyLayer::User, PolicyEffect::RequireApproval, true);
+        let task_asks = f.rule(PolicyLayer::Task, PolicyEffect::RequireApproval, true);
+        let task_answer = approved(f.rule(PolicyLayer::Task, PolicyEffect::Allow, true), &f);
+        let evaluation = evaluate(
+            &[user_asks.clone(), task_asks.clone(), task_answer.clone()],
+            &f.subject(),
+        );
+        assert_eq!(
+            evaluation.verdict,
+            PolicyVerdict::RequireApproval {
+                rule_id: user_asks.id
+            }
+        );
+        assert_eq!(
+            standing_of(&evaluation, &task_asks),
+            Standing::Satisfied { by: task_answer.id }
+        );
+    }
+
     #[test]
     fn the_strongest_layer_is_cited_among_rules_that_agree() {
         let f = Fixture::new();
@@ -511,7 +641,12 @@ mod tests {
     // rather than sampled, because a merge is small enough to enumerate and
     // an enumeration is deterministic by construction.
 
-    fn every_rule_shape() -> Vec<(PolicyLayer, PolicyEffect, bool)> {
+    /// A rule's shape: layer, effect, trusted, and whether an approval
+    /// created it. Only an allow is ever approved; the approval flow creates
+    /// nothing else.
+    type Shape = (PolicyLayer, PolicyEffect, bool, bool);
+
+    fn every_rule_shape() -> Vec<Shape> {
         let layers = [
             PolicyLayer::CompiledSafety,
             PolicyLayer::System,
@@ -530,7 +665,10 @@ mod tests {
         for layer in layers {
             for effect in effects {
                 for trusted in [true, false] {
-                    out.push((layer, effect, trusted));
+                    out.push((layer, effect, trusted, false));
+                    if effect == PolicyEffect::Allow {
+                        out.push((layer, effect, trusted, true));
+                    }
                 }
             }
         }
@@ -540,8 +678,12 @@ mod tests {
     fn for_every_rule_set(mut check: impl FnMut(&Fixture, &[PolicyRule])) {
         let f = Fixture::new();
         let shapes = every_rule_shape();
-        let build = |(layer, effect, trusted): (PolicyLayer, PolicyEffect, bool)| {
-            f.rule(layer, effect, trusted)
+        let build = |(layer, effect, trusted, approved): Shape| {
+            let mut rule = f.rule(layer, effect, trusted);
+            if approved {
+                rule.approved_by = Some(f.world.next_id());
+            }
+            rule
         };
         for &a in &shapes {
             check(&f, &[build(a)]);
@@ -626,7 +768,11 @@ mod tests {
             }
         }
         for_every_rule_set(|f, rules| {
-            if rules.len() < 2 {
+            // An approved allow is the one rule that is *meant* to widen: it
+            // answers a requirement. Every other addition may only stay or
+            // tighten, and the property below covers what an approved allow may
+            // answer.
+            if rules.len() < 2 || rules[rules.len() - 1].approved_by.is_some() {
                 return;
             }
             let fewer = evaluate(&rules[..rules.len() - 1], &f.subject()).verdict;
@@ -638,6 +784,31 @@ mod tests {
                 assert!(
                     rank(&more) >= rank(&fewer),
                     "{rules:?}: {fewer:?} became {more:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_allow_answers_a_requirement_only_when_approved_and_as_strong() {
+        // An allow verdict in the presence of an honoured requirement means
+        // every such requirement was answered by an honoured, approved allow
+        // from its own layer or a stronger one. Nothing else answers.
+        for_every_rule_set(|f, rules| {
+            let evaluation = evaluate(rules, &f.subject());
+            if !matches!(evaluation.verdict, PolicyVerdict::Allow { .. }) {
+                return;
+            }
+            for requirement in rules
+                .iter()
+                .filter(|r| r.trusted && r.effect == PolicyEffect::RequireApproval)
+            {
+                assert!(
+                    rules.iter().any(|a| a.trusted
+                        && a.effect == PolicyEffect::Allow
+                        && a.approved_by.is_some()
+                        && !requirement.source.outranks(a.source)),
+                    "{rules:?} allowed past {requirement:?}"
                 );
             }
         });

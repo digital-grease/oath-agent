@@ -40,6 +40,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "capability_policy_approval_trust",
         sql: include_str!("migrations/0003_capability_policy_approval_trust.sql"),
     },
+    Migration {
+        version: 4,
+        name: "policy_rule_approved_by",
+        sql: include_str!("migrations/0004_policy_rule_approved_by.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.
@@ -247,6 +252,10 @@ mod tests {
         connection
             .prepare("SELECT structured_output_mechanism FROM inference_invocations")
             .expect("the new column exists");
+        // And the column `0004` adds.
+        connection
+            .prepare("SELECT approved_by FROM policy_rules")
+            .expect("the approval column exists");
         // And so are the tables `0003` adds.
         for table in [
             "capability_grants",

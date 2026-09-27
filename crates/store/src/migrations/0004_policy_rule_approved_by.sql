@@ -1,0 +1,15 @@
+-- The approval a persistent policy rule records.
+--
+-- A separate migration rather than an edit to 0003, which has shipped: its
+-- checksum is recorded wherever it ran, and the checksum guard would refuse
+-- every such database at startup rather than upgrade it.
+--
+-- Nullable, because every rule not created by an `ALLOWED_POLICY` answer has
+-- no approval to name, which is every rule written before this column existed.
+-- `ALTER TABLE ... ADD COLUMN` on a nullable column rewrites no rows.
+--
+-- A foreign key, unlike the grant issuer's id: this column is exactly one kind
+-- of thing, an approval request, and a rule claiming an approval that does not
+-- exist would be a standing answer to a question nobody asked. SQLite accepts a
+-- REFERENCES clause on an added column whose default is NULL.
+ALTER TABLE policy_rules ADD COLUMN approved_by TEXT REFERENCES approval_requests(id);

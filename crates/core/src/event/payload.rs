@@ -479,6 +479,14 @@ pub struct PolicyRuleCreated {
     pub priority: i32,
     /// Whether its origin was trusted when it was loaded.
     pub trusted: bool,
+    /// The approval that created it, if one did.
+    ///
+    /// Defaults to absent when read, so a `policy.rule.created` written before
+    /// the field existed still decodes as what it was: a rule no approval
+    /// created. An added optional field is the one schema change that needs no
+    /// new version and no upcaster.
+    #[serde(default)]
+    pub approved_by: Option<ApprovalRequestId>,
 }
 
 impl From<&PolicyRule> for PolicyRuleCreated {
@@ -492,6 +500,7 @@ impl From<&PolicyRule> for PolicyRuleCreated {
             source: rule.source,
             priority: rule.priority,
             trusted: rule.trusted,
+            approved_by: rule.approved_by,
         }
     }
 }
@@ -922,6 +931,7 @@ mod tests {
                 source: PolicyLayer::User,
                 priority: 0,
                 trusted: true,
+                approved_by: None,
             }),
             DomainEvent::ApprovalRequested(ApprovalRequested {
                 approval_id: ApprovalRequestId::generate(),
@@ -1070,6 +1080,39 @@ mod tests {
             );
             assert_eq!(serde_json::from_str::<DomainEvent>(&json).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn a_rule_created_before_approved_by_existed_still_decodes() {
+        // `policy.rule.created` was written without the field first batch. Those
+        // payloads must read back as rules no approval made.
+        let old = serde_json::json!({
+            "type": "policy.rule.created",
+            "data": {
+                "rule_id": PolicyRuleId::generate(),
+                "scope": { "kind": "GLOBAL" },
+                "effect": "DENY",
+                "matcher": {
+                    "capability": "network.connect",
+                    "resource": { "kind": "ANY" }
+                },
+                "constraints": {
+                    "max_bytes": null,
+                    "max_operations": null,
+                    "read_only": false,
+                    "rate_limit_per_minute": null
+                },
+                "source": "USER",
+                "priority": 0,
+                "trusted": true
+            }
+        });
+        let DomainEvent::PolicyRuleCreated(created) =
+            serde_json::from_value::<DomainEvent>(old).expect("decodes")
+        else {
+            panic!("a policy rule event");
+        };
+        assert_eq!(created.approved_by, None);
     }
 
     #[test]

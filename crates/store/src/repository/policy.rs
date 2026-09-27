@@ -14,12 +14,14 @@
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::capability::{Capability, PolicyRule, PolicyScope, ResourceMatch};
-use oath_core::ids::{PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
+use oath_core::ids::{
+    ApprovalRequestId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId,
+};
 
 use super::grant::constraints_from_row;
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
-    json_to_sql, opt_text, timestamp_from_sql, u64_to_sql,
+    json_to_sql, opt_id_from_sql, opt_text, timestamp_from_sql, u64_to_sql,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -28,7 +30,7 @@ const ENTITY: &str = "policy rule";
 
 const COLUMNS: &str = "id, scope_kind, scope_id, effect, capability, resource_match, \
                        max_bytes, max_operations, read_only, rate_limit_per_minute, \
-                       source, priority, trusted, created_at";
+                       source, priority, trusted, created_at, approved_by";
 
 /// Record a policy rule.
 ///
@@ -42,7 +44,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()>
     let result = tx.execute(
         &format!(
             "INSERT INTO policy_rules ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             rule.id.to_string(),
@@ -65,6 +67,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()>
             rule.priority,
             rule.trusted,
             rule.created_at.to_rfc3339(),
+            rule.approved_by.map(|id| id.to_string()),
         ],
     );
     result
@@ -131,6 +134,11 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<PolicyRule> {
         source: enum_from_sql(TABLE, "source", &source_raw)?,
         priority: column(row, 11)?,
         trusted: column(row, 12)?,
+        approved_by: opt_id_from_sql::<ApprovalRequestId>(
+            TABLE,
+            "approved_by",
+            opt_text(row, 14)?,
+        )?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 13)?)?,
     })
 }
