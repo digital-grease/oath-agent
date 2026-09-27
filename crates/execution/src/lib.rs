@@ -21,6 +21,9 @@
 //!   held, and spends one-use grants, committing both with their events;
 //! * [`policy`] — restrictive merge, with the explanation for. A pure function
 //!   the broker calls;
+//! * [`ApprovalDesk`] — the approval flow: it raises a request when the broker
+//!   answers `APPROVAL_REQUIRED`, and records an answer together with what it
+//!   mints, a grant for once, the task or the session, or a standing rule;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else
 //!   is `UNSUPPORTED` (invariant 8);
 //! * [`capability`] — the SDK: filesystem and process families that authorize
@@ -32,7 +35,8 @@
 //! # What is still deliberately absent
 //!
 //! No sandbox backend, no process supervisor, no overlay or snapshot workspace
-//! backend, no approval flow that answers a request, and no secret broker.
+//! backend, no presenter that puts an approval in front of a person, and no
+//! secret broker.
 //! The design leaves the Linux sandbox mechanism unresolved puts the rest.
 //! Stubbing them permissively would be the exact failure warns about: "persistent
 //! code execution MUST NOT temporarily enter the project as an unsandboxed
@@ -44,6 +48,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod authority;
 pub mod broker;
 pub mod capability;
@@ -52,6 +57,7 @@ mod grant;
 pub mod policy;
 pub mod workspace;
 
+pub use approval::{ApprovalDesk, ApprovalError, ApprovalOutcome};
 pub use authority::{PolicyBroker, SupportedCapabilities};
 pub use broker::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason, DenyAllBroker,

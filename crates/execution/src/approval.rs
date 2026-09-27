@@ -1,0 +1,377 @@
+//! The approval flow: asking a principal, and minting what the answer says.
+//!
+//! "Approval is controlled capability issuance, never a bypass around
+//! enforcement." what issuance means, what it must never mean: an approval
+//! mints a narrow grant and does nothing to the sandbox or the broker.
+//!
+//! [`ApprovalDesk`] raises a request when the broker answers
+//! `APPROVAL_REQUIRED`, and records a decider's answer. What each answer mints
+//! is, read from [`ApprovalResolution::minted_lifetime`]:
+//!
+//! ```text
+//! DENIED            nothing
+//! ALLOWED_ONCE      a ONE_USE grant
+//! ALLOWED_TASK      a TASK grant
+//! ALLOWED_SESSION   a SESSION grant
+//! ALLOWED_POLICY    no grant; an ALLOW rule recording the approval
+//! ```
+//!
+//! Everything minted covers exactly the capability and resource asked about
+//! (invariant 3), for the agent that asked, and is not delegable.
+//!
+//! # Two commits, in the order that fails closed
+//!
+//! The answer and what it mints are separate events (`approval.granted`, then
+//! `capability.grant.issued` or `policy.rule.created`), and the event writer
+//! commits one event at a time. They are committed answer first, and the mint
+//! names the answer as its cause. A crash between the two leaves an approval
+//! that says "allowed" with nothing minted behind it, which authorizes nothing:
+//! the person is asked again. The other order could leave authority standing
+//! with no recorded decision behind it, which is the failure that matters.
+//!
+//! The answer's commit is conditional on the request still being `PENDING`, so
+//! two deciders answering at once cannot both mint: the second is refused
+//! before it reaches the mint.
+//!
+//! # What this does not do yet
+//!
+//! It does not decide *who* may answer. No decider, and the presenter that puts
+//! a request in front of a person is the client that will need one (on
+//! `ApprovalPresented`). It does not route to an automated reviewer, which
+//! defers.
+
+use std::sync::Arc;
+
+use oath_core::capability::{
+    ApprovalRequest, ApprovalResolution, ApprovalRisk, ApprovalStatus, CapabilityGrant,
+    DelegationPolicy, GrantConstraints, GrantIssuer, GrantStatus, GrantSubject, PolicyEffect,
+    PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+};
+use oath_core::event::{
+    ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
+    CapabilityGrantIssued, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
+};
+use oath_core::ids::{ApprovalRequestId, EventId, GrantId, OperationId, PolicyRuleId};
+use oath_core::time::Clock;
+use oath_store::repository::approval;
+use oath_store::{Database, EventWriter, StateMutation, StoreError};
+
+use crate::broker::CapabilityRequest;
+
+/// Why an approval could not be raised or answered.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApprovalError {
+    /// No such request.
+    #[error("approval request {0} does not exist")]
+    NotFound(ApprovalRequestId),
+    /// The request is no longer waiting for an answer.
+    ///
+    /// Already answered, expired, or cancelled. A second answer is refused
+    /// rather than applied, because the first may already have minted
+    /// authority.
+    #[error("approval request {approval_id} is no longer pending")]
+    NotPending {
+        /// Which request.
+        approval_id: ApprovalRequestId,
+    },
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// What an answer produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    /// Refused. Nothing was minted.
+    Denied,
+    /// A grant was minted.
+    Granted {
+        /// The grant.
+        grant: Box<CapabilityGrant>,
+    },
+    /// A standing rule was created.
+    RuleCreated {
+        /// The rule.
+        rule: Box<PolicyRule>,
+    },
+}
+
+/// Raises approval requests and records their answers.
+#[derive(Debug)]
+pub struct ApprovalDesk {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ApprovalDesk {
+    /// A desk over `db`, writing through `writer`.
+    #[must_use]
+    pub fn new(db: Arc<Database>, writer: Arc<EventWriter>, clock: Arc<dyn Clock>) -> Self {
+        Self { db, writer, clock }
+    }
+
+    /// Ask the request's principal about `request`.
+    ///
+    /// `reason` is shown to the decider and should name the concrete effect
+    /// ("cargo fetch wants outbound HTTPS to crates.io for task T41", not
+    /// "Python wants permission").
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApprovalError::Store`] if the request cannot be recorded.
+    pub fn raise(
+        &self,
+        request: &CapabilityRequest,
+        operation_id: Option<OperationId>,
+        reason: impl Into<String>,
+        risk: ApprovalRisk,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        let raised = ApprovalRequest {
+            id: ApprovalRequestId::generate(),
+            principal_id: request.principal_id,
+            requesting_agent_id: request.agent_id,
+            task_id: request.task_id,
+            operation_id,
+            capability: request.capability.clone(),
+            resource_scope: request.resource_scope.clone(),
+            reason: reason.into(),
+            risk,
+            status: ApprovalStatus::Pending,
+            created_at: self.clock.now(),
+            resolved_at: None,
+            resolution: None,
+        };
+        let mut event = NewEvent::builder(
+            StreamRef::task(raised.task_id),
+            raised.created_at,
+            DomainEvent::ApprovalRequested(ApprovalRequested::from(&raised)),
+        )
+        .principal(raised.principal_id)
+        .task(raised.task_id)
+        .agent(raised.requesting_agent_id);
+        if let Some(session_id) = request.session_id {
+            event = event.session(session_id);
+        }
+        self.writer.commit(
+            event.build(),
+            vec![StateMutation::InsertApprovalRequest(Box::new(
+                raised.clone(),
+            ))],
+        )?;
+        Ok(raised)
+    }
+
+    /// Record a decider's answer, and mint what it says to mint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApprovalError::NotFound`] for an unknown request,
+    /// [`ApprovalError::NotPending`] if it was already answered, expired or
+    /// cancelled, and [`ApprovalError::Store`] if either commit fails. If the
+    /// mint fails after the answer committed, the answer stands and nothing is
+    /// minted; see the module documentation for why that order.
+    pub fn resolve(
+        &self,
+        approval_id: ApprovalRequestId,
+        resolution: ApprovalResolution,
+    ) -> Result<ApprovalOutcome, ApprovalError> {
+        let request = self.pending(approval_id)?;
+
+        let answer = if resolution == ApprovalResolution::Denied {
+            DomainEvent::ApprovalDenied(ApprovalDenied { approval_id })
+        } else {
+            DomainEvent::ApprovalGranted(ApprovalGranted {
+                approval_id,
+                resolution,
+            })
+        };
+        let answered = self
+            .writer
+            .commit(
+                self.about(&request, StreamRef::task(request.task_id), answer, None),
+                vec![StateMutation::ResolveApprovalRequest {
+                    approval_id,
+                    resolution,
+                }],
+            )
+            .map_err(|e| refusal(e, approval_id))?;
+
+        if resolution == ApprovalResolution::AllowedPolicy {
+            let rule = self.standing_rule(&request);
+            self.writer.commit(
+                self.about(
+                    &request,
+                    StreamRef::system(),
+                    DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
+                    Some(answered.id),
+                ),
+                vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
+            )?;
+            return Ok(ApprovalOutcome::RuleCreated {
+                rule: Box::new(rule),
+            });
+        }
+        let Some(lifetime) = resolution.minted_lifetime() else {
+            return Ok(ApprovalOutcome::Denied);
+        };
+
+        let grant = CapabilityGrant {
+            id: GrantId::generate(),
+            principal_id: request.principal_id,
+            subject: GrantSubject::Agent(request.requesting_agent_id),
+            capability: request.capability.clone(),
+            resource_scope: request.resource_scope.clone(),
+            constraints: GrantConstraints::default(),
+            issued_by: GrantIssuer::Approval { approval_id },
+            reason: format!("{}: {}", describe(resolution), request.reason),
+            parent_grant_id: None,
+            lifetime,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: self.clock.now(),
+            expires_at: None,
+            consumed_at: None,
+            status: GrantStatus::Active,
+        };
+        self.writer.commit(
+            self.about(
+                &request,
+                StreamRef::capability(grant.id),
+                DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+                Some(answered.id),
+            ),
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                grant.clone(),
+            ))],
+        )?;
+        Ok(ApprovalOutcome::Granted {
+            grant: Box::new(grant),
+        })
+    }
+
+    /// Record that nobody answered in time.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalDesk::resolve`], less the mint.
+    pub fn expire(&self, approval_id: ApprovalRequestId) -> Result<(), ApprovalError> {
+        let request = self.pending(approval_id)?;
+        self.writer
+            .commit(
+                self.about(
+                    &request,
+                    StreamRef::task(request.task_id),
+                    DomainEvent::ApprovalExpired(ApprovalExpired { approval_id }),
+                    None,
+                ),
+                vec![StateMutation::ExpireApprovalRequest { approval_id }],
+            )
+            .map_err(|e| refusal(e, approval_id))?;
+        Ok(())
+    }
+
+    /// Withdraw a request before anyone answers, normally because its task
+    /// ended.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalDesk::resolve`], less the mint.
+    pub fn cancel(&self, approval_id: ApprovalRequestId) -> Result<(), ApprovalError> {
+        let request = self.pending(approval_id)?;
+        self.writer
+            .commit(
+                self.about(
+                    &request,
+                    StreamRef::task(request.task_id),
+                    DomainEvent::ApprovalCancelled(ApprovalCancelled { approval_id }),
+                    None,
+                ),
+                vec![StateMutation::CancelApprovalRequest { approval_id }],
+            )
+            .map_err(|e| refusal(e, approval_id))?;
+        Ok(())
+    }
+
+    /// The request, if it exists and is still waiting.
+    ///
+    /// The store's conditional transition is what actually stops a second
+    /// answer; this check only lets the common case fail with a clear error
+    /// before anything is written.
+    fn pending(&self, approval_id: ApprovalRequestId) -> Result<ApprovalRequest, ApprovalError> {
+        let request = approval::get(&self.db.reader()?, approval_id)?
+            .ok_or(ApprovalError::NotFound(approval_id))?;
+        if request.status != ApprovalStatus::Pending {
+            return Err(ApprovalError::NotPending { approval_id });
+        }
+        Ok(request)
+    }
+
+    /// The rule an `ALLOWED_POLICY` answer creates.
+    ///
+    /// An `ALLOW` for exactly the capability and resource asked about, bound to
+    /// the principal who was asked, spoken with the user's authority, and
+    /// recording its approval. The user layer is the decider's own: that
+    /// answers a requirement from the user layer or a weaker one, and never a
+    /// system or compiled-safety layer's.
+    fn standing_rule(&self, request: &ApprovalRequest) -> PolicyRule {
+        PolicyRule {
+            id: PolicyRuleId::generate(),
+            scope: PolicyScope::Principal {
+                principal_id: request.principal_id,
+            },
+            effect: PolicyEffect::Allow,
+            matcher: PolicyMatcher {
+                capability: request.capability.clone(),
+                resource: ResourceMatch::Scope {
+                    resource_scope: request.resource_scope.clone(),
+                },
+            },
+            constraints: GrantConstraints::default(),
+            source: PolicyLayer::User,
+            priority: 0,
+            trusted: true,
+            approved_by: Some(request.id),
+            created_at: self.clock.now(),
+        }
+    }
+
+    /// An event about `request`, attributed to its identities.
+    fn about(
+        &self,
+        request: &ApprovalRequest,
+        stream: StreamRef,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+    ) -> NewEvent {
+        let event = NewEvent::builder(stream, self.clock.now(), payload)
+            .principal(request.principal_id)
+            .task(request.task_id)
+            .agent(request.requesting_agent_id);
+        match caused_by {
+            Some(cause) => event.caused_by(cause),
+            None => event,
+        }
+        .build()
+    }
+}
+
+/// A resolution in the words a grant's reason uses.
+const fn describe(resolution: ApprovalResolution) -> &'static str {
+    match resolution {
+        ApprovalResolution::Denied => "denied",
+        ApprovalResolution::AllowedOnce => "allowed once",
+        ApprovalResolution::AllowedTask => "allowed for the task",
+        ApprovalResolution::AllowedSession => "allowed for the session",
+        ApprovalResolution::AllowedPolicy => "allowed from now on",
+    }
+}
+
+/// A lost race on the request's status is "no longer pending", not a failure.
+fn refusal(error: StoreError, approval_id: ApprovalRequestId) -> ApprovalError {
+    match error {
+        StoreError::InvalidTransition { .. } => ApprovalError::NotPending { approval_id },
+        StoreError::NotFound { .. } => ApprovalError::NotFound(approval_id),
+        other => ApprovalError::Store(other),
+    }
+}
