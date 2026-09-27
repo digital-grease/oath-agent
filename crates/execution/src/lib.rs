@@ -52,6 +52,7 @@ pub mod approval;
 pub mod authority;
 pub mod broker;
 pub mod capability;
+mod denial;
 pub mod error;
 mod grant;
 pub mod policy;

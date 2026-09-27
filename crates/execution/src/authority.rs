@@ -47,17 +47,21 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
-    Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
-    GrantStatus, GrantSubject, PolicySubject,
+    ApprovalResolution, ApprovalStatus, Capability, CapabilityGrant, DelegationPolicy,
+    GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject,
 };
 use oath_core::event::{
-    CapabilityGrantConsumed, CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef,
+    CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantIssued,
+    DomainEvent, NewEvent, StreamRef,
 };
-use oath_core::ids::{GrantId, PolicyRuleId};
+use oath_core::ids::{ApprovalRequestId, EventId, GrantId, PolicyRuleId};
 use oath_core::time::Clock;
 use oath_store::repository::{approval, grant as grant_repo, policy, task};
-use oath_store::{Database, EventWriter, StateMutation, StoreError};
+use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
+
+use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
 
 use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason};
 use crate::grant::mismatch;
@@ -120,6 +124,7 @@ pub struct PolicyBroker {
     clock: Arc<dyn Clock>,
     host_grants: Vec<CapabilityGrant>,
     supported: SupportedCapabilities,
+    events: SqliteEventStore,
 }
 
 /// One grant that might answer a request, and whether it is stored.
@@ -149,12 +154,14 @@ impl PolicyBroker {
         host_grants: Vec<CapabilityGrant>,
         supported: SupportedCapabilities,
     ) -> Self {
+        let events = SqliteEventStore::from_writer(&writer);
         Self {
             db,
             writer,
             clock,
             host_grants,
             supported,
+            events,
         }
     }
 
@@ -215,7 +222,22 @@ impl PolicyBroker {
         }
 
         Ok(match evaluation.verdict {
-            PolicyVerdict::RequireApproval { .. } => AuthorizationDecision::ApprovalRequired,
+            PolicyVerdict::RequireApproval { rule_id } => {
+                // After a person has said no to this capability and resource in
+                // this task, do not ask again. Checked only here, where the
+                // answer would otherwise be a question: a grant already held
+                // answered above, and a policy that no longer asks has nothing
+                // to suppress.
+                match self.denied_before(request)? {
+                    Some(approval_id) => AuthorizationDecision::Denied {
+                        reason: DenialReason::ApprovalDenied { approval_id },
+                    },
+                    None => {
+                        self.asked(request, rule_id);
+                        AuthorizationDecision::ApprovalRequired
+                    }
+                }
+            }
             PolicyVerdict::Allow {
                 rule_id,
                 constraints,
@@ -250,9 +272,7 @@ impl PolicyBroker {
             // A one-use grant held only in memory cannot be spent durably, so
             // honouring it would honour it forever. An operation or turn grant
             // names no operation or turn to be bounded by.
-            _ => Err(Refusal::Specific(DenialReason::UnenforceableConstraint {
-                constraint: "lifetime",
-            })),
+            _ => Err(Refusal::Specific(DenialReason::unenforceable("lifetime"))),
         }
     }
 
@@ -268,9 +288,7 @@ impl PolicyBroker {
         request: &CapabilityRequest,
     ) -> Result<GrantId, Refusal> {
         let GrantIssuer::Approval { approval_id } = grant.issued_by else {
-            return Err(Refusal::Specific(DenialReason::UnenforceableConstraint {
-                constraint: "lifetime",
-            }));
+            return Err(Refusal::Specific(DenialReason::unenforceable("lifetime")));
         };
         let reader = self.db.reader().map_err(|_| Refusal::Store)?;
         let approved_for = approval::get(&reader, approval_id)
@@ -403,12 +421,118 @@ fn attribute(builder: oath_core::event::NewEventBuilder, request: &CapabilityReq
     .build()
 }
 
+impl PolicyBroker {
+    /// The approval a person denied for this capability and resource in this
+    /// task, the most recent if there are several.
+    fn denied_before(
+        &self,
+        request: &CapabilityRequest,
+    ) -> Result<Option<ApprovalRequestId>, StoreError> {
+        Ok(
+            approval::list_for_task(&self.db.reader()?, request.task_id)?
+                .into_iter()
+                .rev()
+                .find(|a| {
+                    a.status == ApprovalStatus::Resolved
+                        && a.resolution == Some(ApprovalResolution::Denied)
+                        && a.capability == request.capability
+                        && a.resource_scope == request.resource_scope
+                })
+                .map(|a| a.id),
+        )
+    }
+
+    /// Record an `APPROVAL_REQUIRED` answer (`capability.approval_required`).
+    ///
+    /// A record that fails to commit does not change the answer: the request
+    /// still needs an approval whether or not the ledger heard about it.
+    fn asked(&self, request: &CapabilityRequest, rule_id: PolicyRuleId) {
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::task(request.task_id),
+                self.clock.now(),
+                DomainEvent::CapabilityApprovalRequired(CapabilityApprovalRequired {
+                    agent_id: request.agent_id,
+                    task_id: request.task_id,
+                    capability: request.capability.clone(),
+                    resource_scope: request.resource_scope.clone(),
+                    rule_id,
+                }),
+            ),
+            request,
+        );
+        if let Err(error) = self.writer.commit(event, Vec::new()) {
+            tracing::warn!(%error, "could not record capability.approval_required");
+        }
+    }
+
+    /// Record a `DENIED` answer (`capability.denied`), and, for a policy
+    /// denial, the constraint it establishes.
+    ///
+    /// A store that could not be read cannot be written either, so a
+    /// `STORE_UNAVAILABLE` denial is not recorded; it is still a denial. A
+    /// person's earlier denial already established its constraint, so a
+    /// suppressed repeat records the event and nothing more.
+    fn refused(&self, request: &CapabilityRequest, reason: &DenialReason) {
+        if *reason == DenialReason::StoreUnavailable {
+            return;
+        }
+        let event_id = EventId::generate();
+        let mut mutations = Vec::new();
+        if let DenialReason::PolicyDenied { rule_id } = reason {
+            match already_constrained(
+                &self.db,
+                &self.events,
+                request.task_id,
+                &request.capability,
+                &request.resource_scope,
+            ) {
+                Ok(true) => {}
+                Ok(false) => mutations.push(StateMutation::InsertTaskConstraint(Box::new(
+                    constraint_for(
+                        request.task_id,
+                        event_id,
+                        EvidenceAuthority::ToolDirectObservation,
+                        format!(
+                            "{} on {} is denied by policy rule {rule_id}. {NOT_ANOTHER_WAY}",
+                            request.capability,
+                            describe_resource(&request.resource_scope),
+                        ),
+                        self.clock.now(),
+                    ),
+                ))),
+                Err(error) => {
+                    tracing::warn!(%error, "could not check for an existing denial constraint");
+                }
+            }
+        }
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::task(request.task_id),
+                self.clock.now(),
+                DomainEvent::CapabilityDenied(CapabilityDenied {
+                    agent_id: request.agent_id,
+                    task_id: request.task_id,
+                    capability: request.capability.clone(),
+                    resource_scope: request.resource_scope.clone(),
+                    reason: reason.clone(),
+                }),
+            )
+            .id(event_id),
+            request,
+        );
+        if let Err(error) = self.writer.commit(event, mutations) {
+            tracing::warn!(%error, "could not record capability.denied");
+        }
+    }
+}
+
 impl CapabilityBroker for PolicyBroker {
     fn authorize(&self, request: &CapabilityRequest) -> AuthorizationDecision {
         if !self.supported.contains(&request.capability) {
             return AuthorizationDecision::Unsupported;
         }
-        match self.decide(request) {
+        let decision = match self.decide(request) {
             Ok(decision) => decision,
             Err(error) => {
                 tracing::warn!(%error, capability = %request.capability,
@@ -417,6 +541,10 @@ impl CapabilityBroker for PolicyBroker {
                     reason: DenialReason::StoreUnavailable,
                 }
             }
+        };
+        if let AuthorizationDecision::Denied { reason } = &decision {
+            self.refused(request, reason);
         }
+        decision
     }
 }

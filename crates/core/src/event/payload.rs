@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use super::envelope::{EventType, SchemaVersion};
 use crate::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, Capability, CapabilityGrant,
-    DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantSubject, PolicyEffect,
-    PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceScope,
+    DelegationPolicy, DenialReason, GrantConstraints, GrantIssuer, GrantLifetime, GrantSubject,
+    PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceScope,
 };
 use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextDemandId, ContextManifestId, DeploymentId,
@@ -455,6 +455,46 @@ pub struct CapabilityGrantRevoked {
     pub reason: String,
 }
 
+/// The broker answered `DENIED`.
+///
+/// **Provisional stream placement**, on the task's stream: a refusal mints no
+/// grant, so there is no capability stream to put it on, and it is part of the
+/// history of the work that asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityDenied {
+    /// The agent that asked.
+    pub agent_id: AgentId,
+    /// The task it asked for.
+    pub task_id: TaskId,
+    /// What it asked for.
+    pub capability: Capability,
+    /// What it would have applied to.
+    pub resource_scope: ResourceScope,
+    /// Why.
+    pub reason: DenialReason,
+}
+
+/// The broker answered `APPROVAL_REQUIRED`.
+///
+/// The broker reporting that a check cannot be satisfied without escalation.
+/// Not `approval.requested`, which is the approval subsystem raising the
+/// question to a principal; the two are one layer apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityApprovalRequired {
+    /// The agent that asked.
+    pub agent_id: AgentId,
+    /// The task it asked for.
+    pub task_id: TaskId,
+    /// What it asked for.
+    pub capability: Capability,
+    /// What it would apply to.
+    pub resource_scope: ResourceScope,
+    /// The requirement left unanswered: the rule that asks.
+    pub rule_id: PolicyRuleId,
+}
+
 /// A policy rule came into force.
 ///
 /// That approval events link to what they produced. A rule created by an
@@ -729,6 +769,12 @@ pub enum DomainEvent {
     /// See [`WorkspaceTrustRevoked`].
     #[serde(rename = "workspace.trust.revoked")]
     WorkspaceTrustRevoked(WorkspaceTrustRevoked),
+    /// See [`CapabilityDenied`].
+    #[serde(rename = "capability.denied")]
+    CapabilityDenied(CapabilityDenied),
+    /// See [`CapabilityApprovalRequired`].
+    #[serde(rename = "capability.approval_required")]
+    CapabilityApprovalRequired(CapabilityApprovalRequired),
 }
 
 impl DomainEvent {
@@ -775,6 +821,8 @@ impl DomainEvent {
             Self::ApprovalCancelled(_) => "approval.cancelled",
             Self::WorkspaceTrustGranted(_) => "workspace.trust.granted",
             Self::WorkspaceTrustRevoked(_) => "workspace.trust.revoked",
+            Self::CapabilityDenied(_) => "capability.denied",
+            Self::CapabilityApprovalRequired(_) => "capability.approval_required",
         }
     }
 
@@ -967,14 +1015,34 @@ mod tests {
             DomainEvent::WorkspaceTrustRevoked(WorkspaceTrustRevoked {
                 trust_id: WorkspaceTrustId::generate(),
             }),
+            DomainEvent::CapabilityDenied(CapabilityDenied {
+                agent_id: AgentId::generate(),
+                task_id: TaskId::generate(),
+                capability: "filesystem.write".parse().unwrap(),
+                resource_scope: ResourceScope::Task {
+                    task_id: TaskId::generate(),
+                },
+                reason: DenialReason::PolicyDenied {
+                    rule_id: PolicyRuleId::generate(),
+                },
+            }),
+            DomainEvent::CapabilityApprovalRequired(CapabilityApprovalRequired {
+                agent_id: AgentId::generate(),
+                task_id: TaskId::generate(),
+                capability: "filesystem.write".parse().unwrap(),
+                resource_scope: ResourceScope::Task {
+                    task_id: TaskId::generate(),
+                },
+                rule_id: PolicyRuleId::generate(),
+            }),
         ]
     }
 
     #[test]
     fn the_emitted_event_set_is_complete() {
-        // Event model: the sixteen events, and the eleven authority and trust
-        // rows whose state now writes.
-        assert_eq!(all_variants().len(), 27);
+        // Event model: the sixteen events, and the thirteen authority, trust
+        // and broker-decision rows now writes.
+        assert_eq!(all_variants().len(), 29);
     }
 
     #[test]
@@ -1011,6 +1079,8 @@ mod tests {
                 "approval.expired",
                 "approval.granted",
                 "approval.requested",
+                "capability.approval_required",
+                "capability.denied",
                 "capability.grant.consumed",
                 "capability.grant.issued",
                 "capability.grant.revoked",

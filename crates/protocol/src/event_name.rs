@@ -276,6 +276,8 @@ pub const WITHHELD: &[&str] = &[
     "capability.grant.issued",
     "capability.grant.consumed",
     "capability.grant.revoked",
+    "capability.denied",
+    "capability.approval_required",
     "policy.rule.created",
     // Trust changes. Withheld for the same reason and one more: a path subject
     // is a location on the host's filesystem, which is infrastructure out of
@@ -289,8 +291,6 @@ pub const WITHHELD: &[&str] = &[
     // decision about every catalogued event, not only the ones that happen to
     // exist. Recording the default now is what stops the work that emits them
     // from exposing them by not thinking about it.
-    "capability.denied",
-    "capability.approval_required",
     "sandbox.denied",
     "secret.reveal.requested",
 ];

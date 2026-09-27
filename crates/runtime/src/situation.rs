@@ -16,7 +16,7 @@ use oath_cognition::context::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole};
 use oath_core::event::{ContentRef, DomainEvent, EventType};
 use oath_core::ids::{EventId, SessionId};
-use oath_core::task::{Task, TaskState};
+use oath_core::task::{Task, TaskConstraint, TaskState};
 use oath_store::{EventQuery, EventStore, StoreResult};
 
 /// How many prior messages the transcript tail carries.
@@ -187,6 +187,33 @@ pub fn state_fragment(state: &TaskState) -> FragmentSource {
     )
 }
 
+/// The runtime constraints in force (P2), or nothing if none are.
+///
+/// The active runtime constraints must be rendered into compiled context and
+/// survive compaction intact, because a constraint that exists only in a
+/// summarized transcript has been lost. Rendered at the same priority as the
+/// task state, and never folded into the contract fragment: these were
+/// discovered while working, not agreed at assignment.
+#[must_use]
+pub fn constraints_fragment(constraints: &[TaskConstraint]) -> Option<FragmentSource> {
+    let first = constraints.first()?;
+    let mut text = String::from(
+        "constraints discovered while working (binding; do not pursue the same effect \
+         by another route):\n",
+    );
+    for constraint in constraints {
+        text.push_str(&format!("  - {}\n", constraint.content));
+    }
+    Some(FragmentSource::full(
+        FragmentKind::TaskConstraint,
+        SemanticRole::TaskState,
+        ContextAuthority::ActiveTaskState,
+        ContextPriority::Anchors,
+        format!("task:{}/constraints", first.task_id),
+        text,
+    ))
+}
+
 /// A bounded observation from a tool (P3).
 ///
 /// A tool result is evidence, never instruction authority. The design forbids a
@@ -275,6 +302,39 @@ mod tests {
             created_at: Timestamp::UNIX_EPOCH,
             amended_at: None,
         }
+    }
+
+    #[test]
+    fn runtime_constraints_are_rendered_at_task_state_priority_and_only_when_present() {
+        // The active runtime constraints are rendered into compiled context and
+        // survive compaction. P2 is where the compiler keeps what it must not
+        // drop, and a separate fragment keeps them apart from the contract,
+        // which was agreed rather than discovered.
+        use oath_core::authority::EvidenceAuthority;
+        use oath_core::task::{TaskConstraintKind, TaskConstraintStatus};
+        assert!(constraints_fragment(&[]).is_none());
+        let t = task();
+        let constraint = TaskConstraint {
+            id: oath_core::ids::TaskConstraintId::generate(),
+            task_id: t.id,
+            kind: TaskConstraintKind::Prohibition,
+            content: "do not touch production".into(),
+            source_event_id: oath_core::ids::EventId::generate(),
+            authority: EvidenceAuthority::UserExplicit,
+            status: TaskConstraintStatus::Active,
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+        };
+        let fragment = constraints_fragment(std::slice::from_ref(&constraint)).expect("rendered");
+        assert_eq!(fragment.kind, FragmentKind::TaskConstraint);
+        assert_eq!(fragment.priority, ContextPriority::Anchors);
+        assert_ne!(fragment.source_ref, contract_fragment(&t).source_ref);
+        assert!(
+            fragment
+                .renderings
+                .iter()
+                .any(|r| r.text.contains("do not touch production"))
+        );
     }
 
     #[test]

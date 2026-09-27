@@ -72,19 +72,13 @@ pub(crate) fn mismatch(
     // grant while ignoring the bound it carries would authorize more than the
     // issuer wrote.
     if grant.constraints.max_operations.is_some() {
-        return Some(DenialReason::UnenforceableConstraint {
-            constraint: "max_operations",
-        });
+        return Some(DenialReason::unenforceable("max_operations"));
     }
     if grant.constraints.max_bytes.is_some() {
-        return Some(DenialReason::UnenforceableConstraint {
-            constraint: "max_bytes",
-        });
+        return Some(DenialReason::unenforceable("max_bytes"));
     }
     if grant.constraints.rate_limit_per_minute.is_some() {
-        return Some(DenialReason::UnenforceableConstraint {
-            constraint: "rate_limit_per_minute",
-        });
+        return Some(DenialReason::unenforceable("rate_limit_per_minute"));
     }
     None
 }

@@ -18,6 +18,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod constraint;
 pub mod grant;
 pub mod inference;
 pub mod operation;

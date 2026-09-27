@@ -22,12 +22,13 @@ pub use envelope::{
 };
 pub use payload::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
-    AssistantMessageCompleted, CapabilityGrantConsumed, CapabilityGrantIssued,
-    CapabilityGrantRevoked, ContentRef, ContextCompilationStarted, ContextCompiled,
-    ContextDemandPlanned, DomainEvent, InferenceInvocationCompleted, InferenceInvocationStarted,
-    MAX_INLINE_CONTENT_BYTES, OperationCompleted, OperationFailed, OperationStarted,
-    PolicyRuleCreated, RouteSelected, SessionCreated, TaskStateUpdated, ToolCallRequested,
-    TurnCompleted, TurnStarted, UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    AssistantMessageCompleted, CapabilityApprovalRequired, CapabilityDenied,
+    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ContentRef,
+    ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
+    InferenceInvocationCompleted, InferenceInvocationStarted, MAX_INLINE_CONTENT_BYTES,
+    OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated, RouteSelected,
+    SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
+    UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

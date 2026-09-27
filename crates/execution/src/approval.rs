@@ -42,6 +42,7 @@
 
 use std::sync::Arc;
 
+use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, ApprovalStatus, CapabilityGrant,
     DelegationPolicy, GrantConstraints, GrantIssuer, GrantStatus, GrantSubject, PolicyEffect,
@@ -54,9 +55,10 @@ use oath_core::event::{
 use oath_core::ids::{ApprovalRequestId, EventId, GrantId, OperationId, PolicyRuleId};
 use oath_core::time::Clock;
 use oath_store::repository::approval;
-use oath_store::{Database, EventWriter, StateMutation, StoreError};
+use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
 
 use crate::broker::CapabilityRequest;
+use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
 
 /// Why an approval could not be raised or answered.
 #[derive(Debug, thiserror::Error)]
@@ -103,13 +105,20 @@ pub struct ApprovalDesk {
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
+    events: SqliteEventStore,
 }
 
 impl ApprovalDesk {
     /// A desk over `db`, writing through `writer`.
     #[must_use]
     pub fn new(db: Arc<Database>, writer: Arc<EventWriter>, clock: Arc<dyn Clock>) -> Self {
-        Self { db, writer, clock }
+        let events = SqliteEventStore::from_writer(&writer);
+        Self {
+            db,
+            writer,
+            clock,
+            events,
+        }
     }
 
     /// Ask the request's principal about `request`.
@@ -187,15 +196,42 @@ impl ApprovalDesk {
                 resolution,
             })
         };
+        let mut answer_event = self.about(&request, StreamRef::task(request.task_id), answer, None);
+        let mut mutations = vec![StateMutation::ResolveApprovalRequest {
+            approval_id,
+            resolution,
+        }];
+        // A person saying no establishes a constraint, recorded with the answer
+        // and naming it as its source. Activating it is the runtime's, which
+        // holds `TaskState`.
+        if resolution == ApprovalResolution::Denied
+            && !already_constrained(
+                &self.db,
+                &self.events,
+                request.task_id,
+                &request.capability,
+                &request.resource_scope,
+            )?
+        {
+            answer_event.id = EventId::generate();
+            mutations.push(StateMutation::InsertTaskConstraint(Box::new(
+                constraint_for(
+                    request.task_id,
+                    answer_event.id,
+                    EvidenceAuthority::UserExplicit,
+                    format!(
+                        "{} on {} was denied by the user, who was asked: \"{}\". {NOT_ANOTHER_WAY}",
+                        request.capability,
+                        describe_resource(&request.resource_scope),
+                        request.reason,
+                    ),
+                    self.clock.now(),
+                ),
+            )));
+        }
         let answered = self
             .writer
-            .commit(
-                self.about(&request, StreamRef::task(request.task_id), answer, None),
-                vec![StateMutation::ResolveApprovalRequest {
-                    approval_id,
-                    resolution,
-                }],
-            )
+            .commit(answer_event, mutations)
             .map_err(|e| refusal(e, approval_id))?;
 
         if resolution == ApprovalResolution::AllowedPolicy {

@@ -272,6 +272,13 @@ pub enum StateMutation {
         /// Which record.
         trust_id: oath_core::ids::WorkspaceTrustId,
     },
+    /// Record a runtime task constraint.
+    ///
+    /// Recording one does not make it bind: that is
+    /// `TaskState.active_constraint_ids`, changed through
+    /// [`StateMutation::ReplaceTaskState`] with `task.state.updated`, because
+    /// every execution-state change goes through that one event.
+    InsertTaskConstraint(Box<oath_core::task::TaskConstraint>),
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -562,8 +569,8 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, grant, inference, operation, policy, principal, projection, session, task,
-        trust,
+        agent, approval, constraint, grant, inference, operation, policy, principal, projection,
+        session, task, trust,
     };
 
     match mutation {
@@ -683,6 +690,7 @@ fn apply_mutation(
             oath_core::capability::ApprovalStatus::Cancelled,
         )?,
         StateMutation::InsertWorkspaceTrust(t) => trust::insert(tx, t)?,
+        StateMutation::InsertTaskConstraint(c) => constraint::insert(tx, c)?,
         StateMutation::RevokeWorkspaceTrust { trust_id } => trust::revoke(tx, *trust_id, now)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,

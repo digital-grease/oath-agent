@@ -41,11 +41,12 @@ use oath_core::inference::{
 };
 use oath_core::operation::{Operation, OperationStatus};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
-use oath_core::task::{Task, TaskState, TaskStatus};
+use oath_core::task::{Task, TaskConstraint, TaskConstraintStatus, TaskState, TaskStatus};
 use oath_core::time::Clock;
 use oath_execution::CapabilityContext;
 use oath_inference::Router;
 use oath_inference::contract::InferenceRequest;
+use oath_store::repository::constraint as constraint_repo;
 use oath_store::{EventStore, EventWriter, StateMutation};
 
 use crate::action::{HarnessAction, InterpretedOutput, interpret};
@@ -171,6 +172,9 @@ struct TurnProgress {
     last_event: EventId,
     consecutive_refused: u32,
     assistant_message: Option<String>,
+    /// The runtime constraints currently binding, rendered into every
+    /// compilation. Resolved from `state.active_constraint_ids`.
+    constraints: Vec<TaskConstraint>,
 }
 
 impl TurnRunner<'_> {
@@ -228,6 +232,7 @@ impl TurnRunner<'_> {
             last_event: started.id,
             consecutive_refused: 0,
             assistant_message: None,
+            constraints: Vec::new(),
         };
 
         // "The runtime should prefer deterministic updates where semantics are
@@ -238,6 +243,8 @@ impl TurnRunner<'_> {
         if !progress.state.status.is_terminal() && progress.state.status != TaskStatus::Running {
             self.set_task_running(handle, turn_id, &mut progress)?;
         }
+        // A person may have denied something between turns.
+        self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
 
         let stop = self
             .iterate(handle, turn_id, &mut progress, instruction, &mut budget)
@@ -306,7 +313,10 @@ impl TurnRunner<'_> {
 
             let task = progress.task.clone();
             let state = progress.state.clone();
-            let observations = progress.observations.clone();
+            let mut observations = progress.observations.clone();
+            if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
+                observations.insert(0, constraints);
+            }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id = ContextDemandId::generate();
@@ -861,7 +871,78 @@ impl TurnRunner<'_> {
         };
         let outcome = self.catalog.dispatch(operation_id, &context, call).await;
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
+        // A policy denial during the call may have recorded a constraint.
+        self.activate_recorded_constraints(handle, turn_id, progress)?;
         Ok(outcome)
+    }
+
+    /// Bring recorded constraints into force, and load the ones in force.
+    ///
+    /// The broker and the approval desk *record* a constraint when a person or
+    /// a rule denies something; they never touch `TaskState`. This runtime is
+    /// `TaskState`'s writer for the turn and holds its version, so a second
+    /// writer would make every one of its own updates a version conflict.
+    /// Activation is therefore here, as an ordinary `task.state.updated` naming
+    /// `ACTIVE_CONSTRAINT_IDS`, and it adds only: a recorded constraint that is
+    /// `ACTIVE` and not yet in force joins `active_constraint_ids`, and nothing
+    /// is removed by this path.
+    fn activate_recorded_constraints(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+    ) -> RuntimeResult<()> {
+        let reader = self.writer.database().reader()?;
+        let recorded = constraint_repo::list_for_task(&reader, progress.task.id)?;
+        let newly_binding: Vec<_> = recorded
+            .iter()
+            .filter(|c| {
+                c.status == TaskConstraintStatus::Active
+                    && !progress.state.active_constraint_ids.contains(&c.id)
+            })
+            .map(|c| c.id)
+            .collect();
+
+        if !newly_binding.is_empty() && !progress.state.status.is_terminal() {
+            let mut next = progress.state.clone();
+            next.version = progress.state.version + 1;
+            next.active_constraint_ids.extend(newly_binding);
+            next.updated_at = self.clock.now();
+            next.source_events.push(progress.last_event);
+            let changed = progress.state.changed_fields(&next);
+            let expected_version = progress.state.version;
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::task(progress.task.id),
+                        self.clock.now(),
+                        DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                            task_id: next.task_id,
+                            status: next.status,
+                            version: next.version,
+                            changed,
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::ReplaceTaskState {
+                        state: Box::new(next.clone()),
+                        expected_version,
+                    }],
+                )?
+                .id;
+            progress.state = next;
+        }
+
+        progress.constraints = recorded
+            .into_iter()
+            .filter(|c| progress.state.active_constraint_ids.contains(&c.id))
+            .collect();
+        Ok(())
     }
 
     /// Commit a tool's result and keep its observation for the next compilation.

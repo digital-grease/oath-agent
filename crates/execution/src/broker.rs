@@ -9,7 +9,7 @@
 //! one would be the bug.
 
 use oath_core::capability::{Capability, ResourceScope};
-use oath_core::ids::{AgentId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, GrantId, PrincipalId, SessionId, TaskId, WorkspaceId};
 
 /// A request to exercise authority.
 ///
@@ -35,45 +35,9 @@ pub struct CapabilityRequest {
     pub resource_scope: ResourceScope,
 }
 
-/// Why authority was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DenialReason {
-    /// No grant covers the request.
-    NoMatchingGrant,
-    /// A policy rule denies it outright. Denial dominates.
-    PolicyDenied {
-        /// The decisive rule: the strongest-layer rule that denied.
-        rule_id: PolicyRuleId,
-    },
-    /// The authority state could not be read or written, so nothing could be
-    /// decided.
-    ///
-    /// Fail closed. A broker that cannot see its rules or record a spent
-    /// grant has no basis for yes, and answering as though no rule existed
-    /// would be the permissive stub `AGENTS.md` forbids.
-    StoreUnavailable,
-    /// The subject's profile ceiling does not permit it.
-    AboveProfileCeiling,
-    /// The parent's grant does not permit delegating this.
-    NotDelegable,
-    /// The grant carries a bound this build cannot enforce.
-    ///
-    /// A quantitative ceiling — `max_operations`, `max_bytes`,
-    /// `rate_limit_per_minute` — needs consumption bookkeeping that arrives.
-    /// Honouring the grant while ignoring the ceiling would authorize more than
-    /// the issuer wrote, so the answer is no.
-    UnenforceableConstraint {
-        /// Which bound.
-        constraint: &'static str,
-    },
-    /// Nothing is authorized because no enforcement exists yet.
-    ///
-    /// The answer. Distinct from [`DenialReason::NoMatchingGrant`] so that a
-    /// caller — or a log — can tell "you were refused" from "nobody is home
-    /// yet", and so this variant's disappearance is a visible part of landing.
-    EnforcementNotImplemented,
-}
+/// Why authority was refused. Durable vocabulary, owned and defined in
+/// `oath-core` because `capability.denied` records it.
+pub use oath_core::capability::DenialReason;
 
 /// The outcome of an authority check.
 ///
@@ -244,9 +208,7 @@ mod tests {
         // `Unsupported`, a platform-capability check could be satisfied by a
         // grant nobody can account for.
         let bounded = AuthorizationDecision::Denied {
-            reason: DenialReason::UnenforceableConstraint {
-                constraint: "max_operations",
-            },
+            reason: DenialReason::unenforceable("max_operations"),
         };
         assert_ne!(bounded, AuthorizationDecision::Unsupported);
         assert!(!bounded.is_allowed());

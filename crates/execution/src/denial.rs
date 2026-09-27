@@ -1,0 +1,91 @@
+//! Recording an explicit denial as a task constraint.
+//!
+//! Shared by the broker, which records a policy `DENY`, and the approval desk,
+//! which records a person's `DENIED`. Both record; neither activates. Bringing
+//! a constraint into force is a `TaskState` change, and the runtime is the one
+//! writer of that record during a turn (see `oath_runtime`'s turn loop).
+//!
+//! # One constraint per task, capability and resource
+//!
+//! A constraint no typed capability or resource, and inventing fields for the
+//! sake of a lookup would be a schema change made by an implementation. The key
+//! is read from where it already lives: each constraint's `source_event_id`
+//! names the `capability.denied` or `approval.denied` that established it, and
+//! those say, typed, what was denied.
+
+use oath_core::authority::EvidenceAuthority;
+use oath_core::capability::{Capability, ResourceScope};
+use oath_core::event::DomainEvent;
+use oath_core::ids::{EventId, TaskConstraintId, TaskId};
+use oath_core::task::{TaskConstraint, TaskConstraintKind, TaskConstraintStatus};
+use oath_core::time::Timestamp;
+use oath_store::repository::{approval, constraint};
+use oath_store::{Database, EventStore as _, SqliteEventStore, StoreResult};
+
+/// Whether an active constraint already covers `capability` over `resource`
+/// in `task_id`.
+pub(crate) fn already_constrained(
+    db: &Database,
+    events: &SqliteEventStore,
+    task_id: TaskId,
+    capability: &Capability,
+    resource: &ResourceScope,
+) -> StoreResult<bool> {
+    let reader = db.reader()?;
+    for existing in constraint::list_for_task(&reader, task_id)? {
+        if existing.status != TaskConstraintStatus::Active {
+            continue;
+        }
+        let Some(source) = events.read_one(existing.source_event_id)? else {
+            continue;
+        };
+        let covered = match &source.payload {
+            DomainEvent::CapabilityDenied(denied) => {
+                &denied.capability == capability && &denied.resource_scope == resource
+            }
+            DomainEvent::ApprovalDenied(denied) => approval::get(&reader, denied.approval_id)?
+                .is_some_and(|a| &a.capability == capability && &a.resource_scope == resource),
+            _ => false,
+        };
+        if covered {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The constraint an explicit denial establishes (fields).
+pub(crate) fn constraint_for(
+    task_id: TaskId,
+    source_event_id: EventId,
+    authority: EvidenceAuthority,
+    content: String,
+    now: Timestamp,
+) -> TaskConstraint {
+    TaskConstraint {
+        id: TaskConstraintId::generate(),
+        task_id,
+        kind: TaskConstraintKind::Prohibition,
+        content,
+        source_event_id,
+        authority,
+        status: TaskConstraintStatus::Active,
+        created_at: now,
+        expires_at: None,
+    }
+}
+
+/// A resource in the words a constraint uses.
+pub(crate) fn describe_resource(resource: &ResourceScope) -> String {
+    match resource {
+        ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
+        ResourceScope::Task { task_id } => format!("task {task_id}"),
+        ResourceScope::Nothing => "nothing".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The sentence every denial constraint ends with, because a constraint is
+/// about the effect and not the route.
+pub(crate) const NOT_ANOTHER_WAY: &str =
+    "Do not seek the same effect by another tool, command, or agent.";

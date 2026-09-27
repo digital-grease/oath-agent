@@ -1509,3 +1509,118 @@ fn a_result_with_two_structured_outputs_fails_the_turn_rather_than_choosing_one(
         "nothing was interpreted out of a result that could not be read"
     );
 }
+
+// --------------------------------------------------------------------------------
+// Denial as a task constraint
+// --------------------------------------------------------------------------------
+
+#[test]
+fn a_policy_denial_met_mid_turn_becomes_a_binding_constraint_the_next_compilation_carries() {
+    // Denial becomes a temporary task constraint. The broker records it; the
+    // loop, which holds `TaskState`, brings it into force; and every
+    // compilation after that carries it at task-state priority, so the model is
+    // told the effect is off limits and not merely that one tool call failed.
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+        ResourceMatch,
+    };
+    use oath_core::event::{NewEvent, PolicyRuleCreated, StreamRef};
+    use oath_core::task::{TaskConstraintKind, TaskStateField};
+    use oath_store::StateMutation;
+    use oath_store::repository::{constraint, inference, session as session_repo, task};
+
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "patch",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "operations": [{ "op": "REPLACE_RANGE", "first_line": 2,
+                                 "last_line": 2, "content": "    a + b" }]
+            }),
+        ),
+        text("the write was refused"),
+    ]));
+    let deny = PolicyRule {
+        id: oath_core::ids::PolicyRuleId::generate(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Deny,
+        matcher: PolicyMatcher {
+            capability: "filesystem.write".parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        created_at: Timestamp::UNIX_EPOCH,
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                Timestamp::UNIX_EPOCH,
+                DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&deny)),
+            )
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(deny.clone()))],
+        )
+        .expect("rule");
+
+    let session = open(&h, "fix add()");
+    run(&h, session, "fix add()");
+    assert!(
+        h.workspace_file("src/lib.rs").contains("a - b"),
+        "the host grant did not survive the denying rule"
+    );
+
+    let reader = h.db.reader().unwrap();
+    let task_id = session_repo::get(&reader, session)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .expect("a task in focus");
+    let recorded = constraint::list_for_task(&reader, task_id).unwrap();
+    assert_eq!(recorded.len(), 1, "one constraint for one denied effect");
+    let binding = &recorded[0];
+    assert_eq!(binding.kind, TaskConstraintKind::Prohibition);
+    assert!(binding.content.contains(&deny.id.to_string()));
+    assert_eq!(
+        task::get_state(&reader, task_id)
+            .unwrap()
+            .unwrap()
+            .active_constraint_ids,
+        vec![binding.id],
+        "brought into force in TaskState, not left as a record"
+    );
+    assert!(
+        h.all_events().iter().any(|e| matches!(
+            &e.payload,
+            DomainEvent::TaskStateUpdated(u) if u.changed.contains(&TaskStateField::ActiveConstraintIds)
+        )),
+        "through an ordinary task.state.updated"
+    );
+    assert!(
+        h.all_events().iter().any(|e| matches!(
+            &e.payload,
+            DomainEvent::CapabilityDenied(d) if d.reason == oath_core::capability::DenialReason::PolicyDenied { rule_id: deny.id }
+        )),
+        "and the refusal itself is in the ledger"
+    );
+
+    // The compilation for the model's second response carries it.
+    let turn = session_repo::list_turns(&reader, session).unwrap()[0].id;
+    let manifests = inference::list_manifests_for_turn(&reader, turn).unwrap();
+    let last = manifests.last().expect("at least one compilation");
+    assert!(
+        last.selected_fragments
+            .iter()
+            .any(|f| f.source_ref.ends_with("/constraints")),
+        "{:?}",
+        last.selected_fragments
+            .iter()
+            .map(|f| &f.source_ref)
+            .collect::<Vec<_>>()
+    );
+}

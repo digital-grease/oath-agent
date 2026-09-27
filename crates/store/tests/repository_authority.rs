@@ -868,3 +868,59 @@ fn a_standing_rule_keeps_the_approval_that_created_it() {
         StoreError::MissingReference { .. }
     ));
 }
+
+// ── Task constraints ───────────────────────────────────────────────────────
+
+#[test]
+fn a_task_constraint_survives_a_storage_round_trip_and_needs_its_task() {
+    // After a restart, `active_constraint_ids` is resolved against these rows,
+    // so a row must read back as what was written.
+    use oath_core::authority::EvidenceAuthority;
+    use oath_core::task::{TaskConstraint, TaskConstraintKind, TaskConstraintStatus};
+    use oath_store::repository::constraint;
+
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let record = |task_id: TaskId| TaskConstraint {
+        id: h.world.next_id(),
+        task_id,
+        kind: TaskConstraintKind::Prohibition,
+        content: "filesystem.write on the workspace was denied by the user.".into(),
+        source_event_id: h.world.next_id(),
+        authority: EvidenceAuthority::UserExplicit,
+        status: TaskConstraintStatus::Active,
+        created_at: h.now(),
+        expires_at: None,
+    };
+    let commit = |c: &TaskConstraint| {
+        h.writer.commit(
+            NewEvent::builder(
+                StreamRef::task(c.task_id),
+                h.now(),
+                DomainEvent::ApprovalDenied(ApprovalDenied {
+                    approval_id: h.world.next_id(),
+                }),
+            )
+            .id(c.source_event_id)
+            .build(),
+            vec![StateMutation::InsertTaskConstraint(Box::new(c.clone()))],
+        )
+    };
+
+    let kept = record(b.task_id);
+    commit(&kept).unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        constraint::get(&reader, kept.id).unwrap(),
+        Some(kept.clone())
+    );
+    assert_eq!(
+        constraint::list_for_task(&reader, b.task_id).unwrap(),
+        vec![kept]
+    );
+
+    assert!(matches!(
+        commit(&record(h.world.next_id())).unwrap_err(),
+        StoreError::MissingReference { .. }
+    ));
+}

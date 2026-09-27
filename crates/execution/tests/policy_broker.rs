@@ -358,15 +358,13 @@ fn a_one_use_grant_held_only_in_memory_is_refused_rather_than_honoured_forever()
             rule_id: w.ids.next_id(),
         },
     );
-    assert!(matches!(
+    assert_eq!(
         w.broker(vec![once])
             .authorize(&w.request("filesystem.write")),
         AuthorizationDecision::Denied {
-            reason: DenialReason::UnenforceableConstraint {
-                constraint: "lifetime"
-            }
+            reason: DenialReason::unenforceable("lifetime")
         }
-    ));
+    );
 }
 
 #[test]

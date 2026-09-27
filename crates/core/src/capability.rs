@@ -441,6 +441,76 @@ pub struct CapabilityGrant {
     pub status: GrantStatus,
 }
 
+/// Why an authorization check answered `DENIED`.
+///
+/// Durable, because `capability.denied` records it, and closed.
+/// `APPROVAL_REQUIRED` and `UNSUPPORTED` are deliberately absent: makes them
+/// outcomes, and a reason that could say "ask a person" would let a caller that
+/// only checks for a denial turn a question into a refusal.
+///
+/// Explanatory only. Nothing consults a reason to decide a later request; what
+/// suppresses a repeated attempt is the approval an
+/// [`DenialReason::ApprovalDenied`] names, not the reason's spelling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum DenialReason {
+    /// No grant covers the request.
+    NoMatchingGrant,
+    /// A policy rule denies it. Denial dominates.
+    PolicyDenied {
+        /// The decisive rule: the strongest-layer rule that denied.
+        rule_id: PolicyRuleId,
+    },
+    /// A person already answered `DENIED` to the same capability and resource
+    /// in this task, so the broker does not ask again.
+    ApprovalDenied {
+        /// The approval that was denied.
+        approval_id: ApprovalRequestId,
+    },
+    /// A grant would have applied, and carries a bound this build cannot
+    /// enforce. Honouring it while ignoring the bound would authorize more
+    /// than the issuer wrote.
+    UnenforceableConstraint {
+        /// Which bound, by the name of the field that carries it.
+        constraint: String,
+    },
+    /// The subject's profile ceiling does not permit it.
+    AboveProfileCeiling,
+    /// The parent's grant does not permit delegating this.
+    NotDelegable,
+    /// The authority state could not be read or written, so nothing could be
+    /// decided. Fail closed: no basis for yes.
+    StoreUnavailable,
+    /// No enforcement exists at all. The answer of a broker that denies
+    /// everything, kept distinct from [`DenialReason::NoMatchingGrant`] so a
+    /// log can tell "refused" from "nobody is home".
+    EnforcementNotImplemented,
+}
+
+impl DenialReason {
+    /// A bound this build cannot enforce, named by its field.
+    #[must_use]
+    pub fn unenforceable(constraint: &str) -> Self {
+        Self::UnenforceableConstraint {
+            constraint: constraint.to_owned(),
+        }
+    }
+
+    /// Whether this is an explicit denial: a person or a rule said no.
+    ///
+    /// Only an explicit denial becomes a `TaskConstraint`. The rest are
+    /// absences, and recording one as a constraint would tell an agent
+    /// something is forbidden when it has only not been granted.
+    #[must_use]
+    pub const fn is_explicit(&self) -> bool {
+        matches!(
+            self,
+            Self::PolicyDenied { .. } | Self::ApprovalDenied { .. }
+        )
+    }
+}
+
 /// What a policy rule does when it matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

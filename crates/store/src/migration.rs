@@ -45,6 +45,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "policy_rule_approved_by",
         sql: include_str!("migrations/0004_policy_rule_approved_by.sql"),
     },
+    Migration {
+        version: 5,
+        name: "task_constraints",
+        sql: include_str!("migrations/0005_task_constraints.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.
@@ -262,6 +267,7 @@ mod tests {
             "policy_rules",
             "approval_requests",
             "workspace_trust",
+            "task_constraints",
         ] {
             connection
                 .prepare(&format!("SELECT count(*) FROM {table}"))
