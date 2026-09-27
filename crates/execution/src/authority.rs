@@ -260,6 +260,12 @@ impl PolicyBroker {
             Some(DenialReason::NoMatchingGrant) => return Err(Refusal::NotApplicable),
             Some(other) => return Err(Refusal::Specific(other)),
         }
+        // A derived grant is usable only while its whole authority chain is. A
+        // revoked, spent or lapsed ancestor disables it here, whether or not
+        // anything marked it.
+        if grant.parent_grant_id.is_some() && !self.chain_is_live(grant)? {
+            return Err(Refusal::NotApplicable);
+        }
         match grant.lifetime {
             // Bounded by the session the subject agent works in, and by
             // `expires_at`, which `mismatch` has already checked.
@@ -274,6 +280,32 @@ impl PolicyBroker {
             // names no operation or turn to be bounded by.
             _ => Err(Refusal::Specific(DenialReason::unenforceable("lifetime"))),
         }
+    }
+
+    /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired.
+    ///
+    /// Bounded, so a corrupt chain that loops cannot hang an authorization;
+    /// a chain longer than any delegation depth this build mints is refused
+    /// rather than followed.
+    fn chain_is_live(&self, grant: &CapabilityGrant) -> Result<bool, Refusal> {
+        const LONGEST_CHAIN: usize = 64;
+        let reader = self.db.reader().map_err(|_| Refusal::Store)?;
+        let now = self.clock.now();
+        let mut next = grant.parent_grant_id;
+        for _ in 0..LONGEST_CHAIN {
+            let Some(id) = next else {
+                return Ok(true);
+            };
+            let Some(ancestor) = grant_repo::get(&reader, id).map_err(|_| Refusal::Store)? else {
+                return Ok(false);
+            };
+            let lapsed = ancestor.expires_at.is_some_and(|at| at <= now);
+            if ancestor.status != GrantStatus::Active || lapsed {
+                return Ok(false);
+            }
+            next = ancestor.parent_grant_id;
+        }
+        Ok(false)
     }
 
     /// A task grant lives while the task it was approved for does.

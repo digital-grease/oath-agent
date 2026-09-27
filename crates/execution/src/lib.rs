@@ -24,6 +24,9 @@
 //! * [`ApprovalDesk`] — the approval flow: it raises a request when the broker
 //!   answers `APPROVAL_REQUIRED`, and records an answer together with what it
 //!   mints, a grant for once, the task or the session, or a standing rule;
+//! * [`delegation`] — child-grant derivation: the parent's delegable authority,
+//!   intersected with the child's profile ceiling, lifetime table. The broker
+//!   checks a derived grant's whole chain at use;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else
 //!   is `UNSUPPORTED` (invariant 8);
 //! * [`capability`] — the SDK: filesystem and process families that authorize
@@ -52,6 +55,7 @@ pub mod approval;
 pub mod authority;
 pub mod broker;
 pub mod capability;
+pub mod delegation;
 mod denial;
 pub mod error;
 mod grant;
@@ -66,6 +70,9 @@ pub use broker::{
 pub use capability::filesystem::{FilesystemCapability, LocalFilesystem};
 pub use capability::process::{LocalProcess, ProcessCapability};
 pub use capability::{CapabilityContext, ResultPayload};
+pub use delegation::{
+    ChildGrantRequest, DelegationError, GrantDelegator, derive_child_grant, may_delegate_lifetime,
+};
 pub use error::{CapabilityError, CapabilityResult};
 pub use policy::{Consideration, PolicyEvaluation, PolicyVerdict, Standing, evaluate};
 pub use workspace::WorkspaceRoot;
