@@ -26,8 +26,8 @@ pub use payload::{
     CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ContentRef,
     ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
     InferenceInvocationCompleted, InferenceInvocationStarted, MAX_INLINE_CONTENT_BYTES,
-    OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated, RouteSelected,
-    SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
+    OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
+    RouteSelected, SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
     UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};

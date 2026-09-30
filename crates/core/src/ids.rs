@@ -37,6 +37,77 @@ pub trait TypedId: Sized + Copy + fmt::Display + FromStr<Err = IdParseError> {
     }
 }
 
+/// Where identifiers come from.
+///
+/// Injected the way [`crate::time::Clock`] is, so that a run whose outcome
+/// must be reproducible can mint the same identifiers every time. Identifiers
+/// reach model input, a task-state fragment names its task, so a run minting
+/// them from the system clock and randomness has an unpinned dependency and
+/// cannot be sealed.
+///
+/// Production uses [`SystemIds`]. An evaluation lab uses [`SeededIds`], over a
+/// store of its own: two sources writing one store could mint the same
+/// identifier.
+pub trait IdSource: Send + Sync + fmt::Debug {
+    /// The next identifier's UUID.
+    fn next_uuid(&self) -> Uuid;
+}
+
+impl dyn IdSource + '_ {
+    /// The next identifier of type `T`.
+    pub fn next<T: TypedId>(&self) -> T {
+        T::from_uuid(self.next_uuid())
+    }
+}
+
+/// Time-ordered identifiers from the system clock and randomness: `UUIDv7`,
+/// default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemIds;
+
+impl IdSource for SystemIds {
+    fn next_uuid(&self) -> Uuid {
+        Uuid::now_v7()
+    }
+}
+
+/// Reproducible identifiers from a seed and a counter.
+///
+/// The same seed yields the same sequence, laid out as well-formed
+/// version-7 UUIDs whose order follows the counter, so sorting behaves as it
+/// does in production. The layout is [`crate::testing::DeterministicWorld`]'s,
+/// made shareable across threads.
+#[derive(Debug)]
+pub struct SeededIds {
+    seed: u64,
+    counter: std::sync::atomic::AtomicU64,
+}
+
+impl SeededIds {
+    /// A source seeded with `seed`, starting at its first identifier.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            counter: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl IdSource for SeededIds {
+    fn next_uuid(&self) -> Uuid {
+        let n = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&n.wrapping_add(1).to_be_bytes());
+        bytes[8..].copy_from_slice(&self.seed.to_be_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    }
+}
+
 pub(crate) fn parse_prefixed(prefix: &'static str, s: &str) -> Result<Uuid, IdParseError> {
     let Some((got_prefix, uuid_part)) = s.rsplit_once('_') else {
         return Err(IdParseError::WrongPrefix {

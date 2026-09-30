@@ -579,6 +579,63 @@ pub struct InferenceInvocation {
     /// Kept beside the reference so two invocations can be compared without
     /// fetching either.
     pub output_schema_digest: Option<String>,
+    /// 1 for a first attempt, counting up along a chain of retries.
+    #[serde(default = "first_attempt")]
+    pub attempt_index: u32,
+    /// The attempt this one retries, if it is a retry.
+    #[serde(default)]
+    pub retry_of_invocation_id: Option<InvocationId>,
+    /// The normalized error class the retried attempt ended with.
+    #[serde(default)]
+    pub retry_reason: Option<RetryReason>,
+}
+
+/// The attempt index of an invocation that retries nothing.
+#[must_use]
+pub const fn first_attempt() -> u32 {
+    1
+}
+
+/// Why an invocation retried an earlier one.
+///
+/// The normalized provider error classes, owned because a persisted field uses
+/// them. Closed. A reason here records why a retry happened; it does not make a
+/// retry permitted (still forbids retrying a safety refusal to obtain a different
+/// answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RetryReason {
+    /// The provider throttled the request.
+    RateLimit,
+    /// The provider was overloaded.
+    Overloaded,
+    /// Credentials were rejected.
+    Authentication,
+    /// The credential lacked permission.
+    Authorization,
+    /// The request exceeded the model's window.
+    ContextOverflow,
+    /// A parameter was not supported.
+    UnsupportedParameter,
+    /// The request was malformed.
+    InvalidRequest,
+    /// A tool schema was rejected.
+    InvalidToolSchema,
+    /// The provider failed internally.
+    ProviderInternal,
+    /// The network failed.
+    Network,
+    /// The attempt timed out.
+    Timeout,
+    /// The attempt was cancelled.
+    Cancelled,
+    /// The provider refused on safety grounds.
+    SafetyRefusal,
+    /// The provider's content policy blocked the request.
+    ContentPolicy,
+    /// Unclassified.
+    Unknown,
 }
 
 #[cfg(test)]

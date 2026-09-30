@@ -355,8 +355,41 @@ pub struct SelectedFragment {
 pub struct ExcludedCandidate {
     /// Which fragment.
     pub fragment_id: ContextFragmentId,
+    /// Where it came from: the same identity [`SelectedFragment::source_ref`]
+    /// carries.
+    ///
+    /// A fragment identity is minted per compilation, so without this an
+    /// exclusion says that something was left out and never what, and "the
+    /// needed material was a candidate and was dropped" cannot be told apart
+    /// from "it was never a candidate". Optional only because manifests written
+    /// before the field existed have none; the compiler always states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
     /// Why it was left out.
     pub reason: String,
+}
+
+/// Whether a manifest's excluded list is the whole of what was left out.
+///
+/// Closes this list. The design permits sampling the excluded list for storage,
+/// and a sampled list proves nothing by what it omits, so the record says which
+/// kind it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CandidateCoverage {
+    /// Every candidate considered and left out is listed, so a source in
+    /// neither list was not a candidate for this compilation.
+    Complete,
+    /// The list is a subset. Absence from it proves nothing.
+    Sampled,
+    /// The record does not say.
+    ///
+    /// The default, and what a manifest written before the field existed reads
+    /// back as: assuming such a list complete would turn a missing record into
+    /// a claim that something never happened.
+    #[default]
+    Unknown,
 }
 
 /// The durable record of what one model invocation was actually given.
@@ -396,6 +429,9 @@ pub struct ContextManifest {
     pub selected_fragments: Vec<SelectedFragment>,
     /// What was left out and why. May be sampled for storage efficiency.
     pub excluded_candidates: Vec<ExcludedCandidate>,
+    /// Whether [`Self::excluded_candidates`] is the whole of what was left out.
+    #[serde(default)]
+    pub excluded_candidates_coverage: CandidateCoverage,
     /// When the compilation happened.
     pub created_at: Timestamp,
 }

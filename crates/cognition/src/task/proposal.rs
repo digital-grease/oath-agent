@@ -368,7 +368,13 @@ impl TaskStateProposal {
         &self,
         current: &TaskState,
     ) -> Result<Vec<TaskStateField>, ProposalRejection> {
-        let next = self.apply(current, EventId::generate(), current.updated_at)?;
+        // A dry run: the source event is never recorded, so it needs no
+        // identity of its own and must not consume one.
+        let next = self.apply(
+            current,
+            oath_core::event::NewEvent::UNASSIGNED,
+            current.updated_at,
+        )?;
         Ok(current.changed_fields(&next))
     }
 }

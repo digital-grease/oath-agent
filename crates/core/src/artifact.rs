@@ -271,6 +271,31 @@ pub struct Artifact {
     pub created_by_event_id: Option<EventId>,
     /// When the artifact was finalized.
     pub created_at: Timestamp,
+    /// Whether the bytes are still held.
+    ///
+    /// A purge removes the content and keeps this record, so every reference
+    /// to the artifact still resolves to its identity, digest and metadata.
+    #[serde(default)]
+    pub content_state: ArtifactContentState,
+    /// When the content was purged, if it was.
+    #[serde(default)]
+    pub purged_at: Option<Timestamp>,
+}
+
+/// Whether an artifact's content bytes are still held.
+///
+/// Closed. Identity and content are separate: purging the content leaves the
+/// record, which is what lets a reference outlive the bytes it points at
+/// without dangling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ArtifactContentState {
+    /// The bytes are held.
+    #[default]
+    Available,
+    /// The bytes were purged; the record remains.
+    Purged,
 }
 
 /// Which backend implementation holds an artifact's bytes.
@@ -379,6 +404,8 @@ mod tests {
             retention_class: RetentionClass::Standard,
             created_by_event_id: None,
             created_at: Timestamp::UNIX_EPOCH,
+            content_state: ArtifactContentState::Available,
+            purged_at: None,
         };
         let b = Artifact {
             id: ArtifactId::generate(),
@@ -427,6 +454,8 @@ mod tests {
             retention_class: RetentionClass::Standard,
             created_by_event_id: Some(crate::ids::EventId::generate()),
             created_at: Timestamp::UNIX_EPOCH,
+            content_state: ArtifactContentState::Available,
+            purged_at: None,
         };
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Artifact>(&json).unwrap(), a);

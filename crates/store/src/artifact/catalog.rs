@@ -21,7 +21,7 @@ const ENTITY: &str = "artifact";
 
 const COLUMNS: &str = "id, kind, mime_type, size, digest, compression, sensitivity, \
                        storage_backend, storage_key, encryption, retention_class, \
-                       created_by_event_id, created_at";
+                       created_by_event_id, created_at, content_state, purged_at";
 
 /// An artifact eligible for collection, with the reason it qualified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +76,10 @@ pub trait ArtifactCatalog {
     /// Artifacts no event references and no policy pins.
     ///
     /// Baseline and artifact store: collection is conservative. An artifact qualifies
-    /// only when nothing retains it, it is not pinned, and it is not required by an
-    /// unresolved operation.
+    /// only when nothing references it, including an operation in any state, and it
+    /// is not pinned. Collection deletes the record, and deleting a referenced record
+    /// would leave the reference pointing at nothing. `blob_shared` counts only
+    /// records that still hold content.
     ///
     /// # Errors
     ///
@@ -108,8 +110,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<(
     let result = tx.execute(
         "INSERT INTO artifacts (id, kind, mime_type, size, digest, compression, sensitivity,
                                 storage_backend, storage_key, encryption, retention_class,
-                                created_by_event_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                created_by_event_id, created_at, content_state, purged_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             artifact.id.to_string(),
             enum_to_sql(&artifact.kind)?,
@@ -128,6 +130,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<(
             enum_to_sql(&artifact.retention_class)?,
             artifact.created_by_event_id.map(|id| id.to_string()),
             artifact.created_at.to_rfc3339(),
+            enum_to_sql(&artifact.content_state)?,
+            artifact.purged_at.map(|t| t.to_rfc3339()),
         ],
     );
     match result {
@@ -152,8 +156,11 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
 
     fn references_to_blob(&self, storage_key: &str) -> StoreResult<u64> {
         let connection = self.db.reader()?;
+        // Only rows that still hold their content share the blob: a purged
+        // row's key no longer holds bytes for anyone.
         let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM artifacts WHERE storage_key = ?1",
+            "SELECT COUNT(*) FROM artifacts
+             WHERE storage_key = ?1 AND content_state = 'AVAILABLE'",
             [storage_key],
             |row| row.get(0),
         )?;
@@ -167,6 +174,7 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
             entity: ENTITY,
             id: artifact_id.to_string(),
         })?;
+        refuse_if_referenced(&tx, artifact_id)?;
         tx.execute(
             "DELETE FROM artifacts WHERE id = ?1",
             [artifact_id.to_string()],
@@ -189,9 +197,15 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
         // `inference_invocations` directly rather than relying on the
         // completion event's reference, because the invariant is about the
         // invocation being retained and this is what says so.
+        //
+        // Collection deletes the record, so it takes only what nothing
+        // references, including a settled operation. Retention of a referenced
+        // artifact is a content purge, never a collection.
         let mut statement = connection.prepare(
             "SELECT a.id, a.storage_key, a.retention_class,
-                    (SELECT COUNT(*) FROM artifacts b WHERE b.storage_key = a.storage_key) AS shares
+                    (SELECT COUNT(*) FROM artifacts b
+                     WHERE b.storage_key = a.storage_key
+                       AND b.content_state = 'AVAILABLE') AS shares
              FROM artifacts a
              WHERE a.retention_class != 'PINNED'
                AND NOT EXISTS (
@@ -199,8 +213,7 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
                )
                AND NOT EXISTS (
                    SELECT 1 FROM operations o
-                   WHERE (o.input_ref = a.id OR o.output_ref = a.id)
-                     AND o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED', 'UNKNOWN')
+                   WHERE o.input_ref = a.id OR o.output_ref = a.id
                )
                AND NOT EXISTS (
                    SELECT 1 FROM inference_invocations i
@@ -278,7 +291,46 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Artifact> {
             opt_text(row, 11)?,
         )?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 12)?)?,
+        content_state: enum_from_sql(TABLE, "content_state", &column::<String>(row, 13)?)?,
+        purged_at: opt_text(row, 14)?
+            .map(|raw| timestamp_from_sql(TABLE, "purged_at", &raw))
+            .transpose()?,
     })
+}
+
+/// Whether any retained record still references the artifact.
+///
+/// An event's reference, an operation's input or output in any state, and an
+/// invocation's output schema. A referenced artifact may have its content
+/// purged but never its record deleted, because the reference would then point
+/// at nothing.
+pub(crate) fn is_referenced(connection: &Connection, artifact_id: ArtifactId) -> StoreResult<bool> {
+    let id = artifact_id.to_string();
+    let referenced: i64 = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event_artifact_refs WHERE artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM operations WHERE input_ref = ?1 OR output_ref = ?1)
+             OR EXISTS (SELECT 1 FROM inference_invocations
+                        WHERE output_schema_artifact_ref = ?1)",
+        [&id],
+        |row| row.get(0),
+    )?;
+    Ok(referenced != 0)
+}
+
+/// Refuse to delete a referenced artifact's record.
+pub(crate) fn refuse_if_referenced(
+    connection: &Connection,
+    artifact_id: ArtifactId,
+) -> StoreResult<()> {
+    if is_referenced(connection, artifact_id)? {
+        return Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id: artifact_id.to_string(),
+            actual: "referenced".to_owned(),
+            target: "deleted; purge its content instead",
+        });
+    }
+    Ok(())
 }
 
 /// Read an artifact row inside an existing transaction.

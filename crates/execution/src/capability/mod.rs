@@ -32,7 +32,7 @@ use oath_core::capability::{Capability, ResourceScope};
 use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
-use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest};
+use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest, OperationBinding};
 use crate::error::{CapabilityError, CapabilityResult};
 
 /// Who is exercising authority, for one capability call.
@@ -52,6 +52,70 @@ pub struct CapabilityContext {
     pub session_id: SessionId,
     /// The workspace view it operates against.
     pub workspace_id: WorkspaceId,
+    /// The operation the call is made for, when it is made for one.
+    ///
+    /// A refusal names it and is caused by the event that requested it. Absent
+    /// for a check that belongs to no operation.
+    pub operation: Option<OperationBinding>,
+}
+
+/// Proof that the broker authorized a set of capabilities for one context.
+///
+/// The design splits a capability call into an authorization and an effect, so
+/// the runtime can journal `operation.authorized` between them. The check still
+/// happens here, inside the capability SDK, and happens once: a one-use grant
+/// is spent when it authorizes, so checking again at the effect would refuse
+/// what was just allowed.
+///
+/// Only this crate can make one. Its fields are private and its constructor
+/// is the broker's answer, so an effect cannot be reached with authority
+/// nobody granted. Every effect method checks that the token covers what that
+/// call needs.
+///
+/// **One token, one effect.** It is not `Clone`, and every effect method takes
+/// it by value, so the decision that spent a one-use grant can drive exactly
+/// one effect. That is enforced by the type, not by the caller's discipline:
+///
+/// ```compile_fail
+/// fn copyable<T: Clone>() {}
+/// copyable::<oath_execution::Authorization>();
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Authorization {
+    context: CapabilityContext,
+    granted: Vec<(Capability, oath_core::ids::GrantId)>,
+}
+
+impl Authorization {
+    /// Whose authority this is.
+    #[must_use]
+    pub const fn context(&self) -> &CapabilityContext {
+        &self.context
+    }
+
+    /// The capabilities authorized, in the order they were checked.
+    #[must_use]
+    pub fn capabilities(&self) -> Vec<Capability> {
+        self.granted.iter().map(|(c, _)| c.clone()).collect()
+    }
+
+    /// The grants that authorized them, in the same order.
+    #[must_use]
+    pub fn grant_ids(&self) -> Vec<oath_core::ids::GrantId> {
+        self.granted.iter().map(|(_, g)| *g).collect()
+    }
+
+    /// Refuse unless every one of `needed` was authorized.
+    pub(crate) fn require(&self, needed: &[Capability]) -> CapabilityResult<()> {
+        for capability in needed {
+            if !self.granted.iter().any(|(c, _)| c == capability) {
+                return Err(CapabilityError::NotAuthorized {
+                    capability: capability.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CapabilityContext {
@@ -79,6 +143,7 @@ impl CapabilityContext {
             resource_scope: ResourceScope::Workspace {
                 workspace_id: self.workspace_id,
             },
+            operation: self.operation,
         };
         match broker.authorize(&request) {
             AuthorizationDecision::Authorized { grant_id } => Ok(grant_id),
@@ -93,6 +158,36 @@ impl CapabilityContext {
                 capability: capability.clone(),
             }),
         }
+    }
+}
+
+impl CapabilityContext {
+    /// This context, for a call made on behalf of `operation`.
+    #[must_use]
+    pub const fn for_operation(mut self, operation: OperationBinding) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    /// Ask `broker` for every one of `capabilities`, stopping at the first
+    /// that is not authorized, and return the proof.
+    ///
+    /// # Errors
+    ///
+    /// As [`CapabilityContext::authorize`], for the first capability refused.
+    pub(crate) fn authorize_all(
+        &self,
+        broker: &dyn CapabilityBroker,
+        capabilities: &[Capability],
+    ) -> CapabilityResult<Authorization> {
+        let mut granted = Vec::with_capacity(capabilities.len());
+        for capability in capabilities {
+            granted.push((capability.clone(), self.authorize(broker, capability)?));
+        }
+        Ok(Authorization {
+            context: *self,
+            granted,
+        })
     }
 }
 

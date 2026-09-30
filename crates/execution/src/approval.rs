@@ -52,7 +52,7 @@ use oath_core::event::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
     CapabilityGrantIssued, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
 };
-use oath_core::ids::{ApprovalRequestId, EventId, GrantId, OperationId, PolicyRuleId};
+use oath_core::ids::{ApprovalRequestId, EventId, OperationId};
 use oath_core::time::Clock;
 use oath_store::repository::approval;
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
@@ -138,7 +138,7 @@ impl ApprovalDesk {
         risk: ApprovalRisk,
     ) -> Result<ApprovalRequest, ApprovalError> {
         let raised = ApprovalRequest {
-            id: ApprovalRequestId::generate(),
+            id: self.writer.ids().next(),
             principal_id: request.principal_id,
             requesting_agent_id: request.agent_id,
             task_id: request.task_id,
@@ -213,9 +213,10 @@ impl ApprovalDesk {
                 &request.resource_scope,
             )?
         {
-            answer_event.id = EventId::generate();
+            answer_event.id = self.writer.ids().next();
             mutations.push(StateMutation::InsertTaskConstraint(Box::new(
                 constraint_for(
+                    self.writer.ids().next(),
                     request.task_id,
                     answer_event.id,
                     EvidenceAuthority::UserExplicit,
@@ -254,7 +255,7 @@ impl ApprovalDesk {
         };
 
         let grant = CapabilityGrant {
-            id: GrantId::generate(),
+            id: self.writer.ids().next(),
             principal_id: request.principal_id,
             subject: GrantSubject::Agent(request.requesting_agent_id),
             capability: request.capability.clone(),
@@ -352,7 +353,7 @@ impl ApprovalDesk {
     /// system or compiled-safety layer's.
     fn standing_rule(&self, request: &ApprovalRequest) -> PolicyRule {
         PolicyRule {
-            id: PolicyRuleId::generate(),
+            id: self.writer.ids().next(),
             scope: PolicyScope::Principal {
                 principal_id: request.principal_id,
             },

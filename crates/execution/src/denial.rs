@@ -56,6 +56,7 @@ pub(crate) fn already_constrained(
 
 /// The constraint an explicit denial establishes (fields).
 pub(crate) fn constraint_for(
+    id: TaskConstraintId,
     task_id: TaskId,
     source_event_id: EventId,
     authority: EvidenceAuthority,
@@ -63,7 +64,7 @@ pub(crate) fn constraint_for(
     now: Timestamp,
 ) -> TaskConstraint {
     TaskConstraint {
-        id: TaskConstraintId::generate(),
+        id,
         task_id,
         kind: TaskConstraintKind::Prohibition,
         content,

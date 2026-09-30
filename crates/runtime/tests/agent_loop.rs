@@ -300,6 +300,9 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         "inference.invocation.started",
         "inference.invocation.completed",
         "tool.call.requested",
+        // The design adds an effectful operation's authorization, the one row
+        // this loop gained catalogue.
+        "operation.authorized",
         "operation.started",
         "operation.completed",
         "operation.failed",
@@ -341,6 +344,7 @@ fn one_tool_call_becomes_an_operation_and_comes_back_as_context() {
     let types = h.event_types(session);
     for expected in [
         "tool.call.requested",
+        "operation.authorized",
         "operation.started",
         "operation.completed",
     ] {
@@ -488,6 +492,148 @@ fn the_slice_inspects_edits_and_tests() {
 // --------------------------------------------------------------------------------
 // Authority
 // --------------------------------------------------------------------------------
+
+#[test]
+fn an_allowed_operation_is_authorized_before_it_starts_and_names_its_grant() {
+    // REQUESTED, then AUTHORIZED, then STARTED, each recorded, and the
+    // authorization says which capability and which grant.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("read it"),
+    ]));
+    let session = open(&h, "read");
+    run(&h, session, "read src/lib.rs");
+
+    let events = h.all_events();
+    let position = |kind: &str| {
+        events
+            .iter()
+            .position(|e| e.event_type.as_str() == kind)
+            .unwrap_or_else(|| panic!("no {kind}"))
+    };
+    assert!(position("tool.call.requested") < position("operation.authorized"));
+    assert!(position("operation.authorized") < position("operation.started"));
+
+    let authorized = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationAuthorized(a) => Some((e, a.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        authorized
+            .1
+            .capabilities
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["filesystem.read"]
+    );
+    assert_eq!(authorized.1.grant_ids.len(), 1, "the grant is named");
+    let requested = &events[position("tool.call.requested")];
+    assert_eq!(authorized.0.causation_id, Some(requested.id));
+}
+
+#[test]
+fn a_refused_operation_never_starts_and_its_denial_names_it() {
+    // The refusal is linked to the tool call by causation, and the operation
+    // goes from REQUESTED to FAILED without an `operation.started`.
+    let h = Harness::configured(
+        &script(&[
+            tool(
+                "1",
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            ),
+            text("could not read it"),
+        ]),
+        Vec::new(),
+        TurnLimits::default(),
+    );
+    let session = open(&h, "read");
+    run(&h, session, "read src/lib.rs");
+
+    let events = h.all_events();
+    let requested = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) => Some((e.id, r.operation_id)),
+            _ => None,
+        })
+        .unwrap();
+    let denial = events
+        .iter()
+        .find(|e| matches!(e.payload, DomainEvent::CapabilityDenied(_)))
+        .expect("the refusal is recorded");
+    let DomainEvent::CapabilityDenied(payload) = &denial.payload else {
+        unreachable!()
+    };
+    assert_eq!(payload.operation_id, Some(requested.1));
+    assert_eq!(denial.causation_id, Some(requested.0));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::OperationStarted(_))),
+        "a refused operation never starts"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::OperationAuthorized(_)))
+    );
+    let reader = h.db.reader().unwrap();
+    let operation = oath_store::repository::operation::get(&reader, requested.1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        operation.status,
+        oath_core::operation::OperationStatus::Failed
+    );
+    assert_eq!(operation.started_at, None);
+}
+
+#[test]
+fn a_session_can_start_with_an_initial_task_whose_constraints_reach_its_contract() {
+    // 02: the terms agreed at assignment are part of the task contract, fixed
+    // before the first turn, and rendered with it. Not on the session, and not
+    // runtime `TaskConstraint` records.
+    let h = Harness::with(&script(&[text("noted")]));
+    let session = runtime()
+        .block_on(
+            h.runtime.create_session_with(
+                None,
+                oath_runtime::session::InitialTask::new("fix add")
+                    .with_constraints(vec!["do not touch the tests".into()]),
+            ),
+        )
+        .unwrap();
+    let records = runtime().block_on(h.runtime.snapshot(session)).unwrap();
+    let task = records.task.expect("the session has its initial task");
+    assert_eq!(
+        task.initial_constraints,
+        vec!["do not touch the tests".to_owned()]
+    );
+    assert_eq!(records.session.current_task_id, Some(task.id));
+    let fragment = oath_runtime::situation::contract_fragment(&task);
+    assert!(
+        fragment
+            .renderings
+            .iter()
+            .any(|r| r.text.contains("do not touch the tests")),
+        "the contract the model is given carries the term"
+    );
+    let reader = h.db.reader().unwrap();
+    assert!(
+        oath_store::repository::constraint::list_for_task(&reader, task.id)
+            .unwrap()
+            .is_empty()
+    );
+}
 
 #[test]
 fn a_session_granted_nothing_can_read_nothing() {
@@ -961,6 +1107,86 @@ fn a_provider_reported_overflow_recompiles_and_retries() {
 }
 
 #[test]
+fn a_retry_names_the_attempt_it_retries_and_why() {
+    // Each provider attempt is its own invocation, and a retry is lineage on
+    // the new one, never a change to the old one. The overflow retry is the
+    // retry this build makes.
+    let overflowing = serde_json::json!({
+        "turns": [
+            { "kind": "FAIL", "class": "CONTEXT_OVERFLOW", "message": "too many tokens" },
+            { "kind": "RESPOND", "finish_reason": "STOP",
+              "items": [{ "kind": "ASSISTANT_TEXT", "text": "fitted on the retry" }] }
+        ]
+    })
+    .to_string();
+    let h = Harness::with(&overflowing);
+    let session = open(&h, "overflow once");
+    run(&h, session, "go");
+
+    let started: Vec<_> = h
+        .all_events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::InferenceInvocationStarted(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].attempt_index, 1);
+    assert_eq!(started[0].retry_of_invocation_id, None);
+    assert_eq!(started[1].attempt_index, 2);
+    assert_eq!(
+        started[1].retry_of_invocation_id,
+        Some(started[0].invocation_id)
+    );
+    assert_eq!(
+        started[1].retry_reason,
+        Some(oath_core::inference::RetryReason::ContextOverflow)
+    );
+
+    // The lineage survives storage, on the current-state rows too.
+    let reader = h.db.reader().unwrap();
+    let first =
+        oath_store::repository::inference::get_invocation(&reader, started[0].invocation_id)
+            .unwrap()
+            .unwrap();
+    let second =
+        oath_store::repository::inference::get_invocation(&reader, started[1].invocation_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(first.attempt_index, 1);
+    assert_eq!(second.retry_of_invocation_id, Some(first.id));
+    assert_eq!(
+        second.retry_reason,
+        Some(oath_core::inference::RetryReason::ContextOverflow)
+    );
+    assert_ne!(first.id, second.id, "a new invocation, not a mutated one");
+}
+
+#[test]
+fn an_iteration_that_is_not_a_retry_starts_a_new_chain() {
+    // A tool call's result going back to the model is a new logical inference,
+    // not a retry of the one that asked for the tool.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("done"),
+    ]));
+    let session = open(&h, "read");
+    run(&h, session, "read");
+    for started in h.all_events().into_iter().filter_map(|e| match e.payload {
+        DomainEvent::InferenceInvocationStarted(s) => Some(s),
+        _ => None,
+    }) {
+        assert_eq!(started.attempt_index, 1);
+        assert_eq!(started.retry_of_invocation_id, None);
+    }
+}
+
+#[test]
 fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
     // The design says "retry if budget permits", not "retry forever".
     let always = serde_json::json!({
@@ -1425,6 +1651,7 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
     let events = h.all_events();
     for expected in [
         "tool.call.requested",
+        "operation.authorized",
         "operation.started",
         "operation.failed",
     ] {

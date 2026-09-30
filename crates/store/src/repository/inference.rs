@@ -327,7 +327,7 @@ const MANIFEST_COLUMNS: &str = "id, session_id, turn_id, agent_id, task_id, \
                                 context_demand_id, route_decision_id, \
                                 model_constraints_fingerprint, context_limit, input_budget, \
                                 output_reserve, selected_fragments, excluded_candidates, \
-                                created_at";
+                                created_at, excluded_candidates_coverage";
 
 /// Insert a context manifest.
 ///
@@ -344,8 +344,9 @@ pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) 
                                         context_demand_id, route_decision_id,
                                         model_constraints_fingerprint, context_limit,
                                         input_budget, output_reserve, selected_fragments,
-                                        excluded_candidates, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                        excluded_candidates, created_at,
+                                        excluded_candidates_coverage)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             manifest.id.to_string(),
             manifest.session_id.to_string(),
@@ -372,6 +373,7 @@ pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) 
                 &manifest.excluded_candidates
             )?,
             manifest.created_at.to_rfc3339(),
+            enum_to_sql(&manifest.excluded_candidates_coverage)?,
         ],
     );
     match result {
@@ -461,6 +463,11 @@ fn manifest_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextManifest> {
             "excluded_candidates",
             &column::<String>(row, 12)?,
         )?,
+        excluded_candidates_coverage: enum_from_sql(
+            MANIFEST_TABLE,
+            "excluded_candidates_coverage",
+            &column::<String>(row, 14)?,
+        )?,
         created_at: timestamp_from_sql(MANIFEST_TABLE, "created_at", &column::<String>(row, 13)?)?,
     })
 }
@@ -476,7 +483,8 @@ const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, st
                                   started_at, completed_at, usage, finish_reason, \
                                   provider_request_id, provider_response_id, \
                                   provider_state_ref, structured_output_mechanism, \
-                                  output_schema_artifact_ref, output_schema_digest";
+                                  output_schema_artifact_ref, output_schema_digest, \
+                                  attempt_index, retry_of_invocation_id, retry_reason";
 
 /// Insert an invocation as it starts.
 ///
@@ -508,8 +516,9 @@ pub(crate) fn insert_invocation(
                                             started_at, completed_at, usage, finish_reason,
                                             provider_request_id, provider_response_id,
                                             provider_state_ref, structured_output_mechanism,
-                                            output_schema_artifact_ref, output_schema_digest)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                            output_schema_artifact_ref, output_schema_digest,
+                                            attempt_index, retry_of_invocation_id, retry_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -527,6 +536,12 @@ pub(crate) fn insert_invocation(
                 .output_schema_artifact_ref
                 .map(|id| id.to_string()),
             invocation.output_schema_digest.as_deref(),
+            i64::from(invocation.attempt_index),
+            invocation.retry_of_invocation_id.map(|id| id.to_string()),
+            invocation
+                .retry_reason
+                .map(|r| enum_to_sql(&r))
+                .transpose()?,
         ],
     );
     match result {
@@ -636,5 +651,15 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
             })
             .transpose()?,
         output_schema_digest: opt_text(row, 13)?,
+        attempt_index: u32::try_from(column::<i64>(row, 14)?)
+            .map_err(|e| StoreError::corrupt(INVOCATION_TABLE, "attempt_index", e))?,
+        retry_of_invocation_id: opt_text(row, 15)?
+            .map(|raw| {
+                id_from_sql::<InvocationId>(INVOCATION_TABLE, "retry_of_invocation_id", &raw)
+            })
+            .transpose()?,
+        retry_reason: opt_text(row, 16)?
+            .map(|raw| enum_from_sql(INVOCATION_TABLE, "retry_reason", &raw))
+            .transpose()?,
     })
 }

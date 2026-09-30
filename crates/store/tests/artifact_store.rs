@@ -7,7 +7,9 @@
 mod common;
 
 use common::Harness;
-use oath_core::artifact::{Artifact, ArtifactEncryption, ArtifactKind, Compression};
+use oath_core::artifact::{
+    Artifact, ArtifactContentState, ArtifactEncryption, ArtifactKind, Compression,
+};
 use oath_core::ids::ArtifactId;
 use oath_core::sensitivity::{RetentionClass, Sensitivity};
 use oath_store::StoreError;
@@ -292,6 +294,150 @@ fn an_artifact_an_event_references_is_not_collectable() {
         !ids.contains(&referenced.id),
         "a referenced artifact is retained"
     );
+}
+
+/// An artifact an event cites, so something references it.
+fn cited(h: &Harness, b: &common::Bootstrap, content: &[u8]) -> Artifact {
+    let artifact = h.artifacts.put(content, text(ArtifactKind::Blob)).unwrap();
+    let mut event = h.user_message(b.session_id, "see attached");
+    event.artifact_refs = vec![oath_core::artifact::ArtifactRef::new(
+        artifact.id,
+        oath_core::artifact::ArtifactRole::Evidence,
+    )];
+    h.writer.commit(event, Vec::new()).unwrap();
+    artifact
+}
+
+#[test]
+fn purging_a_referenced_artifact_keeps_its_record_reference_and_digest() {
+    // The content goes and the identity stays, so the event's reference still
+    // resolves to a record that says what was there and that it is gone.
+    // Referential integrity is never relaxed for it.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+    let artifact = cited(&h, &b, b"cited evidence");
+    let blob = h.artifacts.root().join("blobs").join(&artifact.storage_key);
+
+    let purged = h.artifacts.purge_content(artifact.id).unwrap();
+    assert_eq!(purged.content_state, ArtifactContentState::Purged);
+    assert!(purged.purged_at.is_some());
+
+    let record = catalog
+        .get(artifact.id)
+        .unwrap()
+        .expect("the record survives");
+    assert_eq!(record.digest, artifact.digest, "and so does its digest");
+    assert_eq!(record.size, artifact.size, "and its metadata");
+    assert_eq!(record.content_state, ArtifactContentState::Purged);
+    assert!(!blob.exists(), "the bytes are gone");
+
+    let reader = h.db.reader().unwrap();
+    let references: i64 = reader
+        .query_row(
+            "SELECT COUNT(*) FROM event_artifact_refs WHERE artifact_id = ?1",
+            [artifact.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(references, 1, "the event's reference survives");
+
+    for read in [
+        h.artifacts.get(artifact.id).map(|_| ()),
+        h.artifacts.range(artifact.id, 0, 4).map(|_| ()),
+        h.artifacts.verify(artifact.id),
+    ] {
+        assert!(
+            matches!(read, Err(StoreError::ArtifactPurged { .. })),
+            "a content read reports the content unavailable: {read:?}"
+        );
+    }
+    assert!(!h.artifacts.exists(artifact.id).unwrap());
+
+    // Idempotent: a second purge changes nothing.
+    let again = h.artifacts.purge_content(artifact.id).unwrap();
+    assert_eq!(again.purged_at, record.purged_at);
+}
+
+#[test]
+fn purging_again_finishes_an_unlink_the_first_purge_did_not() {
+    // The unlink runs after the commit, so a crash or a failed `remove_file`
+    // can leave bytes behind a row that says they are gone. Nothing else sweeps
+    // blobs, so a second purge must finish the job rather than report success
+    // over content that is still on disk.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let artifact = cited(&h, &b, b"must not survive");
+    let blob = h.artifacts.root().join("blobs").join(&artifact.storage_key);
+    h.artifacts.purge_content(artifact.id).unwrap();
+
+    // Stand in for the unlink that did not happen.
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, b"must not survive").unwrap();
+
+    h.artifacts.purge_content(artifact.id).unwrap();
+    assert!(!blob.exists());
+}
+
+#[test]
+fn a_referenced_artifact_s_record_cannot_be_deleted_only_its_content_purged() {
+    // Deleting the record would leave the reference pointing at nothing.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
+    let artifact = cited(&h, &b, b"cited evidence");
+    for refused in [
+        h.artifacts.delete(artifact.id),
+        catalog.forget(artifact.id).map(|_| ()),
+    ] {
+        assert!(matches!(
+            refused,
+            Err(StoreError::InvalidTransition {
+                entity: "artifact",
+                ..
+            })
+        ));
+    }
+    assert_eq!(h.artifacts.get(artifact.id).unwrap(), b"cited evidence");
+
+    // An artifact nothing references may still be deleted whole.
+    let orphan = h
+        .artifacts
+        .put(b"nobody wants me", text(ArtifactKind::Blob))
+        .unwrap();
+    h.artifacts.delete(orphan.id).unwrap();
+    assert!(catalog.get(orphan.id).unwrap().is_none());
+}
+
+#[test]
+fn a_shared_blob_survives_until_its_last_available_owner_is_purged() {
+    // Content addressing lets records share a blob (42). A purged record no
+    // longer owns the bytes, so it neither keeps them alive nor takes them from
+    // a record that still holds them.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let first = cited(&h, &b, b"shared content");
+    let second = cited(&h, &b, b"shared content");
+    assert_eq!(first.storage_key, second.storage_key);
+    let blob = h.artifacts.root().join("blobs").join(&first.storage_key);
+
+    h.artifacts.purge_content(first.id).unwrap();
+    assert!(blob.exists(), "the other owner still holds it");
+    assert_eq!(h.artifacts.get(second.id).unwrap(), b"shared content");
+    assert!(matches!(
+        h.artifacts.get(first.id),
+        Err(StoreError::ArtifactPurged { .. })
+    ));
+
+    h.artifacts.purge_content(second.id).unwrap();
+    assert!(!blob.exists(), "the last owner takes the bytes with it");
+
+    // The same content stored again is a new artifact with its own bytes.
+    let third = h
+        .artifacts
+        .put(b"shared content", text(ArtifactKind::Blob))
+        .unwrap();
+    assert_eq!(h.artifacts.get(third.id).unwrap(), b"shared content");
 }
 
 #[test]

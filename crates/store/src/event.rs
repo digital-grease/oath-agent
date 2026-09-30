@@ -35,6 +35,7 @@ use oath_core::ids::{
     AgentId, ArtifactId, CorrelationId, EventId, PrincipalId, SessionId, TaskId, TurnId,
     WorkspaceId,
 };
+use oath_core::ids::{IdSource, SystemIds};
 use oath_core::sensitivity::Sensitivity;
 use oath_core::time::Clock;
 
@@ -296,6 +297,7 @@ pub type CommittedEvent = Arc<EventEnvelope>;
 pub struct EventWriter {
     db: Arc<Database>,
     clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdSource>,
     upcasters: Arc<UpcasterRegistry>,
     bus: broadcast::Sender<CommittedEvent>,
 }
@@ -313,9 +315,27 @@ impl EventWriter {
         Self {
             db,
             clock,
+            ids: Arc::new(SystemIds),
             upcasters: Arc::new(UpcasterRegistry::builtin()),
             bus,
         }
+    }
+
+    /// The same writer, minting identities from `ids`.
+    ///
+    /// The writer assigns every event identity its caller left unassigned, and
+    /// components that write through it mint their own identifiers from
+    /// [`EventWriter::ids`], so one injection makes a whole run reproducible.
+    #[must_use]
+    pub fn with_ids(mut self, ids: Arc<dyn IdSource>) -> Self {
+        self.ids = ids;
+        self
+    }
+
+    /// Where this writer, and whatever writes through it, gets identifiers.
+    #[must_use]
+    pub fn ids(&self) -> &Arc<dyn IdSource> {
+        &self.ids
     }
 
     /// Subscribe to events as they commit.
@@ -384,6 +404,10 @@ impl EventWriter {
         event: NewEvent,
         mutations: Vec<StateMutation>,
     ) -> StoreResult<EventEnvelope> {
+        let mut event = event;
+        if event.id == NewEvent::UNASSIGNED {
+            event.id = self.ids.next();
+        }
         let recorded_at = self.clock.now();
         let event_type = event.event_type();
         let schema_version = event.schema_version();

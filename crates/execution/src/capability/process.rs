@@ -38,7 +38,7 @@ use oath_core::capability::Capability;
 use oath_store::artifact::ArtifactStore;
 use serde::{Deserialize, Serialize};
 
-use super::{CapabilityContext, ResultPayload, classify, truncate_on_char_boundary};
+use super::{Authorization, CapabilityContext, ResultPayload, classify, truncate_on_char_boundary};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::workspace::WorkspaceRoot;
@@ -108,19 +108,49 @@ impl ExecOutcome {
 
 /// Running processes, behind the broker.
 #[async_trait]
+/// Two forms, as for the filesystem: authorize and then run, so the runtime can
+/// journal the authorization in between, or both in one call.
 pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
+    /// Authorize running a process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses.
+    fn authorize_exec(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Run one process to completion, under an authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does not
+    /// cover it, [`CapabilityError::Timeout`] if the child outran its limit,
+    /// and [`CapabilityError::ProcessFailed`] if it could not be started.
+    async fn exec_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ExecRequest,
+    ) -> CapabilityResult<ExecOutcome>;
+
     /// Run one process to completion.
     ///
     /// # Errors
     ///
-    /// Returns [`CapabilityError::Denied`] if authority refuses,
-    /// [`CapabilityError::Timeout`] if the child outran its limit, and
-    /// [`CapabilityError::ProcessFailed`] if it could not be started.
+    /// Returns [`CapabilityError::Denied`] if authority refuses, and otherwise
+    /// as [`ProcessCapability::exec_authorized`].
     async fn exec(
         &self,
         context: &CapabilityContext,
         request: &ExecRequest,
-    ) -> CapabilityResult<ExecOutcome>;
+    ) -> CapabilityResult<ExecOutcome> {
+        let authorization = self.authorize_exec(context)?;
+        self.exec_authorized(authorization, request).await
+    }
+}
+
+fn exec_capability() -> Capability {
+    "process.exec"
+        .parse()
+        .expect("process.exec is a valid capability")
 }
 
 /// The local implementation.
@@ -207,15 +237,16 @@ fn child_environment() -> Vec<(String, String)> {
 
 #[async_trait]
 impl ProcessCapability for LocalProcess {
-    async fn exec(
+    fn authorize_exec(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[exec_capability()])
+    }
+
+    async fn exec_authorized(
         &self,
-        context: &CapabilityContext,
+        authorization: Authorization,
         request: &ExecRequest,
     ) -> CapabilityResult<ExecOutcome> {
-        let capability: Capability = "process.exec"
-            .parse()
-            .expect("process.exec is a valid capability");
-        context.authorize(self.broker.as_ref(), &capability)?;
+        authorization.require(&[exec_capability()])?;
 
         let Some((program, arguments)) = request.argv.split_first() else {
             return Err(CapabilityError::InvalidArguments {

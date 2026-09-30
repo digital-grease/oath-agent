@@ -35,8 +35,7 @@ use oath_core::capability::{
 };
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
-    AgentId, AgentProfileId, EventId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId,
-    WorkspaceId,
+    AgentId, AgentProfileId, EventId, IdSource, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
 use oath_core::inference::{
     CapabilityClaimSource, DeploymentDescriptor, InferenceRequirements, ModelDescriptor,
@@ -121,6 +120,41 @@ pub struct SessionRecords {
     pub state: Option<TaskState>,
 }
 
+/// The contract of the task a session starts.
+///
+/// The terms agreed at assignment. `initial_constraints` are part of the
+/// contract, rendered with it; they are not `TaskConstraint` records, which are
+/// discovered while working.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InitialTask {
+    /// What the task is for.
+    pub objective: String,
+    /// What it should produce, if that is stated.
+    pub deliverable: Option<String>,
+    /// What counts as done.
+    pub success_criteria: Vec<String>,
+    /// Terms agreed at assignment.
+    pub initial_constraints: Vec<String>,
+}
+
+impl InitialTask {
+    /// A task with an objective and nothing else agreed.
+    #[must_use]
+    pub fn new(objective: impl Into<String>) -> Self {
+        Self {
+            objective: objective.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The same task, with these terms agreed at assignment.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: Vec<String>) -> Self {
+        self.initial_constraints = constraints;
+        self
+    }
+}
+
 /// A running agent session.
 #[async_trait::async_trait]
 pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
@@ -142,6 +176,25 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         &self,
         principal_id: Option<PrincipalId>,
         objective: &str,
+    ) -> RuntimeResult<SessionId> {
+        self.create_session_with(principal_id, InitialTask::new(objective))
+            .await
+    }
+
+    /// Create a session under `principal_id` whose initial task has the
+    /// contract `task` describes, before any turn is bound to it.
+    ///
+    /// The contract, including its `initial_constraints`, is fixed when the
+    /// task is created. Nothing here puts constraints on the session: `Session`,
+    /// `Task`, `TaskState` and `TaskConstraint` stay separate records.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::create_session_as`].
+    async fn create_session_with(
+        &self,
+        principal_id: Option<PrincipalId>,
+        task: InitialTask,
     ) -> RuntimeResult<SessionId>;
 
     /// Create a session under a freshly minted principal.
@@ -209,7 +262,7 @@ impl InProcessSessionRuntime {
         config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
         let workspace_root = WorkspaceRoot::open(&config.workspace_root)?;
-        let router = Router::new(build_registry(&config.model)?);
+        let router = Router::new(build_registry(&config.model, writer.ids().as_ref())?);
         let events = SqliteEventStore::from_writer(&writer);
         Ok(Self {
             db,
@@ -273,7 +326,7 @@ impl InProcessSessionRuntime {
             .granted_capabilities
             .iter()
             .map(|capability| CapabilityGrant {
-                id: GrantId::generate(),
+                id: self.writer.ids().next(),
                 principal_id: identity.principal_id,
                 subject: GrantSubject::Agent(identity.agent_id),
                 capability: capability.clone(),
@@ -286,7 +339,7 @@ impl InProcessSessionRuntime {
                 // engine. The design requires an issuer and a reason, and both
                 // are here.
                 issued_by: GrantIssuer::Policy {
-                    rule_id: PolicyRuleId::generate(),
+                    rule_id: self.writer.ids().next(),
                 },
                 reason: "granted by the host at session start".to_owned(),
                 parent_grant_id: None,
@@ -351,10 +404,10 @@ impl InProcessSessionRuntime {
 
 #[async_trait::async_trait]
 impl SessionRuntime for InProcessSessionRuntime {
-    async fn create_session_as(
+    async fn create_session_with(
         &self,
         principal_id: Option<PrincipalId>,
-        objective: &str,
+        task: InitialTask,
     ) -> RuntimeResult<SessionId> {
         // The reusable records this reads — the local principal and the root
         // profile — are resolved on a reader and inserted by the writer, so two
@@ -363,9 +416,9 @@ impl SessionRuntime for InProcessSessionRuntime {
         // finds what the winner made. Retrying is what keeps this correct across
         // *processes* too, where a lock in this one would not (the embedded
         // path).
-        match self.try_create_session(principal_id, objective).await {
+        match self.try_create_session(principal_id, &task).await {
             Err(RuntimeError::Store(oath_store::StoreError::AlreadyExists { .. })) => {
-                self.try_create_session(principal_id, objective).await
+                self.try_create_session(principal_id, &task).await
             }
             outcome => outcome,
         }
@@ -463,7 +516,7 @@ impl InProcessSessionRuntime {
     async fn try_create_session(
         &self,
         principal_id: Option<PrincipalId>,
-        objective: &str,
+        initial: &InitialTask,
     ) -> RuntimeResult<SessionId> {
         // Resolved before anything is generated: a named principal that does not
         // exist is a refusal, not a row to create.
@@ -491,8 +544,9 @@ impl InProcessSessionRuntime {
                 agent_repo::get_profile_by_name(&reader, ROOT_PROFILE_NAME, ROOT_PROFILE_VERSION)?;
             (principal, profile)
         };
-        let session_id = SessionId::generate();
-        let task_id = TaskId::generate();
+        let ids = self.writer.ids();
+        let session_id: SessionId = ids.next();
+        let task_id: TaskId = ids.next();
         // The fixed identity when this call is minting the local user, so a
         // concurrent creation collides on the primary key and the retry above
         // resolves it. A generated id would let both inserts succeed and leave
@@ -503,8 +557,8 @@ impl InProcessSessionRuntime {
         let profile_id = existing_profile
             .as_ref()
             .map_or_else(AgentProfileId::generate, |profile| profile.id);
-        let agent_id = AgentId::generate();
-        let workspace_id = WorkspaceId::generate();
+        let agent_id: AgentId = ids.next();
+        let workspace_id: WorkspaceId = ids.next();
         let now = self.clock.now();
 
         let principal = Principal {
@@ -536,10 +590,10 @@ impl InProcessSessionRuntime {
             session_id,
             parent_task_id: None,
             assigned_agent_id: Some(agent_id),
-            objective: objective.to_owned(),
-            deliverable: None,
-            success_criteria: Vec::new(),
-            initial_constraints: Vec::new(),
+            objective: initial.objective.clone(),
+            deliverable: initial.deliverable.clone(),
+            success_criteria: initial.success_criteria.clone(),
+            initial_constraints: initial.initial_constraints.clone(),
             budget_id: None,
             result_schema: None,
             contract_version: 1,
@@ -653,15 +707,22 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     }
 }
 
-fn build_registry(model: &ModelSource) -> RuntimeResult<ModelRegistry> {
+fn build_registry(model: &ModelSource, ids: &dyn IdSource) -> RuntimeResult<ModelRegistry> {
     match model {
         ModelSource::Scripted { script } => {
             let file = ScriptFile::parse(script).map_err(|e| {
                 RuntimeError::Configuration(format!("the model script is not valid: {e}"))
             })?;
-            let adapter = Arc::new(ScriptedModel::new(file.into_turns()));
+            let context_limit = file.context_limit;
+            let mut model = ScriptedModel::new(file.into_turns());
+            if let Some(context_limit) = context_limit {
+                let mut constraints = model.constraints();
+                constraints.context_limit = context_limit;
+                model = model.with_constraints(constraints);
+            }
+            let adapter = Arc::new(model);
             let constraints = adapter.constraints();
-            let model_id = oath_core::ids::ModelId::generate();
+            let model_id: oath_core::ids::ModelId = ids.next();
             Ok(ModelRegistry::new(vec![RegisteredDeployment::new(
                 ModelDescriptor {
                     id: model_id,
@@ -675,7 +736,7 @@ fn build_registry(model: &ModelSource) -> RuntimeResult<ModelRegistry> {
                     capability_claim_source: CapabilityClaimSource::Declared,
                 },
                 DeploymentDescriptor {
-                    id: oath_core::ids::DeploymentId::generate(),
+                    id: ids.next(),
                     model_id,
                     provider: "scripted".to_owned(),
                     endpoint: "in-process".to_owned(),

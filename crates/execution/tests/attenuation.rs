@@ -290,7 +290,13 @@ fn authority_never_amplifies_downward_in_any_generated_tree() {
                 for _ in 0..=rng.below(3) {
                     let request = universe.request(parent, &mut rng);
                     let ceiling = Universe::ceiling(&mut rng);
-                    match derive_child_grant(parent, &request, &ceiling, at(10)) {
+                    match derive_child_grant(
+                        parent,
+                        &request,
+                        &ceiling,
+                        GrantId::generate(),
+                        at(10),
+                    ) {
                         Ok(child) => {
                             check_derivation(parent, &request, &child);
                             derived += 1;
@@ -339,7 +345,7 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         delegation: DelegationPolicy::default(),
         reason: "x".into(),
     };
-    assert!(derive_child_grant(&parent, &ok(), &ceiling, at(1)).is_ok());
+    assert!(derive_child_grant(&parent, &ok(), &ceiling, GrantId::generate(), at(1)).is_ok());
 
     let other: Capability = CAPABILITIES
         .iter()
@@ -351,7 +357,7 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         ..ok()
     };
     assert_eq!(
-        derive_child_grant(&parent, &wider, &ceiling, at(1)),
+        derive_child_grant(&parent, &wider, &ceiling, GrantId::generate(), at(1)),
         Err(DenialReason::NoMatchingGrant)
     );
     let longer = ChildGrantRequest {
@@ -359,7 +365,7 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         ..ok()
     };
     assert_eq!(
-        derive_child_grant(&parent, &longer, &ceiling, at(1)),
+        derive_child_grant(&parent, &longer, &ceiling, GrantId::generate(), at(1)),
         Err(DenialReason::NotDelegable)
     );
     let capped = CapabilityCeiling {
@@ -367,13 +373,13 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         ..ceiling.clone()
     };
     assert_eq!(
-        derive_child_grant(&parent, &ok(), &capped, at(1)),
+        derive_child_grant(&parent, &ok(), &capped, GrantId::generate(), at(1)),
         Err(DenialReason::AboveProfileCeiling)
     );
     let mut sealed = parent.clone();
     sealed.delegation_policy = DelegationPolicy::default();
     assert_eq!(
-        derive_child_grant(&sealed, &ok(), &ceiling, at(1)),
+        derive_child_grant(&sealed, &ok(), &ceiling, GrantId::generate(), at(1)),
         Err(DenialReason::NotDelegable),
         "holding it is not permission to pass it on"
     );

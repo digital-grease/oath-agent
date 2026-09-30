@@ -31,7 +31,7 @@ use oath_store::artifact::ArtifactStore;
 use serde::{Deserialize, Serialize};
 
 use super::diff::{self, LineRange};
-use super::{CapabilityContext, content_hash, glob};
+use super::{Authorization, CapabilityContext, content_hash, glob};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::workspace::WorkspaceRoot;
@@ -221,7 +221,70 @@ pub struct PatchOutcome {
 
 /// Reading and writing workspace files, behind the broker.
 #[async_trait]
+/// Each call has two forms. The two-step form authorizes first and returns an
+/// [`Authorization`], and the effect then requires it, so the runtime can
+/// journal `operation.authorized` in between. The one-step form does both, and
+/// is what every other caller uses. Either way authority is decided here, once.
 pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
+    /// Authorize reading or searching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses.
+    fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize every capability a patch's operations need.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for a patch with no
+    /// operations, and [`CapabilityError::Denied`] if authority refuses any
+    /// capability, before anything is read or written.
+    fn authorize_patch(
+        &self,
+        context: &CapabilityContext,
+        request: &PatchRequest,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Read part or all of a file, under an authorization, which the call
+    /// consumes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does not
+    /// cover reading, and the path and IO variants otherwise.
+    async fn read_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ReadRequest,
+    ) -> CapabilityResult<FileContent>;
+
+    /// Find lines containing a literal query, under an authorization.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read_authorized`].
+    async fn search_authorized(
+        &self,
+        authorization: Authorization,
+        request: &SearchRequest,
+    ) -> CapabilityResult<SearchResults>;
+
+    /// Apply a patch to one file, under an authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does not
+    /// cover every operation, [`CapabilityError::StaleRevision`] when the
+    /// precondition does not hold and [`CapabilityError::PatchConflict`] when an
+    /// operation cannot be applied, in every case without having written
+    /// anything.
+    async fn patch_authorized(
+        &self,
+        authorization: Authorization,
+        request: &PatchRequest,
+    ) -> CapabilityResult<PatchOutcome>;
+
     /// Read part or all of a file.
     ///
     /// # Errors
@@ -232,7 +295,10 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         &self,
         context: &CapabilityContext,
         request: &ReadRequest,
-    ) -> CapabilityResult<FileContent>;
+    ) -> CapabilityResult<FileContent> {
+        let authorization = self.authorize_read(context)?;
+        self.read_authorized(authorization, request).await
+    }
 
     /// Find lines containing a literal query.
     ///
@@ -243,20 +309,25 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         &self,
         context: &CapabilityContext,
         request: &SearchRequest,
-    ) -> CapabilityResult<SearchResults>;
+    ) -> CapabilityResult<SearchResults> {
+        let authorization = self.authorize_read(context)?;
+        self.search_authorized(authorization, request).await
+    }
 
     /// Apply a patch to one file.
     ///
     /// # Errors
     ///
-    /// Returns [`CapabilityError::StaleRevision`] when the precondition does not
-    /// hold and [`CapabilityError::PatchConflict`] when an operation cannot be
-    /// applied, in both cases without having written anything.
+    /// As [`FilesystemCapability::authorize_patch`] and
+    /// [`FilesystemCapability::patch_authorized`].
     async fn patch(
         &self,
         context: &CapabilityContext,
         request: &PatchRequest,
-    ) -> CapabilityResult<PatchOutcome>;
+    ) -> CapabilityResult<PatchOutcome> {
+        let authorization = self.authorize_patch(context, request)?;
+        self.patch_authorized(authorization, request).await
+    }
 }
 
 /// The local-filesystem implementation.
@@ -426,12 +497,35 @@ fn bounds(
 
 #[async_trait]
 impl FilesystemCapability for LocalFilesystem {
-    async fn read(
+    fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[read_capability()])
+    }
+
+    fn authorize_patch(
         &self,
         context: &CapabilityContext,
+        request: &PatchRequest,
+    ) -> CapabilityResult<Authorization> {
+        if request.operations.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "a patch with no operations changes nothing".to_owned(),
+            });
+        }
+        // Every capability the operation list needs, checked before anything is
+        // read and long before anything is written. A patch that would be
+        // refused half way through is refused before it starts.
+        context.authorize_all(
+            self.broker.as_ref(),
+            &required_capabilities(&request.operations),
+        )
+    }
+
+    async fn read_authorized(
+        &self,
+        authorization: Authorization,
         request: &ReadRequest,
     ) -> CapabilityResult<FileContent> {
-        context.authorize(self.broker.as_ref(), &read_capability())?;
+        authorization.require(&[read_capability()])?;
         let resolved = self.root.resolve(&request.path)?;
         let text = self.read_text(&resolved, &request.path)?;
         let all = split_lines(&text);
@@ -477,12 +571,12 @@ impl FilesystemCapability for LocalFilesystem {
         })
     }
 
-    async fn search(
+    async fn search_authorized(
         &self,
-        context: &CapabilityContext,
+        authorization: Authorization,
         request: &SearchRequest,
     ) -> CapabilityResult<SearchResults> {
-        context.authorize(self.broker.as_ref(), &read_capability())?;
+        authorization.require(&[read_capability()])?;
         if request.query.is_empty() {
             return Err(CapabilityError::InvalidArguments {
                 detail: "an empty query matches everything and helps nobody".to_owned(),
@@ -580,9 +674,9 @@ impl FilesystemCapability for LocalFilesystem {
         })
     }
 
-    async fn patch(
+    async fn patch_authorized(
         &self,
-        context: &CapabilityContext,
+        authorization: Authorization,
         request: &PatchRequest,
     ) -> CapabilityResult<PatchOutcome> {
         if request.operations.is_empty() {
@@ -590,12 +684,7 @@ impl FilesystemCapability for LocalFilesystem {
                 detail: "a patch with no operations changes nothing".to_owned(),
             });
         }
-        // Every capability the operation list needs, checked before anything is
-        // read and long before anything is written. A patch that would be
-        // refused half way through is refused before it starts.
-        for capability in required_capabilities(&request.operations) {
-            context.authorize(self.broker.as_ref(), &capability)?;
-        }
+        authorization.require(&required_capabilities(&request.operations))?;
 
         // Write access to source files does not imply `.git` mutation. Checked
         // after authorization and before anything is touched, and checked on the

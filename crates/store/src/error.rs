@@ -148,6 +148,17 @@ pub enum StoreError {
         artifact_id: String,
     },
 
+    /// The artifact's content was purged; its record remains.
+    ///
+    /// Distinct from [`StoreError::NotFound`]: the artifact exists, and a
+    /// reader can still see its identity, digest and metadata. Only the bytes
+    /// are gone.
+    #[error("artifact {artifact_id}'s content was purged")]
+    ArtifactPurged {
+        /// Which artifact.
+        artifact_id: String,
+    },
+
     /// An event's payload exceeded the ledger's inline bound.
     #[error(
         "event {event_type} payload is {actual} bytes, over the {limit} byte inline bound; store it as an artifact"

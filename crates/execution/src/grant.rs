@@ -170,6 +170,7 @@ mod tests {
                 resource_scope: ResourceScope::Workspace {
                     workspace_id: self.workspace_id,
                 },
+                operation: None,
             }
         }
     }

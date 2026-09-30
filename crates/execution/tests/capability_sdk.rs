@@ -75,6 +75,7 @@ impl Fixture {
             task_id: world.next_id::<TaskId>(),
             session_id: world.next_id::<SessionId>(),
             workspace_id: world.next_id::<WorkspaceId>(),
+            operation: None,
         };
         let grants: Vec<CapabilityGrant> = capabilities
             .iter()
@@ -1072,6 +1073,7 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
             resource_scope: ResourceScope::Workspace {
                 workspace_id: f.context.workspace_id,
             },
+            operation: None,
         });
         assert!(!decision.is_allowed(), "{lifetime:?} must not authorize");
     }

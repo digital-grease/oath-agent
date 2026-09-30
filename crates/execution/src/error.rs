@@ -45,6 +45,18 @@ pub enum CapabilityError {
         capability: Capability,
     },
 
+    /// The authorization presented does not cover what the call needs.
+    ///
+    /// A programming error in the caller, not a refusal: authority was never
+    /// asked for this capability, so there is no decision to report. Kept apart
+    /// from [`Self::Denied`] so it can never be mistaken for, or recorded as,
+    /// the broker saying no.
+    #[error("the authorization presented does not cover {capability}")]
+    NotAuthorized {
+        /// What the call needed and the authorization lacked.
+        capability: Capability,
+    },
+
     /// This build cannot enforce the capability on this platform at all.
     ///
     /// Invariant 8: an unsupported platform capability must not become

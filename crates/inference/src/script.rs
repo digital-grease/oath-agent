@@ -25,6 +25,14 @@ use crate::scripted::{ScriptedResponse, ScriptedTurn};
 pub struct ScriptFile {
     /// The turns, in the order the model will answer them.
     pub turns: Vec<ScriptedTurnFile>,
+    /// The context window the scripted deployment advertises, when a fixture
+    /// needs a smaller one than the default.
+    ///
+    /// An evaluation case uses it to put the context compiler under budget
+    /// pressure without a harness change: the window is the model's, so every
+    /// variant of the case runs against the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
 }
 
 /// One scripted turn, as data.
@@ -165,8 +173,21 @@ mod tests {
                 }],
                 finish_reason: FinishReason::Stop,
             }],
+            context_limit: None,
         };
         let json = serde_json::to_string(&file).unwrap();
         assert_eq!(ScriptFile::parse(&json).unwrap(), file);
+    }
+
+    #[test]
+    fn a_fixture_may_narrow_the_scripted_window_and_an_old_one_need_not_say() {
+        // An evaluation case's budget-pressure fixture s window; every script
+        // written before the field existed still parses.
+        let narrowed = ScriptFile::parse(r#"{"turns":[],"context_limit":8000}"#).unwrap();
+        assert_eq!(narrowed.context_limit, Some(8_000));
+        assert_eq!(
+            ScriptFile::parse(r#"{"turns":[]}"#).unwrap().context_limit,
+            None
+        );
     }
 }

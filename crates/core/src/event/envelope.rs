@@ -222,7 +222,12 @@ pub struct EventTypeParseError(String);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct NewEvent {
-    /// Unique identity, minted by the caller so that a retry can be recognised.
+    /// Unique identity.
+    ///
+    /// Left [`NewEvent::UNASSIGNED`] by the builder and assigned at commit by
+    /// the writer, from its identifier source. A caller that needs the identity
+    /// before the commit, or wants a resubmission recognised as a duplicate,
+    /// sets it with [`NewEventBuilder::id`] from its own source.
     pub id: EventId,
     /// The primary stream this event belongs to.
     pub stream: StreamRef,
@@ -257,6 +262,9 @@ pub struct NewEvent {
 }
 
 impl NewEvent {
+    /// The identity of an event whose identity the writer will assign.
+    pub const UNASSIGNED: EventId = EventId::from_uuid(uuid::Uuid::nil());
+
     /// Start building an event on `stream` with `payload`.
     #[must_use]
     pub fn builder(
@@ -266,7 +274,7 @@ impl NewEvent {
     ) -> NewEventBuilder {
         NewEventBuilder {
             inner: Self {
-                id: EventId::generate(),
+                id: Self::UNASSIGNED,
                 stream,
                 expected_stream_seq: None,
                 occurred_at,

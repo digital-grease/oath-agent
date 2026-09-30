@@ -11,11 +11,11 @@ mod common;
 
 use common::{Bootstrap, Harness};
 
-use oath_core::artifact::ArtifactKind;
+use oath_core::artifact::{ArtifactContentState, ArtifactKind};
 use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
-    ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate, Fidelity, FragmentKind,
-    Freshness, SelectedFragment, SemanticRole,
+    CandidateCoverage, ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate,
+    Fidelity, FragmentKind, Freshness, SelectedFragment, SemanticRole,
 };
 use oath_core::event::{
     ContextCompiled, ContextDemandPlanned, DomainEvent, EventEnvelope, GlobalSeq,
@@ -156,8 +156,10 @@ fn a_manifest(
         ],
         excluded_candidates: vec![ExcludedCandidate {
             fragment_id: h.world.next_id(),
+            source_ref: Some("memory://canonical/7".into()),
             reason: "below the input budget cut line at P5".into(),
         }],
+        excluded_candidates_coverage: CandidateCoverage::Complete,
         created_at: h.now(),
     }
 }
@@ -189,6 +191,9 @@ fn an_invocation(
         structured_output_mechanism: None,
         output_schema_artifact_ref: None,
         output_schema_digest: None,
+        attempt_index: 1,
+        retry_of_invocation_id: None,
+        retry_reason: None,
     }
 }
 
@@ -281,6 +286,9 @@ fn commit_invocation(
                 invocation_id: invocation.id,
                 route_decision_id: invocation.route_decision_id,
                 context_manifest_id: invocation.context_manifest_id,
+                attempt_index: 1,
+                retry_of_invocation_id: None,
+                retry_reason: None,
             }),
         )
         .id(h.world.next_id())
@@ -653,6 +661,18 @@ fn a_context_manifest_round_trips_what_was_kept_and_what_was_dropped() {
         stored.excluded_candidates[0].reason, "below the input budget cut line at P5",
         "why a candidate was dropped is kept, not just that it was"
     );
+    // 02: an exclusion names what was dropped, and the manifest says whether its
+    // excluded list is whole. Both survive storage, or absence from the list
+    // could never be read as "not a candidate".
+    assert_eq!(
+        stored.excluded_candidates[0].source_ref.as_deref(),
+        Some("memory://canonical/7"),
+        "what was dropped is kept, not only that something was"
+    );
+    assert_eq!(
+        stored.excluded_candidates_coverage,
+        CandidateCoverage::Complete
+    );
 }
 
 #[test]
@@ -945,6 +965,9 @@ fn the_structured_output_contract_survives_a_round_trip() {
                         invocation_id: recorded.id,
                         route_decision_id: recorded.route_decision_id,
                         context_manifest_id: recorded.context_manifest_id,
+                        attempt_index: 1,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
                     },
                 ),
             )
@@ -1010,6 +1033,9 @@ fn every_structured_output_mechanism_survives_a_round_trip() {
                             invocation_id: recorded.id,
                             route_decision_id: recorded.route_decision_id,
                             context_manifest_id: recorded.context_manifest_id,
+                            attempt_index: 1,
+                            retry_of_invocation_id: None,
+                            retry_reason: None,
                         },
                     ),
                 )
@@ -1501,6 +1527,9 @@ fn record_invocation_with_schema(
                         invocation_id: id,
                         route_decision_id: validated.route_decision_id,
                         context_manifest_id: validated.context_manifest_id,
+                        attempt_index: 1,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
                     },
                 ),
             )
@@ -1571,12 +1600,11 @@ fn an_output_schema_an_invocation_was_validated_against_is_not_collectable() {
 
 #[test]
 fn purging_an_output_schema_leaves_the_invocation_and_its_reference_intact() {
-    // Explicit deletion and retention policy may still take the artifact. What
-    // must not happen is a cascade: the invocation stays, its reference and
-    // digest stay as historical metadata saying what it *was* validated against,
-    // and the schema simply reports as unavailable. Losing the record would be
-    // worse than losing the schema, because the record is the evidence that an
-    // invocation happened at all.
+    // Explicit deletion and retention policy may still take the schema's
+    // content. What must not happen is a cascade or a dangling reference: the
+    // invocation stays, its reference still resolves to the artifact record,
+    // the digest says what it *was* validated against, and only the bytes are
+    // gone.
     let h = Harness::new();
     let b = h.bootstrap();
     let catalog = SqliteArtifactCatalog::new(std::sync::Arc::clone(&h.db));
@@ -1587,27 +1615,43 @@ fn purging_an_output_schema_leaves_the_invocation_and_its_reference_intact() {
     let turn_id = common::turn_id(&h.world);
     let invocation_id = record_invocation_with_schema(&h, &b, turn_id, schema.id);
 
-    catalog
-        .forget(schema.id)
+    let purged = h
+        .artifacts
+        .purge_content(schema.id)
         .expect("an explicit purge succeeds");
+    assert_eq!(purged.content_state, ArtifactContentState::Purged);
 
     let reader = h.db.reader().unwrap();
     let stored = inference::get_invocation(&reader, invocation_id)
         .expect("read")
-        .expect("the invocation survives its schema");
+        .expect("the invocation survives its schema's content");
     assert_eq!(
         stored.output_schema_artifact_ref,
         Some(schema.id),
-        "the reference is kept as historical metadata, not nulled out"
+        "the reference is kept, not nulled out"
     );
     assert!(
         stored.output_schema_digest.is_some(),
         "and so is the digest, which is what still identifies the contract"
     );
+    let record = ArtifactCatalog::get(&catalog, schema.id)
+        .expect("a lookup succeeds")
+        .expect("the reference still resolves to the artifact record");
+    assert_eq!(record.digest, schema.digest, "the record keeps its digest");
+    assert_eq!(record.content_state, ArtifactContentState::Purged);
+    assert!(record.purged_at.is_some());
     assert!(
-        ArtifactCatalog::get(&catalog, schema.id)
-            .expect("a lookup succeeds")
-            .is_none(),
-        "the artifact itself reports as unavailable rather than as an error"
+        matches!(
+            h.artifacts.get(schema.id),
+            Err(oath_store::StoreError::ArtifactPurged { .. })
+        ),
+        "the content reports as unavailable"
     );
+
+    // Deleting the record would leave the invocation pointing at nothing, so
+    // the store refuses it while the invocation is retained.
+    assert!(matches!(
+        catalog.forget(schema.id),
+        Err(oath_store::StoreError::InvalidTransition { .. })
+    ));
 }

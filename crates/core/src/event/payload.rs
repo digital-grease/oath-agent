@@ -231,6 +231,16 @@ pub struct InferenceInvocationStarted {
     pub route_decision_id: RouteDecisionId,
     /// What the model was given.
     pub context_manifest_id: ContextManifestId,
+    /// 1 for a first attempt. An event written before the field existed reads
+    /// back as a first attempt: added optional fields need no new version.
+    #[serde(default = "crate::inference::first_attempt")]
+    pub attempt_index: u32,
+    /// The attempt this one retries, if it is a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_invocation_id: Option<InvocationId>,
+    /// Why the retried attempt ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<crate::inference::RetryReason>,
 }
 
 /// A model invocation finished.
@@ -278,6 +288,23 @@ pub struct OperationStarted {
     pub kind: String,
     /// How an interruption may be recovered.
     pub recovery_strategy: RecoveryStrategy,
+}
+
+/// An effectful operation was authorized, before it started.
+///
+/// The durable record of a successful authorization: which capabilities, and
+/// which grants authorized them. Committed before `operation.started`, and
+/// never for an operation that was refused. No event records an allowed check
+/// that belongs to no operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationAuthorized {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// The capabilities it was authorized for.
+    pub capabilities: Vec<Capability>,
+    /// The grants that authorized them, in the same order.
+    pub grant_ids: Vec<GrantId>,
 }
 
 /// An effectful operation finished successfully.
@@ -473,6 +500,10 @@ pub struct CapabilityDenied {
     pub resource_scope: ResourceScope,
     /// Why.
     pub reason: DenialReason,
+    /// The operation this refused, when the request belonged to one. The
+    /// envelope's causation is the event that requested it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
 }
 
 /// The broker answered `APPROVAL_REQUIRED`.
@@ -493,6 +524,9 @@ pub struct CapabilityApprovalRequired {
     pub resource_scope: ResourceScope,
     /// The requirement left unanswered: the rule that asks.
     pub rule_id: PolicyRuleId,
+    /// The operation this held back, when the request belonged to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
 }
 
 /// A policy rule came into force.
@@ -718,6 +752,9 @@ pub enum DomainEvent {
     /// See [`ToolCallRequested`].
     #[serde(rename = "tool.call.requested")]
     ToolCallRequested(ToolCallRequested),
+    /// See [`OperationAuthorized`].
+    #[serde(rename = "operation.authorized")]
+    OperationAuthorized(OperationAuthorized),
     /// See [`OperationStarted`].
     #[serde(rename = "operation.started")]
     OperationStarted(OperationStarted),
@@ -804,6 +841,7 @@ impl DomainEvent {
             Self::InferenceInvocationStarted(_) => "inference.invocation.started",
             Self::InferenceInvocationCompleted(_) => "inference.invocation.completed",
             Self::ToolCallRequested(_) => "tool.call.requested",
+            Self::OperationAuthorized(_) => "operation.authorized",
             Self::OperationStarted(_) => "operation.started",
             Self::OperationCompleted(_) => "operation.completed",
             Self::OperationFailed(_) => "operation.failed",
@@ -902,6 +940,9 @@ mod tests {
                 invocation_id: InvocationId::generate(),
                 route_decision_id: RouteDecisionId::generate(),
                 context_manifest_id: ContextManifestId::generate(),
+                attempt_index: 1,
+                retry_of_invocation_id: None,
+                retry_reason: None,
             }),
             DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
                 invocation_id: InvocationId::generate(),
@@ -1025,6 +1066,7 @@ mod tests {
                 reason: DenialReason::PolicyDenied {
                     rule_id: PolicyRuleId::generate(),
                 },
+                operation_id: None,
             }),
             DomainEvent::CapabilityApprovalRequired(CapabilityApprovalRequired {
                 agent_id: AgentId::generate(),
@@ -1034,6 +1076,7 @@ mod tests {
                     task_id: TaskId::generate(),
                 },
                 rule_id: PolicyRuleId::generate(),
+                operation_id: None,
             }),
         ]
     }

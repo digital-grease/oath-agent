@@ -80,6 +80,7 @@ pub fn derive_child_grant(
     parent: &CapabilityGrant,
     request: &ChildGrantRequest,
     ceiling: &CapabilityCeiling,
+    grant_id: GrantId,
     now: Timestamp,
 ) -> Result<CapabilityGrant, DenialReason> {
     // The parent holds it, now.
@@ -127,7 +128,7 @@ pub fn derive_child_grant(
     let allowed = request.delegation.allowed && depth > 0;
 
     Ok(CapabilityGrant {
-        id: GrantId::generate(),
+        id: grant_id,
         principal_id: parent.principal_id,
         subject: GrantSubject::Agent(request.child_agent_id),
         capability: request.capability.clone(),
@@ -198,8 +199,14 @@ impl GrantDelegator {
     ) -> Result<CapabilityGrant, DelegationError> {
         let parent = grant_repo::get(&self.db.reader()?, parent_id)?
             .ok_or(DelegationError::ParentNotFound(parent_id))?;
-        let child = derive_child_grant(&parent, request, ceiling, self.clock.now())
-            .map_err(DelegationError::Refused)?;
+        let child = derive_child_grant(
+            &parent,
+            request,
+            ceiling,
+            self.writer.ids().next(),
+            self.clock.now(),
+        )
+        .map_err(DelegationError::Refused)?;
         self.writer.commit(
             NewEvent::builder(
                 StreamRef::capability(child.id),

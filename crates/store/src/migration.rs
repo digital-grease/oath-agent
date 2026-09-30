@@ -50,6 +50,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "task_constraints",
         sql: include_str!("migrations/0005_task_constraints.sql"),
     },
+    Migration {
+        version: 6,
+        name: "manifest_candidate_coverage",
+        sql: include_str!("migrations/0006_manifest_candidate_coverage.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "artifact_content_state_and_invocation_lineage",
+        sql: include_str!("migrations/0007_artifact_content_state_and_invocation_lineage.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

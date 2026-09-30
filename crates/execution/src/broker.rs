@@ -9,7 +9,9 @@
 //! one would be the bug.
 
 use oath_core::capability::{Capability, ResourceScope};
-use oath_core::ids::{AgentId, GrantId, PrincipalId, SessionId, TaskId, WorkspaceId};
+use oath_core::ids::{
+    AgentId, EventId, GrantId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
+};
 
 /// A request to exercise authority.
 ///
@@ -33,6 +35,23 @@ pub struct CapabilityRequest {
     pub capability: Capability,
     /// What it wants to affect.
     pub resource_scope: ResourceScope,
+    /// The operation this request is made for, when it is made for one.
+    ///
+    /// A refusal names it, and its causation is the event that requested the
+    /// operation, so a denial is attributable to the tool call it refused.
+    pub operation: Option<OperationBinding>,
+}
+
+/// The operation an authority check is made for.
+///
+/// Assembled by the runtime from the operation it journaled, never from
+/// anything a model produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationBinding {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// The event that requested it, which a refusal names as its cause.
+    pub requested_by: EventId,
 }
 
 /// Why authority was refused. Durable vocabulary, owned and defined in
@@ -122,6 +141,7 @@ mod tests {
             workspace_id: None,
             capability: capability.parse().unwrap(),
             resource_scope: ResourceScope::Nothing,
+            operation: None,
         }
     }
 

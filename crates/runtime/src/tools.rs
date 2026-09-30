@@ -38,7 +38,7 @@ use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
 };
 use oath_execution::capability::process::{ExecRequest, ProcessCapability};
-use oath_execution::{CapabilityContext, CapabilityError, ResultPayload};
+use oath_execution::{Authorization, CapabilityContext, CapabilityError, ResultPayload};
 use oath_inference::contract::{ToolCall, ToolDescriptor};
 
 /// How much of a tool result reaches the model as an observation.
@@ -250,7 +250,7 @@ impl ToolCatalog {
         Self::descriptors().iter().any(|tool| tool.name == name)
     }
 
-    /// Run one direct tool call.
+    /// Run one direct tool call: [`Self::prepare`], then [`Self::execute`].
     ///
     /// Never returns an error: a tool that failed produces a [`ToolOutcome`]
     /// carrying the failure, because makes a tool result into events and
@@ -262,43 +262,107 @@ impl ToolCatalog {
         context: &CapabilityContext,
         call: &ToolCall,
     ) -> ToolOutcome {
-        let kind = call.name.clone();
-        let recovery_strategy = recovery_for(&call.name);
-        let result = self.run(context, call).await;
+        match self.prepare(operation_id, context, call) {
+            Ok(prepared) => self.execute(prepared).await,
+            Err(refused) => *refused,
+        }
+    }
 
-        match result {
+    /// Parse a call and decide its authority, without exercising it.
+    ///
+    /// Authorization comes before the operation starts, so the runtime can
+    /// journal `operation.authorized` between the two. The decision is still
+    /// the capability SDK's, made once; the returned [`PreparedCall`] carries
+    /// the proof into [`Self::execute`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the call's [`ToolOutcome`] when it cannot proceed: arguments
+    /// that do not parse, a tool this build does not offer, or authority that
+    /// refused. A refusal of a call bound to an operation is recorded by the
+    /// broker, naming that operation. Boxed because an outcome is large beside
+    /// the prepared call.
+    pub fn prepare(
+        &self,
+        operation_id: OperationId,
+        context: &CapabilityContext,
+        call: &ToolCall,
+    ) -> Result<PreparedCall, Box<ToolOutcome>> {
+        let decided: Result<(Authorization, PreparedRequest), CapabilityError> =
+            match call.name.as_str() {
+                "inspect.file" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.filesystem.authorize_read(context)?,
+                        PreparedRequest::Read(request),
+                    ))
+                }),
+                "inspect.search" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.filesystem.authorize_read(context)?,
+                        PreparedRequest::Search(request),
+                    ))
+                }),
+                "patch" => parse::<PatchRequest>(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.filesystem.authorize_patch(context, &request)?,
+                        PreparedRequest::Patch(request),
+                    ))
+                }),
+                "exec" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.process.authorize_exec(context)?,
+                        PreparedRequest::Exec(request),
+                    ))
+                }),
+                other => Err(CapabilityError::UnsupportedOperation {
+                    detail: format!("`{other}` is not a tool this build offers"),
+                }),
+            };
+        match decided {
+            Ok((authorization, request)) => Ok(PreparedCall {
+                operation_id,
+                call: call.clone(),
+                authorization,
+                request,
+            }),
+            Err(error) => Err(Box::new(failure(operation_id, call, &error))),
+        }
+    }
+
+    /// Exercise a call whose authority [`Self::prepare`] decided.
+    pub async fn execute(&self, prepared: PreparedCall) -> ToolOutcome {
+        let PreparedCall {
+            operation_id,
+            call,
+            authorization,
+            request,
+        } = prepared;
+        match self.run(authorization, request).await {
             Ok(success) => ToolOutcome {
                 operation_id,
-                kind,
-                recovery_strategy,
+                kind: call.name.clone(),
+                recovery_strategy: recovery_for(&call.name),
                 status: OperationStatus::Completed,
                 observation: truncate(&success.observation),
                 error: None,
                 artifacts: success.artifacts,
                 denied: false,
             },
-            Err(error) => ToolOutcome {
-                operation_id,
-                kind,
-                recovery_strategy,
-                status: outcome_status(&error),
-                observation: truncate(&render_error(&call.name, &error)),
-                error: Some(truncate(&error.to_string())),
-                artifacts: Vec::new(),
-                denied: error.is_denial(),
-            },
+            Err(error) => failure(operation_id, &call, &error),
         }
     }
 
     async fn run(
         &self,
-        context: &CapabilityContext,
-        call: &ToolCall,
+        authorization: Authorization,
+        request: PreparedRequest,
     ) -> Result<Success, CapabilityError> {
-        match call.name.as_str() {
-            "inspect.file" => {
-                let request: ReadRequest = parse(&call.arguments)?;
-                let content = self.filesystem.read(context, &request).await?;
+        match request {
+            PreparedRequest::Read(request) => {
+                let content = self
+                    .filesystem
+                    .read_authorized(authorization, &request)
+                    .await?;
                 let mut rendered = format!(
                     "{} ({} lines, hash {})\n",
                     content.path, content.total_lines, content.content_hash
@@ -311,9 +375,11 @@ impl ToolCatalog {
                 }
                 Ok(Success::text(rendered))
             }
-            "inspect.search" => {
-                let request: SearchRequest = parse(&call.arguments)?;
-                let results = self.filesystem.search(context, &request).await?;
+            PreparedRequest::Search(request) => {
+                let results = self
+                    .filesystem
+                    .search_authorized(authorization, &request)
+                    .await?;
                 let mut rendered = format!(
                     "{} hit(s) across {} file(s){}\n",
                     results.hits.len(),
@@ -325,9 +391,11 @@ impl ToolCatalog {
                 }
                 Ok(Success::text(rendered))
             }
-            "patch" => {
-                let request: PatchRequest = parse(&call.arguments)?;
-                let outcome = self.filesystem.patch(context, &request).await?;
+            PreparedRequest::Patch(request) => {
+                let outcome = self
+                    .filesystem
+                    .patch_authorized(authorization, &request)
+                    .await?;
                 let rendered = match &outcome.new_hash {
                     Some(hash) => format!(
                         "patched {} ({} changed range(s)); new hash {hash}",
@@ -341,9 +409,11 @@ impl ToolCatalog {
                     artifacts: outcome.diff_artifact_id.into_iter().collect(),
                 })
             }
-            "exec" => {
-                let request: ExecRequest = parse(&call.arguments)?;
-                let outcome = self.process.exec(context, &request).await?;
+            PreparedRequest::Exec(request) => {
+                let outcome = self
+                    .process
+                    .exec_authorized(authorization, &request)
+                    .await?;
                 let artifacts = [&outcome.stdout, &outcome.stderr]
                     .into_iter()
                     .filter_map(ResultPayload::artifact_id)
@@ -361,10 +431,50 @@ impl ToolCatalog {
                     artifacts,
                 })
             }
-            other => Err(CapabilityError::UnsupportedOperation {
-                detail: format!("`{other}` is not a tool this build offers"),
-            }),
         }
+    }
+}
+
+/// A tool call whose authority is decided and not yet exercised.
+///
+/// Holds the capability SDK's [`Authorization`], which only the SDK can mint,
+/// so an effect cannot be reached through this type without a decision.
+#[derive(Debug)]
+pub struct PreparedCall {
+    operation_id: OperationId,
+    call: ToolCall,
+    authorization: Authorization,
+    request: PreparedRequest,
+}
+
+impl PreparedCall {
+    /// The authority decided for the call.
+    #[must_use]
+    pub const fn authorization(&self) -> &Authorization {
+        &self.authorization
+    }
+}
+
+/// A parsed call, by tool.
+#[derive(Debug)]
+enum PreparedRequest {
+    Read(ReadRequest),
+    Search(SearchRequest),
+    Patch(PatchRequest),
+    Exec(ExecRequest),
+}
+
+/// The outcome of a call that could not complete.
+fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) -> ToolOutcome {
+    ToolOutcome {
+        operation_id,
+        kind: call.name.clone(),
+        recovery_strategy: recovery_for(&call.name),
+        status: outcome_status(error),
+        observation: truncate(&render_error(&call.name, error)),
+        error: Some(truncate(&error.to_string())),
+        artifacts: Vec::new(),
+        denied: error.is_denial(),
     }
 }
 

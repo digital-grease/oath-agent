@@ -32,18 +32,18 @@ use oath_core::artifact::{ArtifactRef, ArtifactRole};
 use oath_core::context::ContextUnsatisfied;
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
 use oath_core::ids::{
-    ContextDemandId, ContextManifestId, DeploymentId, EventId, InferenceIntentId, InvocationId,
-    OperationId, RouteDecisionId, TurnId,
+    ContextDemandId, ContextManifestId, DeploymentId, EventId, InvocationId, OperationId,
+    RouteDecisionId, TurnId,
 };
 use oath_core::inference::{
-    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus, Usage,
-    WorkloadClass,
+    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus, RetryReason,
+    Usage, WorkloadClass, first_attempt,
 };
 use oath_core::operation::{Operation, OperationStatus};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
 use oath_core::task::{Task, TaskConstraint, TaskConstraintStatus, TaskState, TaskStatus};
 use oath_core::time::Clock;
-use oath_execution::CapabilityContext;
+use oath_execution::{CapabilityContext, OperationBinding};
 use oath_inference::Router;
 use oath_inference::contract::InferenceRequest;
 use oath_store::repository::constraint as constraint_repo;
@@ -194,7 +194,7 @@ impl TurnRunner<'_> {
         instruction: &str,
         trigger_event: EventId,
     ) -> RuntimeResult<TurnOutcome> {
-        let turn_id = TurnId::generate();
+        let turn_id: TurnId = self.writer.ids().next();
         let mut budget = TurnBudget::new(self.limits);
 
         let started = self.commit(
@@ -305,6 +305,13 @@ impl TurnRunner<'_> {
         // is likely to again, and re-widening between iterations would make the
         // loop oscillate.
         let mut overflow_retries = 0u32;
+        // The attempt the next invocation retries, if it retries one: its
+        // identity, why it ended, and the next attempt's index. Cleared once an
+        // invocation carries it, so a later iteration that is not a retry
+        // starts a new chain at attempt 1.
+        let mut retrying: Option<(InvocationId, RetryReason, u32)> = None;
+        // The attempt index of the invocation in flight.
+        let mut attempt_index;
 
         loop {
             if self.cancellation.is_cancelled() {
@@ -319,7 +326,7 @@ impl TurnRunner<'_> {
             }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
-            let demand_id = ContextDemandId::generate();
+            let demand_id: ContextDemandId = self.writer.ids().next();
             let demand = plan_demand(demand_id, &situation, self.estimator, self.clock.now());
 
             progress.last_event = self
@@ -350,7 +357,7 @@ impl TurnRunner<'_> {
             let mut unsatisfied: Option<ContextUnsatisfied> = None;
             let (route, compiled, adapter) = loop {
                 let intent = self.intent(handle, &task, &demand);
-                let route_id = RouteDecisionId::generate();
+                let route_id: RouteDecisionId = self.writer.ids().next();
                 let selected = if tried.is_empty() {
                     self.router
                         .select(route_id, &intent, &demand, self.clock.now())
@@ -428,15 +435,17 @@ impl TurnRunner<'_> {
                     )?
                     .id;
 
-                let manifest_id = ContextManifestId::generate();
-                match Compiler::new(self.estimator).compile(
-                    manifest_id,
-                    route.id,
-                    &narrowed(&entry.adapter.constraints(), overflow_retries),
-                    &demand,
-                    &situation,
-                    self.clock.now(),
-                ) {
+                let manifest_id: ContextManifestId = self.writer.ids().next();
+                match Compiler::new(self.estimator)
+                    .with_ids(self.writer.ids().as_ref())
+                    .compile(
+                        manifest_id,
+                        route.id,
+                        &narrowed(&entry.adapter.constraints(), overflow_retries),
+                        &demand,
+                        &situation,
+                        self.clock.now(),
+                    ) {
                     Ok(compiled) => break (route, compiled, Arc::clone(&entry.adapter)),
                     Err(condition) => {
                         tried.push(route.selected_deployment_id);
@@ -481,7 +490,11 @@ impl TurnRunner<'_> {
 
             budget.charge_model_call().map_err(StopReason::Budget)?;
 
-            let invocation_id = InvocationId::generate();
+            let invocation_id: InvocationId = self.writer.ids().next();
+            let retry = retrying.take();
+            attempt_index = retry.map_or(first_attempt(), |(_, _, index)| index);
+            let retry_of_invocation_id = retry.map(|(id, _, _)| id);
+            let retry_reason = retry.map(|(_, reason, _)| reason);
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -492,6 +505,9 @@ impl TurnRunner<'_> {
                                 invocation_id,
                                 route_decision_id: route.id,
                                 context_manifest_id: compiled.manifest.id,
+                                attempt_index,
+                                retry_of_invocation_id,
+                                retry_reason,
                             },
                         ),
                     )
@@ -523,6 +539,9 @@ impl TurnRunner<'_> {
                             structured_output_mechanism: None,
                             output_schema_artifact_ref: None,
                             output_schema_digest: None,
+                            attempt_index,
+                            retry_of_invocation_id,
+                            retry_reason,
                         },
                     ))],
                 )?
@@ -571,6 +590,14 @@ impl TurnRunner<'_> {
                         && overflow_retries < MAX_CONTEXT_OVERFLOW_RETRIES
                     {
                         overflow_retries += 1;
+                        // The next invocation is this one again, recompiled:
+                        // a new attempt in the same chain, never a change to
+                        // this one.
+                        retrying = Some((
+                            invocation_id,
+                            RetryReason::from(error.class),
+                            attempt_index + 1,
+                        ));
                         progress.observations.push(situation::observation_fragment(
                             "context.overflow",
                             &format!(
@@ -791,7 +818,7 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
     ) -> Result<ToolOutcome, StopReason> {
-        let operation_id = OperationId::generate();
+        let operation_id: OperationId = self.writer.ids().next();
         let arguments = externalize(
             self.artifacts,
             &call.arguments,
@@ -836,6 +863,59 @@ impl TurnRunner<'_> {
             )?
             .id;
 
+        let requested_by = progress.last_event;
+        let context = CapabilityContext {
+            principal_id: handle.principal_id,
+            agent_id: handle.agent_id,
+            task_id: progress.task.id,
+            session_id: handle.session_id,
+            workspace_id: handle.workspace_id,
+            operation: None,
+        }
+        .for_operation(OperationBinding {
+            operation_id,
+            requested_by,
+        });
+
+        // Authority is decided before the operation starts. A refusal is
+        // recorded by the broker, naming this operation, and the operation fails
+        // without ever starting; an authorization is journaled, with its grants,
+        // before `operation.started`.
+        let prepared = match self.catalog.prepare(operation_id, &context, call) {
+            Ok(prepared) => prepared,
+            Err(refused) => {
+                self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
+                self.activate_recorded_constraints(handle, turn_id, progress)?;
+                return Ok(*refused);
+            }
+        };
+
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation_id),
+                    self.clock.now(),
+                    DomainEvent::OperationAuthorized(oath_core::event::OperationAuthorized {
+                        operation_id,
+                        capabilities: prepared.authorization().capabilities(),
+                        grant_ids: prepared.authorization().grant_ids(),
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Authorized,
+                    error: None,
+                }],
+            )?
+            .id;
+
         progress.last_event = self
             .commit(
                 NewEvent::builder(
@@ -862,14 +942,7 @@ impl TurnRunner<'_> {
             )?
             .id;
 
-        let context = CapabilityContext {
-            principal_id: handle.principal_id,
-            agent_id: handle.agent_id,
-            task_id: progress.task.id,
-            session_id: handle.session_id,
-            workspace_id: handle.workspace_id,
-        };
-        let outcome = self.catalog.dispatch(operation_id, &context, call).await;
+        let outcome = self.catalog.execute(prepared).await;
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
         // A policy denial during the call may have recorded a constraint.
         self.activate_recorded_constraints(handle, turn_id, progress)?;
@@ -1242,7 +1315,7 @@ impl TurnRunner<'_> {
         demand: &oath_core::context::ContextDemand,
     ) -> InferenceIntent {
         InferenceIntent {
-            id: InferenceIntentId::generate(),
+            id: self.writer.ids().next(),
             workload_class: WorkloadClass::AgentForeground,
             agent_id: Some(handle.agent_id),
             task_id: Some(task.id),

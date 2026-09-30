@@ -260,6 +260,12 @@ pub const WITHHELD: &[&str] = &[
     // work is in progress has `turn.started`, and one that wants it token by
     // token wants the transient delta path, not this.
     "inference.invocation.started",
+    // An operation's authorization: its capabilities and the grants that
+    // authorized them. Grant identities are the same host identifiers and
+    // policy internals the authority rows below keep off the wire, and a client
+    // that wants to show a tool call in progress already has the tool-call
+    // events it is sent.
+    "operation.authorized",
     // ── Authority, emitted ───────────────────────────────── Written now, with
     // the grant, rule and approval rows they commit beside. Withheld because no
     // client acts on them yet, and the first one that does, an approval

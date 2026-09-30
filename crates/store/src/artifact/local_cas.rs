@@ -15,17 +15,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oath_core::artifact::{
-    Artifact, ArtifactKind, Compression, ContentDigest, DigestAlgorithm, StorageBackend,
+    Artifact, ArtifactContentState, ArtifactKind, Compression, ContentDigest, DigestAlgorithm,
+    StorageBackend,
 };
 use oath_core::ids::{ArtifactId, EventId};
+use oath_core::ids::{IdSource, SystemIds};
 use oath_core::sensitivity::{RetentionClass, Sensitivity};
 use oath_core::time::Clock;
 
 use super::catalog;
 use crate::db::Database;
-use rusqlite::TransactionBehavior;
+use rusqlite::{TransactionBehavior, params};
 
 use crate::error::{StoreError, StoreResult};
+
+/// How many rows that still hold their content point at `storage_key`.
+///
+/// A purged row keeps its key and no longer owns the bytes, so it does not keep
+/// a shared blob alive.
+fn available_sharers(tx: &rusqlite::Transaction<'_>, storage_key: &str) -> StoreResult<i64> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM artifacts WHERE storage_key = ?1 AND content_state = 'AVAILABLE'",
+        [storage_key],
+        |row| row.get(0),
+    )?)
+}
 
 /// The strictest sensitivity that still participates in deduplication.
 ///
@@ -168,11 +182,31 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// Returns [`crate::StoreError::ArtifactCorrupt`] if the bytes have changed.
     fn verify(&self, artifact_id: ArtifactId) -> StoreResult<()>;
 
-    /// Remove an artifact, unlinking its blob when nothing else shares it.
+    /// Remove an artifact's content and keep its record.
+    ///
+    /// The ordinary purge: retention and user deletion of anything still
+    /// referenced. The record is marked purged and stamped, its identity,
+    /// digest and metadata remain, and every reference still resolves. Reads of
+    /// its content then fail with [`crate::StoreError::ArtifactPurged`]. The
+    /// blob is unlinked once no available artifact shares it. Purging an
+    /// already purged artifact returns it unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`crate::StoreError::NotFound`] if there is no such artifact.
+    fn purge_content(&self, artifact_id: ArtifactId) -> StoreResult<Artifact>;
+
+    /// Remove an artifact entirely, unlinking its blob when nothing else
+    /// shares it.
+    ///
+    /// Only for an artifact nothing references: deleting a referenced record
+    /// would leave the reference pointing at nothing. The record of a
+    /// referenced artifact is deleted only with the history that references it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::StoreError::NotFound`] if there is no such artifact,
+    /// and [`crate::StoreError::InvalidTransition`] if anything references it.
     fn delete(&self, artifact_id: ArtifactId) -> StoreResult<()>;
 }
 
@@ -182,6 +216,7 @@ pub struct LocalCasArtifactStore {
     root: PathBuf,
     db: Arc<Database>,
     clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdSource>,
 }
 
 impl LocalCasArtifactStore {
@@ -199,7 +234,19 @@ impl LocalCasArtifactStore {
         for dir in [root.join("blobs"), root.join("tmp")] {
             std::fs::create_dir_all(&dir).map_err(|e| StoreError::io(dir.display(), e))?;
         }
-        Ok(Self { root, db, clock })
+        Ok(Self {
+            root,
+            db,
+            clock,
+            ids: Arc::new(SystemIds),
+        })
+    }
+
+    /// The same store, minting artifact identities from `ids`.
+    #[must_use]
+    pub fn with_ids(mut self, ids: Arc<dyn IdSource>) -> Self {
+        self.ids = ids;
+        self
     }
 
     /// The store's root directory.
@@ -237,20 +284,48 @@ impl LocalCasArtifactStore {
 
     fn load_metadata(&self, artifact_id: ArtifactId) -> StoreResult<Artifact> {
         let connection = self.db.reader()?;
-        catalog::get_with(&connection, artifact_id)?.ok_or_else(|| StoreError::NotFound {
-            entity: "artifact",
-            id: artifact_id.to_string(),
-        })
+        let artifact =
+            catalog::get_with(&connection, artifact_id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "artifact",
+                id: artifact_id.to_string(),
+            })?;
+        // Every content read goes through here, so a purged artifact cannot be
+        // read by any of them, even where another record's blob still sits
+        // at the same key.
+        if artifact.content_state == ArtifactContentState::Purged {
+            return Err(StoreError::ArtifactPurged {
+                artifact_id: artifact_id.to_string(),
+            });
+        }
+        Ok(artifact)
     }
 
     fn read_content(&self, artifact: &Artifact) -> StoreResult<Vec<u8>> {
         let path = self.blob_path(&artifact.storage_key);
-        let raw = std::fs::read(&path).map_err(|e| StoreError::io(path.display(), e))?;
+        let raw = std::fs::read(&path).map_err(|e| self.missing_bytes(artifact, &path, e))?;
         match artifact.compression {
             Compression::None => Ok(raw),
             Compression::Zstd => zstd::stream::decode_all(raw.as_slice())
                 .map_err(|e| StoreError::io(path.display(), e)),
         }
+    }
+
+    /// The error for bytes that could not be read.
+    ///
+    /// Metadata is read without the writer lock, so a purge can commit and
+    /// unlink between that read and this one. Such a read reports the purge,
+    /// as it would have a moment earlier, rather than a bare IO error.
+    fn missing_bytes(&self, artifact: &Artifact, path: &Path, error: std::io::Error) -> StoreError {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && let Ok(connection) = self.db.reader()
+            && let Ok(Some(now)) = catalog::get_with(&connection, artifact.id)
+            && now.content_state == ArtifactContentState::Purged
+        {
+            return StoreError::ArtifactPurged {
+                artifact_id: artifact.id.to_string(),
+            };
+        }
+        StoreError::io(path.display(), error)
     }
 
     fn text_of(&self, artifact_id: ArtifactId) -> StoreResult<String> {
@@ -333,7 +408,7 @@ impl ArtifactStore for LocalCasArtifactStore {
             Compression::Zstd => "zst",
         };
 
-        let id = request.id.unwrap_or_else(ArtifactId::generate);
+        let id = request.id.unwrap_or_else(|| self.ids.next());
         // Content addressing lets two artifacts share a blob. Above the
         // sensitivity ceiling that sharing would itself leak that two artifacts
         // are byte-identical, so the key is made unique instead.
@@ -397,6 +472,8 @@ impl ArtifactStore for LocalCasArtifactStore {
             retention_class: request.retention_class,
             created_by_event_id: request.created_by_event_id,
             created_at: catalog::now_from(self.clock.as_ref()),
+            content_state: ArtifactContentState::Available,
+            purged_at: None,
         };
 
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -417,8 +494,8 @@ impl ArtifactStore for LocalCasArtifactStore {
             // Uncompressed blobs support a real seek.
             Compression::None => {
                 let path = self.blob_path(&artifact.storage_key);
-                let mut file =
-                    std::fs::File::open(&path).map_err(|e| StoreError::io(path.display(), e))?;
+                let mut file = std::fs::File::open(&path)
+                    .map_err(|e| self.missing_bytes(&artifact, &path, e))?;
                 std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))
                     .map_err(|e| StoreError::io(path.display(), e))?;
                 // Clamp against what the artifact actually holds before
@@ -486,7 +563,7 @@ impl ArtifactStore for LocalCasArtifactStore {
     fn exists(&self, artifact_id: ArtifactId) -> StoreResult<bool> {
         match self.load_metadata(artifact_id) {
             Ok(artifact) => Ok(self.blob_path(&artifact.storage_key).exists()),
-            Err(StoreError::NotFound { .. }) => Ok(false),
+            Err(StoreError::NotFound { .. } | StoreError::ArtifactPurged { .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -507,6 +584,57 @@ impl ArtifactStore for LocalCasArtifactStore {
         }
     }
 
+    fn purge_content(&self, artifact_id: ArtifactId) -> StoreResult<Artifact> {
+        let mut connection = self.db.writer();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let artifact =
+            catalog::get_in_tx(&tx, artifact_id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "artifact",
+                id: artifact_id.to_string(),
+            })?;
+        if artifact.content_state == ArtifactContentState::Purged {
+            // Already purged, but the unlink may not have happened: it runs
+            // after the commit, so a crash or a failed `remove_file` leaves the
+            // bytes behind a row that says they are gone, and nothing else
+            // sweeps blobs. A retry finishes the job rather than reporting
+            // success over content that is still on disk.
+            let remaining = available_sharers(&tx, &artifact.storage_key)?;
+            drop(tx);
+            if remaining == 0 {
+                let path = self.blob_path(&artifact.storage_key);
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|e| StoreError::io(path.display(), e))?;
+                }
+            }
+            drop(connection);
+            return Ok(artifact);
+        }
+        let purged_at = catalog::now_from(self.clock.as_ref());
+        tx.execute(
+            "UPDATE artifacts SET content_state = 'PURGED', purged_at = ?2 WHERE id = ?1",
+            params![artifact_id.to_string(), purged_at.to_rfc3339()],
+        )?;
+        let remaining = available_sharers(&tx, &artifact.storage_key)?;
+        tx.commit()?;
+
+        // As in `delete`: unlinked after the commit and under the writer lock,
+        // so a concurrent `put` cannot decide to reuse a blob about to go, and
+        // a crash in between leaves bytes behind a purged row rather than an
+        // available row with no bytes. Purging again finishes the unlink.
+        if remaining == 0 {
+            let path = self.blob_path(&artifact.storage_key);
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| StoreError::io(path.display(), e))?;
+            }
+        }
+        drop(connection);
+        Ok(Artifact {
+            content_state: ArtifactContentState::Purged,
+            purged_at: Some(purged_at),
+            ..artifact
+        })
+    }
+
     fn delete(&self, artifact_id: ArtifactId) -> StoreResult<()> {
         let mut connection = self.db.writer();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -515,15 +643,12 @@ impl ArtifactStore for LocalCasArtifactStore {
                 entity: "artifact",
                 id: artifact_id.to_string(),
             })?;
+        catalog::refuse_if_referenced(&tx, artifact_id)?;
         tx.execute(
             "DELETE FROM artifacts WHERE id = ?1",
             [artifact_id.to_string()],
         )?;
-        let remaining: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM artifacts WHERE storage_key = ?1",
-            [&artifact.storage_key],
-            |row| row.get(0),
-        )?;
+        let remaining = available_sharers(&tx, &artifact.storage_key)?;
         tx.commit()?;
 
         // The blob is unlinked only once nothing else points at it, and while

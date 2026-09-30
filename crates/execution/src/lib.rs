@@ -66,10 +66,11 @@ pub use approval::{ApprovalDesk, ApprovalError, ApprovalOutcome};
 pub use authority::{PolicyBroker, SupportedCapabilities};
 pub use broker::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason, DenyAllBroker,
+    OperationBinding,
 };
 pub use capability::filesystem::{FilesystemCapability, LocalFilesystem};
 pub use capability::process::{LocalProcess, ProcessCapability};
-pub use capability::{CapabilityContext, ResultPayload};
+pub use capability::{Authorization, CapabilityContext, ResultPayload};
 pub use delegation::{
     ChildGrantRequest, DelegationError, GrantDelegator, derive_child_grant, may_delegate_lifetime,
 };

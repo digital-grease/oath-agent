@@ -381,7 +381,7 @@ impl PolicyBroker {
         constraints: GrantConstraints,
     ) -> Result<AuthorizationDecision, StoreError> {
         let minted = CapabilityGrant {
-            id: GrantId::generate(),
+            id: self.writer.ids().next(),
             principal_id: request.principal_id,
             subject: GrantSubject::Agent(request.agent_id),
             capability: request.capability.clone(),
@@ -442,6 +442,12 @@ fn attribute(builder: oath_core::event::NewEventBuilder, request: &CapabilityReq
         .principal(request.principal_id)
         .task(request.task_id)
         .agent(request.agent_id);
+    // A refusal of an operation is caused by the event that requested it:
+    // causation is stated, never inferred from order.
+    let builder = match request.operation {
+        Some(operation) => builder.caused_by(operation.requested_by),
+        None => builder,
+    };
     let builder = match request.session_id {
         Some(session_id) => builder.session(session_id),
         None => builder,
@@ -489,6 +495,7 @@ impl PolicyBroker {
                     capability: request.capability.clone(),
                     resource_scope: request.resource_scope.clone(),
                     rule_id,
+                    operation_id: request.operation.map(|o| o.operation_id),
                 }),
             ),
             request,
@@ -509,7 +516,7 @@ impl PolicyBroker {
         if *reason == DenialReason::StoreUnavailable {
             return;
         }
-        let event_id = EventId::generate();
+        let event_id: EventId = self.writer.ids().next();
         let mut mutations = Vec::new();
         if let DenialReason::PolicyDenied { rule_id } = reason {
             match already_constrained(
@@ -522,6 +529,7 @@ impl PolicyBroker {
                 Ok(true) => {}
                 Ok(false) => mutations.push(StateMutation::InsertTaskConstraint(Box::new(
                     constraint_for(
+                        self.writer.ids().next(),
                         request.task_id,
                         event_id,
                         EvidenceAuthority::ToolDirectObservation,
@@ -548,6 +556,7 @@ impl PolicyBroker {
                     capability: request.capability.clone(),
                     resource_scope: request.resource_scope.clone(),
                     reason: reason.clone(),
+                    operation_id: request.operation.map(|o| o.operation_id),
                 }),
             )
             .id(event_id),

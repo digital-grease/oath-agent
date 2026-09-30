@@ -18,10 +18,11 @@
 //! day a ranker arrives there is a baseline to measure it against.
 
 use oath_core::context::{
-    ContextAuthority, ContextDemand, ContextManifest, ContextPriority, ContextUnsatisfied,
-    ExcludedCandidate, Fidelity, SelectedFragment, SemanticContext, SemanticMessage,
+    CandidateCoverage, ContextAuthority, ContextDemand, ContextManifest, ContextPriority,
+    ContextUnsatisfied, ExcludedCandidate, Fidelity, SelectedFragment, SemanticContext,
+    SemanticMessage,
 };
-use oath_core::ids::{ContextFragmentId, ContextManifestId, RouteDecisionId};
+use oath_core::ids::{ContextFragmentId, ContextManifestId, IdSource, RouteDecisionId, SystemIds};
 use oath_core::inference::ModelConstraints;
 use oath_core::time::Timestamp;
 
@@ -102,13 +103,27 @@ pub struct CompiledContext {
 #[derive(Debug)]
 pub struct Compiler<'a> {
     estimator: &'a dyn TokenEstimator,
+    ids: &'a dyn IdSource,
 }
+
+/// The source a compiler uses when none is given.
+static SYSTEM_IDS: SystemIds = SystemIds;
 
 impl<'a> Compiler<'a> {
     /// A compiler that measures with `estimator`.
     #[must_use]
     pub fn new(estimator: &'a dyn TokenEstimator) -> Self {
-        Self { estimator }
+        Self {
+            estimator,
+            ids: &SYSTEM_IDS,
+        }
+    }
+
+    /// The same compiler, minting fragment identities from `ids`.
+    #[must_use]
+    pub fn with_ids(mut self, ids: &'a dyn IdSource) -> Self {
+        self.ids = ids;
+        self
     }
 
     /// Compile the final context for one invocation.
@@ -144,7 +159,7 @@ impl<'a> Compiler<'a> {
         let mut unmet: Vec<String> = Vec::new();
 
         for (index, fragment) in ordered {
-            let id = ContextFragmentId::generate();
+            let id: ContextFragmentId = self.ids.next();
             let mandatory = fragment.priority.is_mandatory();
 
             // The best rendering that still fits, then progressively cheaper
@@ -166,6 +181,7 @@ impl<'a> Compiler<'a> {
                 }
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
+                    source_ref: Some(fragment.source_ref.clone()),
                     reason: format!(
                         "no rendering fits the remaining {} tokens",
                         budget.input_budget.saturating_sub(spent)
@@ -238,6 +254,9 @@ impl<'a> Compiler<'a> {
                 output_reserve: budget.output_reserve,
                 selected_fragments: selected,
                 excluded_candidates: excluded,
+                // Every candidate this loop leaves out is pushed above; nothing
+                // samples the list, so it is the whole of what was dropped.
+                excluded_candidates_coverage: CandidateCoverage::Complete,
                 created_at: now,
             },
             context: SemanticContext::new(manifest_id, messages),

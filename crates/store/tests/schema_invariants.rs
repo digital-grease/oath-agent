@@ -133,6 +133,31 @@ fn a_context_manifest_cannot_predate_its_route() {
 }
 
 #[test]
+fn a_manifest_written_before_coverage_existed_reads_as_unknown_not_complete() {
+    // 02: `excluded_candidates_coverage` exists so that absence from the
+    // excluded list proves something only when the list says it is whole. A row
+    // written before the column existed says nothing, and migration 0006 must
+    // give it UNKNOWN rather than a default that would let a missing record pass
+    // for a source that was never a candidate (85).
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    let (not_null, default): (i64, Option<String>) = connection
+        .query_row(
+            "SELECT \"notnull\", dflt_value FROM pragma_table_info('context_manifests')
+             WHERE name = 'excluded_candidates_coverage'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the coverage column exists");
+    assert_eq!(not_null, 1, "coverage is never absent, only UNKNOWN");
+    assert_eq!(
+        default.as_deref(),
+        Some("'UNKNOWN'"),
+        "a pre-existing manifest must not read back as COMPLETE"
+    );
+}
+
+#[test]
 fn provider_continuation_state_is_optional_everywhere() {
     // Provider state is optimization only. If a column holding it were NOT
     // NULL, correctness would start depending on it.

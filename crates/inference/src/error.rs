@@ -53,6 +53,33 @@ pub enum ErrorClass {
     Unknown,
 }
 
+impl From<ErrorClass> for oath_core::inference::RetryReason {
+    /// The persisted reason a retry records.
+    ///
+    /// One arm per class, so a class added here without a persisted reason
+    /// fails to compile rather than being recorded as something it is not.
+    /// Restates list, and the conformance check keeps the two equal.
+    fn from(class: ErrorClass) -> Self {
+        match class {
+            ErrorClass::RateLimit => Self::RateLimit,
+            ErrorClass::Overloaded => Self::Overloaded,
+            ErrorClass::Authentication => Self::Authentication,
+            ErrorClass::Authorization => Self::Authorization,
+            ErrorClass::ContextOverflow => Self::ContextOverflow,
+            ErrorClass::UnsupportedParameter => Self::UnsupportedParameter,
+            ErrorClass::InvalidRequest => Self::InvalidRequest,
+            ErrorClass::InvalidToolSchema => Self::InvalidToolSchema,
+            ErrorClass::ProviderInternal => Self::ProviderInternal,
+            ErrorClass::Network => Self::Network,
+            ErrorClass::Timeout => Self::Timeout,
+            ErrorClass::Cancelled => Self::Cancelled,
+            ErrorClass::SafetyRefusal => Self::SafetyRefusal,
+            ErrorClass::ContentPolicy => Self::ContentPolicy,
+            ErrorClass::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Whether retrying the same call could plausibly succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
