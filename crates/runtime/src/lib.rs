@@ -39,6 +39,7 @@ pub mod action;
 pub mod budget;
 pub mod config;
 pub mod error;
+pub mod eval;
 pub mod session;
 pub mod situation;
 pub mod tools;
@@ -48,6 +49,8 @@ pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
 pub use config::{ModelSource, RuntimeConfig, tool_capabilities};
 pub use error::{RuntimeError, RuntimeResult};
-pub use session::{InProcessSessionRuntime, SessionHandle, SessionRecords, SessionRuntime};
+pub use session::{
+    InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,
+};
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

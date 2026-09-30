@@ -814,6 +814,7 @@ dependencies = [
  "oath-inference",
  "oath-store",
  "oath-telemetry",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -845,6 +846,7 @@ dependencies = [
  "oath-core",
  "serde",
  "serde_json",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

@@ -11,11 +11,23 @@
 //!
 //! A trace is a *projection* of the canonical event ledger, not a parallel
 //! record. Nothing here stores anything; it decides what may be *shown*.
+//!
+//! # Harness experiments
+//!
+//! [`trace`], [`eval`] and [`compare`] are the pure half first slice: a
+//! versioned trace bundle, the evaluation records it is compared under, and the
+//! comparison. They take records as values and return values. Reading the
+//! store, running a case and writing an export directory are host work, and
+//! live in `oath_runtime::eval`, which can reach the store and this crate
+//! cannot.
 
 #![forbid(unsafe_code)]
 
+pub mod compare;
+pub mod eval;
 pub mod redaction;
 pub mod subscriber;
+pub mod trace;
 
 pub use redaction::{TraceVisibility, redact};
 pub use subscriber::init_tracing;

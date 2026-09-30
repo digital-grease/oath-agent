@@ -28,3 +28,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Only to stand in for a purge in the harness-experiment tests: lets a user
+# delete history and no purge API exists yet, so the test removes a ledger row
+# directly to prove an export stops showing what the row said.
+rusqlite = { workspace = true }

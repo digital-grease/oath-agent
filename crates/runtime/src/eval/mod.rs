@@ -1,0 +1,87 @@
+//! The host half first slice.
+//!
+//! First ticket is "`EvalCase` + `TraceBundle` export and comparison". The pure
+//! half (the bundle, the projection, the evaluation records and the comparator)
+//! is `oath_telemetry`, which cannot reach the store. This module is what can:
+//! it reads canonical records ([`source`]), keeps export files and enforces
+//! access when they are read ([`export`]), and runs a case against the scripted
+//! model ([`runner`]).
+//!
+//! # Why it lives here
+//!
+//! The design says eval runners "may later split if large", leaves crate
+//! boundaries to be decided from what implementation shows. A new crate would
+//! be that decision taken silently, so the runner sits in the one crate that
+//! already composes the store, the runtime and telemetry. The placement as
+//! provisional.
+//!
+//! # What it deliberately does not do
+//!
+//! * Append to the ledger. An export reads through [`source::ReadOnlyStore`],
+//!   which has no write path. The only writes a lab makes are the runs
+//!   themselves, through the ordinary runtime, into the lab's own store.
+//! * Run a live model, repeat trials, or propose candidates. Those are later
+//!   tickets. Held-out cases are kept and run behind the evaluator boundary.
+
+pub mod export;
+pub mod runner;
+pub mod source;
+
+pub use export::{
+    ContentError, ExportDirectory, ExportPurpose, HeldOutAuditEntry, HeldOutOutcome,
+    OpenedComparison, Placement,
+};
+pub use runner::{Identifiers, Lab, ProcessIsolation};
+pub use source::ReadOnlyStore;
+
+/// Why an evaluation step could not be completed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EvalError {
+    /// A store read failed.
+    #[error(transparent)]
+    Store(#[from] oath_store::StoreError),
+
+    /// The runtime could not run the case.
+    #[error(transparent)]
+    Runtime(#[from] crate::RuntimeError),
+
+    /// An export file could not be read or written.
+    #[error("export io at {path}: {source}")]
+    Io {
+        /// Which path.
+        path: String,
+        /// The underlying failure.
+        source: std::io::Error,
+    },
+
+    /// An export record could not be encoded or decoded.
+    #[error("an export record could not be encoded or decoded: {0}")]
+    Encoding(String),
+
+    /// No such export, or not one this caller may discover.
+    ///
+    /// One variant for both, with no detail: an undiscoverable record must
+    /// look exactly like a missing one.
+    #[error("no such export")]
+    NotFound,
+
+    /// A stored file does not match its identity or its body digest.
+    #[error("the stored {what} does not match its identity")]
+    Integrity {
+        /// Which kind of record.
+        what: String,
+    },
+
+    /// An export directory was opened for a purpose other than the one it was
+    /// created for, so it would be kept under the wrong retention class.
+    #[error("the export directory was created as {recorded}")]
+    PurposeMismatch {
+        /// The purpose it was created for.
+        recorded: String,
+    },
+
+    /// The case cannot be run faithfully by this runner.
+    #[error("the case cannot be run: {0}")]
+    Case(String),
+}
