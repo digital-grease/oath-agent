@@ -60,6 +60,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "artifact_content_state_and_invocation_lineage",
         sql: include_str!("migrations/0007_artifact_content_state_and_invocation_lineage.sql"),
     },
+    Migration {
+        version: 8,
+        name: "sandboxes_and_processes",
+        sql: include_str!("migrations/0008_sandboxes_and_processes.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

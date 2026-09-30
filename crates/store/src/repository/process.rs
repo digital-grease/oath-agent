@@ -1,0 +1,239 @@
+//! The process store.
+//!
+//! Owns `processes`. A row is inserted at `RUNNING` by `process.started` and
+//! moved to a terminal status by `process.ended`, in the same commits as those
+//! events. `STARTING` is never stored: a launch the host refuses registers
+//! nothing.
+//!
+//! No PID is stored. A stored PID is not a durable process identity, so there
+//! is no column one could be mistaken for.
+
+use rusqlite::{Connection, Transaction, params};
+
+use oath_core::Timestamp;
+use oath_core::ids::{AgentId, ArtifactId, OperationId, ProcessId, SandboxId, TaskId, WorkspaceId};
+use oath_core::process::{Process, ProcessStatus, SupervisorIdentity};
+
+use super::{
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
+};
+use crate::error::{StoreError, StoreResult};
+
+const TABLE: &str = "processes";
+const ENTITY: &str = "process";
+
+const COLUMNS: &str = "id, owner_agent_id, task_id, workspace_id, sandbox_id, operation_id, \
+     command, lifecycle_class, supervisor_backend, supervisor_identity_backend, \
+     supervisor_identity_handle, status, started_at, ended_at, stdout_artifact_id, \
+     stderr_artifact_id, exit_code";
+
+/// How a process ended, as `process.ended` records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessEnd {
+    /// `EXITED`, `FAILED` or `CANCELLED`.
+    pub status: ProcessStatus,
+    /// The exit code, when it exited on its own.
+    pub exit_code: Option<i32>,
+    /// Captured stdout, when it became an artifact.
+    pub stdout_artifact_id: Option<ArtifactId>,
+    /// Captured stderr, likewise.
+    pub stderr_artifact_id: Option<ArtifactId>,
+}
+
+/// Record a process.
+///
+/// # Errors
+///
+/// Returns [`StoreError::AlreadyExists`] if it is already stored, and
+/// [`StoreError::MissingReference`] if its task, sandbox, operation or an
+/// output artifact is not.
+pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()> {
+    let (identity_backend, identity_handle) = match &process.supervisor_identity {
+        Some(identity) => (
+            Some(identity.backend.as_str()),
+            Some(identity.handle.as_str()),
+        ),
+        None => (None, None),
+    };
+    let result = tx.execute(
+        &format!(
+            "INSERT INTO processes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+        ),
+        params![
+            process.id.to_string(),
+            process.owner_agent_id.to_string(),
+            process.task_id.to_string(),
+            process.workspace_id.to_string(),
+            process.sandbox_id.to_string(),
+            process.operation_id.map(|id| id.to_string()),
+            json_to_sql(TABLE, "command", &process.command)?,
+            enum_to_sql(&process.lifecycle_class)?,
+            process
+                .supervisor_backend
+                .map(|b| enum_to_sql(&b))
+                .transpose()?,
+            identity_backend,
+            identity_handle,
+            enum_to_sql(&process.status)?,
+            process.started_at.to_rfc3339(),
+            process.ended_at.map(|at| at.to_rfc3339()),
+            process.stdout_artifact_id.map(|id| id.to_string()),
+            process.stderr_artifact_id.map(|id| id.to_string()),
+            process.exit_code,
+        ],
+    );
+    result
+        .map(|_| ())
+        .map_err(|e| classify_insert_error(ENTITY, process.id.to_string(), e))
+}
+
+/// Move a live process to a terminal status, stamped with `ended_at`, and
+/// return the sandbox it ran in.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if it is not stored,
+/// [`StoreError::InvalidTransition`] if it has already ended or `end.status`
+/// is not terminal, and [`StoreError::MissingReference`] if an output artifact
+/// is not stored.
+pub(crate) fn end(
+    tx: &Transaction<'_>,
+    process_id: ProcessId,
+    end: &ProcessEnd,
+    ended_at: Timestamp,
+) -> StoreResult<SandboxId> {
+    let id = process_id.to_string();
+    if !end.status.is_terminal() {
+        return Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual: "RUNNING".to_owned(),
+            target: "a terminal status",
+        });
+    }
+    let changed = tx
+        .execute(
+            "UPDATE processes
+             SET status = ?1, ended_at = ?2, exit_code = ?3, stdout_artifact_id = ?4,
+                 stderr_artifact_id = ?5
+             WHERE id = ?6 AND ended_at IS NULL",
+            params![
+                enum_to_sql(&end.status)?,
+                ended_at.to_rfc3339(),
+                end.exit_code,
+                end.stdout_artifact_id.map(|a| a.to_string()),
+                end.stderr_artifact_id.map(|a| a.to_string()),
+                &id,
+            ],
+        )
+        .map_err(|e| classify_insert_error(ENTITY, id.clone(), e))?;
+    let row: Option<(String, String)> = {
+        let mut statement = tx.prepare("SELECT status, sandbox_id FROM processes WHERE id = ?1")?;
+        let mut rows = statement.query([&id])?;
+        match rows.next()? {
+            Some(row) => Some((column(row, 0)?, column(row, 1)?)),
+            None => None,
+        }
+    };
+    let Some((status, sandbox_id)) = row else {
+        return Err(StoreError::NotFound { entity: ENTITY, id });
+    };
+    if changed != 1 {
+        return Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual: status,
+            target: "a terminal status",
+        });
+    }
+    id_from_sql(TABLE, "sandbox_id", &sandbox_id)
+}
+
+/// Read one process.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get(connection: &Connection, process_id: ProcessId) -> StoreResult<Option<Process>> {
+    let mut statement =
+        connection.prepare(&format!("SELECT {COLUMNS} FROM processes WHERE id = ?1"))?;
+    let mut rows = statement.query([process_id.to_string()])?;
+    rows.next()?.map(from_row).transpose()
+}
+
+/// Every process an operation ran, oldest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_operation(
+    connection: &Connection,
+    operation_id: OperationId,
+) -> StoreResult<Vec<Process>> {
+    list_where(connection, "operation_id", &operation_id.to_string())
+}
+
+/// Every process run on `task_id`, oldest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_task(connection: &Connection, task_id: TaskId) -> StoreResult<Vec<Process>> {
+    list_where(connection, "task_id", &task_id.to_string())
+}
+
+fn list_where(connection: &Connection, key: &str, value: &str) -> StoreResult<Vec<Process>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM processes WHERE {key} = ?1 ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([value])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Process> {
+    let supervisor_identity = match (opt_text(row, 9)?, opt_text(row, 10)?) {
+        (Some(backend), Some(handle)) => Some(SupervisorIdentity { backend, handle }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::corrupt(
+                TABLE,
+                "supervisor_identity_backend",
+                "a supervisor identity has both halves or neither",
+            ));
+        }
+    };
+    Ok(Process {
+        id: id_from_sql::<ProcessId>(TABLE, "id", &column::<String>(row, 0)?)?,
+        owner_agent_id: id_from_sql::<AgentId>(
+            TABLE,
+            "owner_agent_id",
+            &column::<String>(row, 1)?,
+        )?,
+        task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 2)?)?,
+        workspace_id: id_from_sql::<WorkspaceId>(
+            TABLE,
+            "workspace_id",
+            &column::<String>(row, 3)?,
+        )?,
+        sandbox_id: id_from_sql::<SandboxId>(TABLE, "sandbox_id", &column::<String>(row, 4)?)?,
+        operation_id: opt_id_from_sql(TABLE, "operation_id", opt_text(row, 5)?)?,
+        command: json_from_sql(TABLE, "command", &column::<String>(row, 6)?)?,
+        lifecycle_class: enum_from_sql(TABLE, "lifecycle_class", &column::<String>(row, 7)?)?,
+        supervisor_backend: opt_text(row, 8)?
+            .map(|raw| enum_from_sql(TABLE, "supervisor_backend", &raw))
+            .transpose()?,
+        supervisor_identity,
+        status: enum_from_sql(TABLE, "status", &column::<String>(row, 11)?)?,
+        started_at: timestamp_from_sql(TABLE, "started_at", &column::<String>(row, 12)?)?,
+        ended_at: opt_timestamp_from_sql(TABLE, "ended_at", opt_text(row, 13)?)?,
+        stdout_artifact_id: opt_id_from_sql(TABLE, "stdout_artifact_id", opt_text(row, 14)?)?,
+        stderr_artifact_id: opt_id_from_sql(TABLE, "stderr_artifact_id", opt_text(row, 15)?)?,
+        exit_code: column(row, 16)?,
+    })
+}

@@ -280,6 +280,22 @@ pub enum StateMutation {
     /// [`StateMutation::ReplaceTaskState`] with `task.state.updated`, because
     /// every execution-state change goes through that one event.
     InsertTaskConstraint(Box<oath_core::task::TaskConstraint>),
+    /// Record the sandbox a process is about to be registered in. Commits
+    /// with `process.started`, beside [`StateMutation::InsertProcess`].
+    InsertSandbox(Box<oath_core::sandbox::Sandbox>),
+    /// Register a process. Commits with `process.started`.
+    InsertProcess(Box<oath_core::process::Process>),
+    /// Move a live process to its terminal status and end its sandbox, both
+    /// stamped with the commit's time. Commits with `process.ended`.
+    ///
+    /// Refused with [`StoreError::InvalidTransition`] if the process has
+    /// already ended, so a second end cannot overwrite the first.
+    EndProcess {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+        /// How it ended.
+        end: crate::repository::process::ProcessEnd,
+    },
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -593,8 +609,8 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, constraint, grant, inference, operation, policy, principal, projection,
-        session, task, trust,
+        agent, approval, constraint, grant, inference, operation, policy, principal, process,
+        projection, sandbox, session, task, trust,
     };
 
     match mutation {
@@ -714,6 +730,14 @@ fn apply_mutation(
             oath_core::capability::ApprovalStatus::Cancelled,
         )?,
         StateMutation::InsertWorkspaceTrust(t) => trust::insert(tx, t)?,
+        StateMutation::InsertSandbox(b) => sandbox::insert(tx, b)?,
+        StateMutation::InsertProcess(p) => process::insert(tx, p)?,
+        StateMutation::EndProcess { process_id, end } => {
+            // One sandbox confines one process in this build, so the process
+            // ending ends the sandbox, in the same commit.
+            let sandbox_id = process::end(tx, *process_id, end, now)?;
+            sandbox::end(tx, sandbox_id, now)?;
+        }
         StateMutation::InsertTaskConstraint(c) => constraint::insert(tx, c)?,
         StateMutation::RevokeWorkspaceTrust { trust_id } => trust::revoke(tx, *trust_id, now)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,

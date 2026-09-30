@@ -27,8 +27,9 @@ pub use payload::{
     ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
     InferenceInvocationCompleted, InferenceInvocationStarted, MAX_INLINE_CONTENT_BYTES,
     OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
-    RouteSelected, SessionCreated, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnStarted,
-    UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated, TaskStateUpdated,
+    ToolCallRequested, TurnCompleted, TurnStarted, UserMessageReceived, WorkspaceTrustGranted,
+    WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

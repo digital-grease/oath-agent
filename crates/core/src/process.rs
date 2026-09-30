@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentId, ArtifactId, ProcessId, SandboxId, TaskId, WorkspaceId};
+use crate::ids::{AgentId, ArtifactId, OperationId, ProcessId, SandboxId, TaskId, WorkspaceId};
 use crate::time::Timestamp;
 
 /// How durable a registered host process is.
@@ -54,9 +54,9 @@ pub struct SupervisorIdentity {
 ///
 /// PROVISIONAL. The field; the topologies as a conceptual list ("may be"), so this is
 /// an open list read from open language, not a closed vocabulary. The three below are
-/// that list and nothing more. Which of them this build actually offers is settled by
-/// the process supervisor when it lands, and a fourth arriving is a change to this
-/// enum rather than to a decision.
+/// that list and nothing more, and a fourth arriving is a change to this enum rather
+/// than to a decision. The supervisor offers [`SupervisorBackend::DaemonService`]:
+/// one supervisor serves the host runtime the daemon owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -81,14 +81,27 @@ pub enum ProcessStatus {
     Running,
     /// Alive but idle.
     Waiting,
-    /// Exited with a status.
+    /// Exited on its own, with an exit code.
     Exited,
-    /// Failed to run.
+    /// Ended by a signal the supervisor did not send, or could not be waited
+    /// for.
     Failed,
-    /// Terminated by request.
+    /// Ended by the supervisor: a timeout or a cancellation. A kill is this
+    /// status, not an event of its own.
     Cancelled,
     /// The supervisor can no longer confirm its state.
     Lost,
+}
+
+impl ProcessStatus {
+    /// Whether the process has finished and will not change again.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Exited | Self::Failed | Self::Cancelled | Self::Lost
+        )
+    }
 }
 
 /// A command as an executable plus an argument vector.
@@ -124,6 +137,11 @@ pub struct Process {
     /// case is not a `Process` with fields unset: a raw descendant is an
     /// unregistered `EPHEMERAL_DESCENDANT` child with no handle.
     pub sandbox_id: SandboxId,
+    /// The operation that ran it.
+    ///
+    /// Always set for an `exec`. Optional because a process something other
+    /// than an operation launches, such as a persistent kernel, has none.
+    pub operation_id: Option<OperationId>,
     /// What was run.
     pub command: CommandLine,
     /// How durable it is.

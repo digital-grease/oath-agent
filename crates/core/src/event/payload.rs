@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::envelope::{EventType, SchemaVersion};
+use crate::artifact::ContentDigest;
 use crate::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, Capability, CapabilityGrant,
     DelegationPolicy, DenialReason, GrantConstraints, GrantIssuer, GrantLifetime, GrantSubject,
@@ -26,10 +27,13 @@ use crate::capability::{
 use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextDemandId, ContextManifestId, DeploymentId,
     EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId, PolicyRuleId,
-    PrincipalId, RouteDecisionId, SessionId, TaskId, TurnId, WorkspaceTrustId,
+    PrincipalId, ProcessId, RouteDecisionId, SandboxId, SessionId, TaskId, TurnId,
+    WorkspaceTrustId,
 };
 use crate::inference::{FinishReason, ReasoningIntensity, StructuredOutputMechanism, Usage};
 use crate::operation::{OperationStatus, RecoveryStrategy};
+use crate::process::{CommandLine, ProcessLifecycleClass, ProcessStatus};
+use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
@@ -716,6 +720,77 @@ pub struct WorkspaceTrustRevoked {
     pub trust_id: WorkspaceTrustId,
 }
 
+/// A registered process launched inside its sandbox.
+///
+/// Registers the `Process` at `RUNNING` and its `Sandbox` at `ACTIVE`, in the
+/// same commit. On the stream of the operation that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProcessStarted {
+    /// The process.
+    pub process_id: ProcessId,
+    /// The sandbox confining it.
+    pub sandbox_id: SandboxId,
+    /// The mechanism that enforces the sandbox.
+    pub backend: SandboxBackendKind,
+    /// The digest of the sandbox's spec, which the `sandboxes` row holds whole.
+    pub spec_digest: ContentDigest,
+    /// What was run.
+    pub command: CommandLine,
+    /// How durable it is. `ATTACHED` for every `exec`.
+    pub lifecycle_class: ProcessLifecycleClass,
+    /// The operation that ran it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+}
+
+/// A registered process reached a terminal status.
+///
+/// Ends the sandbox in the same commit. A kill is recorded here, as
+/// `CANCELLED`, and has no event of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProcessEnded {
+    /// The process.
+    pub process_id: ProcessId,
+    /// `EXITED`, `FAILED` or `CANCELLED`.
+    pub status: ProcessStatus,
+    /// The exit code, when it exited on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Captured stdout, when it was large enough to become an artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_artifact_id: Option<ArtifactId>,
+    /// Captured stderr, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_artifact_id: Option<ArtifactId>,
+}
+
+/// The host refused to launch a process it could not confine.
+///
+/// Fails closed and registers no process. On the task's stream, like
+/// `capability.denied`, and caused by the event that requested the operation
+/// it refused. The backend's own diagnostic is not recorded, because it can
+/// name host paths; it goes to the host's log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SandboxDenied {
+    /// The agent whose process was refused.
+    pub agent_id: AgentId,
+    /// The task it was working on.
+    pub task_id: TaskId,
+    /// The mechanism that could not enforce it.
+    pub backend: SandboxBackendKind,
+    /// Why.
+    pub reason: SandboxDenialReason,
+    /// The digest of the spec that could not be enforced, when one was derived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<ContentDigest>,
+    /// The operation it refused, when the launch belonged to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -812,6 +887,15 @@ pub enum DomainEvent {
     /// See [`CapabilityApprovalRequired`].
     #[serde(rename = "capability.approval_required")]
     CapabilityApprovalRequired(CapabilityApprovalRequired),
+    /// See [`ProcessStarted`].
+    #[serde(rename = "process.started")]
+    ProcessStarted(ProcessStarted),
+    /// See [`ProcessEnded`].
+    #[serde(rename = "process.ended")]
+    ProcessEnded(ProcessEnded),
+    /// See [`SandboxDenied`].
+    #[serde(rename = "sandbox.denied")]
+    SandboxDenied(SandboxDenied),
 }
 
 impl DomainEvent {
@@ -861,6 +945,9 @@ impl DomainEvent {
             Self::WorkspaceTrustRevoked(_) => "workspace.trust.revoked",
             Self::CapabilityDenied(_) => "capability.denied",
             Self::CapabilityApprovalRequired(_) => "capability.approval_required",
+            Self::ProcessStarted(_) => "process.started",
+            Self::ProcessEnded(_) => "process.ended",
+            Self::SandboxDenied(_) => "sandbox.denied",
         }
     }
 
@@ -884,6 +971,15 @@ impl DomainEvent {
             Self::AssistantMessageCompleted(e) => Some(&e.content),
             Self::ToolCallRequested(e) => Some(&e.arguments),
             Self::OperationCompleted(e) => Some(&e.observation),
+            // Not content, but artifacts all the same: the event that names
+            // them must declare them, like any other reference.
+            Self::ProcessEnded(e) => {
+                return e
+                    .stdout_artifact_id
+                    .into_iter()
+                    .chain(e.stderr_artifact_id)
+                    .collect();
+            }
             _ => None,
         };
         content
@@ -1078,14 +1174,115 @@ mod tests {
                 rule_id: PolicyRuleId::generate(),
                 operation_id: None,
             }),
+            DomainEvent::OperationAuthorized(OperationAuthorized {
+                operation_id: OperationId::generate(),
+                capabilities: vec!["process.exec".parse().unwrap()],
+                grant_ids: vec![GrantId::generate()],
+            }),
+            DomainEvent::ProcessStarted(ProcessStarted {
+                process_id: ProcessId::generate(),
+                sandbox_id: SandboxId::generate(),
+                backend: SandboxBackendKind::Bubblewrap,
+                spec_digest: digest(),
+                command: CommandLine {
+                    program: "cargo".into(),
+                    args: vec!["test".into()],
+                },
+                lifecycle_class: ProcessLifecycleClass::Attached,
+                operation_id: Some(OperationId::generate()),
+            }),
+            DomainEvent::ProcessEnded(ProcessEnded {
+                process_id: ProcessId::generate(),
+                status: ProcessStatus::Exited,
+                exit_code: Some(0),
+                stdout_artifact_id: Some(ArtifactId::generate()),
+                stderr_artifact_id: None,
+            }),
+            DomainEvent::SandboxDenied(SandboxDenied {
+                agent_id: AgentId::generate(),
+                task_id: TaskId::generate(),
+                backend: SandboxBackendKind::Bubblewrap,
+                reason: SandboxDenialReason::BackendUnavailable,
+                spec_digest: None,
+                operation_id: Some(OperationId::generate()),
+            }),
         ]
+    }
+
+    fn digest() -> ContentDigest {
+        ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![7; 32]).unwrap()
+    }
+
+    #[test]
+    fn every_variant_is_listed() {
+        // `all_variants` feeds the catalog tests, so a variant missing from it
+        // escapes them: `operation.authorized` did, until this test. The match
+        // has no wildcard, so a new variant does not compile here until it has
+        // an arm, and the count then fails until it is listed.
+        fn ordinal(event: &DomainEvent) -> usize {
+            match event {
+                DomainEvent::SessionCreated(_) => 0,
+                DomainEvent::UserMessageReceived(_) => 1,
+                DomainEvent::TurnStarted(_) => 2,
+                DomainEvent::ContextDemandPlanned(_) => 3,
+                DomainEvent::RouteSelected(_) => 4,
+                DomainEvent::ContextCompilationStarted(_) => 5,
+                DomainEvent::ContextCompiled(_) => 6,
+                DomainEvent::InferenceInvocationStarted(_) => 7,
+                DomainEvent::InferenceInvocationCompleted(_) => 8,
+                DomainEvent::ToolCallRequested(_) => 9,
+                DomainEvent::OperationAuthorized(_) => 10,
+                DomainEvent::OperationStarted(_) => 11,
+                DomainEvent::OperationCompleted(_) => 12,
+                DomainEvent::OperationFailed(_) => 13,
+                DomainEvent::TaskStateUpdated(_) => 14,
+                DomainEvent::AssistantMessageCompleted(_) => 15,
+                DomainEvent::TurnCompleted(_) => 16,
+                DomainEvent::CapabilityGrantIssued(_) => 17,
+                DomainEvent::CapabilityGrantConsumed(_) => 18,
+                DomainEvent::CapabilityGrantRevoked(_) => 19,
+                DomainEvent::PolicyRuleCreated(_) => 20,
+                DomainEvent::ApprovalRequested(_) => 21,
+                DomainEvent::ApprovalGranted(_) => 22,
+                DomainEvent::ApprovalDenied(_) => 23,
+                DomainEvent::ApprovalExpired(_) => 24,
+                DomainEvent::ApprovalCancelled(_) => 25,
+                DomainEvent::WorkspaceTrustGranted(_) => 26,
+                DomainEvent::WorkspaceTrustRevoked(_) => 27,
+                DomainEvent::CapabilityDenied(_) => 28,
+                DomainEvent::CapabilityApprovalRequired(_) => 29,
+                DomainEvent::ProcessStarted(_) => 30,
+                DomainEvent::ProcessEnded(_) => 31,
+                DomainEvent::SandboxDenied(_) => 32,
+            }
+        }
+        let listed: std::collections::BTreeSet<usize> =
+            all_variants().iter().map(ordinal).collect();
+        assert_eq!(listed.len(), 33);
+    }
+
+    #[test]
+    fn a_process_that_ended_declares_its_output_artifacts() {
+        // An event that names an artifact declares it, so the writer can refuse
+        // one that points at nothing.
+        let stdout = ArtifactId::generate();
+        let stderr = ArtifactId::generate();
+        let ended = DomainEvent::ProcessEnded(ProcessEnded {
+            process_id: ProcessId::generate(),
+            status: ProcessStatus::Exited,
+            exit_code: Some(1),
+            stdout_artifact_id: Some(stdout),
+            stderr_artifact_id: Some(stderr),
+        });
+        assert_eq!(ended.referenced_artifacts(), vec![stdout, stderr]);
     }
 
     #[test]
     fn the_emitted_event_set_is_complete() {
-        // Event model: the sixteen events, and the thirteen authority, trust
-        // and broker-decision rows now writes.
-        assert_eq!(all_variants().len(), 29);
+        // Event model: the sixteen events, and the seventeen authority, trust,
+        // broker-decision, operation-authorization, process and sandbox rows
+        // now writes.
+        assert_eq!(all_variants().len(), 33);
     }
 
     #[test]
@@ -1133,10 +1330,14 @@ mod tests {
                 "inference.invocation.completed",
                 "inference.invocation.started",
                 "inference.route.selected",
+                "operation.authorized",
                 "operation.completed",
                 "operation.failed",
                 "operation.started",
                 "policy.rule.created",
+                "process.ended",
+                "process.started",
+                "sandbox.denied",
                 "session.assistant_message.completed",
                 "session.created",
                 "session.user_message.received",
@@ -1174,6 +1375,8 @@ mod tests {
                         | "approval"
                         | "policy"
                         | "workspace"
+                        | "process"
+                        | "sandbox"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

@@ -291,13 +291,22 @@ pub const WITHHELD: &[&str] = &[
     // needs.
     "workspace.trust.granted",
     "workspace.trust.revoked",
+    // ── Processes and sandboxes, emitted ─────────────────── A registered
+    // process's life and a refusal to launch one. Withheld because they carry a
+    // sandbox spec digest, a backend name and a command line: how this host
+    // confines code is infrastructure off the wire, and a command line can
+    // carry whatever the model put in it. A client that wants to show a command
+    // running has the tool-call events it is sent, which say the same thing at
+    // the level of the conversation.
+    "process.started",
+    "process.ended",
+    "sandbox.denied",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
     // decision about every catalogued event, not only the ones that happen to
     // exist. Recording the default now is what stops the work that emits them
     // from exposing them by not thinking about it.
-    "sandbox.denied",
     "secret.reveal.requested",
 ];
 
