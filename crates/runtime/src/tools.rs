@@ -505,12 +505,13 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: &str) -> Result<T, Capabilit
 /// [`OperationStatus::Failed`] is a promise — "the effect definitely did not
 /// happen" — and a timeout cannot make it.
 ///
-/// A timed-out `exec` is the case that matters. Tokio's `kill_on_drop` signals
-/// only the direct child, so a descendant it spawned can still be running, and
-/// one was observed touching the workspace three seconds after the call
-/// returned. The command may have done its work, may have done half of it, or
-/// may have done none; the runtime does not know, and `UNKNOWN` is the answer
-/// that says so. That is also what puts the row in
+/// A timed-out `exec` is the case that matters. The supervisor ends the whole
+/// sandbox before it reports, so nothing is still running, but what the
+/// command did before it was stopped is not known: it may have done its work,
+/// half of it, or none. The runtime does not know, and `UNKNOWN` is the answer
+/// that says so. (Before the sandbox it was worse: only the direct child was
+/// signalled, and a descendant was once observed touching the workspace three
+/// seconds after the call returned.) That is also what puts the row in
 /// [`oath_store::repository::operation::list_unsettled`], where recovery looks.
 ///
 /// Everything else is a definite failure: a refusal never ran, a missing path
@@ -532,8 +533,9 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         "patch" => RecoveryStrategy::JournalReconcile,
         // Fail closed. Some commands are safe to re-run and the runtime cannot
         // tell which, so an interrupted `exec` is an ambiguous non-idempotent
-        // effect blindly retrying one. The design process supervisor can do
-        // better, because it will know what it started.
+        // effect blindly retrying one. The supervisor now records what it
+        // started; using that to recover belongs to supervisor recovery, not
+        // here.
         _ => RecoveryStrategy::NonIdempotentAmbiguous,
     }
 }

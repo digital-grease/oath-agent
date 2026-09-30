@@ -1753,8 +1753,9 @@ fn a_run_record_says_no_more_about_context_than_its_reader_may_see() {
 
 #[test]
 fn no_process_may_run_in_a_lab_that_keeps_held_out_material() {
-    // With no sandbox, a process can read held-out files off disk whatever the
-    // capability check says. So none runs where they are kept.
+    // Written when a process ran unconfined and could read held-out files off
+    // disk whatever the capability check said. A process is now confined to
+    // its workspace, and the refusal stays until relaxing it is decided.
     let dir = tempfile::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let exec = variant(

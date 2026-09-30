@@ -568,7 +568,67 @@ impl PolicyBroker {
     }
 }
 
+impl PolicyBroker {
+    /// Whether a grant held now answers `request` without being spent.
+    ///
+    /// The same questions [`PolicyBroker::decide`] asks, in the same order,
+    /// with every effect removed: no spending, no minting, no event. A store
+    /// that cannot be read holds nothing.
+    fn standing(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        let reader = self.db.reader()?;
+        let rules = policy::list_for_capability(&reader, &request.capability)?;
+        let evaluation = evaluate(
+            &rules,
+            &PolicySubject {
+                principal_id: request.principal_id,
+                session_id: request.session_id,
+                task_id: Some(request.task_id),
+                workspace_id: request.workspace_id,
+                capability: &request.capability,
+                resource_scope: &request.resource_scope,
+            },
+        );
+        if let PolicyVerdict::Deny { .. } = evaluation.verdict {
+            return Ok(false);
+        }
+        let stored =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let now = self.clock.now();
+        for grant in self.host_grants.iter().chain(stored.iter()) {
+            if !eligible(grant, &evaluation.verdict) || mismatch(grant, request, now).is_some() {
+                continue;
+            }
+            let standing = match grant.lifetime {
+                GrantLifetime::Session
+                | GrantLifetime::TimeLease
+                | GrantLifetime::PersistentPolicyDerived => true,
+                GrantLifetime::Task => self.task_grant_is_live(grant, request).is_ok(),
+                // Spent by the operation it authorizes, or bounded by one this
+                // query does not name.
+                _ => false,
+            };
+            let chain_live =
+                grant.parent_grant_id.is_none() || matches!(self.chain_is_live(grant), Ok(true));
+            if standing && chain_live {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl CapabilityBroker for PolicyBroker {
+    fn holds(&self, request: &CapabilityRequest) -> bool {
+        if !self.supported.contains(&request.capability) {
+            return false;
+        }
+        self.standing(request).unwrap_or_else(|error| {
+            tracing::warn!(%error, capability = %request.capability,
+                "authority state unavailable; holding nothing");
+            false
+        })
+    }
+
     fn authorize(&self, request: &CapabilityRequest) -> AuthorizationDecision {
         if !self.supported.contains(&request.capability) {
             return AuthorizationDecision::Unsupported;

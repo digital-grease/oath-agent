@@ -46,15 +46,17 @@ use crate::turn::Cancellation;
 /// How processes a lab runs are isolated.
 ///
 /// The design makes a process a pinned dependency only when it runs
-/// hermetically over pinned inputs. This baseline has no hermetic process
-/// backend (the Linux sandbox is later work), so a lab's processes run on the
-/// host, and a run that executes one is hybrid. The variant for a hermetic
-/// backend arrives with the backend, not before: a lab that could claim one
-/// without it would be claiming a closure it does not have.
+/// hermetically over pinned inputs. Every process runs in a sandbox, but the
+/// sandbox shows it the host's live system files and toolchain, which nothing
+/// pins, so a run that executes one is still hybrid. The variant for a hermetic
+/// backend, one over a pinned system snapshot, arrives with that backend, not
+/// before: a lab that could claim one without it would be claiming a closure it
+/// does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcessIsolation {
-    /// On the host, with its environment, toolchain and network.
+    /// Over the host's live system files and toolchain. Sandboxed, with no
+    /// network and no host environment, but not pinned.
     Host,
 }
 
@@ -227,12 +229,13 @@ impl Lab {
                 return Err(EvalError::NotFound);
             }
         }
-        // A process runs on the host with no sandbox to confine it, so it can
-        // read anything the host user can, held-out material on disk included.
-        // While that is so, no process may run where held-out material is kept
-        // or is being evaluated: the agent under evaluation must not have
-        // authority to read it, and a capability check cannot stop a process
-        // that is not confined.
+        // This refusal was written when a process ran unconfined and could
+        // read anything the host user could, held-out material on disk
+        // included. A process sees only its workspace, so held-out material
+        // outside the workspace is out of its reach. The refusal stays until
+        // relaxing it is decided rather than assumed: the agent under
+        // evaluation must not have authority to read held-out material, and
+        // this is the conservative side of that rule.
         let runs_processes = variant.granted_capabilities.iter().any(|c| {
             c.parse::<oath_core::capability::Capability>()
                 .is_ok_and(|c| c.namespace() == CapabilityNamespace::Process)
@@ -396,7 +399,8 @@ impl Lab {
                 ProcessIsolation::Host => DependencyEntry {
                     dependency: Dependency::ProcessExecution,
                     closure: Closure::Unpinned,
-                    basis: "executed on the host, with its environment, toolchain and network"
+                    basis: "executed over the host's live system files and toolchain, \
+                            which nothing pins"
                         .to_owned(),
                 },
             });

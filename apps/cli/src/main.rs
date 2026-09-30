@@ -186,8 +186,9 @@ struct RunArgs {
     ///
     /// Authority is decided per invocation, because grants are not persisted.
     /// Omitting this grants the whole set tools need, including `process.exec`,
-    /// which is unsandboxed; pass `--allow` to narrow it. Whatever is granted
-    /// is printed before anything runs.
+    /// whose processes run in a sandbox showing them only what the other grants
+    /// allow; pass `--allow` to narrow it. Whatever is granted is printed
+    /// before anything runs.
     #[arg(long, value_name = "CAPABILITY", value_delimiter = ',')]
     allow: Vec<String>,
 }

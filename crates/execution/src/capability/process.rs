@@ -3,44 +3,42 @@
 //! The design defines `exec` and asks for the argument-vector form as the
 //! preferred API; in the first batch to implement.
 //!
-//! # What does not do
+//! # Two planes
 //!
-//! No sandbox. The design requires two enforcement planes and only one of them —
-//! the capability broker — exists, which is where places the Linux sandbox
-//! backend and the process supervisor. A caller reaching this code has been
-//! authorized for `process.exec` and the child then runs with the host's own
-//! privileges. That is sequencing, not an oversight, and it is why
-//! `process.exec` is a grant a host mints deliberately rather than one an agent
-//! holds by default.
+//! The design requires both, both run. The broker authorizes `process.exec`;
+//! then the process supervisor runs the command inside an OS sandbox whose view
+//! is derived from the grants the agent holds ([`crate::sandbox`]). Authority to
+//! run a program is not authority over the host: what the program can see and
+//! change is what the agent's filesystem grants would let it see and change,
+//! minus `.git`, with no network, no host environment and no host HOME.
 //!
-//! What this build *does* do is refuse to make the gap wider than:
+//! A host that cannot build the sandbox runs nothing. The refusal is recorded
+//! as `sandbox.denied` and returned as [`CapabilityError::SandboxDenied`];
+//! there is no unconfined fallback (invariant 7).
 //!
-//! * the child's environment is constructed rather than inherited, so a host
-//!   secret in the parent's environment does not reach it. And the secret
-//!   sanitization own the real version; passing the whole parent environment in
-//!   the meantime would be a leak this milestone introduced rather than one it
-//!   inherited;
+//! # What this does not do
+//!
 //! * `env_refs` and `grants` parameters are absent, because the first needs the
-//!   secret broker and the second needs the approval path;
+//!   secret broker and the second needs per-process elevation;
 //! * String-shell form is absent. It is "semantically distinct", and the
-//!   distinction is that a shell re-parses its argument — which is a different
+//!   distinction is that a shell re-parses its argument, which is a different
 //!   security question, taken deliberately or not at all;
 //! * long-running and interactive processes are absent: a one-shot child that is
-//!   waited for has no lifecycle to supervise.
+//!   waited for has no lifecycle beyond the one `process.started` and
+//!   `process.ended` record.
 
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
-use oath_core::artifact::ArtifactKind;
 use oath_core::capability::Capability;
-use oath_store::artifact::ArtifactStore;
+use oath_core::process::CommandLine;
 use serde::{Deserialize, Serialize};
 
-use super::{Authorization, CapabilityContext, ResultPayload, classify, truncate_on_char_boundary};
+use super::{Authorization, CapabilityContext, ResultPayload, truncate_on_char_boundary};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
+use crate::sandbox::{HOME_TARGET, WORKSPACE_TARGET, WorkspaceAccess, workspace_path};
+use crate::supervisor::{Launch, MAX_CAPTURED_OUTPUT_BYTES, ProcessSupervisor};
 use crate::workspace::WorkspaceRoot;
 
 /// How long a child runs when the caller names no limit.
@@ -153,12 +151,13 @@ fn exec_capability() -> Capability {
         .expect("process.exec is a valid capability")
 }
 
-/// The local implementation.
+/// The local implementation: authority from the broker, confinement from the
+/// supervisor.
 #[derive(Debug)]
 pub struct LocalProcess {
     root: WorkspaceRoot,
     broker: Arc<dyn CapabilityBroker>,
-    artifacts: Arc<dyn ArtifactStore>,
+    supervisor: Arc<ProcessSupervisor>,
 }
 
 impl LocalProcess {
@@ -167,73 +166,56 @@ impl LocalProcess {
     pub fn new(
         root: WorkspaceRoot,
         broker: Arc<dyn CapabilityBroker>,
-        artifacts: Arc<dyn ArtifactStore>,
+        supervisor: Arc<ProcessSupervisor>,
     ) -> Self {
         Self {
             root,
             broker,
-            artifacts,
+            supervisor,
         }
     }
-}
 
-/// The most of each stream this build holds in memory.
-///
-/// **Provisional.** Large results become artifacts and fixes no number, and the
-/// artifact is the whole point — but the artifact is built from bytes that were
-/// in memory first, so without a cap the only bound on a child's output is the
-/// timeout. `head -c 1000000000 /dev/zero` took resident memory from 5 MiB to
-/// 962 MiB to show the model two kilobytes. 4 MiB keeps a long build log whole
-/// and makes an unbounded producer survivable.
-pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-
-/// Read a pipe to EOF, keeping at most `limit` bytes and counting the rest.
-///
-/// Draining past the cap rather than stopping at it is deliberate: a child whose
-/// pipe fills blocks forever and would be killed by the timeout instead of
-/// finishing, which turns a chatty command into an ambiguous outcome. The count
-/// is returned so the summary can say what was dropped rather than quietly
-/// presenting a prefix as the whole.
-async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>, limit: usize) -> (Vec<u8>, u64) {
-    use tokio::io::AsyncReadExt as _;
-
-    let Some(mut pipe) = pipe else {
-        return (Vec::new(), 0);
-    };
-    let mut kept = Vec::new();
-    let mut total = 0u64;
-    let mut buffer = [0u8; 8192];
-    loop {
-        match pipe.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                total += read as u64;
-                if kept.len() < limit {
-                    let room = limit - kept.len();
-                    kept.extend_from_slice(&buffer[..read.min(room)]);
-                }
+    /// The directory inside the sandbox that `request.cwd` names.
+    fn sandbox_cwd(
+        &self,
+        request: &ExecRequest,
+        access: WorkspaceAccess,
+    ) -> CapabilityResult<String> {
+        let Some(relative) = &request.cwd else {
+            return Ok(match access {
+                WorkspaceAccess::Hidden => HOME_TARGET.to_owned(),
+                _ => WORKSPACE_TARGET.to_owned(),
+            });
+        };
+        if access == WorkspaceAccess::Hidden {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "cwd names a workspace directory, and this agent holds no \
+                         filesystem.read, so the workspace is not visible to the process"
+                    .to_owned(),
+            });
+        }
+        let resolved = self.root.resolve(relative)?;
+        if !resolved.is_dir() {
+            return Err(CapabilityError::PathNotFound {
+                path: relative.clone(),
+            });
+        }
+        let inside = self.root.relativize(&resolved).ok_or_else(|| {
+            CapabilityError::PathOutsideWorkspace {
+                path: relative.clone(),
             }
-        }
+        })?;
+        Ok(workspace_path(&inside))
     }
-    (kept, total)
 }
 
-/// The environment a child is given.
+/// The longest command this build registers, in bytes of program and
+/// arguments together.
 ///
-/// Constructed, not inherited. The design owns secret environment sanitization;
-/// until it lands, the conservative direction is to pass nothing that was not
-/// deliberately chosen. `PATH` is needed to find a program at all, `HOME` and
-/// `LANG` because ordinary build tools misbehave without them.
-fn child_environment() -> Vec<(String, String)> {
-    ["PATH", "HOME", "LANG"]
-        .into_iter()
-        .filter_map(|name| {
-            std::env::var(name)
-                .ok()
-                .map(|value| (name.to_owned(), value))
-        })
-        .collect()
-}
+/// **Provisional.** The command is recorded whole in `process.started` and the
+/// `processes` row, and an event payload is bounded. 16 KiB is far beyond any
+/// command a person would type and a quarter of the payload bound.
+pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
 #[async_trait]
 impl ProcessCapability for LocalProcess {
@@ -258,87 +240,52 @@ impl ProcessCapability for LocalProcess {
                 detail: "the program name is empty".to_owned(),
             });
         }
+        let command_bytes: usize = request.argv.iter().map(String::len).sum();
+        if command_bytes > MAX_COMMAND_BYTES {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!(
+                    "the command is {command_bytes} bytes; the limit is {MAX_COMMAND_BYTES}"
+                ),
+            });
+        }
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
             return Err(CapabilityError::InvalidArguments {
                 detail: format!("timeout must be between 1 and {MAX_TIMEOUT_MS} milliseconds"),
             });
         }
-        let cwd = match &request.cwd {
-            Some(relative) => self.root.resolve(relative)?,
-            None => self.root.path().to_path_buf(),
-        };
 
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(arguments)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(child_environment())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let context = *authorization.context();
+        let access = WorkspaceAccess::derive(self.broker.as_ref(), &context);
+        let cwd = self.sandbox_cwd(request, access)?;
 
-        let started = Instant::now();
-        let mut child = command
-            .spawn()
-            .map_err(|e| CapabilityError::ProcessFailed {
-                detail: format!("could not start {program}: {e}"),
-            })?;
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let supervised = self
+            .supervisor
+            .run(Launch {
+                context: &context,
+                access,
+                workspace_root: self.root.path(),
+                cwd,
+                command: CommandLine {
+                    program: program.clone(),
+                    args: arguments.to_vec(),
+                },
+                timeout: std::time::Duration::from_millis(timeout_ms),
+            })
+            .await?;
+        if supervised.timed_out() {
+            // The sandbox, and everything in it, has ended. What it did before
+            // it ended is not known, which is why a timed-out operation is
+            // `UNKNOWN` rather than `FAILED`.
+            return Err(CapabilityError::Timeout {
+                after_ms: timeout_ms,
+            });
+        }
 
-        // Both pipes are drained concurrently with the wait. Reading one and then
-        // the other deadlocks as soon as the child fills the pipe nobody is
-        // reading, and waiting before reading deadlocks the same way.
-        let run = async {
-            tokio::join!(
-                capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES),
-                capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES),
-                child.wait(),
-            )
-        };
-        let waited = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), run).await;
-        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-
-        let ((out, out_total), (err, err_total), status) = match waited {
-            Ok((out, err, Ok(status))) => (out, err, status),
-            Ok((_, _, Err(e))) => {
-                return Err(CapabilityError::ProcessFailed {
-                    detail: format!("{program} could not be waited for: {e}"),
-                });
-            }
-            Err(_) => {
-                // Dropping the child signals it, but `kill_on_drop` reaches only
-                // the *direct* child: anything it spawned survives, and a
-                // descendant can still touch the workspace after this call has
-                // returned. That is why a timed-out operation is recorded as
-                // `UNKNOWN` rather than `FAILED` — the effect is not known not to
-                // have happened. Reaping a whole process tree needs the
-                // supervisor.
-                return Err(CapabilityError::Timeout {
-                    after_ms: timeout_ms,
-                });
-            }
-        };
+        let (out, err) = &supervised.kept;
+        let (out_total, err_total) = supervised.produced;
         let truncated = out_total > out.len() as u64 || err_total > err.len() as u64;
-
-        let stdout = classify(
-            &out,
-            ArtifactKind::ProcessStdout,
-            "text/plain",
-            &self.artifacts,
-        )?;
-        let stderr = classify(
-            &err,
-            ArtifactKind::ProcessStderr,
-            "text/plain",
-            &self.artifacts,
-        )?;
-        let exit_code = status.code();
-
-        let mut summary = summarize(program, exit_code, &out, &err);
+        let mut summary = summarize(program, supervised.exit_code, out, err);
         if truncated {
             summary.push_str(&format!(
                 "\n(output truncated: {out_total} bytes stdout and {err_total} bytes stderr \
@@ -348,12 +295,12 @@ impl ProcessCapability for LocalProcess {
 
         Ok(ExecOutcome {
             program: program.clone(),
-            exit_code,
-            duration_ms,
+            exit_code: supervised.exit_code,
+            duration_ms: supervised.duration_ms,
             timed_out: false,
             summary,
-            stdout,
-            stderr,
+            stdout: supervised.stdout,
+            stderr: supervised.stderr,
         })
     }
 }
@@ -393,27 +340,6 @@ fn summarize(program: &str, exit_code: Option<i32>, stdout: &[u8], stderr: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_child_environment_is_built_rather_than_inherited() {
-        // A host secret in the parent's environment must not reach a child
-        // merely because the child was allowed to run. The design owns the real
-        // sanitizer; an allowlist is the conservative default until then, and
-        // the assertion is that it *is* an allowlist — every name the child
-        // receives was chosen here, so a variable nobody chose cannot appear
-        // however the parent was started.
-        let chosen = child_environment();
-        assert!(
-            chosen
-                .iter()
-                .all(|(name, _)| matches!(name.as_str(), "PATH" | "HOME" | "LANG")),
-            "an inherited environment would carry names this list does not: {chosen:?}"
-        );
-        assert!(
-            std::env::vars().count() > chosen.len(),
-            "the parent's environment is larger than what is passed on"
-        );
-    }
 
     #[test]
     fn a_summary_quotes_the_tail_where_the_error_is() {

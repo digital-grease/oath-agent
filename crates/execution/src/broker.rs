@@ -106,6 +106,23 @@ impl AuthorizationDecision {
 pub trait CapabilityBroker: Send + Sync + std::fmt::Debug {
     /// Decide whether `request` may proceed.
     fn authorize(&self, request: &CapabilityRequest) -> AuthorizationDecision;
+
+    /// Whether standing authority already covers `request`, without
+    /// exercising it.
+    ///
+    /// The sandbox's question: which parts of the workspace a process may see
+    /// is derived from the grants held, and deriving a view is not a request
+    /// for authority. So this spends nothing, mints nothing, asks nobody and
+    /// records nothing. Only a grant the broker would honour as it stands
+    /// counts: not a one-use grant, which one operation spends; not a policy
+    /// rule that would mint on demand and has not; not a capability awaiting
+    /// approval.
+    ///
+    /// The default is `false`, which fails closed: a broker that cannot answer
+    /// yields the narrowest sandbox.
+    fn holds(&self, _request: &CapabilityRequest) -> bool {
+        false
+    }
 }
 
 /// A broker that refuses everything.
@@ -169,6 +186,12 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_default_broker_holds_nothing() {
+        // A broker that cannot answer yields the narrowest sandbox.
+        assert!(!DenyAllBroker.holds(&request("filesystem.read")));
     }
 
     #[test]

@@ -10,29 +10,35 @@
 //! Deterministic: identifiers come from a seeded generator, time from a fixed
 //! clock, and the workspace from a temporary directory.
 
+mod common;
+
 use std::sync::Arc;
 
+use common::World;
 use oath_core::capability::{
     Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
     GrantStatus, GrantSubject, ResourceScope,
 };
-use oath_core::ids::{AgentId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId};
-use oath_core::testing::DeterministicWorld;
+use oath_core::ids::{GrantId, PolicyRuleId};
 use oath_core::time::{Clock, FixedClock, Timestamp};
 use oath_execution::capability::filesystem::{
     FilesystemCapability, LocalFilesystem, PatchOperation, PatchRequest, ReadRequest, SearchRequest,
 };
 use oath_execution::capability::process::{ExecRequest, LocalProcess, ProcessCapability};
 use oath_execution::{
-    CapabilityBroker, CapabilityContext, CapabilityError, PolicyBroker, ResultPayload,
-    SupportedCapabilities, WorkspaceRoot,
+    BubblewrapBackend, CapabilityBroker, CapabilityContext, CapabilityError, PolicyBroker,
+    ProcessSupervisor, ResultPayload, SupportedCapabilities, WorkspaceRoot,
 };
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
-use oath_store::{Database, DatabaseConfig, EventWriter};
+use oath_store::{Database, EventWriter};
 
 /// A workspace, an artifact store, and a broker holding exactly `capabilities`.
+///
+/// Built on the shared [`World`], whose principal, session and task are
+/// committed, because a process's registration references its task (migration
+/// 0008).
 struct Fixture {
-    _dir: tempfile::TempDir,
+    world: World,
     root: WorkspaceRoot,
     broker: Arc<dyn CapabilityBroker>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -43,9 +49,8 @@ struct Fixture {
 
 impl Fixture {
     fn with(capabilities: &[&str]) -> Self {
-        let world = DeterministicWorld::new(11);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let workspace = dir.path().join("workspace");
+        let world = World::new();
+        let workspace = world.dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::create_dir(workspace.join("src")).unwrap();
         std::fs::write(
@@ -55,47 +60,35 @@ impl Fixture {
         .unwrap();
         std::fs::write(workspace.join("README.md"), "# demo\n\nadd numbers.\n").unwrap();
 
-        let db = Arc::new(
-            Database::open(DatabaseConfig::new(dir.path().join("state.db"))).expect("open db"),
-        );
-        let clock: Arc<FixedClock> = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
         let artifacts: Arc<dyn ArtifactStore> = Arc::new(
-            LocalCasArtifactStore::open(dir.path().join("artifacts"), db.clone(), clock.clone())
-                .expect("artifact store"),
+            LocalCasArtifactStore::open(
+                world.dir.path().join("artifacts"),
+                world.db.clone(),
+                world.clock.clone(),
+            )
+            .expect("artifact store"),
         );
-        let writer = Arc::new(EventWriter::new(
-            db.clone(),
-            clock.clone() as Arc<dyn Clock>,
-            16,
-        ));
-
         let context = CapabilityContext {
-            principal_id: world.next_id::<PrincipalId>(),
-            agent_id: world.next_id::<AgentId>(),
-            task_id: world.next_id::<TaskId>(),
-            session_id: world.next_id::<SessionId>(),
-            workspace_id: world.next_id::<WorkspaceId>(),
+            principal_id: world.principal_id,
+            agent_id: world.agent_id,
+            task_id: world.task_id,
+            session_id: world.session_id,
+            workspace_id: world.workspace_id,
             operation: None,
         };
         let grants: Vec<CapabilityGrant> = capabilities
             .iter()
-            .map(|name| grant(&context, name, world.next_id::<GrantId>()))
+            .map(|name| grant(&context, name, world.ids.next_id::<GrantId>()))
             .collect();
 
         Self {
             root: WorkspaceRoot::open(&workspace).expect("open workspace"),
-            broker: Arc::new(PolicyBroker::new(
-                db.clone(),
-                writer.clone(),
-                clock as Arc<dyn Clock>,
-                grants,
-                SupportedCapabilities::this_build(),
-            )),
-            db,
-            writer,
+            broker: Arc::new(world.broker(grants)),
+            db: world.db.clone(),
+            writer: world.writer.clone(),
             artifacts,
             context,
-            _dir: dir,
+            world,
         }
     }
 
@@ -111,7 +104,12 @@ impl Fixture {
         LocalProcess::new(
             self.root.clone(),
             Arc::clone(&self.broker),
-            Arc::clone(&self.artifacts),
+            Arc::new(ProcessSupervisor::new(
+                Arc::new(BubblewrapBackend::locate()),
+                Arc::clone(&self.writer),
+                Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
+                Arc::clone(&self.artifacts),
+            )),
         )
     }
 
@@ -123,7 +121,7 @@ impl Fixture {
 
     /// A path beside the workspace, outside the root.
     fn outside(&self, name: &str) -> std::path::PathBuf {
-        let outside = self._dir.path().join("outside");
+        let outside = self.world.dir.path().join("outside");
         std::fs::create_dir_all(&outside).expect("outside dir");
         outside.join(name)
     }
@@ -713,9 +711,13 @@ fn a_process_that_outruns_its_timeout_is_stopped() {
 }
 
 #[test]
-fn an_unrunnable_program_is_a_typed_failure() {
+fn an_unrunnable_program_is_a_result_as_it_would_be_in_a_shell() {
+    // Inside the sandbox the program is looked up by the process that sets
+    // its limits, which exits 127 when there is nothing to run, as a shell
+    // does. The sandbox started, so this is the command's result rather than
+    // a refusal, and certainly not a denial.
     let f = Fixture::with(&["process.exec"]);
-    let error = runtime()
+    let outcome = runtime()
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
@@ -724,17 +726,14 @@ fn an_unrunnable_program_is_a_typed_failure() {
                 timeout_ms: Some(5_000),
             },
         ))
-        .unwrap_err();
-    assert!(
-        matches!(error, CapabilityError::ProcessFailed { .. }),
-        "{error}"
-    );
-    assert!(!error.is_denial(), "a missing program is not a refusal");
+        .unwrap();
+    assert!(!outcome.succeeded());
+    assert_eq!(outcome.exit_code, Some(127), "{}", outcome.summary);
 }
 
 #[test]
 fn a_working_directory_outside_the_workspace_is_refused() {
-    let f = Fixture::with(&["process.exec"]);
+    let f = Fixture::with(&["process.exec", "filesystem.read"]);
     let error = runtime()
         .block_on(f.process().exec(
             &f.context,
@@ -747,6 +746,28 @@ fn a_working_directory_outside_the_workspace_is_refused() {
         .unwrap_err();
     assert!(
         matches!(error, CapabilityError::PathOutsideWorkspace { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_working_directory_is_refused_when_the_workspace_is_not_visible() {
+    // With no `filesystem.read` the workspace is not mounted, so there is no
+    // directory in it to run in, and the refusal says why rather than which
+    // paths exist.
+    let f = Fixture::with(&["process.exec"]);
+    let error = runtime()
+        .block_on(f.process().exec(
+            &f.context,
+            &ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
+                cwd: Some("src".into()),
+                timeout_ms: Some(5_000),
+            },
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(error, CapabilityError::InvalidArguments { .. }),
         "{error}"
     );
 }

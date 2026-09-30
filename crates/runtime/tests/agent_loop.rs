@@ -117,6 +117,16 @@ impl Harness {
         }
     }
 
+    /// This harness, on a host that cannot build a sandbox.
+    fn without_a_sandbox(mut self) -> Self {
+        self.runtime =
+            self.runtime
+                .with_sandbox_backend(Arc::new(oath_execution::BubblewrapBackend::at(
+                    "/nonexistent/bwrap",
+                )));
+        self
+    }
+
     /// A second runtime over the same database, as a restarted process would be.
     fn restart(&self, script: &str) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(
@@ -537,6 +547,109 @@ fn an_allowed_operation_is_authorized_before_it_starts_and_names_its_grant() {
     assert_eq!(authorized.1.grant_ids.len(), 1, "the grant is named");
     let requested = &events[position("tool.call.requested")];
     assert_eq!(authorized.0.causation_id, Some(requested.id));
+}
+
+#[test]
+fn an_exec_runs_as_a_registered_process_inside_its_operation() {
+    // Every `exec` registers an `ATTACHED` process linked to its operation,
+    // after the operation starts and before it completes, on the operation's
+    // own stream and caused by the call that asked for it.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "exec",
+            serde_json::json!({ "argv": ["sh", "-c", "exit 0"], "timeout_ms": 10000 }),
+        ),
+        text("ran it"),
+    ]));
+    let session = open(&h, "run");
+    let outcome = run(&h, session, "run it");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+
+    let events = h.all_events();
+    let position = |kind: &str| {
+        events
+            .iter()
+            .position(|e| e.event_type.as_str() == kind)
+            .unwrap_or_else(|| panic!("no {kind}"))
+    };
+    assert!(position("operation.authorized") < position("operation.started"));
+    assert!(position("operation.started") < position("process.started"));
+    assert!(position("process.started") < position("process.ended"));
+    assert!(position("process.ended") < position("operation.completed"));
+
+    let requested = &events[position("tool.call.requested")];
+    let DomainEvent::ToolCallRequested(call) = &requested.payload else {
+        unreachable!()
+    };
+    let started = &events[position("process.started")];
+    let DomainEvent::ProcessStarted(process) = &started.payload else {
+        unreachable!()
+    };
+    assert_eq!(process.operation_id, Some(call.operation_id));
+    assert_eq!(
+        started.stream,
+        oath_core::event::StreamRef::operation(call.operation_id)
+    );
+    assert_eq!(started.causation_id, Some(requested.id));
+    assert_eq!(
+        process.lifecycle_class,
+        oath_core::process::ProcessLifecycleClass::Attached
+    );
+}
+
+#[test]
+fn a_host_that_cannot_confine_a_process_fails_the_operation_and_says_why() {
+    // Invariant 7: nothing runs, the operation fails rather than ending
+    // ambiguous (it definitely did not happen), and the refusal names the
+    // operation.
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "exec",
+            serde_json::json!({ "argv": ["sh", "-c", "touch ran"], "timeout_ms": 10000 }),
+        ),
+        text("could not run it"),
+    ]))
+    .without_a_sandbox();
+    let session = open(&h, "run");
+    run(&h, session, "run it");
+
+    assert!(!h.dir.path().join("workspace/ran").exists());
+    let events = h.all_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type.as_str() == "process.started")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type.as_str() == "operation.completed")
+    );
+    let call = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(c) => Some(c.operation_id),
+            _ => None,
+        })
+        .unwrap();
+    let denied = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::SandboxDenied(d) => Some(d.clone()),
+            _ => None,
+        })
+        .expect("the refusal is recorded");
+    assert_eq!(denied.operation_id, Some(call));
+    let failed = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) => Some(f.status),
+            _ => None,
+        })
+        .expect("the operation failed");
+    assert_eq!(failed, oath_core::operation::OperationStatus::Failed);
 }
 
 #[test]
@@ -1628,10 +1741,9 @@ fn the_transcript_is_read_back_from_the_ledger() {
 #[test]
 fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
     // An externally ambiguous outcome must not be flattened into failure. A
-    // timed-out `exec` is exactly that — tokio's `kill_on_drop` signals only
-    // the direct child, so a descendant can still be running and may already
-    // have done the work. `FAILED` promises "the effect definitely did not
-    // happen", which the runtime cannot know.
+    // timed-out `exec` is exactly that: the sandbox is ended, but the command
+    // may already have done some or all of its work. `FAILED` promises "the
+    // effect definitely did not happen", which the runtime cannot know.
     //
     // An unsettled operation is what recovery scans for, so recording it
     // correctly is the difference between a reconcilable record and a lie.

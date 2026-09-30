@@ -140,9 +140,9 @@ impl WorkspaceRoot {
     /// refusing to read `.git` would stop an agent answering ordinary questions
     /// about the repository it is working in.
     ///
-    /// This covers the filesystem capability only. A command run through
-    /// `process.exec` is not sandboxed and can still reach `.git`; that is
-    /// sequencing and is recorded on the process capability.
+    /// This covers the filesystem capability. A command run through
+    /// `process.exec` meets the same rule in the sandbox, which mounts `.git`
+    /// read-only however the workspace is mounted.
     #[must_use]
     pub fn is_git_metadata(relative: &str) -> bool {
         Path::new(relative)

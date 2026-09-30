@@ -78,10 +78,10 @@ pub enum CapabilityError {
 
     /// The path resolves outside the workspace root.
     ///
-    /// Deliberately **not** `SandboxDenied`. A sandbox is the second
-    /// enforcement plane and does not exist; this is the capability layer
-    /// refusing to resolve a path it was never scoped to. Reporting it as a
-    /// sandbox denial would claim an enforcement plane that is not running.
+    /// Deliberately **not** [`Self::SandboxDenied`]. This is the capability
+    /// layer refusing to resolve a path it was never scoped to, before any
+    /// sandbox exists; reporting it as a sandbox denial would name the wrong
+    /// enforcement plane.
     #[error("{path}: outside the workspace root")]
     PathOutsideWorkspace {
         /// The path as the caller wrote it.
@@ -123,6 +123,18 @@ pub enum CapabilityError {
         path: String,
         /// What made it inapplicable.
         detail: String,
+    },
+
+    /// The host refused to launch a process it could not confine.
+    ///
+    /// `SandboxDenied`. Not a refusal of authority: `process.exec` was
+    /// authorized, and the second enforcement plane could not be built, so
+    /// nothing ran. A failure rather than a denial for the loop's purposes,
+    /// because no grant or approval would change the answer.
+    #[error("the sandbox could not be enforced: {reason:?}")]
+    SandboxDenied {
+        /// Why.
+        reason: oath_core::sandbox::SandboxDenialReason,
     },
 
     /// The process could not be started, or could not be waited for.

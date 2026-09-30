@@ -20,8 +20,9 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Of 14.** A single agent works one task in one workspace, end to end and
-durably, and a client reaches it over a socket without owning any of it.
+**Of 14 complete; in progress.** A single agent works one task in one
+workspace, end to end and durably, and a client reaches it over a socket
+without owning any of it.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -38,8 +39,12 @@ What works today:
   compilation, model invocation, harness-action interpretation, and a durable
   event for every step;
 - direct tools — `inspect.file`, `inspect.search`, `patch`, `exec` — behind a
-  capability broker that authorizes against host-minted grants and refuses
-  everything else;
+  capability broker that decides from grants, policy rules and approvals, and
+  refuses everything else;
+- a Linux sandbox for every process `exec` runs: bubblewrap namespaces, no
+  network, a rebuilt environment, resource limits, and a workspace mounted
+  read-write, read-only or not at all according to the grants held, with
+  `.git` always read-only. A host that cannot build the sandbox runs nothing;
 - task contracts and execution state as two records, with model proposals
   validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference
@@ -54,14 +59,16 @@ What works today:
   `events`, and `daemon` subcommands, running each session either in process or
   through the daemon.
 
-What deliberately does not exist yet: a live provider adapter, the OS sandbox,
-policy and approvals, persistent Python, memory, subagents, MCP, and
+What deliberately does not exist yet: a live provider adapter, persistent Python, memory, subagents, MCP, and
 multi-provider routing..
 
 ## Building
 
-Requires the toolchain pinned in `rust-toolchain.toml`. Nothing else — no Node,
-no Python, no system SQLite.
+Requires the toolchain pinned in `rust-toolchain.toml`, and on Linux,
+bubblewrap (`bwrap`) and `prlimit` for the sandbox that `exec` runs in. Nothing
+else: no Node, no Python, no system SQLite. Without bubblewrap everything
+builds, every process is refused rather than run unconfined, and the sandbox's
+adversarial tests fail rather than skip.
 
 ```console
 $ cargo build --workspace

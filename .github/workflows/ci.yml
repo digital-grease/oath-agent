@@ -28,6 +28,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The Linux sandbox. Its adversarial tests fail rather than skip without
+      # it, so a runner that cannot build a sandbox cannot report that the
+      # sandbox works. Ubuntu restricts unprivileged user namespaces through
+      # AppArmor by default; the runner is disposable, so the restriction is
+      # lifted for it rather than weakening the sandbox.
+      - name: Install the sandbox backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --version
+
       - name: Formatting
         run: cargo fmt --all -- --check
 

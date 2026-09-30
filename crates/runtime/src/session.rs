@@ -46,6 +46,7 @@ use oath_core::task::{Task, TaskState};
 use oath_core::time::Clock;
 use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
+use oath_execution::{BubblewrapBackend, ProcessSupervisor, SandboxBackend};
 use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
 use oath_inference::catalog::{ModelRegistry, RegisteredDeployment};
 use oath_inference::contract::ProviderAdapter;
@@ -243,6 +244,7 @@ pub struct InProcessSessionRuntime {
     clock: Arc<dyn Clock>,
     router: Router,
     workspace_root: WorkspaceRoot,
+    supervisor: Arc<ProcessSupervisor>,
     config: RuntimeConfig,
 }
 
@@ -264,6 +266,15 @@ impl InProcessSessionRuntime {
         let workspace_root = WorkspaceRoot::open(&config.workspace_root)?;
         let router = Router::new(build_registry(&config.model, writer.ids().as_ref())?);
         let events = SqliteEventStore::from_writer(&writer);
+        // Bubblewrap, found in a system directory. A host without it still
+        // builds a runtime; every process it is asked to run is then refused
+        // as `sandbox.denied` rather than run unconfined.
+        let supervisor = Arc::new(ProcessSupervisor::new(
+            Arc::new(BubblewrapBackend::locate()),
+            Arc::clone(&writer),
+            Arc::clone(&clock),
+            Arc::clone(&artifacts),
+        ));
         Ok(Self {
             db,
             writer,
@@ -272,8 +283,24 @@ impl InProcessSessionRuntime {
             clock,
             router,
             workspace_root,
+            supervisor,
             config,
         })
+    }
+
+    /// This runtime, launching processes through `backend` instead.
+    ///
+    /// For a host with a different confinement mechanism, and for tests that
+    /// need to see what happens when the sandbox cannot be built.
+    #[must_use]
+    pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
+        self.supervisor = Arc::new(ProcessSupervisor::new(
+            backend,
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.artifacts),
+        ));
+        self
     }
 
     /// The artifact store this runtime writes tool output to.
@@ -371,7 +398,7 @@ impl InProcessSessionRuntime {
             Arc::new(LocalProcess::new(
                 self.workspace_root.clone(),
                 broker,
-                Arc::clone(&self.artifacts),
+                Arc::clone(&self.supervisor),
             )),
         )
     }

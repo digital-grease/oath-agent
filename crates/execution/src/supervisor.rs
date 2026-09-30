@@ -1,0 +1,448 @@
+//! The process supervisor.
+//!
+//! Long-running processes belong to the execution runtime's process supervisor,
+//! not to whatever object started them. This build's processes are one-shot,
+//! but the ownership rule is the same, and it is why the supervisor rather than
+//! the capability records what ran.
+//!
+//! # One launch, in order
+//!
+//! 1. **Derive the spec** from authority and digest it.
+//! 2. **Prepare** it with the backend. A refusal is `sandbox.denied`, on the
+//!    task's stream, naming the operation, and nothing runs.
+//! 3. **Register** the process and its sandbox with `process.started`, before
+//!    the launch, so there is never a process running that the store has not
+//!    heard of. This is the operation journal's rule applied one level down:
+//!    record the intent, then act.
+//! 4. **Launch and wait**, draining both pipes, under the timeout. A timeout
+//!    ends the backend's process, which ends the whole sandbox.
+//! 5. **Record the end** with `process.ended`, which also ends the sandbox.
+//!
+//! A launch that fails after registration is `FAILED`, not `sandbox.denied`:
+//! the process was registered, so it has a terminal status like any other.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oath_core::artifact::ArtifactKind;
+use oath_core::event::{
+    DomainEvent, NewEvent, ProcessEnded, ProcessStarted, SandboxDenied, StreamRef,
+};
+use oath_core::ids::{ProcessId, SandboxId};
+use oath_core::process::{
+    CommandLine, Process, ProcessLifecycleClass, ProcessStatus, SupervisorBackend,
+};
+use oath_core::sandbox::{Sandbox, SandboxStatus};
+use oath_core::time::Clock;
+use oath_store::artifact::ArtifactStore;
+use oath_store::repository::process::ProcessEnd;
+use oath_store::{EventWriter, StateMutation};
+
+use crate::capability::{CapabilityContext, ResultPayload, classify};
+use crate::error::{CapabilityError, CapabilityResult};
+use crate::sandbox::{
+    HostBindings, SandboxBackend, SandboxRefusal, SystemLayout, WorkspaceAccess, derive_spec,
+};
+
+/// The most of each stream held in memory.
+///
+/// **Provisional.** Large results become artifacts and fixes no number, and the
+/// artifact is the whole point, but the artifact is built from bytes that were
+/// in memory first, so without a cap the only bound on a child's output is the
+/// timeout. `head -c 1000000000 /dev/zero` took resident memory from 5 MiB to
+/// 962 MiB to show the model two kilobytes. 4 MiB keeps a long build log whole
+/// and makes an unbounded producer survivable.
+pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// One process to run.
+#[derive(Debug)]
+pub struct Launch<'a> {
+    /// Whose authority it runs under, and for which operation.
+    pub context: &'a CapabilityContext,
+    /// How much of the workspace it may see.
+    pub access: WorkspaceAccess,
+    /// The workspace root on the host.
+    pub workspace_root: &'a Path,
+    /// The directory to run in, inside the sandbox.
+    pub cwd: String,
+    /// What to run.
+    pub command: CommandLine,
+    /// How long to allow.
+    pub timeout: Duration,
+}
+
+/// How a supervised process went.
+#[derive(Debug)]
+pub struct Supervised {
+    /// The registered process.
+    pub process_id: ProcessId,
+    /// Its sandbox.
+    pub sandbox_id: SandboxId,
+    /// Its terminal status.
+    pub status: ProcessStatus,
+    /// Its exit code, when it exited on its own.
+    pub exit_code: Option<i32>,
+    /// Captured stdout.
+    pub stdout: ResultPayload,
+    /// Captured stderr.
+    pub stderr: ResultPayload,
+    /// The bytes of each stream actually produced, kept or not.
+    pub produced: (u64, u64),
+    /// The kept bytes of each stream, for a summary.
+    pub kept: (Vec<u8>, Vec<u8>),
+    /// How long it ran.
+    pub duration_ms: u64,
+}
+
+impl Supervised {
+    /// Whether the supervisor ended it for running too long.
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.status == ProcessStatus::Cancelled
+    }
+}
+
+/// The process supervisor.
+#[derive(Debug)]
+pub struct ProcessSupervisor {
+    backend: Arc<dyn SandboxBackend>,
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+    artifacts: Arc<dyn ArtifactStore>,
+    layout: SystemLayout,
+}
+
+impl ProcessSupervisor {
+    /// A supervisor launching through `backend`, recording through `writer`.
+    #[must_use]
+    pub fn new(
+        backend: Arc<dyn SandboxBackend>,
+        writer: Arc<EventWriter>,
+        clock: Arc<dyn Clock>,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> Self {
+        Self {
+            backend,
+            writer,
+            clock,
+            artifacts,
+            layout: SystemLayout::discover(),
+        }
+    }
+
+    /// The backend it launches through.
+    #[must_use]
+    pub fn backend(&self) -> &Arc<dyn SandboxBackend> {
+        &self.backend
+    }
+
+    /// Run one process to completion inside a sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::SandboxDenied`] when the backend refused to
+    /// launch, [`CapabilityError::Storage`] when the registration could not be
+    /// recorded (and nothing ran), and [`CapabilityError::ProcessFailed`] when
+    /// the registered process could not be launched or waited for. A timeout
+    /// is not an error here: it is a `CANCELLED` process, which the caller
+    /// reports.
+    pub async fn run(&self, launch: Launch<'_>) -> CapabilityResult<Supervised> {
+        let context = launch.context;
+        let git_metadata = std::fs::symlink_metadata(launch.workspace_root.join(".git")).is_ok();
+        let spec = derive_spec(launch.access, git_metadata, &self.layout);
+        let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
+        let bindings = HostBindings {
+            workspace_root: PathBuf::from(launch.workspace_root),
+            layout: self.layout.clone(),
+        };
+
+        let prepared = match self.backend.prepare(&spec, &bindings).await {
+            Ok(prepared) => prepared,
+            Err(refusal) => {
+                self.denied(context, &refusal, spec_digest);
+                return Err(CapabilityError::SandboxDenied {
+                    reason: refusal.reason,
+                });
+            }
+        };
+
+        let now = self.clock.now();
+        let sandbox = Sandbox {
+            id: self.writer.ids().next(),
+            backend: self.backend.kind(),
+            workspace_id: context.workspace_id,
+            task_id: context.task_id,
+            spec_digest: spec_digest.clone(),
+            spec,
+            status: SandboxStatus::Active,
+            created_at: now,
+            ended_at: None,
+        };
+        let process = Process {
+            id: self.writer.ids().next(),
+            owner_agent_id: context.agent_id,
+            task_id: context.task_id,
+            workspace_id: context.workspace_id,
+            sandbox_id: sandbox.id,
+            operation_id: context.operation.map(|o| o.operation_id),
+            command: launch.command.clone(),
+            lifecycle_class: ProcessLifecycleClass::Attached,
+            // One supervisor per host runtime, which the daemon owns: global
+            // daemon service. An in-process worker delegates to it.
+            supervisor_backend: Some(SupervisorBackend::DaemonService),
+            // `ATTACHED`: no durable identity, and deliberately no PID either.
+            supervisor_identity: None,
+            status: ProcessStatus::Running,
+            started_at: now,
+            ended_at: None,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+            exit_code: None,
+        };
+        let started = self.attribute(
+            NewEvent::builder(
+                self.stream(context),
+                now,
+                DomainEvent::ProcessStarted(ProcessStarted {
+                    process_id: process.id,
+                    sandbox_id: sandbox.id,
+                    backend: sandbox.backend,
+                    spec_digest,
+                    command: process.command.clone(),
+                    lifecycle_class: process.lifecycle_class,
+                    operation_id: process.operation_id,
+                }),
+            ),
+            context,
+        );
+        let process_id = process.id;
+        let sandbox_id = sandbox.id;
+        self.writer.commit(
+            started,
+            vec![
+                StateMutation::InsertSandbox(Box::new(sandbox)),
+                StateMutation::InsertProcess(Box::new(process)),
+            ],
+        )?;
+
+        let began = Instant::now();
+        let mut child = match self.backend.spawn(&prepared, &launch.cwd, &launch.command) {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%error, "a registered process could not be launched");
+                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be launched", launch.command.program),
+                });
+            }
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        // Both pipes are drained concurrently with the wait. Reading one and
+        // then the other deadlocks as soon as the child fills the pipe nobody
+        // is reading, and waiting before reading deadlocks the same way.
+        let waited = tokio::time::timeout(launch.timeout, async {
+            tokio::join!(
+                capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES),
+                capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES),
+                child.wait(),
+            )
+        })
+        .await;
+
+        let (status, exit_code, (out, out_total), (err, err_total)) = match waited {
+            Ok((out, err, Ok(exit))) => match exit.code() {
+                Some(code) => (ProcessStatus::Exited, Some(code), out, err),
+                // Signalled, and not by the supervisor, which only signals on
+                // a timeout and does not reach this arm.
+                None => (ProcessStatus::Failed, None, out, err),
+            },
+            Ok((_, _, Err(error))) => {
+                tracing::warn!(%error, "a registered process could not be waited for");
+                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be waited for", launch.command.program),
+                });
+            }
+            Err(_) => {
+                // Ending the backend's process ends the sandbox: its PID
+                // namespace's init dies with it, and the kernel kills every
+                // process left inside, however it detached. Waiting here means
+                // that has happened before the supervisor reports.
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (
+                    ProcessStatus::Cancelled,
+                    None,
+                    (Vec::new(), 0),
+                    (Vec::new(), 0),
+                )
+            }
+        };
+        let duration_ms = began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+        let stdout = classify(
+            &out,
+            ArtifactKind::ProcessStdout,
+            "text/plain",
+            &self.artifacts,
+        )?;
+        let stderr = classify(
+            &err,
+            ArtifactKind::ProcessStderr,
+            "text/plain",
+            &self.artifacts,
+        )?;
+        self.ended(
+            context,
+            process_id,
+            ProcessEnd {
+                status,
+                exit_code,
+                stdout_artifact_id: stdout.artifact_id(),
+                stderr_artifact_id: stderr.artifact_id(),
+            },
+        );
+        Ok(Supervised {
+            process_id,
+            sandbox_id,
+            status,
+            exit_code,
+            stdout,
+            stderr,
+            produced: (out_total, err_total),
+            kept: (out, err),
+            duration_ms,
+        })
+    }
+
+    /// The stream a process's events go on: its operation's, else its task's.
+    fn stream(&self, context: &CapabilityContext) -> StreamRef {
+        match context.operation {
+            Some(operation) => StreamRef::operation(operation.operation_id),
+            None => StreamRef::task(context.task_id),
+        }
+    }
+
+    /// Attach a context's identities to an event about its process.
+    fn attribute(
+        &self,
+        builder: oath_core::event::NewEventBuilder,
+        context: &CapabilityContext,
+    ) -> NewEvent {
+        let builder = builder
+            .principal(context.principal_id)
+            .session(context.session_id)
+            .task(context.task_id)
+            .agent(context.agent_id)
+            .workspace(context.workspace_id);
+        match context.operation {
+            Some(operation) => builder.caused_by(operation.requested_by),
+            None => builder,
+        }
+        .build()
+    }
+
+    /// Record a refusal to launch.
+    ///
+    /// A record that fails to commit does not change the answer: nothing ran
+    /// either way.
+    fn denied(
+        &self,
+        context: &CapabilityContext,
+        refusal: &SandboxRefusal,
+        spec_digest: oath_core::artifact::ContentDigest,
+    ) {
+        tracing::warn!(reason = ?refusal.reason, detail = %refusal.detail,
+            "refusing to launch a process the host cannot confine");
+        let event = self.attribute(
+            NewEvent::builder(
+                StreamRef::task(context.task_id),
+                self.clock.now(),
+                DomainEvent::SandboxDenied(SandboxDenied {
+                    agent_id: context.agent_id,
+                    task_id: context.task_id,
+                    backend: self.backend.kind(),
+                    reason: refusal.reason,
+                    spec_digest: Some(spec_digest),
+                    operation_id: context.operation.map(|o| o.operation_id),
+                }),
+            ),
+            context,
+        );
+        if let Err(error) = self.writer.commit(event, Vec::new()) {
+            tracing::warn!(%error, "could not record sandbox.denied");
+        }
+    }
+
+    /// Record a process's end, and its sandbox's.
+    ///
+    /// A record that fails to commit leaves the process `RUNNING` in the store
+    /// after it has ended. That is the state supervisor recovery exists to
+    /// find, and it is logged rather than turned into an error, because the
+    /// process has already done whatever it did.
+    fn ended(&self, context: &CapabilityContext, process_id: ProcessId, end: ProcessEnd) {
+        let event = self.attribute(
+            NewEvent::builder(
+                self.stream(context),
+                self.clock.now(),
+                DomainEvent::ProcessEnded(ProcessEnded {
+                    process_id,
+                    status: end.status,
+                    exit_code: end.exit_code,
+                    stdout_artifact_id: end.stdout_artifact_id,
+                    stderr_artifact_id: end.stderr_artifact_id,
+                }),
+            ),
+            context,
+        );
+        if let Err(error) = self
+            .writer
+            .commit(event, vec![StateMutation::EndProcess { process_id, end }])
+        {
+            tracing::warn!(%error, %process_id, "could not record process.ended");
+        }
+    }
+}
+
+const fn empty_end(status: ProcessStatus) -> ProcessEnd {
+    ProcessEnd {
+        status,
+        exit_code: None,
+        stdout_artifact_id: None,
+        stderr_artifact_id: None,
+    }
+}
+
+/// Read a pipe to EOF, keeping at most `limit` bytes and counting the rest.
+///
+/// Draining past the cap rather than stopping at it is deliberate: a child
+/// whose pipe fills blocks forever and would be killed by the timeout instead
+/// of finishing, which turns a chatty command into a cancelled one. The count
+/// is returned so the summary can say what was dropped rather than quietly
+/// presenting a prefix as the whole.
+async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>, limit: usize) -> (Vec<u8>, u64) {
+    use tokio::io::AsyncReadExt as _;
+
+    let Some(mut pipe) = pipe else {
+        return (Vec::new(), 0);
+    };
+    let mut kept = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                total += read as u64;
+                if kept.len() < limit {
+                    let room = limit - kept.len();
+                    kept.extend_from_slice(&buffer[..read.min(room)]);
+                }
+            }
+        }
+    }
+    (kept, total)
+}

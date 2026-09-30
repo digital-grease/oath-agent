@@ -8,9 +8,9 @@
 //!
 //! # The boundary came first
 //!
-//! Shipped [`CapabilityBroker`] and one implementation that denies everything, so
-//! that the first tool written had an authority check to call rather than quietly
-//! doing without. The design ends with "denial dominates allowance", and
+//! Shipped [`CapabilityBroker`] and one implementation that denies everything,
+//! so that the first tool written had an authority check to call rather than
+//! quietly doing without. The design ends with "denial dominates allowance", and
 //! [`DenyAllBroker`] remains the default.
 //!
 //! # What it holds
@@ -33,21 +33,20 @@
 //!   *inside* the shared implementation, which is what means by a direct action
 //!   and a Python action converging;
 //! * [`workspace::WorkspaceRoot`] — path containment for one
-//!   [`oath_core::workspace::WorkspaceMode::LiveRw`] view.
+//!   [`oath_core::workspace::WorkspaceMode::LiveRw`] view;
+//! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
+//!   held, and [`BubblewrapBackend`], which enforces it or refuses to launch;
+//! * [`supervisor`] — the process supervisor, which registers every process
+//!   and its sandbox before launching it and records how it ended.
 //!
 //! # What is still deliberately absent
 //!
-//! No sandbox backend, no process supervisor, no overlay or snapshot workspace
-//! backend, no presenter that puts an approval in front of a person, and no
-//! secret broker.
-//! The design leaves the Linux sandbox mechanism unresolved puts the rest.
-//! Stubbing them permissively would be the exact failure warns about: "persistent
-//! code execution MUST NOT temporarily enter the project as an unsandboxed
-//! shortcut".
-//!
-//! Because there is no sandbox, `process.exec` authority is real authority over
-//! the host. That is sequencing — one enforcement plane before two — and it is
-//! why the grant is one a host mints deliberately.
+//! No overlay or snapshot workspace backend, no presenter that puts an approval
+//! in front of a person, no secret broker, no egress gateway, no seccomp filter
+//! and no cgroups. The first two are later milestones; the rest are recorded as
+//! not yet built. None of them is stubbed permissively: warns against "an
+//! unsandboxed shortcut", and a host that cannot build a sandbox runs no process
+//! at all.
 
 #![forbid(unsafe_code)]
 
@@ -60,6 +59,8 @@ mod denial;
 pub mod error;
 mod grant;
 pub mod policy;
+pub mod sandbox;
+pub mod supervisor;
 pub mod workspace;
 
 pub use approval::{ApprovalDesk, ApprovalError, ApprovalOutcome};
@@ -76,4 +77,6 @@ pub use delegation::{
 };
 pub use error::{CapabilityError, CapabilityResult};
 pub use policy::{Consideration, PolicyEvaluation, PolicyVerdict, Standing, evaluate};
+pub use sandbox::{BubblewrapBackend, SandboxBackend, WorkspaceAccess};
+pub use supervisor::ProcessSupervisor;
 pub use workspace::WorkspaceRoot;
