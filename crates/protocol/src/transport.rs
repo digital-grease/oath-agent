@@ -296,6 +296,22 @@ pub enum Listener {
     Stdio(std::sync::Mutex<Option<Halves>>),
 }
 
+/// Who is on the other end of an accepted connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peer {
+    /// The same operating-system user as the host: the local user.
+    LocalUser,
+    /// Another operating-system user. The host refuses it.
+    OtherUser {
+        /// The peer's user id, for the host's log.
+        uid: u32,
+    },
+    /// A transport with no peer identity of its own, such as stdio. It
+    /// identifies no principal and may send no command that acts on
+    /// authority.
+    Unidentified,
+}
+
 /// An accepted connection, as its two halves.
 pub type Halves = (
     FrameReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
@@ -309,19 +325,52 @@ impl Listener {
     ///
     /// Returns [`TransportError::Io`] if the accept fails.
     pub async fn accept(&self) -> Result<Halves, TransportError> {
+        self.accept_with_peer().await.map(|(halves, _)| halves)
+    }
+
+    /// Accept one connection, and say who is on the other end.
+    ///
+    /// On a Unix socket the peer's user id is read from the socket itself,
+    /// which the kernel vouches for, and compared with the owner of the socket
+    /// file, which is the user the host bound it as. Nothing the client sends
+    /// takes part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Io`] if the accept, or reading the peer's
+    /// credentials, fails.
+    pub async fn accept_with_peer(&self) -> Result<(Halves, Peer), TransportError> {
         match self {
             #[cfg(unix)]
-            Self::Unix(listener, _) => {
+            Self::Unix(listener, path) => {
+                use std::os::unix::fs::MetadataExt as _;
                 let (stream, _peer) = listener
                     .accept()
                     .await
                     .map_err(|e| TransportError::io("accepting a connection", e))?;
+                let peer_uid = stream
+                    .peer_cred()
+                    .map_err(|e| TransportError::io("reading the peer's credentials", e))?
+                    .uid();
+                let host_uid = std::fs::metadata(path)
+                    .map_err(|e| TransportError::io("reading the socket's owner", e))?
+                    .uid();
+                let peer = if peer_uid == host_uid {
+                    Peer::LocalUser
+                } else {
+                    Peer::OtherUser { uid: peer_uid }
+                };
                 let (read, write) = stream.into_split();
                 Ok((
-                    FrameReader::new(Box::new(read) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-                    FrameWriter::new(
-                        Box::new(write) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>
+                    (
+                        FrameReader::new(
+                            Box::new(read) as Box<dyn tokio::io::AsyncRead + Send + Unpin>
+                        ),
+                        FrameWriter::new(
+                            Box::new(write) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>
+                        ),
                     ),
+                    peer,
                 ))
             }
             Self::Stdio(once) => {
@@ -330,7 +379,7 @@ impl Listener {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 match taken {
-                    Some(halves) => Ok(halves),
+                    Some(halves) => Ok((halves, Peer::Unidentified)),
                     // One client, already served. Pending rather than an error:
                     // an accept loop treats an error as something to log and
                     // retry, and there is nothing here to retry.

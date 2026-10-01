@@ -155,6 +155,91 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`ApprovalResolveParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "approval.resolve"
+        },
+        "params": {
+          "$ref": "#/$defs/ApprovalResolveParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`PolicyExplainParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.explain"
+        },
+        "params": {
+          "$ref": "#/$defs/PolicyExplainParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`WorkspaceTrustParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "workspace.trust"
+        },
+        "params": {
+          "$ref": "#/$defs/WorkspaceTrustParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`WorkspaceTrustParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "workspace.untrust"
+        },
+        "params": {
+          "$ref": "#/$defs/WorkspaceTrustParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`GrantRevokeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "grant.revoke"
+        },
+        "params": {
+          "$ref": "#/$defs/GrantRevokeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -440,6 +525,113 @@
       "required": [
         "artifact_id"
       ]
+    },
+    "ApprovalResolveParams": {
+      "description": "Parameters for [`Method::ApprovalResolve`].\n\nWho answers is the connection's identified principal, never a field here.",
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "description": "Which request.",
+          "$ref": "#/$defs/ApprovalRequestId"
+        },
+        "answer": {
+          "description": "The answer.",
+          "$ref": "#/$defs/ApprovalAnswer"
+        }
+      },
+      "required": [
+        "approval_id",
+        "answer"
+      ]
+    },
+    "ApprovalRequestId": {
+      "description": "Opaque durable identifier of the form `approval_<uuid>`.",
+      "type": "string",
+      "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ApprovalAnswer": {
+      "description": "An answer to an approval request, as a client gives it (resolution, in the\nprotocol's own spelling).",
+      "oneOf": [
+        {
+          "description": "No.",
+          "type": "string",
+          "const": "DENIED"
+        },
+        {
+          "description": "Yes, for this one use.",
+          "type": "string",
+          "const": "ALLOWED_ONCE"
+        },
+        {
+          "description": "Yes, for the rest of the task.",
+          "type": "string",
+          "const": "ALLOWED_TASK"
+        },
+        {
+          "description": "Yes, for the rest of the session.",
+          "type": "string",
+          "const": "ALLOWED_SESSION"
+        },
+        {
+          "description": "Yes, from now on: a standing policy rule.",
+          "type": "string",
+          "const": "ALLOWED_POLICY"
+        }
+      ]
+    },
+    "PolicyExplainParams": {
+      "description": "Parameters for [`Method::PolicyExplain`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session whose root agent and workspace the question is about.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "capability": {
+          "description": "The capability, as `namespace.action`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "capability"
+      ]
+    },
+    "WorkspaceTrustParams": {
+      "description": "Parameters for [`Method::WorkspaceTrust`] and [`Method::WorkspaceUntrust`].",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The directory, as an absolute path on the host. The host trusts its\ncanonical form, the one subject it matches.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "GrantRevokeParams": {
+      "description": "Parameters for [`Method::GrantRevoke`].",
+      "type": "object",
+      "properties": {
+        "grant_id": {
+          "description": "Which grant.",
+          "$ref": "#/$defs/GrantId"
+        },
+        "reason": {
+          "description": "Why, for the audit record.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "grant_id",
+        "reason"
+      ]
+    },
+    "GrantId": {
+      "description": "Opaque durable identifier of the form `grant_<uuid>`.",
+      "type": "string",
+      "pattern": "^grant_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     }
   }
 }

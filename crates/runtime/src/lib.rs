@@ -42,6 +42,7 @@ pub mod budget;
 pub mod config;
 pub mod error;
 pub mod eval;
+pub mod host_commands;
 pub mod policy_files;
 pub mod session;
 pub mod situation;

@@ -207,6 +207,50 @@ fn a_project_file_can_deny_but_not_allow_until_its_root_is_trusted() {
 }
 
 #[test]
+fn trusting_the_runtimes_root_honours_its_rules_without_a_restart() {
+    // Trust is a person's act and takes effect from the next decision. The host
+    // re-reads the root's policy files when its trust changes, in both
+    // directions.
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/project.toml",
+        DENY_NETWORK_ALLOW_EXEC,
+    );
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    let authority = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn Clock>,
+    )
+    .reloading(lab.path("project"), lab.directories());
+    assert!(!matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+
+    authority
+        .trust_workspace(LOCAL_USER, &lab.path("project"))
+        .unwrap();
+    assert!(matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+
+    authority
+        .untrust_workspace(LOCAL_USER, &lab.path("project"))
+        .unwrap();
+    assert!(!matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+    assert!(matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+}
+
+#[test]
 fn a_project_cannot_be_trusted_by_naming_a_trusted_identity() {
     // Identity and revision are read from the repository's own `.git`, which it
     // controls, so only the path trusts.

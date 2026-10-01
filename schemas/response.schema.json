@@ -147,6 +147,87 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`ApprovalResolveResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "approval.resolve"
+        },
+        "result": {
+          "$ref": "#/$defs/ApprovalResolveResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`PolicyExplainResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.explain"
+        },
+        "result": {
+          "$ref": "#/$defs/PolicyExplainResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`WorkspaceTrustResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "workspace.trust"
+        },
+        "result": {
+          "$ref": "#/$defs/WorkspaceTrustResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`WorkspaceUntrustResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "workspace.untrust"
+        },
+        "result": {
+          "$ref": "#/$defs/WorkspaceUntrustResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "Revoking returns nothing; the record says what happened.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "grant.revoke"
+        }
+      },
+      "required": [
+        "method"
+      ]
     }
   ],
   "$defs": {
@@ -791,6 +872,277 @@
       "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
       "type": "string",
       "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ApprovalResolveResult": {
+      "description": "Result of [`Method::ApprovalResolve`]: what the answer minted.",
+      "type": "object",
+      "properties": {
+        "grant_id": {
+          "description": "The grant an allowing answer minted, if it minted one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrantId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_rule_id": {
+          "description": "The standing rule \"allow from now on\" created, if it did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyRuleId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "GrantId": {
+      "description": "Opaque durable identifier of the form `grant_<uuid>`.",
+      "type": "string",
+      "pattern": "^grant_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PolicyRuleId": {
+      "description": "Opaque durable identifier of the form `policy_<uuid>`.",
+      "type": "string",
+      "pattern": "^policy_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PolicyExplainResult": {
+      "description": "Result of [`Method::PolicyExplain`].",
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "description": "What policy says.",
+          "$ref": "#/$defs/PolicyVerdictSummary"
+        },
+        "decisive_rule_id": {
+          "description": "The rule that decided it, if one did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyRuleId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "considered": {
+          "description": "Every rule that matched, strongest first, and what became of each.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConsideredRule"
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "considered"
+      ]
+    },
+    "PolicyVerdictSummary": {
+      "description": "What policy said, as `policy.explain` reports it.",
+      "oneOf": [
+        {
+          "description": "A grant may be minted.",
+          "type": "string",
+          "const": "ALLOW"
+        },
+        {
+          "description": "Refused by policy.",
+          "type": "string",
+          "const": "DENY"
+        },
+        {
+          "description": "A principal must decide first.",
+          "type": "string",
+          "const": "REQUIRE_APPROVAL"
+        },
+        {
+          "description": "No rule spoke; the decision rests on grants alone.",
+          "type": "string",
+          "const": "NO_APPLICABLE_RULE"
+        }
+      ]
+    },
+    "ConsideredRule": {
+      "description": "One rule `policy.explain` weighed.",
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "description": "The rule.",
+          "$ref": "#/$defs/PolicyRuleId"
+        },
+        "source": {
+          "description": "Whose authority it spoke with.",
+          "$ref": "#/$defs/PolicySource"
+        },
+        "effect": {
+          "description": "What it said.",
+          "$ref": "#/$defs/RuleEffect"
+        },
+        "trusted": {
+          "description": "Whether its origin was trusted.",
+          "type": "boolean"
+        },
+        "standing": {
+          "description": "What became of it.",
+          "$ref": "#/$defs/RuleStanding"
+        },
+        "by_rule_id": {
+          "description": "The rule that overrode or answered it, for those two standings.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyRuleId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "file": {
+          "description": "The policy file it was read from, if it was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule_id",
+        "source",
+        "effect",
+        "trusted",
+        "standing"
+      ]
+    },
+    "PolicySource": {
+      "description": "Whose authority a rule speaks with, as a client sees it.",
+      "oneOf": [
+        {
+          "description": "Built into the host.",
+          "type": "string",
+          "const": "COMPILED_SAFETY"
+        },
+        {
+          "description": "The system administrator.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The user.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "The workspace's own configuration.",
+          "type": "string",
+          "const": "WORKSPACE"
+        },
+        {
+          "description": "The agent profile.",
+          "type": "string",
+          "const": "PROFILE"
+        },
+        {
+          "description": "The task.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "An override for one session.",
+          "type": "string",
+          "const": "SESSION_OVERRIDE"
+        }
+      ]
+    },
+    "RuleEffect": {
+      "description": "What a rule says, as a client sees it.",
+      "oneOf": [
+        {
+          "description": "Permits a grant.",
+          "type": "string",
+          "const": "ALLOW"
+        },
+        {
+          "description": "Refuses.",
+          "type": "string",
+          "const": "DENY"
+        },
+        {
+          "description": "Asks a principal first.",
+          "type": "string",
+          "const": "REQUIRE_APPROVAL"
+        }
+      ]
+    },
+    "RuleStanding": {
+      "description": "What became of one matching rule.",
+      "oneOf": [
+        {
+          "description": "It decided the verdict.",
+          "type": "string",
+          "const": "DECISIVE"
+        },
+        {
+          "description": "It agreed with the verdict.",
+          "type": "string",
+          "const": "CONCURRING"
+        },
+        {
+          "description": "A more restrictive rule overrode it.",
+          "type": "string",
+          "const": "OVERRIDDEN"
+        },
+        {
+          "description": "Ignored: its origin was untrusted and it did not deny.",
+          "type": "string",
+          "const": "DISCOUNTED"
+        },
+        {
+          "description": "A requirement for approval that a standing approval answered.",
+          "type": "string",
+          "const": "SATISFIED"
+        }
+      ]
+    },
+    "WorkspaceTrustResult": {
+      "description": "Result of [`Method::WorkspaceTrust`].",
+      "type": "object",
+      "properties": {
+        "trust_id": {
+          "description": "The trust record in force, new or already there.",
+          "$ref": "#/$defs/WorkspaceTrustId"
+        }
+      },
+      "required": [
+        "trust_id"
+      ]
+    },
+    "WorkspaceTrustId": {
+      "description": "Opaque durable identifier of the form `trust_<uuid>`.",
+      "type": "string",
+      "pattern": "^trust_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "WorkspaceUntrustResult": {
+      "description": "Result of [`Method::WorkspaceUntrust`].",
+      "type": "object",
+      "properties": {
+        "withdrawn": {
+          "description": "The record withdrawn, or `None` when nothing trusted the directory.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceTrustId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     }
   }
 }

@@ -41,13 +41,19 @@ pub enum DaemonError {
         client: String,
     },
 
-    /// The client asked for something this build refuses to decide.
+    /// The client asked for something its connection does not entitle it to.
     ///
-    /// Local peer identity is an OS question and this build has no answer to
-    /// it, so a request that would need one is refused rather than granted on
+    /// Local peer identity is an OS question: the host reads it from the
+    /// socket, and a request that needs a principal the connection was not
+    /// identified as, or names one itself, is refused rather than granted on
     /// the client's word.
     #[error("{0}")]
     Unauthorized(String),
+
+    /// A request's parameters are well formed but say something this host
+    /// cannot act on: a capability that does not exist, a relative path.
+    #[error("{0}")]
+    InvalidParams(String),
 
     /// The method is defined by the protocol and not served by this build.
     ///
@@ -106,6 +112,17 @@ impl DaemonError {
             ),
             Self::Unauthorized(why) => {
                 ProtocolError::new(ProtocolErrorCode::UnauthorizedClient, why.clone())
+            }
+            Self::InvalidParams(why) => {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, why.clone())
+            }
+            // A person's act that is not theirs, or no longer possible: the
+            // runtime's reason is written for them and names no host detail.
+            Self::Runtime(oath_runtime::RuntimeError::Refused(why)) => {
+                ProtocolError::new(ProtocolErrorCode::Conflict, why.clone())
+            }
+            Self::Runtime(oath_runtime::RuntimeError::NotFound(what)) => {
+                ProtocolError::new(ProtocolErrorCode::NotFound, format!("no {what}"))
             }
             Self::Store(oath_store::StoreError::NotFound { .. }) => {
                 ProtocolError::new(ProtocolErrorCode::NotFound, "not found")

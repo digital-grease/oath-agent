@@ -1,0 +1,361 @@
+//! What a person does about authority: answer an approval, ask why policy
+//! decided as it did, trust or untrust a workspace, revoke a grant.
+//!
+//! One implementation for every host. The daemon calls it for its protocol
+//! methods and the CLI calls it when it runs in-process, so the rules below
+//! cannot differ between the two paths:
+//!
+//! - **Who.** Every act is done by a principal the host identified, never one
+//!   a client named: the daemon takes it from the connection's peer identity
+//!   and the CLI is the local user by being the process.
+//! - **Whose.** A person answers only an approval raised for them, and revokes
+//!   only a grant held with their authority. Anything else is refused, not
+//!   silently done on someone else's behalf.
+//! - **When it takes effect.** Trusting or untrusting the directory a runtime
+//!   is rooted at re-reads its policy files at once, so a project's rules are
+//!   honoured or discounted from the next decision, not from the next start.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use oath_core::capability::{
+    ApprovalResolution, Capability, GrantStatus, PolicyRule, PolicySubject, PolicyTarget,
+    ResourceScope,
+};
+use oath_core::event::{
+    CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef, WorkspaceTrustGranted,
+    WorkspaceTrustRevoked,
+};
+use oath_core::ids::{ApprovalRequestId, GrantId, PrincipalId, SessionId};
+use oath_core::time::Clock;
+use oath_core::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
+use oath_execution::{ApprovalDesk, ApprovalError, ApprovalOutcome, PolicyEvaluation, evaluate};
+use oath_store::repository::{
+    agent as agent_repo, grant as grant_repo, policy, session as session_repo,
+};
+use oath_store::repository::{approval as approval_repo, trust as trust_repo};
+use oath_store::{Database, EventWriter, StateMutation};
+
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::policy_files::PolicyDirectories;
+
+/// The longest reason recorded for a revocation.
+///
+/// **Provisional**, for the reason a workspace event's reason is
+/// (`oath_execution::isolation::MAX_REASON_BYTES`).
+pub const MAX_REASON_BYTES: usize = 1024;
+
+/// Why policy decided as it did, with the rules it weighed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyExplanation {
+    /// The verdict and every rule that matched, strongest first.
+    pub evaluation: PolicyEvaluation,
+    /// Those rules, so their file and trust can be shown.
+    pub rules: Vec<PolicyRule>,
+}
+
+/// A person's acts about authority, over one store.
+#[derive(Debug)]
+pub struct HostAuthority {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+    reload: Option<(PathBuf, PolicyDirectories)>,
+}
+
+impl HostAuthority {
+    /// Over `db`, writing through `writer`.
+    #[must_use]
+    pub fn new(db: Arc<Database>, writer: Arc<EventWriter>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            db,
+            writer,
+            clock,
+            reload: None,
+        }
+    }
+
+    /// Re-read `directories`' policy files for `workspace_root` whenever its
+    /// trust changes.
+    #[must_use]
+    pub fn reloading(mut self, workspace_root: PathBuf, directories: PolicyDirectories) -> Self {
+        if directories != PolicyDirectories::none() {
+            self.reload = Some((workspace_root, directories));
+        }
+        self
+    }
+
+    /// Answer an approval request as `by`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a request raised for someone
+    /// else, or one no longer pending, and [`RuntimeError::NotFound`] for an
+    /// unknown one.
+    pub fn resolve_approval(
+        &self,
+        by: PrincipalId,
+        approval_id: ApprovalRequestId,
+        resolution: ApprovalResolution,
+    ) -> RuntimeResult<ApprovalOutcome> {
+        let request = approval_repo::get(&self.db.reader()?, approval_id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("approval request {approval_id}")))?;
+        // A request asks its principal. Another principal answering it would be
+        // deciding authority over work that is not theirs.
+        if request.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the approval was raised for another principal".to_owned(),
+            ));
+        }
+        ApprovalDesk::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+        )
+        .resolve(approval_id, resolution, by)
+        .map_err(|error| match error {
+            ApprovalError::NotFound(id) => RuntimeError::NotFound(format!("approval request {id}")),
+            ApprovalError::NotPending { .. } => {
+                RuntimeError::Refused("the approval is no longer pending".to_owned())
+            }
+            ApprovalError::Store(error) => RuntimeError::Store(error),
+            other => RuntimeError::Refused(other.to_string()),
+        })
+    }
+
+    /// Why policy decides as it does about `capability` for `session`'s root
+    /// agent, in its workspace.
+    ///
+    /// Policy only: the rules that matched and what became of each. Whether a
+    /// grant is held is the broker's question, which this does not ask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session.
+    pub fn explain_policy(
+        &self,
+        session_id: SessionId,
+        capability: &Capability,
+    ) -> RuntimeResult<PolicyExplanation> {
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let agent = match session.root_agent_id {
+            Some(agent_id) => agent_repo::get_agent(&reader, agent_id)?,
+            None => None,
+        };
+        let workspace_id = agent.as_ref().and_then(|a| a.workspace_id);
+        let resource_scope = workspace_id.map_or(ResourceScope::Nothing, |workspace_id| {
+            ResourceScope::Workspace { workspace_id }
+        });
+        let rules = policy::list_for_capability(&reader, capability)?;
+        let evaluation = evaluate(
+            &rules,
+            &PolicySubject {
+                principal_id: session.principal_id,
+                session_id: Some(session_id),
+                task_id: session.current_task_id,
+                workspace_id,
+                target: PolicyTarget::Capability {
+                    capability,
+                    resource_scope: &resource_scope,
+                },
+            },
+        );
+        let rules = evaluation
+            .considered
+            .iter()
+            .filter_map(|c| rules.iter().find(|r| r.id == c.rule_id).cloned())
+            .collect();
+        Ok(PolicyExplanation { evaluation, rules })
+    }
+
+    /// Trust the repository at `dir`, by its canonical path. Trusting one
+    /// already trusted returns the record in force.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a path that is not a directory.
+    pub fn trust_workspace(&self, by: PrincipalId, dir: &Path) -> RuntimeResult<WorkspaceTrust> {
+        let subject = subject_for(dir)?;
+        if let Some(record) = trust_repo::find_in_force(&self.db.reader()?, &subject)? {
+            return Ok(record);
+        }
+        let record = WorkspaceTrust {
+            id: self.writer.ids().next(),
+            subject,
+            granted_by: by,
+            granted_at: self.clock.now(),
+            revoked_at: None,
+        };
+        let mut mutations = self.local_user_if_new(by)?;
+        mutations.push(StateMutation::InsertWorkspaceTrust(Box::new(
+            record.clone(),
+        )));
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                self.clock.now(),
+                DomainEvent::WorkspaceTrustGranted(WorkspaceTrustGranted::from(&record)),
+            )
+            .principal(by)
+            .build(),
+            mutations,
+        )?;
+        self.reload_if_root(dir)?;
+        Ok(record)
+    }
+
+    /// Withdraw trust in the repository at `dir`. The record is kept with its
+    /// withdrawal stamped. `None` when nothing trusted it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a path that is not a directory.
+    pub fn untrust_workspace(
+        &self,
+        by: PrincipalId,
+        dir: &Path,
+    ) -> RuntimeResult<Option<WorkspaceTrust>> {
+        let subject = subject_for(dir)?;
+        let Some(record) = trust_repo::find_in_force(&self.db.reader()?, &subject)? else {
+            return Ok(None);
+        };
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                self.clock.now(),
+                DomainEvent::WorkspaceTrustRevoked(WorkspaceTrustRevoked {
+                    trust_id: record.id,
+                }),
+            )
+            .principal(by)
+            .build(),
+            vec![StateMutation::RevokeWorkspaceTrust {
+                trust_id: record.id,
+            }],
+        )?;
+        self.reload_if_root(dir)?;
+        Ok(trust_repo::get(&self.db.reader()?, record.id)?)
+    }
+
+    /// Revoke a grant held with `by`'s authority. Its descendants stop
+    /// authorizing at their next use, by the broker's chain check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::NotFound`] for a grant not stored, which
+    /// includes a host grant held only in memory, and [`RuntimeError::Refused`]
+    /// for another principal's grant or one no longer active.
+    pub fn revoke_grant(
+        &self,
+        by: PrincipalId,
+        grant_id: GrantId,
+        reason: &str,
+    ) -> RuntimeResult<()> {
+        let grant = grant_repo::get(&self.db.reader()?, grant_id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("grant {grant_id}")))?;
+        if grant.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the grant is held with another principal's authority".to_owned(),
+            ));
+        }
+        if grant.status != GrantStatus::Active {
+            return Err(RuntimeError::Refused(
+                "the grant is no longer active".to_owned(),
+            ));
+        }
+        let reason = bounded(reason);
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::capability(grant_id),
+                self.clock.now(),
+                DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                    grant_id,
+                    reason: reason.to_owned(),
+                }),
+            )
+            .principal(by)
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant { grant_id }],
+        )?;
+        Ok(())
+    }
+
+    /// The local user's principal, to record with an act it is the first to
+    /// take on this store.
+    ///
+    /// The local user is a fixed identity (`oath_core::principal::LOCAL_USER`)
+    /// that the first session records; trusting a directory can come before
+    /// any session, and a trust record names who granted it. Only the local
+    /// user is recorded this way: any other principal must already exist,
+    /// because naming one into existence is authority arriving from a request.
+    fn local_user_if_new(&self, by: PrincipalId) -> RuntimeResult<Vec<StateMutation>> {
+        if oath_store::repository::principal::get(&self.db.reader()?, by)?.is_some() {
+            return Ok(Vec::new());
+        }
+        if by != oath_core::principal::LOCAL_USER {
+            return Err(RuntimeError::PrincipalNotFound(by));
+        }
+        Ok(vec![StateMutation::InsertPrincipal(Box::new(
+            oath_core::principal::Principal {
+                id: by,
+                kind: oath_core::principal::PrincipalKind::User,
+                display_name: Some(crate::session::LOCAL_PRINCIPAL.to_owned()),
+                tenant_scope: None,
+                status: oath_core::principal::PrincipalStatus::Active,
+                created_at: self.clock.now(),
+            },
+        ))])
+    }
+
+    fn reload_if_root(&self, dir: &Path) -> RuntimeResult<()> {
+        let Some((root_dir, directories)) = &self.reload else {
+            return Ok(());
+        };
+        let same = std::fs::canonicalize(dir).ok() == std::fs::canonicalize(root_dir).ok();
+        if !same {
+            return Ok(());
+        }
+        let root = oath_execution::isolation::open_root(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            root_dir,
+            None,
+        )?;
+        crate::policy_files::load(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &root,
+            directories,
+        )?;
+        Ok(())
+    }
+}
+
+/// `text` cut to [`MAX_REASON_BYTES`] on a character boundary.
+fn bounded(text: &str) -> &str {
+    let mut end = text.len().min(MAX_REASON_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The trust subject for the directory at `dir`: its canonical path, the one
+/// subject the first implementation matches.
+fn subject_for(dir: &Path) -> RuntimeResult<WorkspaceTrustSubject> {
+    let canonical = std::fs::canonicalize(dir)
+        .map_err(|_| RuntimeError::Refused("the path does not name a directory".to_owned()))?;
+    if !canonical.is_dir() {
+        return Err(RuntimeError::Refused(
+            "a workspace is trusted by its directory".to_owned(),
+        ));
+    }
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| RuntimeError::Refused("the path is not UTF-8".to_owned()))?;
+    Ok(WorkspaceTrustSubject::repository_path(path)?)
+}

@@ -754,13 +754,12 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_approval_path_says_which_milestone_it_arrives_in() {
-    // The design lists an approval row. This build decides approvals in its
-    // library but does not yet raise or answer one in a session (carried
-    // forward), and what it owes a client is the answer defines rather than a
-    // pretence of serving.
+async fn a_method_not_yet_served_says_which_milestone_it_arrives_in() {
+    // A method the protocol declares and this build does not serve is answered
+    // as such, naming the milestone, rather than with a pretence of serving.
+    // Agents arrive.
     let harness = Harness::start().await;
-    let response = harness.raw_call("approval.resolve", 1).await;
+    let response = harness.raw_call("agent.inspect", 1).await;
     let error = response.error.expect("an unserved method is an error");
     assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
     assert!(error.message.contains("a later version"), "{}", error.message);

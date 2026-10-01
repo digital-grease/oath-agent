@@ -72,7 +72,7 @@ use crate::config::{ModelSource, RuntimeConfig};
 /// nothing else, which is what means by a display name that is "never used for
 /// authorization". The milestone that adds peer identity replaces the label with
 /// something the operating system says.
-const LOCAL_PRINCIPAL: &str = "local";
+pub(crate) const LOCAL_PRINCIPAL: &str = "local";
 
 /// The name and version of the profile every root agent runs under.
 ///

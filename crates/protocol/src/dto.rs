@@ -10,7 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId, TurnId};
+use oath_core::capability::{ApprovalResolution, PolicyEffect, PolicyLayer};
+use oath_core::ids::{AgentId, ArtifactId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId};
 use oath_core::session::Session;
 use oath_core::task::{Task, TaskState as DomainTaskState};
 use oath_core::time::Timestamp;
@@ -786,6 +787,140 @@ impl From<oath_core::inference::ReasoningIntensity> for ReasoningEffort {
     }
 }
 
+/// An answer to an approval request, as a client gives it (resolution, in the
+/// protocol's own spelling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalAnswer {
+    /// No.
+    Denied,
+    /// Yes, for this one use.
+    AllowedOnce,
+    /// Yes, for the rest of the task.
+    AllowedTask,
+    /// Yes, for the rest of the session.
+    AllowedSession,
+    /// Yes, from now on: a standing policy rule.
+    AllowedPolicy,
+}
+
+impl From<ApprovalAnswer> for ApprovalResolution {
+    fn from(answer: ApprovalAnswer) -> Self {
+        match answer {
+            ApprovalAnswer::Denied => Self::Denied,
+            ApprovalAnswer::AllowedOnce => Self::AllowedOnce,
+            ApprovalAnswer::AllowedTask => Self::AllowedTask,
+            ApprovalAnswer::AllowedSession => Self::AllowedSession,
+            ApprovalAnswer::AllowedPolicy => Self::AllowedPolicy,
+        }
+    }
+}
+
+/// What policy said, as `policy.explain` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyVerdictSummary {
+    /// A grant may be minted.
+    Allow,
+    /// Refused by policy.
+    Deny,
+    /// A principal must decide first.
+    RequireApproval,
+    /// No rule spoke; the decision rests on grants alone.
+    NoApplicableRule,
+}
+
+/// Whose authority a rule speaks with, as a client sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicySource {
+    /// Built into the host.
+    CompiledSafety,
+    /// The system administrator.
+    System,
+    /// The user.
+    User,
+    /// The workspace's own configuration.
+    Workspace,
+    /// The agent profile.
+    Profile,
+    /// The task.
+    Task,
+    /// An override for one session.
+    SessionOverride,
+}
+
+impl From<PolicyLayer> for PolicySource {
+    fn from(layer: PolicyLayer) -> Self {
+        match layer {
+            PolicyLayer::CompiledSafety => Self::CompiledSafety,
+            PolicyLayer::System => Self::System,
+            PolicyLayer::User => Self::User,
+            PolicyLayer::Workspace => Self::Workspace,
+            PolicyLayer::Profile => Self::Profile,
+            PolicyLayer::Task => Self::Task,
+            PolicyLayer::SessionOverride => Self::SessionOverride,
+        }
+    }
+}
+
+/// What a rule says, as a client sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuleEffect {
+    /// Permits a grant.
+    Allow,
+    /// Refuses.
+    Deny,
+    /// Asks a principal first.
+    RequireApproval,
+}
+
+impl From<PolicyEffect> for RuleEffect {
+    fn from(effect: PolicyEffect) -> Self {
+        match effect {
+            PolicyEffect::Allow => Self::Allow,
+            PolicyEffect::Deny => Self::Deny,
+            PolicyEffect::RequireApproval => Self::RequireApproval,
+        }
+    }
+}
+
+/// What became of one matching rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuleStanding {
+    /// It decided the verdict.
+    Decisive,
+    /// It agreed with the verdict.
+    Concurring,
+    /// A more restrictive rule overrode it.
+    Overridden,
+    /// Ignored: its origin was untrusted and it did not deny.
+    Discounted,
+    /// A requirement for approval that a standing approval answered.
+    Satisfied,
+}
+
+/// One rule `policy.explain` weighed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConsideredRule {
+    /// The rule.
+    pub rule_id: PolicyRuleId,
+    /// Whose authority it spoke with.
+    pub source: PolicySource,
+    /// What it said.
+    pub effect: RuleEffect,
+    /// Whether its origin was trusted.
+    pub trusted: bool,
+    /// What became of it.
+    pub standing: RuleStanding,
+    /// The rule that overrode or answered it, for those two standings.
+    pub by_rule_id: Option<PolicyRuleId>,
+    /// The policy file it was read from, if it was.
+    pub file: Option<String>,
+}
+
 /// Every wire vocabulary this protocol publishes, in one place.
 ///
 /// Not sent: it exists so `schemas/vocabularies.schema.json` has a root that
@@ -820,4 +955,14 @@ pub struct Vocabularies {
     pub structured_output_mechanism: StructuredOutputMechanism,
     /// See [`crate::event_name::PublicEvent`].
     pub public_event: crate::event_name::PublicEvent,
+    /// See [`ApprovalAnswer`].
+    pub approval_answer: ApprovalAnswer,
+    /// See [`PolicyVerdictSummary`].
+    pub policy_verdict: PolicyVerdictSummary,
+    /// See [`PolicySource`].
+    pub policy_source: PolicySource,
+    /// See [`RuleEffect`].
+    pub rule_effect: RuleEffect,
+    /// See [`RuleStanding`].
+    pub rule_standing: RuleStanding,
 }

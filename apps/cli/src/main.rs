@@ -144,6 +144,101 @@ enum Command {
     /// Run and inspect the host service.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+
+    /// Answer an approval request.
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
+
+    /// Ask why policy decides as it does.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+
+    /// Trust or untrust a workspace's directory.
+    #[command(subcommand)]
+    Workspace(WorkspaceCommand),
+
+    /// Revoke a grant.
+    #[command(subcommand)]
+    Grant(GrantCommand),
+}
+
+/// An answer to an approval request.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Answer {
+    /// No.
+    Deny,
+    /// Yes, this once.
+    Once,
+    /// Yes, for the rest of the task.
+    Task,
+    /// Yes, for the rest of the session.
+    Session,
+    /// Yes, from now on: a standing policy rule.
+    Policy,
+}
+
+impl From<Answer> for oath_protocol::dto::ApprovalAnswer {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Deny => Self::Denied,
+            Answer::Once => Self::AllowedOnce,
+            Answer::Task => Self::AllowedTask,
+            Answer::Session => Self::AllowedSession,
+            Answer::Policy => Self::AllowedPolicy,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalCommand {
+    /// Answer a pending approval request as the local user.
+    Resolve {
+        /// The request.
+        approval: oath_core::ids::ApprovalRequestId,
+        /// The answer.
+        #[arg(value_enum)]
+        answer: Answer,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Explain which policy rules match a capability for a session, and what
+    /// became of each.
+    Explain {
+        /// The session.
+        session: SessionId,
+        /// The capability, as `namespace.action`.
+        capability: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCommand {
+    /// Trust a directory, so its own policy files may allow as well as deny.
+    Trust {
+        /// The directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Withdraw trust in a directory.
+    Untrust {
+        /// The directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantCommand {
+    /// Revoke a grant held with the local user's authority.
+    Revoke {
+        /// The grant.
+        grant: oath_core::ids::GrantId,
+        /// Why, for the audit record.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 // Parsed once per process from the command line; boxing `RunArgs` would
@@ -393,6 +488,38 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Err(CliError::SchemaDrift {
                 count: differences.len(),
             })
+        }
+
+        Command::Approval(_) | Command::Policy(_) | Command::Workspace(_) | Command::Grant(_) => {
+            let (request, reload) = authority_request(&cli.command)?;
+            let response = match &remote {
+                Some(endpoint) => {
+                    block_on_client(endpoint, |client| async move { client.call(request).await })?
+                }
+                None => {
+                    // In-process, as the local user: this process is that user,
+                    // which is the identity the daemon reads off its socket.
+                    // One answer for both paths, from one function.
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let db = Arc::new(open_database(cli)?);
+                    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+                    let writer =
+                        Arc::new(EventWriter::new(Arc::clone(&db), Arc::clone(&clock), 16));
+                    let mut authority =
+                        oath_runtime::host_commands::HostAuthority::new(db, writer, clock);
+                    if let Some(dir) = reload {
+                        authority = authority
+                            .reloading(dir, oath_runtime::policy_files::PolicyDirectories::host());
+                    }
+                    oath_daemon::answer_authority_request(
+                        &authority,
+                        Some(oath_core::principal::LOCAL_USER),
+                        request,
+                    )?
+                }
+            };
+            print_authority_response(&response);
+            Ok(())
         }
 
         Command::Store(StoreCommand::Init) => {
@@ -1078,6 +1205,98 @@ fn block_on<T>(
         })?
         .block_on(future)
         .map_err(CliError::Runtime)
+}
+
+/// The protocol request a person's act about authority is, and the directory
+/// whose policy files to re-read when it is answered in-process.
+fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), CliError> {
+    use oath_protocol::command::{
+        ApprovalResolveParams, GrantRevokeParams, PolicyExplainParams, WorkspaceTrustParams,
+    };
+    // A directory is sent canonical and absolute: the host's working directory
+    // is not this process's.
+    let canonical = |dir: &PathBuf| -> Result<(String, PathBuf), CliError> {
+        let path = std::fs::canonicalize(dir).map_err(|source| CliError::Io {
+            what: dir.display().to_string(),
+            source,
+        })?;
+        Ok((path.display().to_string(), path))
+    };
+    Ok(match command {
+        Command::Approval(ApprovalCommand::Resolve { approval, answer }) => (
+            Request::ApprovalResolve(ApprovalResolveParams {
+                approval_id: *approval,
+                answer: (*answer).into(),
+            }),
+            None,
+        ),
+        Command::Policy(PolicyCommand::Explain {
+            session,
+            capability,
+        }) => (
+            Request::PolicyExplain(PolicyExplainParams {
+                session_id: *session,
+                capability: capability.clone(),
+            }),
+            None,
+        ),
+        Command::Workspace(WorkspaceCommand::Trust { dir }) => {
+            let (path, dir) = canonical(dir)?;
+            (
+                Request::WorkspaceTrust(WorkspaceTrustParams { path }),
+                Some(dir),
+            )
+        }
+        Command::Workspace(WorkspaceCommand::Untrust { dir }) => {
+            let (path, dir) = canonical(dir)?;
+            (
+                Request::WorkspaceUntrust(WorkspaceTrustParams { path }),
+                Some(dir),
+            )
+        }
+        Command::Grant(GrantCommand::Revoke { grant, reason }) => (
+            Request::GrantRevoke(GrantRevokeParams {
+                grant_id: *grant,
+                reason: reason.clone(),
+            }),
+            None,
+        ),
+        _ => unreachable!("only the authority commands are routed here"),
+    })
+}
+
+fn print_authority_response(response: &Response) {
+    match response {
+        Response::ApprovalResolve(result) => match (result.grant_id, result.policy_rule_id) {
+            (Some(grant), _) => println!("granted   {grant}"),
+            (None, Some(rule)) => println!("rule      {rule}"),
+            (None, None) => println!("denied"),
+        },
+        Response::PolicyExplain(result) => {
+            println!("verdict   {:?}", result.verdict);
+            for rule in &result.considered {
+                println!(
+                    "rule      {} {:?} {:?} {:?}{}{}",
+                    rule.rule_id,
+                    rule.source,
+                    rule.effect,
+                    rule.standing,
+                    if rule.trusted { "" } else { " (untrusted)" },
+                    rule.file
+                        .as_ref()
+                        .map(|f| format!(" from {f}"))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        Response::WorkspaceTrust(result) => println!("trusted   {}", result.trust_id),
+        Response::WorkspaceUntrust(result) => match result.withdrawn {
+            Some(trust) => println!("withdrawn {trust}"),
+            None => println!("not trusted"),
+        },
+        Response::GrantRevoke => println!("revoked"),
+        other => println!("{other:?}"),
+    }
 }
 
 /// Print a task contract and its execution state, kept visibly apart.

@@ -50,6 +50,16 @@ pub enum RuntimeError {
     #[error("{0}")]
     Configuration(String),
 
+    /// A record named by a request does not exist.
+    #[error("{0} not found")]
+    NotFound(String),
+
+    /// A person asked for something that is not theirs to do, or no longer
+    /// can be done: another principal's approval or grant, an approval
+    /// already answered.
+    #[error("refused: {0}")]
+    Refused(String),
+
     /// Workspaces could not be recovered at start, or a root recorded.
     #[error(transparent)]
     Workspace(#[from] oath_execution::isolation::WorkspaceError),

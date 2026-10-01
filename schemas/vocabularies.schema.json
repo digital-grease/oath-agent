@@ -47,6 +47,26 @@
     "public_event": {
       "description": "See [`crate::event_name::PublicEvent`].",
       "$ref": "#/$defs/PublicEvent"
+    },
+    "approval_answer": {
+      "description": "See [`ApprovalAnswer`].",
+      "$ref": "#/$defs/ApprovalAnswer"
+    },
+    "policy_verdict": {
+      "description": "See [`PolicyVerdictSummary`].",
+      "$ref": "#/$defs/PolicyVerdictSummary"
+    },
+    "policy_source": {
+      "description": "See [`PolicySource`].",
+      "$ref": "#/$defs/PolicySource"
+    },
+    "rule_effect": {
+      "description": "See [`RuleEffect`].",
+      "$ref": "#/$defs/RuleEffect"
+    },
+    "rule_standing": {
+      "description": "See [`RuleStanding`].",
+      "$ref": "#/$defs/RuleStanding"
     }
   },
   "required": [
@@ -60,7 +80,12 @@
     "turn_outcome",
     "reasoning_effort",
     "structured_output_mechanism",
-    "public_event"
+    "public_event",
+    "approval_answer",
+    "policy_verdict",
+    "policy_source",
+    "rule_effect",
+    "rule_standing"
   ],
   "$defs": {
     "SessionState": {
@@ -500,6 +525,151 @@
         "inference.invocation.completed",
         "agent.output.delta",
         "daemon.stopping"
+      ]
+    },
+    "ApprovalAnswer": {
+      "description": "An answer to an approval request, as a client gives it (resolution, in the\nprotocol's own spelling).",
+      "oneOf": [
+        {
+          "description": "No.",
+          "type": "string",
+          "const": "DENIED"
+        },
+        {
+          "description": "Yes, for this one use.",
+          "type": "string",
+          "const": "ALLOWED_ONCE"
+        },
+        {
+          "description": "Yes, for the rest of the task.",
+          "type": "string",
+          "const": "ALLOWED_TASK"
+        },
+        {
+          "description": "Yes, for the rest of the session.",
+          "type": "string",
+          "const": "ALLOWED_SESSION"
+        },
+        {
+          "description": "Yes, from now on: a standing policy rule.",
+          "type": "string",
+          "const": "ALLOWED_POLICY"
+        }
+      ]
+    },
+    "PolicyVerdictSummary": {
+      "description": "What policy said, as `policy.explain` reports it.",
+      "oneOf": [
+        {
+          "description": "A grant may be minted.",
+          "type": "string",
+          "const": "ALLOW"
+        },
+        {
+          "description": "Refused by policy.",
+          "type": "string",
+          "const": "DENY"
+        },
+        {
+          "description": "A principal must decide first.",
+          "type": "string",
+          "const": "REQUIRE_APPROVAL"
+        },
+        {
+          "description": "No rule spoke; the decision rests on grants alone.",
+          "type": "string",
+          "const": "NO_APPLICABLE_RULE"
+        }
+      ]
+    },
+    "PolicySource": {
+      "description": "Whose authority a rule speaks with, as a client sees it.",
+      "oneOf": [
+        {
+          "description": "Built into the host.",
+          "type": "string",
+          "const": "COMPILED_SAFETY"
+        },
+        {
+          "description": "The system administrator.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The user.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "The workspace's own configuration.",
+          "type": "string",
+          "const": "WORKSPACE"
+        },
+        {
+          "description": "The agent profile.",
+          "type": "string",
+          "const": "PROFILE"
+        },
+        {
+          "description": "The task.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "An override for one session.",
+          "type": "string",
+          "const": "SESSION_OVERRIDE"
+        }
+      ]
+    },
+    "RuleEffect": {
+      "description": "What a rule says, as a client sees it.",
+      "oneOf": [
+        {
+          "description": "Permits a grant.",
+          "type": "string",
+          "const": "ALLOW"
+        },
+        {
+          "description": "Refuses.",
+          "type": "string",
+          "const": "DENY"
+        },
+        {
+          "description": "Asks a principal first.",
+          "type": "string",
+          "const": "REQUIRE_APPROVAL"
+        }
+      ]
+    },
+    "RuleStanding": {
+      "description": "What became of one matching rule.",
+      "oneOf": [
+        {
+          "description": "It decided the verdict.",
+          "type": "string",
+          "const": "DECISIVE"
+        },
+        {
+          "description": "It agreed with the verdict.",
+          "type": "string",
+          "const": "CONCURRING"
+        },
+        {
+          "description": "A more restrictive rule overrode it.",
+          "type": "string",
+          "const": "OVERRIDDEN"
+        },
+        {
+          "description": "Ignored: its origin was untrusted and it did not deny.",
+          "type": "string",
+          "const": "DISCOUNTED"
+        },
+        {
+          "description": "A requirement for approval that a standing approval answered.",
+          "type": "string",
+          "const": "SATISFIED"
+        }
       ]
     }
   }

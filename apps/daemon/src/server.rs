@@ -39,22 +39,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
-use oath_core::ids::SessionId;
+use oath_core::ids::{PrincipalId, SessionId};
 use oath_core::time::{Clock, SystemClock};
 use oath_protocol::command::{
-    Method, Request, Response, SessionAttachParams, SessionAttachResult, SessionCancelParams,
-    SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionListParams,
-    SessionListResult, SessionPromptParams, SessionPromptResult, TaskInspectParams,
-    TaskInspectResult,
+    ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, Method, PolicyExplainParams,
+    PolicyExplainResult, Request, Response, SessionAttachParams, SessionAttachResult,
+    SessionCancelParams, SessionCreateParams, SessionCreateResult, SessionDetachParams,
+    SessionListParams, SessionListResult, SessionPromptParams, SessionPromptResult,
+    TaskInspectParams, TaskInspectResult, WorkspaceTrustParams, WorkspaceTrustResult,
+    WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{ArtifactSummary, SessionSummary};
+use oath_protocol::dto::{
+    ArtifactSummary, ConsideredRule, PolicyVerdictSummary, RuleStanding, SessionSummary,
+};
 use oath_protocol::envelope::{
     ClientCapability, EventFrame, HelloResult, ProtocolVersion, ResponseEnvelope, ServerCapability,
 };
 use oath_protocol::error::{ProtocolError, ProtocolErrorCode};
 use oath_protocol::event_name::public_name;
-use oath_protocol::transport::{FrameReader, FrameWriter, Halves, Listener, listen};
+use oath_protocol::transport::{FrameReader, FrameWriter, Halves, Listener, Peer, listen};
+use oath_runtime::host_commands::HostAuthority;
 use oath_runtime::{Cancellation, InProcessSessionRuntime, SessionRuntime};
 use oath_store::artifact::{
     ArtifactCatalog, ArtifactStore, LocalCasArtifactStore, SqliteArtifactCatalog,
@@ -122,6 +127,9 @@ pub struct Daemon {
     // connection it serves.
     catalog: SqliteArtifactCatalog,
     runtime: Arc<dyn SessionRuntime>,
+    /// A person's acts about authority, shared with the CLI's in-process path
+    /// so the two cannot differ.
+    authority: HostAuthority,
     registry: SessionRegistry,
     server_name: String,
     connections: AtomicU64,
@@ -236,13 +244,19 @@ impl Daemon {
             Arc::clone(&clock),
             config.runtime.clone(),
         )?;
-        Ok(Self::with_parts(
+        let authority =
+            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
+                config.runtime.workspace_root.clone(),
+                config.runtime.policy_directories.clone(),
+            );
+        Ok(Self::assemble(
             db,
             writer,
             artifacts,
             Arc::new(runtime),
             clock,
             config.server_name.clone(),
+            authority,
         ))
     }
 
@@ -260,6 +274,28 @@ impl Daemon {
         clock: Arc<dyn Clock>,
         server_name: String,
     ) -> Arc<Self> {
+        let authority =
+            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock));
+        Self::assemble(
+            db,
+            writer,
+            artifacts,
+            runtime,
+            clock,
+            server_name,
+            authority,
+        )
+    }
+
+    fn assemble(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        runtime: Arc<dyn SessionRuntime>,
+        clock: Arc<dyn Clock>,
+        server_name: String,
+        authority: HostAuthority,
+    ) -> Arc<Self> {
         let events = Arc::new(SqliteEventStore::from_writer(&writer));
         let catalog = SqliteArtifactCatalog::new(Arc::clone(&db));
         Arc::new(Self {
@@ -269,6 +305,7 @@ impl Daemon {
             artifacts,
             catalog,
             runtime,
+            authority,
             registry: SessionRegistry::new(clock),
             server_name,
             connections: AtomicU64::new(0),
@@ -346,10 +383,20 @@ impl Daemon {
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
-                accepted = listener.accept() => match accepted {
-                    Ok(halves) => {
+                accepted = listener.accept_with_peer() => match accepted {
+                    Ok((halves, peer)) => {
+                        // The same user as the host is the local user; anyone
+                        // else is refused before a frame is read.
+                        let principal = match peer {
+                            Peer::LocalUser => Some(oath_core::principal::LOCAL_USER),
+                            Peer::Unidentified => None,
+                            Peer::OtherUser { uid } => {
+                                tracing::warn!(uid, "refused a connection from another user");
+                                continue;
+                            }
+                        };
                         let daemon = Arc::clone(&self);
-                        tokio::spawn(async move { daemon.serve_connection(halves).await });
+                        tokio::spawn(async move { daemon.serve_connection(halves, principal).await });
                     }
                     Err(error) => {
                         // One failed accept is not a reason to abandon every
@@ -408,7 +455,7 @@ impl Daemon {
     }
 
     /// Serve one connection to completion.
-    async fn serve_connection(self: Arc<Self>, halves: Halves) {
+    async fn serve_connection(self: Arc<Self>, halves: Halves, principal: Option<PrincipalId>) {
         let (reader, writer) = halves;
         let id = self.connections.fetch_add(1, Ordering::Relaxed);
         let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_QUEUE);
@@ -420,6 +467,7 @@ impl Daemon {
             in_flight: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_REQUESTS)),
             negotiated: std::sync::Mutex::new(None),
             disconnect: tokio::sync::Notify::new(),
+            principal,
         });
         self.live
             .lock()
@@ -668,14 +716,11 @@ impl Daemon {
                 objective,
             }) => {
                 // Refused rather than honoured. Makes local identity an OS
-                // question and this build answers it with a `0600` socket, which
-                // says *which user* may connect and nothing about which
-                // principal a connection may act as. Accepting the field would
-                // let the request pick the subject its work runs under, which is
-                // authority arriving from a request rather than from a grant —
-                // the same objection that stops a client naming a principal into
-                // existence, one step later. The host mints one until there is a
-                // peer identity to validate a name against.
+                // question, which the host answers from the socket's
+                // credentials, and a client never names the principal it acts
+                // as: accepting the field would let the request pick the subject
+                // its work runs under, which is authority arriving from a
+                // request rather than from a grant.
                 if principal_id.is_some() {
                     return Err(DaemonError::Unauthorized(
                         "this build cannot verify which principal a client may act as, \
@@ -893,6 +938,15 @@ impl Daemon {
                 ))
             }
 
+            authority @ (Request::ApprovalResolve(_)
+            | Request::PolicyExplain(_)
+            | Request::WorkspaceTrust(_)
+            | Request::WorkspaceUntrust(_)
+            | Request::GrantRevoke(_)) => Ok((
+                answer_authority_request(&self.authority, connection.principal, authority)?,
+                None,
+            )),
+
             other => Err(DaemonError::MethodNotServed {
                 method: other.method().as_str().to_owned(),
                 arrival: arrival(other.method()),
@@ -1106,6 +1160,10 @@ struct Connection {
     /// re-attaching replays the gap. Leaving it connected is what loses the
     /// events, because every later frame moves its cursor past them.
     disconnect: tokio::sync::Notify,
+    /// The principal the host identified the peer as, from the socket's
+    /// credentials. `None` for a transport with no peer identity, which sends
+    /// no command that acts on authority.
+    principal: Option<PrincipalId>,
 }
 
 impl Connection {
@@ -1325,12 +1383,155 @@ fn reflected(text: &str) -> String {
 ///
 /// Makes `NOT_IMPLEMENTED` ordinary capability information rather than a
 /// defect, and a client probing for a feature deserves to be told which
-/// milestone owns it. Where one, it is named.
+/// milestone owns it. Where one, it is named. Answer one of a person's acts
+/// about authority: approving, explaining, trusting, untrusting, revoking.
+///
+/// Public so that a host serving no socket, the CLI running in-process, gives
+/// the same answer the daemon does. `principal` is whoever the host
+/// identified, never anything the request says; `None` refuses every act and
+/// answers only questions.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::Unauthorized`] for an act with no identified
+/// principal, [`DaemonError::InvalidParams`] for a capability or path the host
+/// cannot act on, [`DaemonError::MethodNotServed`] for any other request, and
+/// the runtime's refusal otherwise.
+pub fn answer_authority_request(
+    authority: &HostAuthority,
+    principal: Option<PrincipalId>,
+    request: Request,
+) -> DaemonResult<Response> {
+    if request.acts_on_authority() && principal.is_none() {
+        return Err(DaemonError::Unauthorized(
+            "this connection has no peer identity, so it cannot act on authority".to_owned(),
+        ));
+    }
+    match request {
+        Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id,
+            answer,
+        }) => {
+            let by = identified(principal)?;
+            let outcome = authority.resolve_approval(by, approval_id, answer.into())?;
+            let (grant_id, policy_rule_id) = match outcome {
+                oath_execution::ApprovalOutcome::Denied => (None, None),
+                oath_execution::ApprovalOutcome::Granted { grant } => (Some(grant.id), None),
+                oath_execution::ApprovalOutcome::RuleCreated { rule } => (None, Some(rule.id)),
+            };
+            Ok(Response::ApprovalResolve(ApprovalResolveResult {
+                grant_id,
+                policy_rule_id,
+            }))
+        }
+
+        Request::PolicyExplain(PolicyExplainParams {
+            session_id,
+            capability,
+        }) => {
+            let capability = capability.parse().map_err(|_| {
+                DaemonError::InvalidParams(format!("`{capability}` is not a capability"))
+            })?;
+            let explanation = authority.explain_policy(session_id, &capability)?;
+            Ok(Response::PolicyExplain(explain(&explanation)))
+        }
+
+        Request::WorkspaceTrust(WorkspaceTrustParams { path }) => {
+            let by = identified(principal)?;
+            let record = authority.trust_workspace(by, &absolute(&path)?)?;
+            Ok(Response::WorkspaceTrust(WorkspaceTrustResult {
+                trust_id: record.id,
+            }))
+        }
+
+        Request::WorkspaceUntrust(WorkspaceTrustParams { path }) => {
+            let by = identified(principal)?;
+            let withdrawn = authority.untrust_workspace(by, &absolute(&path)?)?;
+            Ok(Response::WorkspaceUntrust(WorkspaceUntrustResult {
+                withdrawn: withdrawn.map(|record| record.id),
+            }))
+        }
+
+        Request::GrantRevoke(GrantRevokeParams { grant_id, reason }) => {
+            let by = identified(principal)?;
+            authority.revoke_grant(by, grant_id, &reason)?;
+            Ok(Response::GrantRevoke)
+        }
+
+        other => Err(DaemonError::MethodNotServed {
+            method: other.method().as_str().to_owned(),
+            arrival: arrival(other.method()),
+        }),
+    }
+}
+
+/// The principal the host identified.
+fn identified(principal: Option<PrincipalId>) -> DaemonResult<PrincipalId> {
+    principal.ok_or_else(|| {
+        DaemonError::Unauthorized(
+            "this connection has no peer identity, so it cannot act on authority".to_owned(),
+        )
+    })
+}
+
+/// A path a client sent, which must be absolute: the host's working
+/// directory is not the client's.
+fn absolute(path: &str) -> DaemonResult<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(path);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(DaemonError::InvalidParams(
+            "a workspace path must be absolute".to_owned(),
+        ))
+    }
+}
+
+/// Explanation, in the protocol's words.
+fn explain(explanation: &oath_runtime::host_commands::PolicyExplanation) -> PolicyExplainResult {
+    use oath_execution::{PolicyVerdict, Standing};
+    let verdict = match explanation.evaluation.verdict {
+        PolicyVerdict::Allow { .. } => PolicyVerdictSummary::Allow,
+        PolicyVerdict::Deny { .. } => PolicyVerdictSummary::Deny,
+        PolicyVerdict::RequireApproval { .. } => PolicyVerdictSummary::RequireApproval,
+        PolicyVerdict::NoApplicableRule => PolicyVerdictSummary::NoApplicableRule,
+    };
+    let considered = explanation
+        .evaluation
+        .considered
+        .iter()
+        .map(|c| {
+            let (standing, by_rule_id) = match c.standing {
+                Standing::Decisive => (RuleStanding::Decisive, None),
+                Standing::Concurring => (RuleStanding::Concurring, None),
+                Standing::Overridden { by } => (RuleStanding::Overridden, Some(by)),
+                Standing::Discounted => (RuleStanding::Discounted, None),
+                Standing::Satisfied { by } => (RuleStanding::Satisfied, Some(by)),
+            };
+            ConsideredRule {
+                rule_id: c.rule_id,
+                source: c.source.into(),
+                effect: c.effect.into(),
+                trusted: c.trusted,
+                standing,
+                by_rule_id,
+                file: explanation
+                    .rules
+                    .iter()
+                    .find(|r| r.id == c.rule_id)
+                    .and_then(|r| r.provenance.clone()),
+            }
+        })
+        .collect();
+    PolicyExplainResult {
+        verdict,
+        decisive_rule_id: explanation.evaluation.verdict.decisive(),
+        considered,
+    }
+}
+
 const fn arrival(method: Method) -> &'static str {
     match method {
-        // Built approvals and policy as library code and carried the runtime
-        // and client path forward (its milestone record).
-        Method::ApprovalResolve | Method::PolicyExplain => "a later version",
         Method::AgentInspect | Method::AgentCancel => "a later version",
         Method::MemoryInspect => "a later version",
         Method::ContextInspect => "a later version",

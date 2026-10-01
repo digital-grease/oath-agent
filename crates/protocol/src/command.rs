@@ -15,10 +15,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId};
+use oath_core::ids::{
+    AgentId, ApprovalRequestId, ArtifactId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId,
+    WorkspaceTrustId,
+};
 
 use crate::cursor::EventCursor;
-use crate::dto::{ArtifactSummary, SessionSnapshot, SessionSummary, TaskSummary};
+use crate::dto::{
+    ApprovalAnswer, ArtifactSummary, ConsideredRule, PolicyVerdictSummary, SessionSnapshot,
+    SessionSummary, TaskSummary,
+};
 use crate::envelope::{Hello, HelloResult};
 
 /// Every command name the protocol defines.
@@ -116,6 +122,16 @@ pub enum Method {
     /// Explain why a policy decision came out the way it did.
     #[serde(rename = "policy.explain")]
     PolicyExplain,
+
+    /// Trust a workspace's directory..
+    #[serde(rename = "workspace.trust")]
+    WorkspaceTrust,
+    /// Withdraw trust in a workspace's directory.
+    #[serde(rename = "workspace.untrust")]
+    WorkspaceUntrust,
+    /// Revoke a grant.
+    #[serde(rename = "grant.revoke")]
+    GrantRevoke,
 }
 
 impl Method {
@@ -145,6 +161,9 @@ impl Method {
             Self::TraceInspect => "trace.inspect",
             Self::ConfigInspect => "config.inspect",
             Self::PolicyExplain => "policy.explain",
+            Self::WorkspaceTrust => "workspace.trust",
+            Self::WorkspaceUntrust => "workspace.untrust",
+            Self::GrantRevoke => "grant.revoke",
         }
     }
 
@@ -174,6 +193,9 @@ impl Method {
             Self::TraceInspect,
             Self::ConfigInspect,
             Self::PolicyExplain,
+            Self::WorkspaceTrust,
+            Self::WorkspaceUntrust,
+            Self::GrantRevoke,
         ]
     }
 
@@ -195,6 +217,11 @@ impl Method {
                 | Self::SessionCancel
                 | Self::TaskInspect
                 | Self::ArtifactGet
+                | Self::ApprovalResolve
+                | Self::PolicyExplain
+                | Self::WorkspaceTrust
+                | Self::WorkspaceUntrust
+                | Self::GrantRevoke
         )
     }
 }
@@ -339,6 +366,77 @@ pub struct ArtifactGetResult {
     pub lines: Vec<String>,
 }
 
+/// Parameters for [`Method::ApprovalResolve`].
+///
+/// Who answers is the connection's identified principal, never a field here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalResolveParams {
+    /// Which request.
+    pub approval_id: ApprovalRequestId,
+    /// The answer.
+    pub answer: ApprovalAnswer,
+}
+
+/// Result of [`Method::ApprovalResolve`]: what the answer minted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalResolveResult {
+    /// The grant an allowing answer minted, if it minted one.
+    pub grant_id: Option<GrantId>,
+    /// The standing rule "allow from now on" created, if it did.
+    pub policy_rule_id: Option<PolicyRuleId>,
+}
+
+/// Parameters for [`Method::PolicyExplain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyExplainParams {
+    /// The session whose root agent and workspace the question is about.
+    pub session_id: SessionId,
+    /// The capability, as `namespace.action`.
+    pub capability: String,
+}
+
+/// Result of [`Method::PolicyExplain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyExplainResult {
+    /// What policy says.
+    pub verdict: PolicyVerdictSummary,
+    /// The rule that decided it, if one did.
+    pub decisive_rule_id: Option<PolicyRuleId>,
+    /// Every rule that matched, strongest first, and what became of each.
+    pub considered: Vec<ConsideredRule>,
+}
+
+/// Parameters for [`Method::WorkspaceTrust`] and [`Method::WorkspaceUntrust`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceTrustParams {
+    /// The directory, as an absolute path on the host. The host trusts its
+    /// canonical form, the one subject it matches.
+    pub path: String,
+}
+
+/// Result of [`Method::WorkspaceTrust`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceTrustResult {
+    /// The trust record in force, new or already there.
+    pub trust_id: WorkspaceTrustId,
+}
+
+/// Result of [`Method::WorkspaceUntrust`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceUntrustResult {
+    /// The record withdrawn, or `None` when nothing trusted the directory.
+    pub withdrawn: Option<WorkspaceTrustId>,
+}
+
+/// Parameters for [`Method::GrantRevoke`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GrantRevokeParams {
+    /// Which grant.
+    pub grant_id: GrantId,
+    /// Why, for the audit record.
+    pub reason: String,
+}
+
 /// A typed request, for the methods that have a shape at this milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "method", content = "params")]
@@ -371,6 +469,21 @@ pub enum Request {
     /// See [`ArtifactGetParams`].
     #[serde(rename = "artifact.get")]
     ArtifactGet(ArtifactGetParams),
+    /// See [`ApprovalResolveParams`].
+    #[serde(rename = "approval.resolve")]
+    ApprovalResolve(ApprovalResolveParams),
+    /// See [`PolicyExplainParams`].
+    #[serde(rename = "policy.explain")]
+    PolicyExplain(PolicyExplainParams),
+    /// See [`WorkspaceTrustParams`].
+    #[serde(rename = "workspace.trust")]
+    WorkspaceTrust(WorkspaceTrustParams),
+    /// See [`WorkspaceTrustParams`].
+    #[serde(rename = "workspace.untrust")]
+    WorkspaceUntrust(WorkspaceTrustParams),
+    /// See [`GrantRevokeParams`].
+    #[serde(rename = "grant.revoke")]
+    GrantRevoke(GrantRevokeParams),
 }
 
 impl Request {
@@ -387,7 +500,27 @@ impl Request {
             Self::SessionCancel(_) => Method::SessionCancel,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
+            Self::ApprovalResolve(_) => Method::ApprovalResolve,
+            Self::PolicyExplain(_) => Method::PolicyExplain,
+            Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
+            Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
+            Self::GrantRevoke(_) => Method::GrantRevoke,
         }
+    }
+
+    /// Whether the request acts on authority, and so needs a connection whose
+    /// principal the host identified. Answering an approval, trusting or
+    /// untrusting a workspace and revoking a grant are acts a person takes; a
+    /// connection with no peer identity takes none of them.
+    #[must_use]
+    pub const fn acts_on_authority(&self) -> bool {
+        matches!(
+            self,
+            Self::ApprovalResolve(_)
+                | Self::WorkspaceTrust(_)
+                | Self::WorkspaceUntrust(_)
+                | Self::GrantRevoke(_)
+        )
     }
 }
 
@@ -423,6 +556,21 @@ pub enum Response {
     /// See [`ArtifactGetResult`].
     #[serde(rename = "artifact.get")]
     ArtifactGet(ArtifactGetResult),
+    /// See [`ApprovalResolveResult`].
+    #[serde(rename = "approval.resolve")]
+    ApprovalResolve(ApprovalResolveResult),
+    /// See [`PolicyExplainResult`].
+    #[serde(rename = "policy.explain")]
+    PolicyExplain(PolicyExplainResult),
+    /// See [`WorkspaceTrustResult`].
+    #[serde(rename = "workspace.trust")]
+    WorkspaceTrust(WorkspaceTrustResult),
+    /// See [`WorkspaceUntrustResult`].
+    #[serde(rename = "workspace.untrust")]
+    WorkspaceUntrust(WorkspaceUntrustResult),
+    /// Revoking returns nothing; the record says what happened.
+    #[serde(rename = "grant.revoke")]
+    GrantRevoke,
 }
 
 impl Response {
@@ -439,6 +587,11 @@ impl Response {
             Self::SessionCancel => Method::SessionCancel,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
+            Self::ApprovalResolve(_) => Method::ApprovalResolve,
+            Self::PolicyExplain(_) => Method::PolicyExplain,
+            Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
+            Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
+            Self::GrantRevoke => Method::GrantRevoke,
         }
     }
 }
@@ -485,6 +638,9 @@ mod tests {
             "trace.inspect",
             "config.inspect",
             "policy.explain",
+            "workspace.trust",
+            "workspace.untrust",
+            "grant.revoke",
         ] {
             assert!(
                 Method::all().iter().any(|m| m.as_str() == expected),

@@ -42,4 +42,4 @@ pub mod snapshot;
 pub use config::DaemonConfig;
 pub use error::{DaemonError, DaemonResult};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
-pub use server::{Daemon, SHUTDOWN_EVENT, Shutdown};
+pub use server::{Daemon, SHUTDOWN_EVENT, Shutdown, answer_authority_request};

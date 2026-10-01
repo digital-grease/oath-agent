@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 oath-core = { workspace = true }
+oath-execution = { workspace = true }
 oath-protocol = { workspace = true }
 oath-runtime = { workspace = true }
 oath-store = { workspace = true }

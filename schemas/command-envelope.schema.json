@@ -141,6 +141,21 @@
           "description": "Explain why a policy decision came out the way it did.",
           "type": "string",
           "const": "policy.explain"
+        },
+        {
+          "description": "Trust a workspace's directory..",
+          "type": "string",
+          "const": "workspace.trust"
+        },
+        {
+          "description": "Withdraw trust in a workspace's directory.",
+          "type": "string",
+          "const": "workspace.untrust"
+        },
+        {
+          "description": "Revoke a grant.",
+          "type": "string",
+          "const": "grant.revoke"
         }
       ]
     }
