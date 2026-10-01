@@ -332,6 +332,7 @@ fn commit_completion(
             status,
             usage: Usage::default(),
             finish_reason: Some(finish_reason),
+            structured_output_mechanism: None,
         }],
     )
 }
@@ -884,6 +885,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                 status: InvocationStatus::Completed,
                 usage,
                 finish_reason: Some(FinishReason::ToolCall),
+                structured_output_mechanism: None,
             }],
         )
         .expect("commit the completion");
@@ -1257,6 +1259,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                 status: InvocationStatus::Completed,
                 usage: Usage::default(),
                 finish_reason: Some(FinishReason::Stop),
+                structured_output_mechanism: None,
             }],
         )
         .expect_err("there is nothing to complete");

@@ -25,11 +25,11 @@ pub use payload::{
     AssistantMessageCompleted, CapabilityApprovalRequired, CapabilityDenied,
     CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ContentRef,
     ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
-    InferenceInvocationCompleted, InferenceInvocationStarted, MAX_INLINE_CONTENT_BYTES,
-    OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
-    ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated, TaskStateUpdated,
-    ToolCallRequested, TurnCompleted, TurnStarted, UserMessageReceived, WorkspaceTrustGranted,
-    WorkspaceTrustRevoked,
+    InferenceInvocationCompleted, InferenceInvocationStarted, InferenceOutputRejected,
+    MAX_INLINE_CONTENT_BYTES, OperationAuthorized, OperationCompleted, OperationFailed,
+    OperationStarted, PolicyRuleCreated, ProcessEnded, ProcessStarted, RouteSelected,
+    SandboxDenied, SessionCreated, TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested,
+    TurnCompleted, TurnStarted, UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

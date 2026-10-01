@@ -268,6 +268,7 @@ pub fn evaluate(rules: &[PolicyRule], subject: &PolicySubject<'_>) -> PolicyEval
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oath_core::capability::PolicyTarget;
     use oath_core::capability::{
         Capability, PolicyMatcher, PolicyScope, ResourceMatch, ResourceScope,
     };
@@ -304,8 +305,10 @@ mod tests {
                 session_id: None,
                 task_id: Some(self.task_id),
                 workspace_id: Some(self.workspace_id),
-                capability: &self.capability,
-                resource_scope: &self.resource_scope,
+                target: PolicyTarget::Capability {
+                    capability: &self.capability,
+                    resource_scope: &self.resource_scope,
+                },
             }
         }
 
@@ -314,7 +317,7 @@ mod tests {
                 id: self.world.next_id(),
                 scope: PolicyScope::Global,
                 effect,
-                matcher: PolicyMatcher {
+                matcher: PolicyMatcher::Capability {
                     capability: self.capability.clone(),
                     resource: ResourceMatch::Any,
                 },

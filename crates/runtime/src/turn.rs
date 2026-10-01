@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
 use oath_cognition::task::{ProposalRejection, TaskStateProposal};
 use oath_core::artifact::{ArtifactRef, ArtifactRole};
+use oath_core::capability::PolicySetting;
 use oath_core::context::ContextUnsatisfied;
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
 use oath_core::ids::{
@@ -36,16 +37,18 @@ use oath_core::ids::{
     RouteDecisionId, TurnId,
 };
 use oath_core::inference::{
-    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus, RetryReason,
-    Usage, WorkloadClass, first_attempt,
+    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
+    OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage, WorkloadClass,
+    first_attempt,
 };
 use oath_core::operation::{Operation, OperationStatus};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
 use oath_core::task::{Task, TaskConstraint, TaskConstraintStatus, TaskState, TaskStatus};
 use oath_core::time::Clock;
-use oath_execution::{CapabilityContext, OperationBinding};
-use oath_inference::Router;
+use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
 use oath_inference::contract::InferenceRequest;
+use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
+use oath_inference::{Router, RoutingPermissions, output_mechanism};
 use oath_store::repository::constraint as constraint_repo;
 use oath_store::{EventStore, EventWriter, StateMutation};
 
@@ -175,6 +178,32 @@ struct TurnProgress {
     /// The runtime constraints currently binding, rendered into every
     /// compilation. Resolved from `state.active_constraint_ids`.
     constraints: Vec<TaskConstraint>,
+    /// The output contract every invocation of this turn requests, when the
+    /// task has a `result_schema`.
+    output_contract: Option<OutputContract>,
+    /// Whether a structured value that validated was recorded this turn. A
+    /// schema-bearing turn that finishes without one fails (`MISSING`).
+    delivered: bool,
+}
+
+/// A task's `result_schema`, stored once per turn so every invocation can
+/// cite the exact schema it requested.
+#[derive(Debug, Clone)]
+struct OutputContract {
+    schema: serde_json::Value,
+    artifact_id: oath_core::ids::ArtifactId,
+    digest: String,
+}
+
+/// What an invocation produced against a requested schema, before validation.
+enum Produced {
+    /// No structured value: none was requested, or the answer was not the
+    /// one that ends the turn on a fallback route.
+    Nothing,
+    /// A value, by the route's mechanism.
+    Value(serde_json::Value),
+    /// A fallback route's turn-ending answer held no value the parser accepts.
+    NotParseable { text: String, detail: String },
 }
 
 impl TurnRunner<'_> {
@@ -233,7 +262,10 @@ impl TurnRunner<'_> {
             consecutive_refused: 0,
             assistant_message: None,
             constraints: Vec::new(),
+            output_contract: None,
+            delivered: false,
         };
+        progress.output_contract = self.output_contract(&progress.task)?;
 
         // "The runtime should prefer deterministic updates where semantics are
         // obvious." A turn beginning work on a task is that case, and leaving the
@@ -358,13 +390,15 @@ impl TurnRunner<'_> {
             let (route, compiled, adapter) = loop {
                 let intent = self.intent(handle, &task, &demand);
                 let route_id: RouteDecisionId = self.writer.ids().next();
-                let selected = if tried.is_empty() {
-                    self.router
-                        .select(route_id, &intent, &demand, self.clock.now())
-                } else {
-                    self.router
-                        .reconsider(route_id, &intent, &demand, &tried, self.clock.now())
-                };
+                let permissions = self.routing_permissions(handle, &task, &demand);
+                let selected = self.router.select_with(
+                    route_id,
+                    &intent,
+                    &demand,
+                    permissions,
+                    &tried,
+                    self.clock.now(),
+                );
                 let route = match selected {
                     Ok(route) => route,
                     // When routing has nothing left *and* a compilation already
@@ -530,15 +564,20 @@ impl TurnRunner<'_> {
                             provider_request_id: None,
                             provider_response_id: None,
                             provider_state_ref: None,
-                            // Absent at the start and, in this build, at the
-                            // end: nothing requests a schema yet, and the
-                            // validation path describes lands with the first
-                            // live adapter. They are on the record now so that
-                            // milestone fills a decided field rather than
-                            // deciding one.
+                            // Known only once the answer is in: set by
+                            // `close_invocation`, and only if a value was
+                            // produced.
                             structured_output_mechanism: None,
-                            output_schema_artifact_ref: None,
-                            output_schema_digest: None,
+                            // The exact schema requested, so an old invocation
+                            // can be re-validated.
+                            output_schema_artifact_ref: progress
+                                .output_contract
+                                .as_ref()
+                                .map(|c| c.artifact_id),
+                            output_schema_digest: progress
+                                .output_contract
+                                .as_ref()
+                                .map(|c| c.digest.clone()),
                             attempt_index,
                             retry_of_invocation_id,
                             retry_reason,
@@ -559,12 +598,25 @@ impl TurnRunner<'_> {
                 return Ok(LoopOutcome::Cancelled);
             }
 
-            let request = InferenceRequest::new(
+            // A route that can constrain natively is asked to; one admitted by
+            // fallback parsing is not, because it cannot honour the constraint,
+            // and is parsed instead. Either way the model was told the schema
+            // in the task contract's fragment.
+            let mechanism = progress
+                .output_contract
+                .as_ref()
+                .map(|_| output_mechanism(&adapter.constraints()));
+            let mut request = InferenceRequest::new(
                 invocation_id,
                 compiled.context.clone(),
                 route.reasoning_effort,
             )
             .with_tools(ToolCatalog::descriptors());
+            if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
+                (&progress.output_contract, mechanism)
+            {
+                request = request.with_output_schema(contract.schema.clone());
+            }
 
             let result = match adapter.invoke(request).await {
                 Ok(result) => result,
@@ -620,12 +672,25 @@ impl TurnRunner<'_> {
                 }
             };
 
+            // Interpreted before the invocation is closed, because the
+            // mechanism it records is known only from the answer: it is set
+            // when a value was produced, and absent otherwise.
+            let interpretation = interpret(&result);
+            let produced = match (&interpretation, mechanism) {
+                (Ok(interpreted), Some(mechanism)) => produced(interpreted, mechanism),
+                _ => Produced::Nothing,
+            };
+            let recorded_mechanism = match produced {
+                Produced::Value(_) => mechanism,
+                Produced::Nothing | Produced::NotParseable { .. } => None,
+            };
             self.close_invocation(
                 handle,
                 turn_id,
                 progress,
                 invocation_id,
-                InvocationCompletion::completed(result.usage, result.finish_reason),
+                InvocationCompletion::completed(result.usage, result.finish_reason)
+                    .with_mechanism(recorded_mechanism),
             )?;
             budget
                 .record_usage(&result.usage)
@@ -636,7 +701,23 @@ impl TurnRunner<'_> {
             // answered — and not a budget or policy stop. The model's output
             // could not be read, which is a failed turn.
             let interpreted =
-                interpret(&result).map_err(|error| StopReason::Failed(error.to_string()))?;
+                interpretation.map_err(|error| StopReason::Failed(error.to_string()))?;
+
+            // One host validation for both mechanisms, before any action in the
+            // same answer runs. A value that fails it is never a deliverable,
+            // the turn fails, and the invocation stays `COMPLETED`.
+            if let (Some(contract), Some(mechanism)) = (progress.output_contract.clone(), mechanism)
+            {
+                self.check_output(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    &contract,
+                    mechanism,
+                    produced,
+                )?;
+            }
             let acted = self
                 .execute(handle, turn_id, progress, budget, &interpreted)
                 .await?;
@@ -719,6 +800,23 @@ impl TurnRunner<'_> {
             // iterations that *continue* without moving, and a turn that answers
             // and stops has not failed to make progress — it has finished.
             if !interpreted.has_actions() {
+                // Decided 2026-09-30: a schema-bearing turn that finishes must
+                // have delivered a value that validated.
+                if progress.output_contract.is_some() && !progress.delivered {
+                    let detail = "the turn finished without a structured value that satisfies \
+                                  the task's result schema"
+                        .to_owned();
+                    self.reject(
+                        handle,
+                        turn_id,
+                        progress,
+                        invocation_id,
+                        OutputRejectionReason::Missing,
+                        &detail,
+                        None,
+                    )?;
+                    return Err(StopReason::Failed(detail));
+                }
                 return Ok(if progress.state.status == TaskStatus::Completed {
                     LoopOutcome::TaskComplete
                 } else {
@@ -1225,6 +1323,7 @@ impl TurnRunner<'_> {
             status,
             usage,
             finish_reason,
+            structured_output_mechanism,
         } = completion;
         progress.last_event = self
             .commit(
@@ -1242,12 +1341,7 @@ impl TurnRunner<'_> {
                             finish_reason: finish_reason
                                 .unwrap_or_else(|| InvocationCompletion::reason_for(status)),
                             usage,
-                            // Nothing requests a schema in this build, so no
-                            // structured value is produced and there is no
-                            // mechanism to record. The field exists now so the
-                            // milestone that lands the validator fills a decided
-                            // one rather than deciding it.
-                            structured_output_mechanism: None,
+                            structured_output_mechanism,
                         },
                     ),
                 )
@@ -1262,6 +1356,7 @@ impl TurnRunner<'_> {
                     status,
                     usage,
                     finish_reason,
+                    structured_output_mechanism,
                 }],
             )?
             .id;
@@ -1304,7 +1399,9 @@ impl TurnRunner<'_> {
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect(),
-            structured_output_required: false,
+            // Every invocation of a schema-bearing task requests the schema, so
+            // routing filters on it every time.
+            structured_output_required: task.result_schema.is_some(),
         }
     }
 
@@ -1338,12 +1435,311 @@ impl TurnRunner<'_> {
         }
     }
 
+    /// The output contract a task's `result_schema` asks for, stored once so
+    /// every invocation can cite it.
+    fn output_contract(&self, task: &Task) -> RuntimeResult<Option<OutputContract>> {
+        let Some(schema) = &task.result_schema else {
+            return Ok(None);
+        };
+        let bytes = serde_json::to_vec(schema)
+            .map_err(|e| RuntimeError::Configuration(format!("the result schema: {e}")))?;
+        // `Blob`: nothing closed list names a schema, and a schema is not a
+        // report, a trace or a result set.
+        let artifact = self.artifacts.put(
+            &bytes,
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "application/schema+json",
+            ),
+        )?;
+        Ok(Some(OutputContract {
+            schema: schema.clone(),
+            artifact_id: artifact.id,
+            digest: artifact.digest.to_string(),
+        }))
+    }
+
+    /// What policy permits routing to do for this invocation.
+    ///
+    /// Asked only when a schema is required, because only then does the one
+    /// permission there is change anything. Fails closed: policy that cannot
+    /// be read permits nothing.
+    fn routing_permissions(
+        &self,
+        handle: &SessionHandle,
+        task: &Task,
+        demand: &oath_core::context::ContextDemand,
+    ) -> RoutingPermissions {
+        if !demand.structured_output_required {
+            return RoutingPermissions::NONE;
+        }
+        RoutingPermissions {
+            structured_output_fallback: oath_execution::setting::permits_or_not(
+                self.writer.database(),
+                PolicySetting::StructuredOutputFallbackParsing,
+                SettingContext {
+                    principal_id: handle.principal_id,
+                    session_id: Some(handle.session_id),
+                    task_id: Some(task.id),
+                    workspace_id: Some(handle.workspace_id),
+                },
+            ),
+        }
+    }
+
+    /// Validate what an invocation produced, and record the outcome.
+    ///
+    /// A valid value becomes the task's deliverable. Anything else is an
+    /// output-contract failure: recorded, and the turn fails.
+    #[allow(clippy::too_many_arguments)]
+    fn check_output(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        invocation_id: InvocationId,
+        contract: &OutputContract,
+        mechanism: StructuredOutputMechanism,
+        produced: Produced,
+    ) -> Result<(), StopReason> {
+        let (reason, detail, raw) = match produced {
+            Produced::Nothing => return Ok(()),
+            Produced::NotParseable { text, detail } => {
+                (OutputRejectionReason::NotParseable, detail, text)
+            }
+            Produced::Value(value) => {
+                match JsonSchemaValidator::new().validate(&contract.schema, &value) {
+                    Ok(()) => {
+                        self.deliver(handle, turn_id, progress, invocation_id, mechanism, &value)?;
+                        return Ok(());
+                    }
+                    Err(ValidationError::InvalidSchema { detail }) => (
+                        OutputRejectionReason::SchemaInvalid,
+                        detail,
+                        value.to_string(),
+                    ),
+                    Err(ValidationError::ValueRejected {
+                        detail,
+                        instance_path,
+                    }) => (
+                        OutputRejectionReason::ValueRejected,
+                        format!("{instance_path}: {detail}"),
+                        value.to_string(),
+                    ),
+                    Err(other) => (
+                        OutputRejectionReason::ValueRejected,
+                        other.to_string(),
+                        value.to_string(),
+                    ),
+                }
+            }
+        };
+        self.reject(
+            handle,
+            turn_id,
+            progress,
+            invocation_id,
+            reason,
+            &detail,
+            Some(&raw),
+        )?;
+        Err(StopReason::Failed(format!(
+            "the structured output was rejected ({reason:?}): {detail}"
+        )))
+    }
+
+    /// Record a validated value as the task's deliverable.
+    ///
+    /// Two events: `task.deliverable.produced` names where it came from, and
+    /// `task.state.updated`, caused by it, sets `deliverable_ref`, because
+    /// every execution-state change goes through that event. The task's status
+    /// is untouched: an answer completes nothing.
+    fn deliver(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        invocation_id: InvocationId,
+        mechanism: StructuredOutputMechanism,
+        value: &serde_json::Value,
+    ) -> RuntimeResult<()> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| RuntimeError::Configuration(format!("the deliverable: {e}")))?;
+        let artifact = self.artifacts.put(
+            &bytes,
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "application/json",
+            ),
+        )?;
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(progress.task.id),
+                    self.clock.now(),
+                    DomainEvent::TaskDeliverableProduced(
+                        oath_core::event::TaskDeliverableProduced {
+                            task_id: progress.task.id,
+                            invocation_id,
+                            mechanism,
+                            deliverable_ref: artifact.id,
+                        },
+                    ),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                Vec::new(),
+            )?
+            .id;
+
+        let mut next = progress.state.clone();
+        next.version = progress.state.version + 1;
+        next.deliverable_ref = Some(artifact.id);
+        next.updated_at = self.clock.now();
+        next.source_events.push(progress.last_event);
+        let changed = progress.state.changed_fields(&next);
+        let expected_version = progress.state.version;
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(progress.task.id),
+                    self.clock.now(),
+                    DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                        task_id: next.task_id,
+                        status: next.status,
+                        version: next.version,
+                        changed,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::ReplaceTaskState {
+                    state: Box::new(next.clone()),
+                    expected_version,
+                }],
+            )?
+            .id;
+        progress.state = next;
+        progress.delivered = true;
+        Ok(())
+    }
+
+    /// Record an output-contract failure.
+    ///
+    /// The raw value, when there is one, is kept as an artifact for diagnosis
+    /// under ordinary retention; it is never a deliverable.
+    #[allow(clippy::too_many_arguments)]
+    fn reject(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        invocation_id: InvocationId,
+        reason: OutputRejectionReason,
+        detail: &str,
+        raw: Option<&str>,
+    ) -> RuntimeResult<()> {
+        let raw_value_ref = match raw {
+            Some(raw) => Some(
+                self.artifacts
+                    .put(
+                        raw.as_bytes(),
+                        oath_store::artifact::PutRequest::new(
+                            oath_core::artifact::ArtifactKind::ModelIoTrace,
+                            "text/plain",
+                        ),
+                    )?
+                    .id,
+            ),
+            None => None,
+        };
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::inference(invocation_id),
+                    self.clock.now(),
+                    DomainEvent::InferenceOutputRejected(
+                        oath_core::event::InferenceOutputRejected {
+                            invocation_id,
+                            reason,
+                            detail: bounded(detail, MAX_REJECTION_DETAIL_BYTES),
+                            raw_value_ref,
+                        },
+                    ),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                Vec::new(),
+            )?
+            .id;
+        Ok(())
+    }
+
     fn commit(
         &self,
         builder: oath_core::event::NewEventBuilder,
         mutations: Vec<StateMutation>,
     ) -> RuntimeResult<EventEnvelope> {
         Ok(self.writer.commit(builder.build(), mutations)?)
+    }
+}
+
+/// How long a rejection's detail may be.
+///
+/// **Provisional.** A validator's message names the path and the violated
+/// keyword; 1 KiB holds that with room, and keeps a hostile value from writing
+/// itself into the ledger through its own error message. The value itself is
+/// in the artifact.
+const MAX_REJECTION_DETAIL_BYTES: usize = 1024;
+
+fn bounded(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// What an answer produced against a requested schema.
+///
+/// A native route's value is the `StructuredOutput` item, if there is one; its
+/// text is never parsed instead, because that would be a silent downgrade. A
+/// fallback route's value is parsed from the answer that ends the turn, and
+/// only that one: text beside tool calls is working, not delivering. A refusal
+/// is a refusal, and nothing is parsed out of it.
+fn produced(interpreted: &InterpretedOutput, mechanism: StructuredOutputMechanism) -> Produced {
+    match mechanism {
+        StructuredOutputMechanism::ProviderConstrained => interpreted
+            .structured_output
+            .clone()
+            .map_or(Produced::Nothing, Produced::Value),
+        StructuredOutputMechanism::FallbackParsed => {
+            if interpreted.has_actions() || interpreted.refusal.is_some() {
+                return Produced::Nothing;
+            }
+            match oath_inference::fallback::parse(&interpreted.assistant_text) {
+                Ok(value) => Produced::Value(value),
+                Err(error) => Produced::NotParseable {
+                    text: interpreted.assistant_text.clone(),
+                    detail: error.detail,
+                },
+            }
+        }
     }
 }
 
@@ -1356,6 +1752,7 @@ struct InvocationCompletion {
     status: InvocationStatus,
     usage: Usage,
     finish_reason: Option<oath_core::inference::FinishReason>,
+    structured_output_mechanism: Option<StructuredOutputMechanism>,
 }
 
 impl InvocationCompletion {
@@ -1364,7 +1761,14 @@ impl InvocationCompletion {
             status: InvocationStatus::Completed,
             usage,
             finish_reason: Some(finish_reason),
+            structured_output_mechanism: None,
         }
+    }
+
+    /// The same completion, recording how a structured value was produced.
+    const fn with_mechanism(mut self, mechanism: Option<StructuredOutputMechanism>) -> Self {
+        self.structured_output_mechanism = mechanism;
+        self
     }
 
     /// The finish reason a completion with none of its own implies.
@@ -1397,6 +1801,7 @@ impl InvocationCompletion {
                 provider_reported: false,
             },
             finish_reason: None,
+            structured_output_mechanism: None,
         }
     }
 
@@ -1414,6 +1819,7 @@ impl InvocationCompletion {
                 provider_reported: false,
             },
             finish_reason: None,
+            structured_output_mechanism: None,
         }
     }
 }

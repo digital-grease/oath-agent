@@ -65,6 +65,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "sandboxes_and_processes",
         sql: include_str!("migrations/0008_sandboxes_and_processes.sql"),
     },
+    Migration {
+        version: 9,
+        name: "policy_settings_and_deliverables",
+        sql: include_str!("migrations/0009_policy_settings_and_deliverables.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

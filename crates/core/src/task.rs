@@ -181,6 +181,15 @@ pub struct TaskState {
     /// Questions that affect the task and are not yet answered.
     pub unresolved: Vec<String>,
 
+    /// The artifact holding the structured value that satisfied the
+    /// contract's `result_schema`.
+    ///
+    /// Set by the host, after validating the value, and never by a model's
+    /// proposal. Setting it completes nothing: a task completes through a
+    /// validated status change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_ref: Option<ArtifactId>,
+
     /// When the state last changed.
     pub updated_at: Timestamp,
     /// The events that produced this state.
@@ -208,6 +217,7 @@ impl TaskState {
             active_symbols: Vec::new(),
             active_artifacts: Vec::new(),
             unresolved: Vec::new(),
+            deliverable_ref: None,
             updated_at: now,
             source_events: Vec::new(),
         }
@@ -239,6 +249,7 @@ impl TaskState {
                 TaskStateField::ActiveSymbols => self.active_symbols != next.active_symbols,
                 TaskStateField::ActiveArtifacts => self.active_artifacts != next.active_artifacts,
                 TaskStateField::Unresolved => self.unresolved != next.unresolved,
+                TaskStateField::DeliverableRef => self.deliverable_ref != next.deliverable_ref,
             })
             .collect()
     }
@@ -276,6 +287,9 @@ pub enum TaskStateField {
     ActiveArtifacts,
     /// [`TaskState::unresolved`].
     Unresolved,
+    /// [`TaskState::deliverable_ref`]. The host's alone: a model's proposal
+    /// cannot name it.
+    DeliverableRef,
 }
 
 impl TaskStateField {
@@ -293,6 +307,7 @@ impl TaskStateField {
             Self::ActiveSymbols,
             Self::ActiveArtifacts,
             Self::Unresolved,
+            Self::DeliverableRef,
         ]
     }
 }
@@ -582,11 +597,11 @@ mod tests {
     fn the_field_vocabulary_covers_every_mutable_field() {
         // this list is closed, and it has to track TaskState:
         // a field nothing can name is a change no event can report.
-        let json = serde_json::to_value(TaskState::initial(
-            TaskId::generate(),
-            Timestamp::UNIX_EPOCH,
-        ))
-        .unwrap();
+        // Every optional field set, so a field skipped when absent is still
+        // seen here.
+        let mut state = TaskState::initial(TaskId::generate(), Timestamp::UNIX_EPOCH);
+        state.deliverable_ref = Some(ArtifactId::generate());
+        let json = serde_json::to_value(state).unwrap();
         let bookkeeping = ["task_id", "version", "updated_at", "source_events"];
         let named: Vec<String> = TaskStateField::all()
             .iter()
@@ -607,7 +622,7 @@ mod tests {
                 "TaskState.{key} has no TaskStateField"
             );
         }
-        assert_eq!(TaskStateField::all().len(), 10);
+        assert_eq!(TaskStateField::all().len(), 11);
     }
 
     #[test]

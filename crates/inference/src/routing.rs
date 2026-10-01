@@ -66,6 +66,38 @@ pub enum RoutingError {
     EmptyRegistry,
 }
 
+/// What policy permits for one invocation, decided before routing.
+///
+/// The router does not read policy itself: it is a pure function of the
+/// registry and the request, so the caller evaluates policy and passes the
+/// answer in. The default permits nothing, which is the safe direction for
+/// every field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoutingPermissions {
+    /// Whether a candidate that cannot natively honour a requested schema may
+    /// answer it by fallback parsing.
+    pub structured_output_fallback: bool,
+}
+
+impl RoutingPermissions {
+    /// Nothing permitted.
+    pub const NONE: Self = Self {
+        structured_output_fallback: false,
+    };
+}
+
+/// How a route will produce a requested structured value.
+#[must_use]
+pub fn output_mechanism(
+    constraints: &ModelConstraints,
+) -> oath_core::inference::StructuredOutputMechanism {
+    if constraints.supports_structured_output {
+        oath_core::inference::StructuredOutputMechanism::ProviderConstrained
+    } else {
+        oath_core::inference::StructuredOutputMechanism::FallbackParsed
+    }
+}
+
 /// The deterministic router.
 #[derive(Debug)]
 pub struct Router {
@@ -98,7 +130,25 @@ impl Router {
         demand: &ContextDemand,
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, &[], now)
+        self.select_excluding(id, intent, demand, RoutingPermissions::NONE, &[], now)
+    }
+
+    /// Choose a route under what policy permits for this invocation, ignoring
+    /// deployments already tried for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Router::select`].
+    pub fn select_with(
+        &self,
+        id: RouteDecisionId,
+        intent: &InferenceIntent,
+        demand: &ContextDemand,
+        permissions: RoutingPermissions,
+        already_tried: &[DeploymentId],
+        now: Timestamp,
+    ) -> Result<RouteDecision, RoutingError> {
+        self.select_excluding(id, intent, demand, permissions, already_tried, now)
     }
 
     /// Choose a route, ignoring deployments that have already been tried.
@@ -118,7 +168,14 @@ impl Router {
         already_tried: &[DeploymentId],
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, already_tried, now)
+        self.select_excluding(
+            id,
+            intent,
+            demand,
+            RoutingPermissions::NONE,
+            already_tried,
+            now,
+        )
     }
 
     fn select_excluding(
@@ -126,6 +183,7 @@ impl Router {
         id: RouteDecisionId,
         intent: &InferenceIntent,
         demand: &ContextDemand,
+        permissions: RoutingPermissions,
         already_tried: &[DeploymentId],
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
@@ -136,13 +194,14 @@ impl Router {
         let mut candidate_scores: Vec<CandidateScore> = Vec::new();
         let mut exclusions: Vec<RouteExclusion> = Vec::new();
         let mut viable: Vec<(&RegisteredDeployment, ReasoningIntensity, usize)> = Vec::new();
+        // Mutable: the native preference below may narrow it.
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
             let exclusion = if already_tried.contains(&entry.id()) {
                 Some("already attempted for this invocation".to_owned())
             } else {
-                hard_filter(&constraints, intent, demand)
+                hard_filter(&constraints, intent, demand, permissions)
             };
 
             match exclusion {
@@ -162,6 +221,33 @@ impl Router {
                     viable.push((entry, effort, order));
                 }
             }
+        }
+
+        // Native structured output is preferred wherever a route can provide
+        // it. A candidate admitted only because fallback parsing is permitted
+        // gives way to any that can constrain natively, and the decision says
+        // so rather than letting a score decide it quietly.
+        let schema_required =
+            intent.requirements.requires_structured_output || demand.structured_output_required;
+        if schema_required
+            && viable
+                .iter()
+                .any(|(entry, _, _)| entry.adapter.constraints().supports_structured_output)
+        {
+            let (native, fallback): (Vec<_>, Vec<_>) = viable
+                .into_iter()
+                .partition(|(entry, _, _)| entry.adapter.constraints().supports_structured_output);
+            for (entry, _, _) in fallback {
+                candidate_scores.retain(|c| c.deployment_id != entry.id());
+                exclusions.push(RouteExclusion {
+                    model_id: entry.model_id(),
+                    deployment_id: entry.id(),
+                    reason: "admitted only by fallback parsing, and a candidate that \
+                             constrains its output natively is available"
+                        .to_owned(),
+                });
+            }
+            viable = native;
         }
 
         // Highest score wins; registration order breaks a tie. Both halves are
@@ -206,6 +292,7 @@ fn hard_filter(
     constraints: &ModelConstraints,
     intent: &InferenceIntent,
     demand: &ContextDemand,
+    permissions: RoutingPermissions,
 ) -> Option<String> {
     let requirements = &intent.requirements;
 
@@ -246,10 +333,16 @@ fn hard_filter(
     {
         return Some("the deployment does not support tool calling".to_owned());
     }
+    // The one entry policy can change, and only in one direction.
     if (requirements.requires_structured_output || demand.structured_output_required)
         && !constraints.supports_structured_output
+        && !permissions.structured_output_fallback
     {
-        return Some("the deployment does not support structured output".to_owned());
+        return Some(
+            "the deployment cannot constrain output to the schema, and fallback parsing \
+             is not permitted"
+                .to_owned(),
+        );
     }
     for modality in requirements
         .required_modalities
@@ -382,6 +475,121 @@ mod tests {
             cache_affinity_hint: None,
             created_at: Timestamp::UNIX_EPOCH,
         }
+    }
+
+    fn unconstrained(quality: u32) -> RegisteredDeployment {
+        let mut c = constraints(128_000, true);
+        c.supports_structured_output = false;
+        entry(c, quality)
+    }
+
+    fn schema_demand() -> ContextDemand {
+        let mut d = demand(100, Vec::new());
+        d.structured_output_required = true;
+        d
+    }
+
+    #[test]
+    fn a_candidate_that_cannot_constrain_output_is_excluded_by_default() {
+        // Exclusion is the default; permission is explicit.
+        let router = Router::new(ModelRegistry::new(vec![unconstrained(90)]));
+        let refused = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &schema_demand(),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        let RoutingError::NoCandidate { exclusions } = refused else {
+            panic!("expected an exclusion");
+        };
+        assert!(
+            exclusions[0]
+                .reason
+                .contains("fallback parsing is not permitted")
+        );
+    }
+
+    #[test]
+    fn permission_admits_a_candidate_that_must_be_parsed() {
+        let only = unconstrained(90);
+        let wanted = only.id();
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let decision = router
+            .select_with(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &schema_demand(),
+                RoutingPermissions {
+                    structured_output_fallback: true,
+                },
+                &[],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, wanted);
+    }
+
+    #[test]
+    fn a_native_route_is_preferred_to_a_better_scoring_fallback_one() {
+        // Native structured output is preferred wherever a route can provide
+        // it, and the decision records why the other lost.
+        let parsed = unconstrained(99);
+        let parsed_id = parsed.id();
+        let native = entry(constraints(128_000, true), 10);
+        let wanted = native.id();
+        let router = Router::new(ModelRegistry::new(vec![parsed, native]));
+        let decision = router
+            .select_with(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &schema_demand(),
+                RoutingPermissions {
+                    structured_output_fallback: true,
+                },
+                &[],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, wanted);
+        assert!(
+            decision
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == parsed_id
+                    && e.reason.contains("constrains its output natively"))
+        );
+        assert!(
+            !decision
+                .candidate_scores
+                .iter()
+                .any(|c| c.deployment_id == parsed_id)
+        );
+    }
+
+    #[test]
+    fn without_a_schema_the_permission_changes_nothing() {
+        let parsed = unconstrained(99);
+        let wanted = parsed.id();
+        let native = entry(constraints(128_000, true), 10);
+        let router = Router::new(ModelRegistry::new(vec![parsed, native]));
+        let decision = router
+            .select_with(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                RoutingPermissions {
+                    structured_output_fallback: true,
+                },
+                &[],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(
+            decision.selected_deployment_id, wanted,
+            "score decides as before"
+        );
     }
 
     #[test]

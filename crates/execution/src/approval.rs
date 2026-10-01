@@ -358,7 +358,7 @@ impl ApprovalDesk {
                 principal_id: request.principal_id,
             },
             effect: PolicyEffect::Allow,
-            matcher: PolicyMatcher {
+            matcher: PolicyMatcher::Capability {
                 capability: request.capability.clone(),
                 resource: ResourceMatch::Scope {
                     resource_scope: request.resource_scope.clone(),

@@ -1884,7 +1884,7 @@ fn a_policy_denial_met_mid_turn_becomes_a_binding_constraint_the_next_compilatio
         id: oath_core::ids::PolicyRuleId::generate(),
         scope: PolicyScope::Global,
         effect: PolicyEffect::Deny,
-        matcher: PolicyMatcher {
+        matcher: PolicyMatcher::Capability {
             capability: "filesystem.write".parse().unwrap(),
             resource: ResourceMatch::Any,
         },

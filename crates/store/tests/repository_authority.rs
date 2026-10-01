@@ -110,7 +110,7 @@ fn a_rule(h: &Harness, scope: PolicyScope, effect: PolicyEffect) -> PolicyRule {
         id: h.world.next_id(),
         scope,
         effect,
-        matcher: PolicyMatcher {
+        matcher: PolicyMatcher::Capability {
             capability: "network.connect".parse().unwrap(),
             resource: ResourceMatch::Any,
         },
@@ -479,8 +479,11 @@ fn a_policy_rule_survives_a_storage_round_trip_in_every_scope() {
             read_only: true,
             rate_limit_per_minute: None,
         };
-        rule.matcher.resource = ResourceMatch::Scope {
-            resource_scope: ResourceScope::Task { task_id: b.task_id },
+        rule.matcher = PolicyMatcher::Capability {
+            capability: rule.matcher.capability().unwrap().clone(),
+            resource: ResourceMatch::Scope {
+                resource_scope: ResourceScope::Task { task_id: b.task_id },
+            },
         };
         create_rule(&h, &rule).unwrap();
         assert_eq!(policy::get(&connection, rule.id).unwrap(), Some(rule));
@@ -499,7 +502,10 @@ fn rules_are_listed_by_capability_including_the_untrusted_ones() {
     untrusted.trusted = false;
     untrusted.source = PolicyLayer::Workspace;
     let mut other = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
-    other.matcher.capability = "filesystem.read".parse().unwrap();
+    other.matcher = PolicyMatcher::Capability {
+        capability: "filesystem.read".parse().unwrap(),
+        resource: ResourceMatch::Any,
+    };
     for rule in [&trusted, &untrusted, &other] {
         create_rule(&h, rule).unwrap();
     }
@@ -923,4 +929,97 @@ fn a_task_constraint_survives_a_storage_round_trip_and_needs_its_task() {
         commit(&record(h.world.next_id())).unwrap_err(),
         StoreError::MissingReference { .. }
     ));
+}
+
+// ── Policy settings (migration 0009) ───────────────────────────
+
+fn a_setting_rule(h: &Harness) -> PolicyRule {
+    let mut rule = a_rule(h, PolicyScope::Global, PolicyEffect::Allow);
+    rule.matcher = PolicyMatcher::Setting {
+        setting: oath_core::capability::PolicySetting::StructuredOutputFallbackParsing,
+    };
+    rule
+}
+
+#[test]
+fn a_setting_rule_round_trips_and_is_found_by_its_setting_alone() {
+    // A setting is its own subject. A rule about it is not a rule about any
+    // capability, and a capability rule is not about it.
+    let h = Harness::new();
+    h.bootstrap();
+    let setting = a_setting_rule(&h);
+    let capability = a_rule(&h, PolicyScope::Global, PolicyEffect::Allow);
+    create_rule(&h, &setting).unwrap();
+    create_rule(&h, &capability).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        policy::get(&connection, setting.id).unwrap(),
+        Some(setting.clone())
+    );
+    assert_eq!(
+        policy::list_for_setting(
+            &connection,
+            oath_core::capability::PolicySetting::StructuredOutputFallbackParsing
+        )
+        .unwrap(),
+        vec![setting.clone()]
+    );
+    let by_capability =
+        policy::list_for_capability(&connection, &"network.connect".parse().unwrap()).unwrap();
+    assert_eq!(by_capability, vec![capability]);
+}
+
+#[test]
+fn storage_refuses_a_setting_rule_with_a_resource_and_a_capability_rule_without_one() {
+    // Migration 0009's CHECK: a setting has no resource, and a capability
+    // matcher cannot lose the one it needs.
+    let h = Harness::new();
+    h.bootstrap();
+    create_rule(&h, &a_setting_rule(&h)).unwrap();
+    create_rule(&h, &a_rule(&h, PolicyScope::Global, PolicyEffect::Deny)).unwrap();
+    let connection = h.db.reader().unwrap();
+    let rows: Vec<(String, String)> = connection
+        .prepare("SELECT subject_kind, resource_match FROM policy_rules ORDER BY subject_kind")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows[0].0, "CAPABILITY");
+    assert_ne!(rows[0].1, "null");
+    assert_eq!(rows[1], ("SETTING".to_owned(), "null".to_owned()));
+
+    // Written past the repository, straight into the migrated table, a
+    // mismatched row is refused. Copies of a stored rule with only the kind
+    // changed, so nothing but the pairing is wrong.
+    let raw = rusqlite::Connection::open(h.dir.path().join("state.db")).unwrap();
+    raw.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    for (kind, from_kind) in [("SETTING", "CAPABILITY"), ("CAPABILITY", "SETTING")] {
+        let copied = raw.execute(
+            &format!(
+                "INSERT INTO policy_rules
+                 SELECT 'copy-{kind}', scope_kind, scope_id, effect, subject, resource_match,
+                        max_bytes, max_operations, read_only, rate_limit_per_minute, source,
+                        priority, trusted, created_at, approved_by, '{kind}'
+                 FROM policy_rules WHERE subject_kind = '{from_kind}'"
+            ),
+            [],
+        );
+        assert!(
+            copied.is_err(),
+            "a {kind} row with a {from_kind} resource was stored"
+        );
+    }
+    // The control: the same copy with the kind left alone is stored, so the
+    // refusals above are the pairing and nothing else about the statement.
+    let control = raw.execute(
+        "INSERT INTO policy_rules
+         SELECT 'copy-control', scope_kind, scope_id, effect, subject, resource_match,
+                max_bytes, max_operations, read_only, rate_limit_per_minute, source,
+                priority, trusted, created_at, approved_by, subject_kind
+         FROM policy_rules WHERE subject_kind = 'SETTING'",
+        [],
+    );
+    assert_eq!(control.unwrap(), 1);
 }

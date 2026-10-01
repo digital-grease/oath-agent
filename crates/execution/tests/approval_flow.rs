@@ -11,7 +11,7 @@ mod common;
 use common::{World, authorized};
 use oath_core::capability::{
     ApprovalResolution, ApprovalRisk, ApprovalStatus, GrantIssuer, GrantLifetime, PolicyEffect,
-    PolicyLayer, PolicyScope, ResourceMatch,
+    PolicyLayer, PolicyMatcher, PolicyScope, ResourceMatch,
 };
 use oath_core::event::{DomainEvent, StreamRef};
 use oath_execution::{
@@ -144,9 +144,12 @@ fn allow_from_now_on_creates_a_standing_rule_and_stops_the_asking() {
         }
     );
     assert_eq!(
-        rule.matcher.resource,
-        ResourceMatch::Scope {
-            resource_scope: w.request("filesystem.write").resource_scope
+        rule.matcher,
+        PolicyMatcher::Capability {
+            capability: "filesystem.write".parse().unwrap(),
+            resource: ResourceMatch::Scope {
+                resource_scope: w.request("filesystem.write").resource_scope
+            },
         },
         "narrow: the resource asked about, not any"
     );

@@ -13,7 +13,9 @@
 
 use rusqlite::{Connection, Transaction, params};
 
-use oath_core::capability::{Capability, PolicyRule, PolicyScope, ResourceMatch};
+use oath_core::capability::{
+    Capability, PolicyMatcher, PolicyRule, PolicyScope, PolicySetting, ResourceMatch,
+};
 use oath_core::ids::{
     ApprovalRequestId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
@@ -28,9 +30,9 @@ use crate::error::{StoreError, StoreResult};
 const TABLE: &str = "policy_rules";
 const ENTITY: &str = "policy rule";
 
-const COLUMNS: &str = "id, scope_kind, scope_id, effect, capability, resource_match, \
+const COLUMNS: &str = "id, scope_kind, scope_id, effect, subject, resource_match, \
                        max_bytes, max_operations, read_only, rate_limit_per_minute, \
-                       source, priority, trusted, created_at, approved_by";
+                       source, priority, trusted, created_at, approved_by, subject_kind";
 
 /// Record a policy rule.
 ///
@@ -41,18 +43,32 @@ const COLUMNS: &str = "id, scope_kind, scope_id, effect, capability, resource_ma
 pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()> {
     let (scope_kind, scope_id) = scope_to_sql(rule.scope)?;
     let constraints = rule.constraints;
+    // A capability over a resource, or a setting with none.
+    let (subject_kind, subject, resource_match) = match &rule.matcher {
+        PolicyMatcher::Capability {
+            capability,
+            resource,
+        } => (
+            "CAPABILITY",
+            capability.to_string(),
+            json_to_sql(TABLE, "resource_match", resource)?,
+        ),
+        PolicyMatcher::Setting { setting } => {
+            ("SETTING", setting.name().to_owned(), "null".to_owned())
+        }
+    };
     let result = tx.execute(
         &format!(
             "INSERT INTO policy_rules ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             rule.id.to_string(),
             scope_kind,
             scope_id,
             enum_to_sql(&rule.effect)?,
-            rule.matcher.capability.to_string(),
-            json_to_sql(TABLE, "resource_match", &rule.matcher.resource)?,
+            subject,
+            resource_match,
             constraints
                 .max_bytes
                 .map(|v| u64_to_sql(TABLE, "max_bytes", v))
@@ -68,6 +84,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()>
             rule.trusted,
             rule.created_at.to_rfc3339(),
             rule.approved_by.map(|id| id.to_string()),
+            subject_kind,
         ],
     );
     result
@@ -101,10 +118,33 @@ pub fn list_for_capability(
     connection: &Connection,
     capability: &Capability,
 ) -> StoreResult<Vec<PolicyRule>> {
+    list_for_subject(connection, "CAPABILITY", &capability.to_string())
+}
+
+/// Every rule that speaks about `setting`, in any scope, oldest first.
+///
+/// All of them, for the reason [`list_for_capability`] gives.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_setting(
+    connection: &Connection,
+    setting: PolicySetting,
+) -> StoreResult<Vec<PolicyRule>> {
+    list_for_subject(connection, "SETTING", setting.name())
+}
+
+fn list_for_subject(
+    connection: &Connection,
+    kind: &str,
+    subject: &str,
+) -> StoreResult<Vec<PolicyRule>> {
     let mut statement = connection.prepare(&format!(
-        "SELECT {COLUMNS} FROM policy_rules WHERE capability = ?1 ORDER BY created_at, id"
+        "SELECT {COLUMNS} FROM policy_rules WHERE subject_kind = ?1 AND subject = ?2
+         ORDER BY created_at, id"
     ))?;
-    let mut rows = statement.query([capability.to_string()])?;
+    let mut rows = statement.query([kind, subject])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(from_row(row)?);
@@ -114,22 +154,39 @@ pub fn list_for_capability(
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<PolicyRule> {
     let effect_raw: String = column(row, 3)?;
-    let capability_raw: String = column(row, 4)?;
+    let subject_raw: String = column(row, 4)?;
     let source_raw: String = column(row, 10)?;
-    Ok(PolicyRule {
-        id: id_from_sql::<PolicyRuleId>(TABLE, "id", &column::<String>(row, 0)?)?,
-        scope: scope_from_sql(&column::<String>(row, 1)?, opt_text(row, 2)?)?,
-        effect: enum_from_sql(TABLE, "effect", &effect_raw)?,
-        matcher: oath_core::capability::PolicyMatcher {
-            capability: capability_raw
-                .parse()
-                .map_err(|e| StoreError::corrupt(TABLE, "capability", e))?,
+    let matcher = match column::<String>(row, 15)?.as_str() {
+        "CAPABILITY" => PolicyMatcher::Capability {
+            capability: subject_raw
+                .parse::<Capability>()
+                .map_err(|e| StoreError::corrupt(TABLE, "subject", e))?,
             resource: json_from_sql::<ResourceMatch>(
                 TABLE,
                 "resource_match",
                 &column::<String>(row, 5)?,
             )?,
         },
+        // A setting this build does not know is a corrupt row, never a rule
+        // about nothing.
+        "SETTING" => PolicyMatcher::Setting {
+            setting: PolicySetting::from_name(&subject_raw).ok_or_else(|| {
+                StoreError::corrupt(TABLE, "subject", format!("unknown setting {subject_raw:?}"))
+            })?,
+        },
+        other => {
+            return Err(StoreError::corrupt(
+                TABLE,
+                "subject_kind",
+                format!("unknown subject kind {other:?}"),
+            ));
+        }
+    };
+    Ok(PolicyRule {
+        id: id_from_sql::<PolicyRuleId>(TABLE, "id", &column::<String>(row, 0)?)?,
+        scope: scope_from_sql(&column::<String>(row, 1)?, opt_text(row, 2)?)?,
+        effect: enum_from_sql(TABLE, "effect", &effect_raw)?,
+        matcher,
         constraints: constraints_from_row(TABLE, row, 6)?,
         source: enum_from_sql(TABLE, "source", &source_raw)?,
         priority: column(row, 11)?,

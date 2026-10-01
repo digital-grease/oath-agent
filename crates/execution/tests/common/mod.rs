@@ -264,7 +264,7 @@ impl World {
             id: self.ids.next_id(),
             scope: PolicyScope::Global,
             effect,
-            matcher: PolicyMatcher {
+            matcher: PolicyMatcher::Capability {
                 capability: capability.parse().unwrap(),
                 resource: ResourceMatch::Any,
             },

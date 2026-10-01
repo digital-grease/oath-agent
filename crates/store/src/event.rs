@@ -212,6 +212,9 @@ pub enum StateMutation {
         usage: oath_core::inference::Usage,
         /// Why it stopped.
         finish_reason: Option<oath_core::inference::FinishReason>,
+        /// How it produced a structured value, when it produced one. Known only
+        /// once the answer is in.
+        structured_output_mechanism: Option<oath_core::inference::StructuredOutputMechanism>,
     },
     /// Record a grant the host minted.
     ///
@@ -749,6 +752,7 @@ fn apply_mutation(
             status,
             usage,
             finish_reason,
+            structured_output_mechanism,
         } => {
             inference::complete_invocation(
                 tx,
@@ -757,6 +761,7 @@ fn apply_mutation(
                 now,
                 *usage,
                 *finish_reason,
+                *structured_output_mechanism,
             )?;
         }
         StateMutation::SetProjectionOffset {

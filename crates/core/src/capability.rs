@@ -659,27 +659,105 @@ impl ResourceMatch {
     }
 }
 
+/// A question only policy answers.
+///
+/// Closed. A setting is never granted, never held, and never reaches the
+/// capability broker: the component that consults it evaluates the rules for it
+/// directly. A setting joins this list with that component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum PolicySetting {
+    /// Whether a route that cannot natively honour a requested output schema
+    /// may answer it by deterministic fallback parsing. Routing consults it,
+    /// per invocation.
+    #[serde(rename = "inference.structured_output.fallback_parsing")]
+    StructuredOutputFallbackParsing,
+}
+
+impl PolicySetting {
+    /// The setting's durable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::StructuredOutputFallbackParsing => "inference.structured_output.fallback_parsing",
+        }
+    }
+
+    /// The setting a durable name denotes, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::StructuredOutputFallbackParsing]
+            .into_iter()
+            .find(|s| s.name() == name)
+    }
+}
+
+impl std::fmt::Display for PolicySetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// What a policy rule applies.
 ///
-/// **Provisional**, for the reason [`ResourceMatch`] gives. The capability is
-/// matched exactly: `filesystem.read` does not match `filesystem.write`, and no
-/// wildcard over actions exists, because a namespace-wide rule is a broader
-/// authority decision than anything the documents have asked for.
+/// Two forms. A capability matcher is **provisional**, for the reason
+/// [`ResourceMatch`] gives: the capability is matched exactly, so
+/// `filesystem.read` does not match `filesystem.write`, and no wildcard over
+/// actions exists, because a namespace-wide rule is a broader authority
+/// decision than anything the documents have asked for.
+///
+/// Untagged, so a capability matcher serializes exactly as the single form it
+/// replaced did (`{"capability", "resource"}`), and every `policy.rule.created`
+/// already in a ledger decodes unchanged. The forms share no field, so decoding
+/// cannot confuse one for the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct PolicyMatcher {
-    /// The capability the rule speaks about.
-    pub capability: Capability,
-    /// Which resources it covers.
-    pub resource: ResourceMatch,
+#[serde(untagged)]
+pub enum PolicyMatcher {
+    /// A capability over a resource.
+    Capability {
+        /// The capability the rule speaks about.
+        capability: Capability,
+        /// Which resources it covers.
+        resource: ResourceMatch,
+    },
+    /// A named policy setting. It has no resource.
+    Setting {
+        /// The setting the rule speaks about.
+        setting: PolicySetting,
+    },
 }
 
 impl PolicyMatcher {
-    /// Whether a request for `capability` over `resource_scope` falls under
-    /// this matcher.
+    /// Whether `target` falls under this matcher.
+    ///
+    /// A capability matcher never matches a setting, or the reverse: the two
+    /// are different questions, and no rule answers both.
     #[must_use]
-    pub fn matches(&self, capability: &Capability, resource_scope: &ResourceScope) -> bool {
-        self.capability == *capability && self.resource.covers(resource_scope)
+    pub fn matches(&self, target: &PolicyTarget<'_>) -> bool {
+        match (self, target) {
+            (
+                Self::Capability {
+                    capability,
+                    resource,
+                },
+                PolicyTarget::Capability {
+                    capability: requested,
+                    resource_scope,
+                },
+            ) => capability == *requested && resource.covers(resource_scope),
+            (Self::Setting { setting }, PolicyTarget::Setting(requested)) => setting == requested,
+            _ => false,
+        }
+    }
+
+    /// The capability this matcher speaks about, if it is a capability matcher.
+    #[must_use]
+    pub const fn capability(&self) -> Option<&Capability> {
+        match self {
+            Self::Capability { capability, .. } => Some(capability),
+            Self::Setting { .. } => None,
+        }
     }
 }
 
@@ -779,10 +857,7 @@ impl PolicyRule {
                 binds(session_id, request.session_id, restrictive)
             }
         };
-        in_scope
-            && self
-                .matcher
-                .matches(request.capability, request.resource_scope)
+        in_scope && self.matcher.matches(&request.target)
     }
 }
 
@@ -801,10 +876,22 @@ pub struct PolicySubject<'a> {
     pub task_id: Option<TaskId>,
     /// The workspace the request is made in, if known.
     pub workspace_id: Option<WorkspaceId>,
-    /// What operation class is asked for.
-    pub capability: &'a Capability,
-    /// What it would apply to.
-    pub resource_scope: &'a ResourceScope,
+    /// What is being asked about.
+    pub target: PolicyTarget<'a>,
+}
+
+/// What a policy question is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyTarget<'a> {
+    /// A capability over a resource: the broker's question.
+    Capability {
+        /// What operation class is asked for.
+        capability: &'a Capability,
+        /// What it would apply to.
+        resource_scope: &'a ResourceScope,
+    },
+    /// A policy setting: a question only policy answers.
+    Setting(PolicySetting),
 }
 
 /// How an approval request was resolved.
@@ -1071,7 +1158,7 @@ mod tests {
             id: PolicyRuleId::generate(),
             scope,
             effect,
-            matcher: PolicyMatcher {
+            matcher: PolicyMatcher::Capability {
                 capability: "network.connect".parse().unwrap(),
                 resource,
             },
@@ -1110,8 +1197,10 @@ mod tests {
                 session_id: None,
                 task_id: Some(self.task_id),
                 workspace_id: Some(self.workspace_id),
-                capability: &self.capability,
-                resource_scope: &self.resource_scope,
+                target: PolicyTarget::Capability {
+                    capability: &self.capability,
+                    resource_scope: &self.resource_scope,
+                },
             }
         }
     }
@@ -1126,10 +1215,58 @@ mod tests {
 
         let listen: Capability = "network.listen".parse().unwrap();
         let other = PolicySubject {
-            capability: &listen,
+            target: PolicyTarget::Capability {
+                capability: &listen,
+                resource_scope: &asking.resource_scope,
+            },
             ..asking.subject()
         };
         assert!(!deny.applies_to(&other));
+    }
+
+    #[test]
+    fn a_setting_rule_and_a_capability_rule_never_answer_each_others_question() {
+        // Two forms, two questions. A rule about a capability says nothing
+        // about a setting, and the reverse.
+        let asking = Asking::new();
+        let mut setting_rule = rule(PolicyScope::Global, PolicyEffect::Allow, ResourceMatch::Any);
+        setting_rule.matcher = PolicyMatcher::Setting {
+            setting: PolicySetting::StructuredOutputFallbackParsing,
+        };
+        assert!(!setting_rule.applies_to(&asking.subject()));
+        let about_setting = PolicySubject {
+            target: PolicyTarget::Setting(PolicySetting::StructuredOutputFallbackParsing),
+            ..asking.subject()
+        };
+        assert!(setting_rule.applies_to(&about_setting));
+        let capability_rule = rule(PolicyScope::Global, PolicyEffect::Allow, ResourceMatch::Any);
+        assert!(!capability_rule.applies_to(&about_setting));
+    }
+
+    #[test]
+    fn a_capability_matcher_keeps_the_wire_form_it_had_before_settings_existed() {
+        // Every `policy.rule.created` already in a ledger carries
+        // `{"capability", "resource"}`, and must decode unchanged.
+        let legacy = serde_json::json!({
+            "capability": "network.connect",
+            "resource": { "kind": "ANY" }
+        });
+        let decoded: PolicyMatcher = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(decoded, PolicyMatcher::Capability { .. }));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+
+        let setting = PolicyMatcher::Setting {
+            setting: PolicySetting::StructuredOutputFallbackParsing,
+        };
+        let wire = serde_json::to_value(&setting).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({ "setting": "inference.structured_output.fallback_parsing" })
+        );
+        assert_eq!(
+            serde_json::from_value::<PolicyMatcher>(wire).unwrap(),
+            setting
+        );
     }
 
     #[test]
@@ -1140,7 +1277,10 @@ mod tests {
         let asking = Asking::new();
         let nothing = ResourceScope::Nothing;
         let unscoped = PolicySubject {
-            resource_scope: &nothing,
+            target: PolicyTarget::Capability {
+                capability: &asking.capability,
+                resource_scope: &nothing,
+            },
             ..asking.subject()
         };
         for effect in [

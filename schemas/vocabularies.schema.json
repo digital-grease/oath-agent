@@ -345,6 +345,11 @@
           "description": "What remains unresolved.",
           "type": "string",
           "const": "UNRESOLVED"
+        },
+        {
+          "description": "The structured value that satisfied the task's result schema.",
+          "type": "string",
+          "const": "DELIVERABLE_REF"
         }
       ]
     },

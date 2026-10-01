@@ -138,6 +138,16 @@ pub fn contract_fragment(task: &Task) -> FragmentSource {
             text.push_str(&format!("  - {constraint}\n"));
         }
     }
+    // The model is told the schema whichever route answers. A native route also
+    // receives it as the constraint; a fallback route has no other channel.
+    if let Some(schema) = &task.result_schema {
+        text.push_str(
+            "result schema (JSON Schema Draft 2020-12). Deliver one JSON value that satisfies \
+             it; if you answer in text, the whole answer, or exactly one fenced code block \
+             in it, must be that value:\n",
+        );
+        text.push_str(&format!("  {schema}\n"));
+    }
     text.push_str(&format!("contract version: {}\n", task.contract_version));
 
     FragmentSource::full(

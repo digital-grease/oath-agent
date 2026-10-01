@@ -231,7 +231,7 @@ const STATE_ENTITY: &str = "task state";
 const STATE_COLUMNS: &str = "task_id, version, status, current_plan_task_id, \
                              current_plan_version, active_constraint_ids, completed, current, \
                              blocked, active_files, active_symbols, active_artifacts, \
-                             unresolved, updated_at, source_events";
+                             unresolved, updated_at, source_events, deliverable_ref";
 
 /// Insert a task's initial execution state.
 ///
@@ -244,8 +244,9 @@ pub(crate) fn insert_state(tx: &Transaction<'_>, state: &TaskState) -> StoreResu
         "INSERT INTO task_state (task_id, version, status, current_plan_task_id,
                                  current_plan_version, active_constraint_ids, completed,
                                  current, blocked, active_files, active_symbols,
-                                 active_artifacts, unresolved, updated_at, source_events)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                 active_artifacts, unresolved, updated_at, source_events,
+                                 deliverable_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             state.task_id.to_string(),
             u64_to_sql(STATE_TABLE, "version", state.version)?,
@@ -269,6 +270,7 @@ pub(crate) fn insert_state(tx: &Transaction<'_>, state: &TaskState) -> StoreResu
             json_to_sql(STATE_TABLE, "unresolved", &state.unresolved)?,
             state.updated_at.to_rfc3339(),
             json_to_sql(STATE_TABLE, "source_events", &state.source_events)?,
+            state.deliverable_ref.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -400,7 +402,7 @@ pub(crate) fn replace_state(
                                active_constraint_ids = ?4, completed = ?5, current = ?6,
                                blocked = ?7, active_files = ?8, active_symbols = ?9,
                                active_artifacts = ?10, unresolved = ?11, source_events = ?12,
-                               updated_at = ?13, version = version + 1
+                               updated_at = ?13, deliverable_ref = ?16, version = version + 1
          WHERE task_id = ?14 AND version = ?15",
         params![
             enum_to_sql(&next.status)?,
@@ -423,7 +425,8 @@ pub(crate) fn replace_state(
             json_to_sql(STATE_TABLE, "source_events", &next.source_events)?,
             now.to_rfc3339(),
             &id,
-            u64_to_sql(STATE_TABLE, "version", expected_version)?
+            u64_to_sql(STATE_TABLE, "version", expected_version)?,
+            next.deliverable_ref.map(|d| d.to_string()),
         ],
     )
 }
@@ -500,6 +503,7 @@ fn state_from_row(row: &rusqlite::Row<'_>) -> StoreResult<TaskState> {
             &column::<String>(row, 11)?,
         )?,
         unresolved: json_from_sql(STATE_TABLE, "unresolved", &column::<String>(row, 12)?)?,
+        deliverable_ref: opt_id_from_sql(STATE_TABLE, "deliverable_ref", opt_text(row, 15)?)?,
         updated_at: timestamp_from_sql(STATE_TABLE, "updated_at", &column::<String>(row, 13)?)?,
         source_events: json_from_sql::<Vec<EventId>>(
             STATE_TABLE,

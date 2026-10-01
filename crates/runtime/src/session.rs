@@ -50,6 +50,7 @@ use oath_execution::{BubblewrapBackend, ProcessSupervisor, SandboxBackend};
 use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
 use oath_inference::catalog::{ModelRegistry, RegisteredDeployment};
 use oath_inference::contract::ProviderAdapter;
+use oath_inference::validation::{JsonSchemaValidator, SchemaValidator};
 use oath_inference::{Router, ScriptFile, ScriptedModel};
 use oath_store::artifact::ArtifactStore;
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
@@ -136,6 +137,11 @@ pub struct InitialTask {
     pub success_criteria: Vec<String>,
     /// Terms agreed at assignment.
     pub initial_constraints: Vec<String>,
+    /// The JSON Schema (Draft 2020-12) a structured deliverable must satisfy.
+    ///
+    /// With one, every turn on the task requests a structured value, and a turn
+    /// that finishes without one that validates fails.
+    pub result_schema: Option<serde_json::Value>,
 }
 
 impl InitialTask {
@@ -152,6 +158,13 @@ impl InitialTask {
     #[must_use]
     pub fn with_constraints(mut self, constraints: Vec<String>) -> Self {
         self.initial_constraints = constraints;
+        self
+    }
+
+    /// The same task, whose deliverable must satisfy `schema`.
+    #[must_use]
+    pub fn with_result_schema(mut self, schema: serde_json::Value) -> Self {
+        self.result_schema = Some(schema);
         self
     }
 }
@@ -436,6 +449,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         principal_id: Option<PrincipalId>,
         task: InitialTask,
     ) -> RuntimeResult<SessionId> {
+        // A schema that is not usable Draft 2020-12 is the caller's fault, and
+        // is refused here rather than discovered at the first answer, where it
+        // would look like the model's.
+        if let Some(schema) = &task.result_schema {
+            JsonSchemaValidator::new()
+                .check_schema(schema)
+                .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+        }
         // The reusable records this reads — the local principal and the root
         // profile — are resolved on a reader and inserted by the writer, so two
         // creations racing on a fresh database can both decide to insert one.
@@ -622,7 +643,7 @@ impl InProcessSessionRuntime {
             success_criteria: initial.success_criteria.clone(),
             initial_constraints: initial.initial_constraints.clone(),
             budget_id: None,
-            result_schema: None,
+            result_schema: initial.result_schema.clone(),
             contract_version: 1,
             created_at: now,
             amended_at: None,
@@ -741,12 +762,16 @@ fn build_registry(model: &ModelSource, ids: &dyn IdSource) -> RuntimeResult<Mode
                 RuntimeError::Configuration(format!("the model script is not valid: {e}"))
             })?;
             let context_limit = file.context_limit;
+            let structured_output = file.structured_output;
             let mut model = ScriptedModel::new(file.into_turns());
+            let mut constraints = model.constraints();
             if let Some(context_limit) = context_limit {
-                let mut constraints = model.constraints();
                 constraints.context_limit = context_limit;
-                model = model.with_constraints(constraints);
             }
+            if let Some(structured_output) = structured_output {
+                constraints.supports_structured_output = structured_output;
+            }
+            model = model.with_constraints(constraints);
             let adapter = Arc::new(model);
             let constraints = adapter.constraints();
             let model_id: oath_core::ids::ModelId = ids.next();

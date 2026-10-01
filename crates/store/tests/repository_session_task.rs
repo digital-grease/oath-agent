@@ -1454,6 +1454,9 @@ fn a_task_state_round_trips_every_field() {
         active_symbols: vec!["EventWriter::commit".into()],
         active_artifacts: vec![artifact_id],
         unresolved: vec!["is the retry bound configurable?".into()],
+        // Left unset: an artifact reference needs a catalogued artifact, and
+        // the deliverable has a round-trip test of its own.
+        deliverable_ref: None,
         updated_at,
         source_events: vec![source_event_id],
     };

@@ -35,7 +35,8 @@ use oath_core::ids::{
     TurnId,
 };
 use oath_core::inference::{
-    FinishReason, InferenceInvocation, InvocationStatus, RouteDecision, Usage,
+    FinishReason, InferenceInvocation, InvocationStatus, RouteDecision, StructuredOutputMechanism,
+    Usage,
 };
 
 use super::{
@@ -574,16 +575,21 @@ pub(crate) fn complete_invocation(
     completed_at: Timestamp,
     usage: Usage,
     finish_reason: Option<FinishReason>,
+    structured_output_mechanism: Option<StructuredOutputMechanism>,
 ) -> StoreResult<()> {
     let changed = tx.execute(
         "UPDATE inference_invocations
-         SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4
-         WHERE id = ?5",
+         SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4,
+             structured_output_mechanism = ?5
+         WHERE id = ?6",
         params![
             enum_to_sql(&status)?,
             completed_at.to_rfc3339(),
             json_to_sql(INVOCATION_TABLE, "usage", &usage)?,
             finish_reason.map(|r| enum_to_sql(&r)).transpose()?,
+            structured_output_mechanism
+                .map(|m| enum_to_sql(&m))
+                .transpose()?,
             invocation_id.to_string(),
         ],
     )?;

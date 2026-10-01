@@ -619,6 +619,8 @@ pub enum TaskField {
     ActiveArtifacts,
     /// What remains unresolved.
     Unresolved,
+    /// The structured value that satisfied the task's result schema.
+    DeliverableRef,
 }
 
 impl From<oath_core::task::TaskStateField> for TaskField {
@@ -635,6 +637,7 @@ impl From<oath_core::task::TaskStateField> for TaskField {
             F::ActiveSymbols => Self::ActiveSymbols,
             F::ActiveArtifacts => Self::ActiveArtifacts,
             F::Unresolved => Self::Unresolved,
+            F::DeliverableRef => Self::DeliverableRef,
         }
     }
 }

@@ -45,6 +45,10 @@ What works today:
   network, a rebuilt environment, resource limits, and a workspace mounted
   read-write, read-only or not at all according to the grants held, with
   `.git` always read-only. A host that cannot build the sandbox runs nothing;
+- structured output for a task with a result schema: routes that can constrain
+  output natively are preferred, others are used only where trusted policy
+  permits fallback parsing, every value passes one host validation against JSON
+  Schema Draft 2020-12, and a turn that finishes without a valid value fails;
 - task contracts and execution state as two records, with model proposals
   validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference

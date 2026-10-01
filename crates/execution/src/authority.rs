@@ -51,6 +51,7 @@ use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
     ApprovalResolution, ApprovalStatus, Capability, CapabilityGrant, DelegationPolicy,
     GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject,
+    PolicyTarget,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantIssued,
@@ -175,8 +176,10 @@ impl PolicyBroker {
                 session_id: request.session_id,
                 task_id: Some(request.task_id),
                 workspace_id: request.workspace_id,
-                capability: &request.capability,
-                resource_scope: &request.resource_scope,
+                target: PolicyTarget::Capability {
+                    capability: &request.capability,
+                    resource_scope: &request.resource_scope,
+                },
             },
         );
 
@@ -584,8 +587,10 @@ impl PolicyBroker {
                 session_id: request.session_id,
                 task_id: Some(request.task_id),
                 workspace_id: request.workspace_id,
-                capability: &request.capability,
-                resource_scope: &request.resource_scope,
+                target: PolicyTarget::Capability {
+                    capability: &request.capability,
+                    resource_scope: &request.resource_scope,
+                },
             },
         );
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {

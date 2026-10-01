@@ -479,6 +479,25 @@ pub enum StructuredOutputMechanism {
     FallbackParsed,
 }
 
+/// Why a structured output did not become a deliverable.
+///
+/// Closed. An output-contract failure, never a provider failure: the invocation
+/// that produced it stays `COMPLETED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutputRejectionReason {
+    /// The requested schema is not usable Draft 2020-12. The caller that
+    /// supplied it is at fault, not the model.
+    SchemaInvalid,
+    /// The value did not satisfy the schema.
+    ValueRejected,
+    /// A fallback route's answer held no value the parser accepts.
+    NotParseable,
+    /// A schema-bearing turn finished with no value.
+    Missing,
+}
+
 /// Why a model invocation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

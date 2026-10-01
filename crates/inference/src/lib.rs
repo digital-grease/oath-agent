@@ -46,6 +46,7 @@
 pub mod catalog;
 pub mod contract;
 pub mod error;
+pub mod fallback;
 pub mod routing;
 pub mod script;
 pub mod scripted;
@@ -57,6 +58,6 @@ pub use contract::{
     ProviderAdapter, SemanticContext, SemanticMessage, StreamEvent, ToolCall, ToolDescriptor,
 };
 pub use error::{ErrorClass, ProviderError, Retryability};
-pub use routing::{Router, RoutingError};
+pub use routing::{Router, RoutingError, RoutingPermissions, output_mechanism};
 pub use script::{ScriptFile, ScriptedTurnFile};
 pub use scripted::{ScriptedModel, ScriptedResponse, ScriptedTurn};

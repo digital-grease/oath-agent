@@ -30,7 +30,9 @@ use crate::ids::{
     PrincipalId, ProcessId, RouteDecisionId, SandboxId, SessionId, TaskId, TurnId,
     WorkspaceTrustId,
 };
-use crate::inference::{FinishReason, ReasoningIntensity, StructuredOutputMechanism, Usage};
+use crate::inference::{
+    FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
+};
 use crate::operation::{OperationStatus, RecoveryStrategy};
 use crate::process::{CommandLine, ProcessLifecycleClass, ProcessStatus};
 use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
@@ -791,6 +793,44 @@ pub struct SandboxDenied {
     pub operation_id: Option<OperationId>,
 }
 
+/// A structured value satisfied the task's `result_schema`.
+///
+/// Changes no state itself. `task.state.updated`, caused by it, sets
+/// `TaskState.deliverable_ref?`, because every execution-state change goes
+/// through that event. On the task's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskDeliverableProduced {
+    /// The task whose contract the value satisfies.
+    pub task_id: TaskId,
+    /// The invocation that produced it.
+    pub invocation_id: InvocationId,
+    /// How it was produced. A diagnostic, not a trust level: both mechanisms
+    /// passed the same validation.
+    pub mechanism: StructuredOutputMechanism,
+    /// The artifact holding the value.
+    pub deliverable_ref: ArtifactId,
+}
+
+/// An output-contract failure.
+///
+/// The value is never a `StructuredOutput` and never a deliverable, and the
+/// invocation it names stays `COMPLETED`. On the invocation's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceOutputRejected {
+    /// The invocation whose output was rejected.
+    pub invocation_id: InvocationId,
+    /// Why.
+    pub reason: OutputRejectionReason,
+    /// A bounded account of what was wrong.
+    pub detail: String,
+    /// The raw value, kept for diagnosis under ordinary retention, when there
+    /// was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_value_ref: Option<ArtifactId>,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -896,6 +936,12 @@ pub enum DomainEvent {
     /// See [`SandboxDenied`].
     #[serde(rename = "sandbox.denied")]
     SandboxDenied(SandboxDenied),
+    /// See [`TaskDeliverableProduced`].
+    #[serde(rename = "task.deliverable.produced")]
+    TaskDeliverableProduced(TaskDeliverableProduced),
+    /// See [`InferenceOutputRejected`].
+    #[serde(rename = "inference.output.rejected")]
+    InferenceOutputRejected(InferenceOutputRejected),
 }
 
 impl DomainEvent {
@@ -948,6 +994,8 @@ impl DomainEvent {
             Self::ProcessStarted(_) => "process.started",
             Self::ProcessEnded(_) => "process.ended",
             Self::SandboxDenied(_) => "sandbox.denied",
+            Self::TaskDeliverableProduced(_) => "task.deliverable.produced",
+            Self::InferenceOutputRejected(_) => "inference.output.rejected",
         }
     }
 
@@ -980,6 +1028,8 @@ impl DomainEvent {
                     .chain(e.stderr_artifact_id)
                     .collect();
             }
+            Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
+            Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             _ => None,
         };
         content
@@ -1108,7 +1158,7 @@ mod tests {
                 rule_id: PolicyRuleId::generate(),
                 scope: PolicyScope::Global,
                 effect: PolicyEffect::Deny,
-                matcher: PolicyMatcher {
+                matcher: PolicyMatcher::Capability {
                     capability: "network.connect".parse().unwrap(),
                     resource: crate::capability::ResourceMatch::Any,
                 },
@@ -1206,6 +1256,18 @@ mod tests {
                 spec_digest: None,
                 operation_id: Some(OperationId::generate()),
             }),
+            DomainEvent::TaskDeliverableProduced(TaskDeliverableProduced {
+                task_id: TaskId::generate(),
+                invocation_id: InvocationId::generate(),
+                mechanism: StructuredOutputMechanism::ProviderConstrained,
+                deliverable_ref: ArtifactId::generate(),
+            }),
+            DomainEvent::InferenceOutputRejected(InferenceOutputRejected {
+                invocation_id: InvocationId::generate(),
+                reason: OutputRejectionReason::ValueRejected,
+                detail: "/count: expected integer".into(),
+                raw_value_ref: Some(ArtifactId::generate()),
+            }),
         ]
     }
 
@@ -1254,11 +1316,13 @@ mod tests {
                 DomainEvent::ProcessStarted(_) => 30,
                 DomainEvent::ProcessEnded(_) => 31,
                 DomainEvent::SandboxDenied(_) => 32,
+                DomainEvent::TaskDeliverableProduced(_) => 33,
+                DomainEvent::InferenceOutputRejected(_) => 34,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 33);
+        assert_eq!(listed.len(), 35);
     }
 
     #[test]
@@ -1280,9 +1344,9 @@ mod tests {
     #[test]
     fn the_emitted_event_set_is_complete() {
         // Event model: the sixteen events, and the seventeen authority, trust,
-        // broker-decision, operation-authorization, process and sandbox rows
-        // now writes.
-        assert_eq!(all_variants().len(), 33);
+        // broker-decision, operation-authorization, process, sandbox and
+        // structured-output rows now writes.
+        assert_eq!(all_variants().len(), 35);
     }
 
     #[test]
@@ -1329,6 +1393,7 @@ mod tests {
                 "context.demand.planned",
                 "inference.invocation.completed",
                 "inference.invocation.started",
+                "inference.output.rejected",
                 "inference.route.selected",
                 "operation.authorized",
                 "operation.completed",
@@ -1341,6 +1406,7 @@ mod tests {
                 "session.assistant_message.completed",
                 "session.created",
                 "session.user_message.received",
+                "task.deliverable.produced",
                 "task.state.updated",
                 "tool.call.requested",
                 "turn.completed",

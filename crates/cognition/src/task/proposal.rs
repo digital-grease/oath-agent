@@ -604,6 +604,34 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_cannot_name_the_deliverable_reference() {
+        // The host sets `deliverable_ref` after it has validated a structured
+        // value. A model that could set it could declare its own deliverable
+        // without producing one.
+        let arguments = format!(
+            r#"{{"task_id":"{}","expected_task_state_version":1,"deliverable_ref":"{}"}}"#,
+            TaskId::generate(),
+            oath_core::ids::ArtifactId::generate()
+        );
+        assert!(matches!(
+            TaskStateProposal::parse(&arguments).unwrap_err(),
+            ProposalRejection::UnknownField { .. } | ProposalRejection::Malformed { .. }
+        ));
+    }
+
+    #[test]
+    fn applying_a_proposal_keeps_the_deliverable_it_did_not_touch() {
+        let mut state = state();
+        state.deliverable_ref = Some(oath_core::ids::ArtifactId::generate());
+        let mut update = proposal(&state);
+        update.status = Some(TaskStatus::Completed);
+        let next = update
+            .apply(&state, EventId::generate(), Timestamp::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(next.deliverable_ref, state.deliverable_ref);
+    }
+
+    #[test]
     fn an_absent_field_is_left_alone_rather_than_cleared() {
         let mut state = state();
         state.current = vec!["already in progress".into()];

@@ -301,6 +301,15 @@ pub const WITHHELD: &[&str] = &[
     "process.started",
     "process.ended",
     "sandbox.denied",
+    // ── Structured output, emitted ───────────────────────── A deliverable's
+    // provenance and an output-contract failure. Withheld because each names
+    // artifacts, and a rejection carries a validator's account of a value the
+    // model produced: a client reads the outcome on `turn.completed` and the
+    // mechanism on `inference.invocation.completed`, which is what it can act
+    // on. Exposing the deliverable itself waits for a projection that decides
+    // how much of an artifact a client is sent.
+    "task.deliverable.produced",
+    "inference.output.rejected",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a

@@ -33,6 +33,15 @@ pub struct ScriptFile {
     /// variant of the case runs against the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit: Option<u64>,
+    /// Whether the scripted deployment can constrain its output to a schema,
+    /// when a fixture needs one that cannot.
+    ///
+    /// The scripted model can by default. A fixture that sets this to `false`
+    /// exercises routing's exclusion and fallback parsing: the capability is
+    /// the deployment's, so it is declared here with the rest of what the
+    /// deployment advertises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<bool>,
 }
 
 /// One scripted turn, as data.
@@ -174,6 +183,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
             }],
             context_limit: None,
+            structured_output: None,
         };
         let json = serde_json::to_string(&file).unwrap();
         assert_eq!(ScriptFile::parse(&json).unwrap(), file);

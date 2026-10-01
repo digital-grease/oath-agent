@@ -36,6 +36,8 @@
 //!   [`oath_core::workspace::WorkspaceMode::LiveRw`] view;
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
 //!   held, and [`BubblewrapBackend`], which enforces it or refuses to launch;
+//! * [`setting`] — policy settings, questions only policy answers, evaluated
+//!   under the same merge and trust rule as capability rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
 //!   and its sandbox before launching it and records how it ended.
 //!
@@ -60,6 +62,7 @@ pub mod error;
 mod grant;
 pub mod policy;
 pub mod sandbox;
+pub mod setting;
 pub mod supervisor;
 pub mod workspace;
 
@@ -78,5 +81,6 @@ pub use delegation::{
 pub use error::{CapabilityError, CapabilityResult};
 pub use policy::{Consideration, PolicyEvaluation, PolicyVerdict, Standing, evaluate};
 pub use sandbox::{BubblewrapBackend, SandboxBackend, WorkspaceAccess};
+pub use setting::SettingContext;
 pub use supervisor::ProcessSupervisor;
 pub use workspace::WorkspaceRoot;
