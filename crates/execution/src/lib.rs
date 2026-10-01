@@ -60,6 +60,7 @@ pub mod delegation;
 mod denial;
 pub mod error;
 mod grant;
+pub mod isolation;
 pub mod policy;
 pub mod sandbox;
 pub mod setting;

@@ -46,6 +46,7 @@ pub mod session;
 pub mod situation;
 pub mod tools;
 pub mod turn;
+pub mod workspaces;
 
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};

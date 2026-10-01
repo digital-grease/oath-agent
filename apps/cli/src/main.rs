@@ -984,6 +984,15 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     });
     let config = runtime_config(&run.workspace, model, &run.allow)?;
 
+    // Before any session runs, as the daemon does.
+    oath_runtime::workspaces::recover_workspaces(
+        Arc::clone(&db),
+        Arc::clone(&writer),
+        artifacts.clone(),
+        clock.clone(),
+        &data_dir,
+    )
+    .map_err(CliError::Runtime)?;
     InProcessSessionRuntime::new(db, writer, artifacts, clock, config).map_err(CliError::Runtime)
 }
 

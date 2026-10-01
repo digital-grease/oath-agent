@@ -283,6 +283,40 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
 }
 
 #[test]
+fn two_sessions_on_one_directory_share_its_workspace_root() {
+    // 3: a workspace-scoped rule or trust record about a directory must bind
+    // every session on it, which it can only do if every session names the same
+    // workspace.
+    let h = Harness::with(&script(&[text("one"), text("two")]));
+    let workspace_of = |session: SessionId| {
+        let reader = h.db.reader().unwrap();
+        let agent = oath_store::repository::session::get(&reader, session)
+            .unwrap()
+            .unwrap()
+            .root_agent_id
+            .unwrap();
+        oath_store::repository::agent::get_agent(&reader, agent)
+            .unwrap()
+            .unwrap()
+            .workspace_id
+            .unwrap()
+    };
+    let first = workspace_of(open(&h, "first"));
+    let second = workspace_of(open(&h, "second"));
+    assert_eq!(first, second);
+    let root = oath_store::repository::workspace::get(&h.db.reader().unwrap(), first)
+        .unwrap()
+        .expect("the root is recorded");
+    assert!(root.is_root());
+    let recorded = h
+        .all_events()
+        .iter()
+        .filter(|e| e.event_type.as_str() == "workspace.created")
+        .count();
+    assert_eq!(recorded, 1, "recorded once, by the first session");
+}
+
+#[test]
 fn every_event_type_written_is_in_the_milestone_one_catalogue() {
     // Event model closes the set at sixteen identifiers. A loop that invents a
     // seventeenth would put a name in the ledger no catalogue explains.
@@ -317,6 +351,9 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         "operation.completed",
         "operation.failed",
         "task.state.updated",
+        // The design records the session's directory as a workspace root the
+        // first time a session opens it.
+        "workspace.created",
     ];
     for envelope in h.all_events() {
         assert!(

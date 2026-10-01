@@ -75,7 +75,9 @@ pub struct SupportedCapabilities(BTreeSet<Capability>);
 
 impl SupportedCapabilities {
     /// What this build enforces: the filesystem family and `process.exec`,
-    /// the capabilities [`crate::capability`] authorizes before it acts.
+    /// the capabilities [`crate::capability`] authorizes before it acts, and
+    /// `workspace.publish`, which [`crate::isolation`] authorizes before it
+    /// writes a change set into its target.
     #[must_use]
     pub fn this_build() -> Self {
         Self::of(&[
@@ -85,6 +87,7 @@ impl SupportedCapabilities {
             "filesystem.delete",
             "filesystem.rename",
             "process.exec",
+            "workspace.publish",
         ])
     }
 

@@ -220,6 +220,15 @@ impl Daemon {
             Arc::clone(&db),
             Arc::clone(&clock),
         )?);
+        // Before any session runs: a publish this host was in the middle of
+        // when it stopped is finished or undone first.
+        oath_runtime::workspaces::recover_workspaces(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            artifacts.clone(),
+            Arc::clone(&clock),
+            &config.data_dir,
+        )?;
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),

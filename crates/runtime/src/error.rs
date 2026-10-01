@@ -49,6 +49,10 @@ pub enum RuntimeError {
     /// The runtime was configured in a way it cannot act on.
     #[error("{0}")]
     Configuration(String),
+
+    /// Workspaces could not be recovered at start, or a root recorded.
+    #[error(transparent)]
+    Workspace(#[from] oath_execution::isolation::WorkspaceError),
 }
 
 /// The result of a runtime call.

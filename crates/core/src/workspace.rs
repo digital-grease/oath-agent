@@ -247,7 +247,12 @@ pub struct ManifestEntry {
     pub executable: bool,
 }
 
-/// Every regular file in a workspace: path, content hash and executable bit.
+/// Every regular file in a workspace: path, content hash and executable bit,
+/// and the paths of entries that are neither regular files nor directories.
+///
+/// The other entries carry no content: a change set carries regular files
+/// only, and they are listed so that one which adds, removes or replaces a
+/// symbolic link is refused rather than silently missed.
 ///
 /// A view's base manifest is stored as an artifact when the view is created,
 /// and a workspace's revision is the digest of its current manifest. The map is
@@ -258,6 +263,9 @@ pub struct ManifestEntry {
 pub struct WorkspaceManifest {
     /// Files by workspace-relative path.
     pub files: BTreeMap<String, ManifestEntry>,
+    /// Paths of entries that are neither regular files nor directories.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub others: std::collections::BTreeSet<String>,
 }
 
 impl WorkspaceManifest {
@@ -279,6 +287,7 @@ impl WorkspaceManifest {
     pub fn validate(&self) -> Result<(), DomainError> {
         self.files
             .keys()
+            .chain(&self.others)
             .try_for_each(|path| check_workspace_path(path))
     }
 }

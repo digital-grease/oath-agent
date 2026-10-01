@@ -2,14 +2,13 @@
 //!
 //! # What this is not
 //!
-//! It is not workspace isolation, and it is not a sandbox. Four workspace modes,
-//! the overlay and snapshot backends, and
-//! [`oath_core::workspace::WorkspaceChangeSet`] publishing all arrive; the OS
-//! enforcement plane arrives (two planes and this is neither).
+//! It is not workspace isolation, and it is not a sandbox. The design views and
+//! [`oath_core::workspace::WorkspaceChangeSet`] publishing are
+//! [`crate::isolation`]'s, and the OS enforcement plane is [`crate::sandbox`]'s
+//! (two planes and this is neither).
 //!
-//! The design operates one [`oath_core::workspace::WorkspaceMode::LiveRw`] view
-//! over a directory the user named, and this type is the containment rule for
-//! it: a path that resolves outside the root does not resolve at all.
+//! It is the containment rule for whichever directory a capability is given,
+//! a root or a view: a path that resolves outside it does not resolve at all.
 //!
 //! # Why containment is checked after canonicalization
 //!
@@ -129,12 +128,12 @@ impl WorkspaceRoot {
     /// unrestricted `.git` mutation. Git metadata, hooks, config, and similar
     /// paths SHOULD be separately controlled or protected."
     ///
-    /// The design has no second capability to control it *with* — the
-    /// `workspace.*` capabilities that would express "may mutate repository
-    /// metadata" arrive with the workspace abstraction deriving a `git.*`
-    /// namespace from a tool name. So this build takes the other half: `.git`
-    /// is *protected*, and mutation through the filesystem capability is
-    /// refused outright.
+    /// This build has no second capability to control it *with*: the
+    /// `workspace.git_mutate` capability that would express "may mutate
+    /// repository metadata" arrives workspace Git operations, deriving a `git.*`
+    /// namespace from a tool name. So this build takes the other half: `.git` is
+    /// *protected*, and mutation through the filesystem capability is refused
+    /// outright.
     ///
     /// Reading is not refused. Normative sentence is about write access, and
     /// refusing to read `.git` would stop an agent answering ordinary questions

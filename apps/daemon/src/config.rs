@@ -18,12 +18,13 @@ pub struct DaemonConfig {
     pub data_dir: PathBuf,
     /// How sessions run.
     ///
-    /// **Provisional, and daemon-wide.** One workspace and one model source for
-    /// every session this daemon hosts. Per-session workspaces are workspace
-    /// isolation's and per-session model choice is routing's; until those
-    /// exist, a daemon-wide setting is the same host-supplied configuration the
-    /// CLI already takes, in the same place, rather than a second way to say
-    /// it.
+    /// **Provisional, and daemon-wide.** One directory and one model source for
+    /// every session this daemon hosts. The directory is one workspace root,
+    /// shared by every session on it; letting a client name a different
+    /// directory per session is not built yet, and per-session model choice is
+    /// routing's. Until then, a daemon-wide setting is the same host-supplied
+    /// configuration the CLI already takes, in the same place, rather than a
+    /// second way to say it.
     pub runtime: RuntimeConfig,
     /// How the server names itself during negotiation. Diagnostics only, never
     /// authority.

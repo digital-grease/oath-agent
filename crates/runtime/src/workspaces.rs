@@ -1,0 +1,47 @@
+//! Workspace recovery at host start.
+//!
+//! One entry point, called by every host before it runs a session: the daemon
+//! when it opens its state, and the CLI when it runs a session in-process. A
+//! host that crashed part way through publishing a change set must not serve
+//! a workspace with half of it applied, so a recovery that fails stops the
+//! host from starting rather than being logged and passed over.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use oath_core::time::Clock;
+use oath_execution::isolation::{RecoveryReport, WorkspaceService};
+use oath_store::artifact::ArtifactStore;
+use oath_store::{Database, EventWriter};
+
+use crate::error::RuntimeResult;
+
+/// Reconcile interrupted publishes, mark views whose directories are gone,
+/// and remove directories no live view owns, under `state_dir`.
+///
+/// # Errors
+///
+/// Returns [`crate::RuntimeError::Workspace`] if recovery could not finish; a
+/// journal it could not reconcile stays open for the next start.
+pub fn recover_workspaces(
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<dyn Clock>,
+    state_dir: &Path,
+) -> RuntimeResult<RecoveryReport> {
+    let service = WorkspaceService::new(db, writer, artifacts, clock, state_dir)
+        .map_err(oath_execution::isolation::WorkspaceError::from)?;
+    let report = service.recover()?;
+    if report != RecoveryReport::default() {
+        tracing::info!(
+            completed = report.completed.len(),
+            rolled_back = report.rolled_back.len(),
+            lost = report.lost.len(),
+            corrupt = report.corrupt.len(),
+            removed = report.removed_directories,
+            "recovered workspaces"
+        );
+    }
+    Ok(report)
+}

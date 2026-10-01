@@ -383,9 +383,9 @@ impl InProcessSessionRuntime {
             session_id,
             principal_id: agent.principal_id,
             agent_id,
-            // Recorded on the agent because there is no `workspaces` table. The
-            // identity has to survive a restart or the grants minted after one
-            // would name a workspace nothing else knows about.
+            // The directory's root, recorded on the agent when the session was
+            // made. Sessions made before roots existed name a workspace minted
+            // for them alone, which is kept as it was.
             workspace_id: agent.workspace_id.ok_or_else(|| {
                 RuntimeError::Configuration(format!("agent {agent_id} has no workspace"))
             })?,
@@ -638,7 +638,27 @@ impl InProcessSessionRuntime {
             .as_ref()
             .map_or_else(AgentProfileId::generate, |profile| profile.id);
         let agent_id: AgentId = ids.next();
-        let workspace_id: WorkspaceId = ids.next();
+        // One root per directory, reused by every session on it, so a rule or a
+        // trust record about the directory binds this session too. It is
+        // recorded before the session, naming the principal only when one
+        // already exists: the first session also creates the store's first
+        // principal, in the commit below.
+        let workspace_id: WorkspaceId = oath_execution::isolation::open_root(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            self.workspace_root.path(),
+            existing
+                .as_ref()
+                .map(|principal| oath_execution::isolation::Attribution {
+                    principal_id: principal.id,
+                    session_id: None,
+                    task_id: None,
+                    agent_id: None,
+                })
+                .as_ref(),
+        )?
+        .id;
         let now = self.clock.now();
 
         let principal = Principal {
@@ -709,8 +729,7 @@ impl InProcessSessionRuntime {
             status: AgentStatus::Running,
             effective_grant_id: None,
             budget_id: None,
-            // The workspace view's identity, recorded where it survives a
-            // restart. There is no `workspaces` table.
+            // The root of the directory this session works in.
             workspace_id: Some(workspace_id),
             created_at: now,
             completed_at: None,

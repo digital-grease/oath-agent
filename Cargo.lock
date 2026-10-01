@@ -1316,6 +1316,7 @@ name = "oath-execution"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "oath-core",
  "oath-store",
  "rustix",
