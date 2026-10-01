@@ -23,13 +23,15 @@ pub use envelope::{
 pub use payload::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
     AssistantMessageCompleted, CapabilityApprovalRequired, CapabilityDenied,
-    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ContentRef,
+    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetConflicted,
+    ChangeSetCreated, ChangeSetPublishStarted, ChangeSetPublished, ChangeSetRejected, ContentRef,
     ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
     InferenceInvocationCompleted, InferenceInvocationStarted, InferenceOutputRejected,
     MAX_INLINE_CONTENT_BYTES, OperationAuthorized, OperationCompleted, OperationFailed,
-    OperationStarted, PolicyRuleCreated, ProcessEnded, ProcessStarted, RouteSelected,
-    SandboxDenied, SessionCreated, TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested,
-    TurnCompleted, TurnStarted, UserMessageReceived, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    OperationStarted, PolicyRuleCreated, PolicyRuleRevoked, ProcessEnded, ProcessStarted,
+    RouteSelected, SandboxDenied, SessionCreated, TaskDeliverableProduced, TaskStateUpdated,
+    ToolCallRequested, TurnCompleted, TurnResumed, TurnStarted, UserMessageReceived,
+    WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

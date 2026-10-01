@@ -70,6 +70,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "policy_settings_and_deliverables",
         sql: include_str!("migrations/0009_policy_settings_and_deliverables.sql"),
     },
+    Migration {
+        version: 10,
+        name: "workspaces_changesets_and_file_rules",
+        sql: include_str!("migrations/0010_workspaces_changesets_and_file_rules.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

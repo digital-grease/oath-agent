@@ -33,7 +33,8 @@ const TABLE: &str = "approval_requests";
 const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
-                       resource_scope, reason, risk, status, created_at, resolved_at, resolution";
+                       resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
+                       resolved_by";
 
 /// Record a request raised to a principal.
 ///
@@ -47,7 +48,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
         ),
         params![
             request.id.to_string(),
@@ -63,6 +64,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.created_at.to_rfc3339(),
             request.resolved_at.map(|at| at.to_rfc3339()),
             request.resolution.as_ref().map(enum_to_sql).transpose()?,
+            request.resolved_by.map(|id| id.to_string()),
         ],
     );
     result
@@ -81,11 +83,13 @@ pub(crate) fn resolve(
     tx: &Transaction<'_>,
     approval_id: ApprovalRequestId,
     resolution: ApprovalResolution,
+    resolved_by: Option<PrincipalId>,
     resolved_at: Timestamp,
 ) -> StoreResult<()> {
     let id = approval_id.to_string();
     let changed = tx.execute(
-        "UPDATE approval_requests SET status = ?1, resolution = ?2, resolved_at = ?3
+        "UPDATE approval_requests SET status = ?1, resolution = ?2, resolved_at = ?3,
+                resolved_by = ?6
          WHERE id = ?4 AND status = ?5",
         params![
             enum_to_sql(&ApprovalStatus::Resolved)?,
@@ -93,6 +97,7 @@ pub(crate) fn resolve(
             resolved_at.to_rfc3339(),
             &id,
             enum_to_sql(&ApprovalStatus::Pending)?,
+            resolved_by.map(|id| id.to_string()),
         ],
     )?;
     if changed == 1 {
@@ -259,5 +264,6 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
         resolution: opt_text(row, 12)?
             .map(|raw| enum_from_sql(TABLE, "resolution", &raw))
             .transpose()?,
+        resolved_by: opt_id_from_sql::<PrincipalId>(TABLE, "resolved_by", opt_text(row, 13)?)?,
     })
 }

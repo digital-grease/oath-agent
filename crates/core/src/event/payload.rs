@@ -25,10 +25,10 @@ use crate::capability::{
     PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceScope,
 };
 use crate::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, ContextDemandId, ContextManifestId, DeploymentId,
-    EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId, PolicyRuleId,
-    PrincipalId, ProcessId, RouteDecisionId, SandboxId, SessionId, TaskId, TurnId,
-    WorkspaceTrustId,
+    AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextDemandId, ContextManifestId,
+    DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId,
+    PolicyRuleId, PrincipalId, ProcessId, PublishJournalId, RouteDecisionId, SandboxId, SessionId,
+    TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
@@ -39,7 +39,10 @@ use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
-use crate::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
+use crate::workspace::{
+    FileChangeKind, Workspace, WorkspaceBackendKind, WorkspaceChangeSet, WorkspaceMode,
+    WorkspaceStatus, WorkspaceTrust, WorkspaceTrustSubject,
+};
 
 /// The largest text an event payload may carry inline.
 ///
@@ -567,6 +570,11 @@ pub struct PolicyRuleCreated {
     /// new version and no upcaster.
     #[serde(default)]
     pub approved_by: Option<ApprovalRequestId>,
+    /// The policy file it was read from, if it was. Absent when read from an
+    /// event written before the field existed, which is what such a rule was:
+    /// one no file provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 impl From<&PolicyRule> for PolicyRuleCreated {
@@ -581,6 +589,7 @@ impl From<&PolicyRule> for PolicyRuleCreated {
             priority: rule.priority,
             trusted: rule.trusted,
             approved_by: rule.approved_by,
+            provenance: rule.provenance.clone(),
         }
     }
 }
@@ -642,6 +651,9 @@ pub struct ApprovalGranted {
     /// What was chosen. Never [`ApprovalResolution::Denied`], which is
     /// [`ApprovalDenied`].
     pub resolution: ApprovalResolution,
+    /// Who answered. Absent on an answer recorded before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<PrincipalId>,
 }
 
 /// A decider refused a request.
@@ -653,6 +665,9 @@ pub struct ApprovalGranted {
 pub struct ApprovalDenied {
     /// The request.
     pub approval_id: ApprovalRequestId,
+    /// Who answered, as for [`ApprovalGranted::resolved_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<PrincipalId>,
 }
 
 /// Nobody answered a request in time.
@@ -831,6 +846,228 @@ pub struct InferenceOutputRejected {
     pub raw_value_ref: Option<ArtifactId>,
 }
 
+// ── Workspaces and change sets ───────────────────────────────
+//
+// Rows, on 2026-09-30. One event per act. A change set's files and a journal's
+// backups are rows of their own tables, inserted in the same commit, rather
+// than payload: a change set can touch more files than an event may be large.
+
+/// A workspace exists and is `READY`.
+///
+/// Inserts the `Workspace`. On the workspace's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceCreated {
+    /// The workspace.
+    pub workspace_id: WorkspaceId,
+    /// Which mechanism provides it.
+    pub backend: WorkspaceBackendKind,
+    /// How it relates to the underlying files.
+    pub mode: WorkspaceMode,
+    /// A root's canonical host directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+    /// A view's parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_workspace_id: Option<WorkspaceId>,
+    /// A view's base revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// A view's base manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest_artifact_id: Option<ArtifactId>,
+    /// The agent that owns a view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<AgentId>,
+}
+
+impl From<&Workspace> for WorkspaceCreated {
+    fn from(workspace: &Workspace) -> Self {
+        Self {
+            workspace_id: workspace.id,
+            backend: workspace.backend,
+            mode: workspace.mode,
+            host_path: workspace.host_path.clone(),
+            parent_workspace_id: workspace.parent_workspace_id,
+            base_ref: workspace.base_ref.clone(),
+            base_manifest_artifact_id: workspace.base_manifest_artifact_id,
+            owner_agent_id: workspace.owner_agent_id,
+        }
+    }
+}
+
+/// A view reached a terminal status.
+///
+/// Sets its status and `ended_at?`. A root is not ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceEnded {
+    /// The workspace.
+    pub workspace_id: WorkspaceId,
+    /// `DISCARDED`, `FAILED`, `LOST` or `CORRUPT`.
+    pub status: WorkspaceStatus,
+    /// Why, bounded. Names no host path.
+    pub reason: String,
+}
+
+/// A change set was finalized, immutable from now on.
+///
+/// Inserts the change set and its file changes, whose contents are already
+/// stored. The counts say what it holds; the rows say which files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetCreated {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Where the changes were made.
+    pub source_workspace_id: WorkspaceId,
+    /// Where they would be published.
+    pub target_workspace_id: WorkspaceId,
+    /// The revision they were made against.
+    pub base_ref: String,
+    /// Files added.
+    pub added: u32,
+    /// Files modified.
+    pub modified: u32,
+    /// Files deleted.
+    pub deleted: u32,
+    /// The full diff.
+    pub diff_artifact_id: ArtifactId,
+    /// Supporting test output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_artifact_ids: Vec<ArtifactId>,
+}
+
+impl From<&WorkspaceChangeSet> for ChangeSetCreated {
+    fn from(changeset: &WorkspaceChangeSet) -> Self {
+        let count = |kind| {
+            u32::try_from(
+                changeset
+                    .file_changes
+                    .iter()
+                    .filter(|change| change.kind == kind)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX)
+        };
+        Self {
+            changeset_id: changeset.id,
+            source_workspace_id: changeset.source_workspace_id,
+            target_workspace_id: changeset.target_workspace_id,
+            base_ref: changeset.base_ref.clone(),
+            added: count(FileChangeKind::Added),
+            modified: count(FileChangeKind::Modified),
+            deleted: count(FileChangeKind::Deleted),
+            diff_artifact_id: changeset.diff_artifact_id,
+            test_artifact_ids: changeset.test_artifact_ids.clone(),
+        }
+    }
+}
+
+/// The publish journal was written; files may now change.
+///
+/// Inserts the journal with its backups and moves the change set to
+/// `PUBLISHING`. Caused by the `operation.authorized` of the publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetPublishStarted {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Its journal.
+    pub journal_id: PublishJournalId,
+    /// The operation that authorized it.
+    pub operation_id: OperationId,
+}
+
+/// Every file was written.
+///
+/// Closes the journal `COMPLETED` and the change set `PUBLISHED`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetPublished {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Its journal.
+    pub journal_id: PublishJournalId,
+}
+
+/// The target moved under a change set, and nothing of it is applied.
+///
+/// Moves the change set to `CONFLICTED`. When a journal was open it is closed
+/// `ROLLED_BACK` in the same commit; a conflict found before any file changed
+/// has no journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetConflicted {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// The journal rolled back, when one was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<PublishJournalId>,
+    /// The first [`ChangeSetConflicted::LISTED_PATHS`] paths that conflicted.
+    pub paths: Vec<String>,
+    /// How many paths conflicted in all.
+    pub conflicts: u32,
+}
+
+impl ChangeSetConflicted {
+    /// How many conflicting paths are named.
+    ///
+    /// **Provisional.** A change set can conflict on more paths than an event
+    /// may be large; sixty-four is enough to show a person what happened, and
+    /// `conflicts` says how many there were.
+    pub const LISTED_PATHS: usize = 64;
+
+    /// A conflict naming at most [`Self::LISTED_PATHS`] of `paths`.
+    #[must_use]
+    pub fn new(
+        changeset_id: ChangeSetId,
+        journal_id: Option<PublishJournalId>,
+        paths: &[String],
+    ) -> Self {
+        Self {
+            changeset_id,
+            journal_id,
+            paths: paths.iter().take(Self::LISTED_PATHS).cloned().collect(),
+            conflicts: u32::try_from(paths.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// A change set was declined and will not be published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetRejected {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Why, bounded. Audit only.
+    pub reason: String,
+}
+
+/// A stored policy rule was withdrawn.
+///
+/// Sets its `revoked_at?`. The rule is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PolicyRuleRevoked {
+    /// The rule.
+    pub rule_id: PolicyRuleId,
+    /// Why, bounded. Audit only, for the reason
+    /// [`CapabilityGrantRevoked::reason`] gives.
+    pub reason: String,
+}
+
+/// A waiting turn returned to `RUNNING`.
+///
+/// Caused by the event that answered what it waited for, such as an
+/// approval's resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnResumed {
+    /// The turn.
+    pub turn_id: TurnId,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -942,6 +1179,33 @@ pub enum DomainEvent {
     /// See [`InferenceOutputRejected`].
     #[serde(rename = "inference.output.rejected")]
     InferenceOutputRejected(InferenceOutputRejected),
+    /// See [`WorkspaceCreated`].
+    #[serde(rename = "workspace.created")]
+    WorkspaceCreated(WorkspaceCreated),
+    /// See [`WorkspaceEnded`].
+    #[serde(rename = "workspace.ended")]
+    WorkspaceEnded(WorkspaceEnded),
+    /// See [`ChangeSetCreated`].
+    #[serde(rename = "changeset.created")]
+    ChangeSetCreated(ChangeSetCreated),
+    /// See [`ChangeSetPublishStarted`].
+    #[serde(rename = "changeset.publish.started")]
+    ChangeSetPublishStarted(ChangeSetPublishStarted),
+    /// See [`ChangeSetPublished`].
+    #[serde(rename = "changeset.published")]
+    ChangeSetPublished(ChangeSetPublished),
+    /// See [`ChangeSetConflicted`].
+    #[serde(rename = "changeset.conflicted")]
+    ChangeSetConflicted(ChangeSetConflicted),
+    /// See [`ChangeSetRejected`].
+    #[serde(rename = "changeset.rejected")]
+    ChangeSetRejected(ChangeSetRejected),
+    /// See [`PolicyRuleRevoked`].
+    #[serde(rename = "policy.rule.revoked")]
+    PolicyRuleRevoked(PolicyRuleRevoked),
+    /// See [`TurnResumed`].
+    #[serde(rename = "turn.resumed")]
+    TurnResumed(TurnResumed),
 }
 
 impl DomainEvent {
@@ -996,6 +1260,15 @@ impl DomainEvent {
             Self::SandboxDenied(_) => "sandbox.denied",
             Self::TaskDeliverableProduced(_) => "task.deliverable.produced",
             Self::InferenceOutputRejected(_) => "inference.output.rejected",
+            Self::WorkspaceCreated(_) => "workspace.created",
+            Self::WorkspaceEnded(_) => "workspace.ended",
+            Self::ChangeSetCreated(_) => "changeset.created",
+            Self::ChangeSetPublishStarted(_) => "changeset.publish.started",
+            Self::ChangeSetPublished(_) => "changeset.published",
+            Self::ChangeSetConflicted(_) => "changeset.conflicted",
+            Self::ChangeSetRejected(_) => "changeset.rejected",
+            Self::PolicyRuleRevoked(_) => "policy.rule.revoked",
+            Self::TurnResumed(_) => "turn.resumed",
         }
     }
 
@@ -1030,6 +1303,12 @@ impl DomainEvent {
             }
             Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
+            Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
+            Self::ChangeSetCreated(e) => {
+                return std::iter::once(e.diff_artifact_id)
+                    .chain(e.test_artifact_ids.iter().copied())
+                    .collect();
+            }
             _ => None,
         };
         content
@@ -1167,6 +1446,7 @@ mod tests {
                 priority: 0,
                 trusted: true,
                 approved_by: None,
+                provenance: None,
             }),
             DomainEvent::ApprovalRequested(ApprovalRequested {
                 approval_id: ApprovalRequestId::generate(),
@@ -1184,9 +1464,11 @@ mod tests {
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id: ApprovalRequestId::generate(),
                 resolution: ApprovalResolution::AllowedOnce,
+                resolved_by: Some(PrincipalId::generate()),
             }),
             DomainEvent::ApprovalDenied(ApprovalDenied {
                 approval_id: ApprovalRequestId::generate(),
+                resolved_by: None,
             }),
             DomainEvent::ApprovalExpired(ApprovalExpired {
                 approval_id: ApprovalRequestId::generate(),
@@ -1268,7 +1550,76 @@ mod tests {
                 detail: "/count: expected integer".into(),
                 raw_value_ref: Some(ArtifactId::generate()),
             }),
+            DomainEvent::WorkspaceCreated(WorkspaceCreated {
+                workspace_id: WorkspaceId::generate(),
+                backend: WorkspaceBackendKind::Copy,
+                mode: WorkspaceMode::OverlayRw,
+                host_path: None,
+                parent_workspace_id: Some(WorkspaceId::generate()),
+                base_ref: Some(digest().to_string()),
+                base_manifest_artifact_id: Some(ArtifactId::generate()),
+                owner_agent_id: None,
+            }),
+            DomainEvent::WorkspaceEnded(WorkspaceEnded {
+                workspace_id: WorkspaceId::generate(),
+                status: WorkspaceStatus::Discarded,
+                reason: "discarded by its owner".into(),
+            }),
+            DomainEvent::ChangeSetCreated(ChangeSetCreated {
+                changeset_id: ChangeSetId::generate(),
+                source_workspace_id: WorkspaceId::generate(),
+                target_workspace_id: WorkspaceId::generate(),
+                base_ref: digest().to_string(),
+                added: 1,
+                modified: 2,
+                deleted: 0,
+                diff_artifact_id: ArtifactId::generate(),
+                test_artifact_ids: vec![ArtifactId::generate()],
+            }),
+            DomainEvent::ChangeSetPublishStarted(ChangeSetPublishStarted {
+                changeset_id: ChangeSetId::generate(),
+                journal_id: PublishJournalId::generate(),
+                operation_id: OperationId::generate(),
+            }),
+            DomainEvent::ChangeSetPublished(ChangeSetPublished {
+                changeset_id: ChangeSetId::generate(),
+                journal_id: PublishJournalId::generate(),
+            }),
+            DomainEvent::ChangeSetConflicted(ChangeSetConflicted::new(
+                ChangeSetId::generate(),
+                None,
+                &["src/main.rs".to_owned()],
+            )),
+            DomainEvent::ChangeSetRejected(ChangeSetRejected {
+                changeset_id: ChangeSetId::generate(),
+                reason: "superseded".into(),
+            }),
+            DomainEvent::PolicyRuleRevoked(PolicyRuleRevoked {
+                rule_id: PolicyRuleId::generate(),
+                reason: "no longer in /etc/oath/policies/base.toml".into(),
+            }),
+            DomainEvent::TurnResumed(TurnResumed {
+                turn_id: TurnId::generate(),
+            }),
         ]
+    }
+
+    #[test]
+    fn a_conflict_names_a_bounded_number_of_paths_and_counts_them_all() {
+        // A change set can conflict on more paths than an event may be large,
+        // so the event names some and counts all.
+        let paths: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+        let conflict = ChangeSetConflicted::new(ChangeSetId::generate(), None, &paths);
+        assert_eq!(conflict.paths.len(), ChangeSetConflicted::LISTED_PATHS);
+        assert_eq!(conflict.conflicts, 1000);
+    }
+
+    #[test]
+    fn an_answer_recorded_before_resolved_by_existed_still_decodes() {
+        // An added optional field needs no new version.
+        let old = serde_json::json!({ "approval_id": ApprovalRequestId::generate() });
+        let denied: ApprovalDenied = serde_json::from_value(old).unwrap();
+        assert_eq!(denied.resolved_by, None);
     }
 
     fn digest() -> ContentDigest {
@@ -1318,11 +1669,20 @@ mod tests {
                 DomainEvent::SandboxDenied(_) => 32,
                 DomainEvent::TaskDeliverableProduced(_) => 33,
                 DomainEvent::InferenceOutputRejected(_) => 34,
+                DomainEvent::WorkspaceCreated(_) => 35,
+                DomainEvent::WorkspaceEnded(_) => 36,
+                DomainEvent::ChangeSetCreated(_) => 37,
+                DomainEvent::ChangeSetPublishStarted(_) => 38,
+                DomainEvent::ChangeSetPublished(_) => 39,
+                DomainEvent::ChangeSetConflicted(_) => 40,
+                DomainEvent::ChangeSetRejected(_) => 41,
+                DomainEvent::PolicyRuleRevoked(_) => 42,
+                DomainEvent::TurnResumed(_) => 43,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 35);
+        assert_eq!(listed.len(), 44);
     }
 
     #[test]
@@ -1345,8 +1705,9 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // Event model: the sixteen events, and the seventeen authority, trust,
         // broker-decision, operation-authorization, process, sandbox and
-        // structured-output rows now writes.
-        assert_eq!(all_variants().len(), 35);
+        // structured-output rows now writes, and the nine workspace,
+        // change-set, rule-withdrawal and turn-resumption rows.
+        assert_eq!(all_variants().len(), 44);
     }
 
     #[test]
@@ -1388,6 +1749,11 @@ mod tests {
                 "capability.grant.consumed",
                 "capability.grant.issued",
                 "capability.grant.revoked",
+                "changeset.conflicted",
+                "changeset.created",
+                "changeset.publish.started",
+                "changeset.published",
+                "changeset.rejected",
                 "context.compilation.started",
                 "context.compiled",
                 "context.demand.planned",
@@ -1400,6 +1766,7 @@ mod tests {
                 "operation.failed",
                 "operation.started",
                 "policy.rule.created",
+                "policy.rule.revoked",
                 "process.ended",
                 "process.started",
                 "sandbox.denied",
@@ -1410,7 +1777,10 @@ mod tests {
                 "task.state.updated",
                 "tool.call.requested",
                 "turn.completed",
+                "turn.resumed",
                 "turn.started",
+                "workspace.created",
+                "workspace.ended",
                 "workspace.trust.granted",
                 "workspace.trust.revoked",
             ]
@@ -1441,6 +1811,7 @@ mod tests {
                         | "approval"
                         | "policy"
                         | "workspace"
+                        | "changeset"
                         | "process"
                         | "sandbox"
                 ),

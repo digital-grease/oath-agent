@@ -249,6 +249,8 @@ pub enum StateMutation {
         approval_id: oath_core::ids::ApprovalRequestId,
         /// What was decided.
         resolution: oath_core::capability::ApprovalResolution,
+        /// Who decided it.
+        resolved_by: Option<oath_core::ids::PrincipalId>,
     },
     /// Record that nobody answered a request in time. Commits with
     /// `approval.expired`.
@@ -298,6 +300,60 @@ pub enum StateMutation {
         process_id: oath_core::ids::ProcessId,
         /// How it ended.
         end: crate::repository::process::ProcessEnd,
+    },
+    /// Record a workspace, root or view. Commits with `workspace.created`.
+    InsertWorkspace(Box<oath_core::workspace::Workspace>),
+    /// End a view. Commits with `workspace.ended`.
+    ///
+    /// Refused for a root, a view already ended, or a status that ends
+    /// nothing.
+    EndWorkspace {
+        /// Which view.
+        workspace_id: oath_core::ids::WorkspaceId,
+        /// `DISCARDED`, `FAILED`, `LOST` or `CORRUPT`.
+        status: oath_core::workspace::WorkspaceStatus,
+    },
+    /// Record a finalized change set with its files. Commits with
+    /// `changeset.created`.
+    InsertChangeSet(Box<oath_core::workspace::WorkspaceChangeSet>),
+    /// Record a publish journal and move its change set to `PUBLISHING`, from
+    /// `CREATED` or `REVIEWED`. Commits with `changeset.publish.started`.
+    StartPublish(Box<oath_core::workspace::PublishJournal>),
+    /// Close a journal `COMPLETED` and its change set `PUBLISHED`. Commits
+    /// with `changeset.published`.
+    CompletePublish {
+        /// Which change set.
+        changeset_id: oath_core::ids::ChangeSetId,
+        /// Its open journal.
+        journal_id: oath_core::ids::PublishJournalId,
+    },
+    /// Move a change set to `CONFLICTED`, and close its open journal
+    /// `ROLLED_BACK` when there is one. Commits with `changeset.conflicted`.
+    ConflictChangeSet {
+        /// Which change set.
+        changeset_id: oath_core::ids::ChangeSetId,
+        /// Its open journal, when the conflict was found mid-publish.
+        journal_id: Option<oath_core::ids::PublishJournalId>,
+    },
+    /// Move a change set to `REJECTED`, from `CREATED` or `REVIEWED`. Commits
+    /// with `changeset.rejected`.
+    RejectChangeSet {
+        /// Which change set.
+        changeset_id: oath_core::ids::ChangeSetId,
+    },
+    /// Withdraw a stored rule, stamping `revoked_at`. Commits with
+    /// `policy.rule.revoked`.
+    RevokePolicyRule {
+        /// Which rule.
+        rule_id: oath_core::ids::PolicyRuleId,
+    },
+    /// Return a waiting turn to `RUNNING`. Commits with `turn.resumed`.
+    ///
+    /// Refused unless the turn is `WAITING`, so a turn that finished cannot be
+    /// reopened and a running one cannot be resumed twice.
+    ResumeTurn {
+        /// Which turn.
+        turn_id: oath_core::ids::TurnId,
     },
     /// Advance a projection's watermark.
     SetProjectionOffset {
@@ -612,8 +668,8 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, constraint, grant, inference, operation, policy, principal, process,
-        projection, sandbox, session, task, trust,
+        agent, approval, changeset, constraint, grant, inference, operation, policy, principal,
+        process, projection, sandbox, session, task, trust, workspace,
     };
 
     match mutation {
@@ -721,7 +777,8 @@ fn apply_mutation(
         StateMutation::ResolveApprovalRequest {
             approval_id,
             resolution,
-        } => approval::resolve(tx, *approval_id, *resolution, now)?,
+            resolved_by,
+        } => approval::resolve(tx, *approval_id, *resolution, *resolved_by, now)?,
         StateMutation::ExpireApprovalRequest { approval_id } => approval::end_unanswered(
             tx,
             *approval_id,
@@ -743,6 +800,77 @@ fn apply_mutation(
         }
         StateMutation::InsertTaskConstraint(c) => constraint::insert(tx, c)?,
         StateMutation::RevokeWorkspaceTrust { trust_id } => trust::revoke(tx, *trust_id, now)?,
+        StateMutation::InsertWorkspace(w) => workspace::insert(tx, w)?,
+        StateMutation::EndWorkspace {
+            workspace_id,
+            status,
+        } => workspace::end(tx, *workspace_id, *status, now)?,
+        StateMutation::InsertChangeSet(c) => changeset::insert(tx, c)?,
+        StateMutation::StartPublish(journal) => {
+            use oath_core::workspace::ChangeSetStatus as S;
+            changeset::transition(
+                tx,
+                journal.changeset_id,
+                &[S::Created, S::Reviewed],
+                S::Publishing,
+                "PUBLISHING",
+            )?;
+            changeset::insert_journal(tx, journal)?;
+        }
+        StateMutation::CompletePublish {
+            changeset_id,
+            journal_id,
+        } => {
+            use oath_core::workspace::ChangeSetStatus as S;
+            changeset::transition(
+                tx,
+                *changeset_id,
+                &[S::Publishing],
+                S::Published,
+                "PUBLISHED",
+            )?;
+            changeset::close_journal(
+                tx,
+                *journal_id,
+                oath_core::workspace::PublishJournalStatus::Completed,
+                now,
+            )?;
+        }
+        StateMutation::ConflictChangeSet {
+            changeset_id,
+            journal_id,
+        } => {
+            use oath_core::workspace::ChangeSetStatus as S;
+            // Mid-publish only with a journal to roll back, and before a
+            // publish only without one: a conflict can never leave a journal
+            // open, or close one it was not told about.
+            let from: &[S] = if journal_id.is_some() {
+                &[S::Publishing]
+            } else {
+                &[S::Created, S::Reviewed]
+            };
+            changeset::transition(tx, *changeset_id, from, S::Conflicted, "CONFLICTED")?;
+            if let Some(journal_id) = journal_id {
+                changeset::close_journal(
+                    tx,
+                    *journal_id,
+                    oath_core::workspace::PublishJournalStatus::RolledBack,
+                    now,
+                )?;
+            }
+        }
+        StateMutation::RejectChangeSet { changeset_id } => {
+            use oath_core::workspace::ChangeSetStatus as S;
+            changeset::transition(
+                tx,
+                *changeset_id,
+                &[S::Created, S::Reviewed],
+                S::Rejected,
+                "REJECTED",
+            )?;
+        }
+        StateMutation::RevokePolicyRule { rule_id } => policy::revoke(tx, *rule_id, now)?,
+        StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

@@ -219,6 +219,21 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
                    SELECT 1 FROM inference_invocations i
                    WHERE i.output_schema_artifact_ref = a.id
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM workspaces w WHERE w.base_manifest_artifact_id = a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM workspace_changesets c WHERE c.diff_artifact_id = a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM workspace_file_changes f WHERE f.content_artifact_id = a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM workspace_changeset_tests t WHERE t.artifact_id = a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM publish_journal_backups b WHERE b.backup_artifact_id = a.id
+               )
              ORDER BY a.created_at
              LIMIT ?1",
         )?;
@@ -300,17 +315,25 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Artifact> {
 
 /// Whether any retained record still references the artifact.
 ///
-/// An event's reference, an operation's input or output in any state, and an
-/// invocation's output schema. A referenced artifact may have its content
-/// purged but never its record deleted, because the reference would then point
-/// at nothing.
+/// An event's reference, an operation's input or output in any state, an
+/// invocation's output schema, and what a workspace, a change set or a publish journal stores
+/// as an artifact: a view's base manifest, a change set's diff, file contents and test
+/// output, and a journal's backups. Collecting any of those would leave a change set that
+/// cannot be published or a publish that cannot be undone. A referenced artifact may have its
+/// content purged but never its record deleted, because the reference would then point at
+/// nothing.
 pub(crate) fn is_referenced(connection: &Connection, artifact_id: ArtifactId) -> StoreResult<bool> {
     let id = artifact_id.to_string();
     let referenced: i64 = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM event_artifact_refs WHERE artifact_id = ?1)
              OR EXISTS (SELECT 1 FROM operations WHERE input_ref = ?1 OR output_ref = ?1)
              OR EXISTS (SELECT 1 FROM inference_invocations
-                        WHERE output_schema_artifact_ref = ?1)",
+                        WHERE output_schema_artifact_ref = ?1)
+             OR EXISTS (SELECT 1 FROM workspaces WHERE base_manifest_artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM workspace_changesets WHERE diff_artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM workspace_file_changes WHERE content_artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM workspace_changeset_tests WHERE artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM publish_journal_backups WHERE backup_artifact_id = ?1)",
         [&id],
         |row| row.get(0),
     )?;

@@ -821,11 +821,25 @@ pub struct PolicyRule {
     /// is what answers the rule that asked, standing; limits that to a
     /// requirement from its own layer or a weaker one, and never a denial.
     pub approved_by: Option<ApprovalRequestId>,
+    /// The policy file the rule was read. Absent on a rule an approval created.
+    pub provenance: Option<String>,
     /// When the rule was created.
     pub created_at: Timestamp,
+    /// When the rule was withdrawn, if it has been. A withdrawn rule is kept
+    /// and takes part in no evaluation.
+    pub revoked_at: Option<Timestamp>,
 }
 
 impl PolicyRule {
+    /// Whether the rule takes part in evaluation at `now`.
+    ///
+    /// A withdrawal dated in the future has not happened yet, for the reason
+    /// [`crate::workspace::WorkspaceTrust::is_in_force`] gives.
+    #[must_use]
+    pub fn is_in_force(&self, now: Timestamp) -> bool {
+        self.revoked_at.is_none_or(|revoked_at| revoked_at > now)
+    }
+
     /// Whether this rule applies to a request at all.
     ///
     /// Scope and matcher only. Trust is deliberately not consulted: an
@@ -1005,6 +1019,10 @@ pub struct ApprovalRequest {
     pub resolved_at: Option<Timestamp>,
     /// The decision, once made.
     pub resolution: Option<ApprovalResolution>,
+    /// The principal that answered, set with `resolution`. An answer over the
+    /// client protocol takes it from the connection's peer identity, never from
+    /// anything the client says.
+    pub resolved_by: Option<PrincipalId>,
 }
 
 #[cfg(test)]
@@ -1167,7 +1185,9 @@ mod tests {
             priority: 0,
             trusted: true,
             approved_by: None,
+            provenance: None,
             created_at: Timestamp::UNIX_EPOCH,
+            revoked_at: None,
         }
     }
 

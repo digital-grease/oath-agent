@@ -278,13 +278,19 @@ define_id!(
 define_id!(
     /// Explicit trust in a repository.
     ///
-    /// Not a [`WorkspaceId`]: a workspace is a per-session view of files, while
-    /// trust is granted to a repository and outlives every view of it.
+    /// Not a [`WorkspaceId`]: a workspace is a host's view of files, while
+    /// trust is granted to a repository by a person and outlives every view of
+    /// it.
     WorkspaceTrustId => "trust"
 );
 define_id!(
     /// A reviewable set of mutations from an isolated workspace.
     ChangeSetId => "changeset"
+);
+define_id!(
+    /// What publishing a change set needs to be completed or undone after an
+    /// interruption.
+    PublishJournalId => "journal"
 );
 define_id!(
     /// A host-supervised execution object.

@@ -119,7 +119,9 @@ fn a_rule(h: &Harness, scope: PolicyScope, effect: PolicyEffect) -> PolicyRule {
         priority: 0,
         trusted: true,
         approved_by: None,
+        provenance: None,
         created_at: h.now(),
+        revoked_at: None,
     }
 }
 
@@ -153,6 +155,7 @@ fn an_approval(h: &Harness, b: &Bootstrap) -> ApprovalRequest {
         created_at: h.now(),
         resolved_at: None,
         resolution: None,
+        resolved_by: None,
     }
 }
 
@@ -181,12 +184,21 @@ fn answer(
     approval_id: ApprovalRequestId,
     resolution: ApprovalResolution,
 ) -> Result<(), StoreError> {
+    // The principal the request was raised for answers it, which is a
+    // principal the store already holds (`resolved_by` references one).
+    let decider = approval::get(&h.db.reader().unwrap(), approval_id)
+        .unwrap()
+        .map(|request| request.principal_id);
     let payload = if resolution == ApprovalResolution::Denied {
-        DomainEvent::ApprovalDenied(ApprovalDenied { approval_id })
+        DomainEvent::ApprovalDenied(ApprovalDenied {
+            approval_id,
+            resolved_by: decider,
+        })
     } else {
         DomainEvent::ApprovalGranted(ApprovalGranted {
             approval_id,
             resolution,
+            resolved_by: decider,
         })
     };
     h.writer
@@ -198,6 +210,7 @@ fn answer(
             vec![StateMutation::ResolveApprovalRequest {
                 approval_id,
                 resolution,
+                resolved_by: decider,
             }],
         )
         .map(|_| ())
@@ -905,6 +918,7 @@ fn a_task_constraint_survives_a_storage_round_trip_and_needs_its_task() {
                 h.now(),
                 DomainEvent::ApprovalDenied(ApprovalDenied {
                     approval_id: h.world.next_id(),
+                    resolved_by: None,
                 }),
             )
             .id(c.source_event_id)
@@ -999,6 +1013,7 @@ fn storage_refuses_a_setting_rule_with_a_resource_and_a_capability_rule_without_
         let copied = raw.execute(
             &format!(
                 "INSERT INTO policy_rules
+                 (id, scope_kind, scope_id, effect, subject, resource_match, max_bytes, max_operations, read_only, rate_limit_per_minute, source, priority, trusted, created_at, approved_by, subject_kind)
                  SELECT 'copy-{kind}', scope_kind, scope_id, effect, subject, resource_match,
                         max_bytes, max_operations, read_only, rate_limit_per_minute, source,
                         priority, trusted, created_at, approved_by, '{kind}'
@@ -1015,6 +1030,7 @@ fn storage_refuses_a_setting_rule_with_a_resource_and_a_capability_rule_without_
     // refusals above are the pairing and nothing else about the statement.
     let control = raw.execute(
         "INSERT INTO policy_rules
+         (id, scope_kind, scope_id, effect, subject, resource_match, max_bytes, max_operations, read_only, rate_limit_per_minute, source, priority, trusted, created_at, approved_by, subject_kind)
          SELECT 'copy-control', scope_kind, scope_id, effect, subject, resource_match,
                 max_bytes, max_operations, read_only, rate_limit_per_minute, source,
                 priority, trusted, created_at, approved_by, subject_kind

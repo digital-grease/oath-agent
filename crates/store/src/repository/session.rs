@@ -359,6 +359,50 @@ pub(crate) fn complete_turn(
     Ok(())
 }
 
+/// Return a waiting turn to `RUNNING`, clearing the time it stopped
+/// (`WAITING` is not terminal).
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown turn and
+/// [`StoreError::InvalidTransition`] unless it is `WAITING`.
+pub(crate) fn resume_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE turns SET status = ?1, completed_at = NULL WHERE id = ?2 AND status = ?3",
+        params![
+            enum_to_sql(&TurnStatus::Running)?,
+            turn_id.to_string(),
+            enum_to_sql(&TurnStatus::Waiting)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    let actual: Option<String> = tx
+        .query_row(
+            "SELECT status FROM turns WHERE id = ?1",
+            [turn_id.to_string()],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    match actual {
+        None => Err(StoreError::NotFound {
+            entity: TURN_ENTITY,
+            id: turn_id.to_string(),
+        }),
+        Some(actual) => Err(StoreError::InvalidTransition {
+            entity: TURN_ENTITY,
+            id: turn_id.to_string(),
+            actual,
+            target: "RUNNING, which only a WAITING turn may return to",
+        }),
+    }
+}
+
 /// Read one turn.
 ///
 /// # Errors

@@ -148,7 +148,8 @@ fn after_a_person_says_no_the_broker_stops_asking_for_the_same_thing() {
             ApprovalRisk::Medium,
         )
         .unwrap();
-    desk.resolve(raised.id, ApprovalResolution::Denied).unwrap();
+    desk.resolve(raised.id, ApprovalResolution::Denied, w.principal_id)
+        .unwrap();
 
     let recorded = constraint::list_for_task(&w.db.reader().unwrap(), w.task_id).unwrap();
     assert_eq!(recorded.len(), 1);
@@ -197,7 +198,8 @@ fn a_person_s_no_is_about_that_resource_and_that_task() {
             ApprovalRisk::Low,
         )
         .unwrap();
-    desk.resolve(raised.id, ApprovalResolution::Denied).unwrap();
+    desk.resolve(raised.id, ApprovalResolution::Denied, w.principal_id)
+        .unwrap();
 
     let mut elsewhere = w.request("filesystem.write");
     elsewhere.resource_scope = ResourceScope::Task { task_id: w.task_id };

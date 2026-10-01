@@ -122,7 +122,9 @@ impl Harness {
             priority: 0,
             trusted,
             approved_by: None,
+            provenance: None,
             created_at: Timestamp::UNIX_EPOCH,
+            revoked_at: None,
         };
         self.writer
             .commit(

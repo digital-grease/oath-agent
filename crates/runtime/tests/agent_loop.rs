@@ -1893,7 +1893,9 @@ fn a_policy_denial_met_mid_turn_becomes_a_binding_constraint_the_next_compilatio
         priority: 0,
         trusted: true,
         approved_by: None,
+        provenance: None,
         created_at: Timestamp::UNIX_EPOCH,
+        revoked_at: None,
     };
     h.writer
         .commit(

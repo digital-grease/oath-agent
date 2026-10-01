@@ -185,12 +185,18 @@ fn citation_order(a: &PolicyRule, b: &PolicyRule) -> Ordering {
 
 /// Evaluate `rules` for one request.
 ///
-/// `rules` may contain rules that do not apply to `subject`; they are filtered
-/// here with [`PolicyRule::applies_to`], so a caller can pass everything the
-/// store holds for the capability.
+/// `rules` may contain rules that do not apply to `subject`, and rules that
+/// were withdrawn; both are filtered here, with [`PolicyRule::applies_to`] and
+/// by `revoked_at`, so a caller can pass everything the store holds for the
+/// capability. A withdrawn rule takes part in no evaluation: it is kept only so
+/// that decisions which cited it still resolve. Nothing mints a withdrawal
+/// dated in the future, so being withdrawn at all is enough.
 #[must_use]
 pub fn evaluate(rules: &[PolicyRule], subject: &PolicySubject<'_>) -> PolicyEvaluation {
-    let mut matching: Vec<&PolicyRule> = rules.iter().filter(|r| r.applies_to(subject)).collect();
+    let mut matching: Vec<&PolicyRule> = rules
+        .iter()
+        .filter(|r| r.revoked_at.is_none() && r.applies_to(subject))
+        .collect();
     matching.sort_by(|a, b| citation_order(a, b));
 
     let honoured_with = |effect: PolicyEffect| {
@@ -326,7 +332,9 @@ mod tests {
                 priority: 0,
                 trusted,
                 approved_by: None,
+                provenance: None,
                 created_at: Timestamp::UNIX_EPOCH,
+                revoked_at: None,
             }
         }
     }
@@ -359,6 +367,25 @@ mod tests {
         assert_eq!(
             standing_of(&evaluation, &project_allow),
             Standing::Overridden { by: user_deny.id }
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_rule_takes_part_in_no_evaluation() {
+        // A rule a policy file no longer holds is kept so decisions citing it
+        // resolve, and decides nothing. A withdrawn deny that still counted
+        // would be a restriction nobody could lift by editing the file.
+        let f = Fixture::new();
+        let allow = f.rule(PolicyLayer::User, PolicyEffect::Allow, true);
+        let mut withdrawn = f.rule(PolicyLayer::System, PolicyEffect::Deny, true);
+        withdrawn.revoked_at = Some(Timestamp::UNIX_EPOCH);
+        let evaluation = evaluate(&[allow.clone(), withdrawn.clone()], &f.subject());
+        assert!(matches!(evaluation.verdict, PolicyVerdict::Allow { .. }));
+        assert!(
+            evaluation
+                .considered
+                .iter()
+                .all(|c| c.rule_id != withdrawn.id)
         );
     }
 

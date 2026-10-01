@@ -18,6 +18,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod changeset;
 pub mod constraint;
 pub mod grant;
 pub mod inference;
@@ -30,6 +31,7 @@ pub mod sandbox;
 pub mod session;
 pub mod task;
 pub mod trust;
+pub mod workspace;
 
 use rusqlite::types::FromSql;
 use rusqlite::{OptionalExtension, Params, Transaction};

@@ -5,11 +5,13 @@
 //! merge, which lives in `oath-execution` and reads rules through this module;
 //! nothing here ranks, merges, or discounts one.
 //!
-//! Rules are inserted and never updated. A rule no status and no revocation
-//! field, `PolicyRuleRevoked` no identifier yet, because nothing revokes one in
-//! this milestone. When revocation lands it arrives with its own field and its
-//! own row in the catalog, rather than as an update this module could make today
-//! with no event to record it.
+//! Rules are inserted, and the only update is withdrawal: `revoked_at` set by
+//! `policy.rule.revoked`, once. A withdrawn rule is kept, because decisions that
+//! cited it must still resolve.
+//!
+//! A rule read from a policy file records the file as its `provenance` and a
+//! content digest this module computes ([`file_rule_digest`]), so loading an
+//! unchanged file finds its rules rather than recording them again.
 
 use rusqlite::{Connection, Transaction, params};
 
@@ -32,7 +34,33 @@ const ENTITY: &str = "policy rule";
 
 const COLUMNS: &str = "id, scope_kind, scope_id, effect, subject, resource_match, \
                        max_bytes, max_operations, read_only, rate_limit_per_minute, \
-                       source, priority, trusted, created_at, approved_by, subject_kind";
+                       source, priority, trusted, created_at, approved_by, subject_kind, \
+                       provenance, revoked_at, file_rule_digest";
+
+/// The digest identifying a file rule within its file: what it says, and
+/// whose authority and which scope it says it with, but not its identity,
+/// trust or times, which a reload does not change the meaning of.
+///
+/// Trust is excluded on purpose. A project rule loaded while its root is
+/// untrusted and again after trust is granted is a different *evaluation* of
+/// the same rule, not a different rule; storage keeps one row and the loader
+/// records the new trust by withdrawing and re-recording only if it changed.
+#[must_use]
+pub fn file_rule_digest(rule: &PolicyRule) -> String {
+    let canonical = serde_json::json!({
+        "scope": rule.scope,
+        "effect": rule.effect,
+        "matcher": rule.matcher,
+        "constraints": rule.constraints,
+        "source": rule.source,
+        "priority": rule.priority,
+        "provenance": rule.provenance,
+    });
+    format!(
+        "blake3:{}",
+        blake3::hash(canonical.to_string().as_bytes()).to_hex()
+    )
+}
 
 /// Record a policy rule.
 ///
@@ -60,7 +88,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()>
     let result = tx.execute(
         &format!(
             "INSERT INTO policy_rules ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19)"
         ),
         params![
             rule.id.to_string(),
@@ -85,6 +114,9 @@ pub(crate) fn insert(tx: &Transaction<'_>, rule: &PolicyRule) -> StoreResult<()>
             rule.created_at.to_rfc3339(),
             rule.approved_by.map(|id| id.to_string()),
             subject_kind,
+            rule.provenance,
+            rule.revoked_at.map(|at| at.to_rfc3339()),
+            rule.provenance.as_ref().map(|_| file_rule_digest(rule)),
         ],
     );
     result
@@ -196,8 +228,67 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<PolicyRule> {
             "approved_by",
             opt_text(row, 14)?,
         )?,
+        provenance: opt_text(row, 16)?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 13)?)?,
+        revoked_at: opt_text(row, 17)?
+            .map(|at| timestamp_from_sql(TABLE, "revoked_at", &at))
+            .transpose()?,
     })
+}
+
+/// Withdraw a rule, stamping `revoked_at`. Commits with `policy.rule.revoked`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown rule and
+/// [`StoreError::InvalidTransition`] for one already withdrawn, so a second
+/// withdrawal cannot move the first one's time.
+pub(crate) fn revoke(
+    tx: &Transaction<'_>,
+    rule_id: PolicyRuleId,
+    now: oath_core::time::Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE policy_rules SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        params![now.to_rfc3339(), rule_id.to_string()],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    if get(tx, rule_id)?.is_none() {
+        return Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: rule_id.to_string(),
+        });
+    }
+    Err(StoreError::InvalidTransition {
+        entity: ENTITY,
+        id: rule_id.to_string(),
+        actual: "withdrawn".to_owned(),
+        target: "withdrawn",
+    })
+}
+
+/// Every rule read from a policy file and not withdrawn, oldest first.
+///
+/// What a reload compares the files against: a rule here that no file still
+/// contains is withdrawn.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_file_rules_in_force(connection: &Connection) -> StoreResult<Vec<PolicyRule>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM policy_rules
+         WHERE provenance IS NOT NULL AND revoked_at IS NULL
+         ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
 }
 
 /// The stored `(kind, id)` pair for a scope. `GLOBAL` names no instance.

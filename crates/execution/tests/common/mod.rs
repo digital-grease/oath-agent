@@ -273,7 +273,9 @@ impl World {
             priority: 0,
             trusted,
             approved_by: None,
+            provenance: None,
             created_at: self.now(),
+            revoked_at: None,
         };
         self.store_rule(&rule);
         rule
@@ -317,6 +319,7 @@ impl World {
             created_at: self.now(),
             resolved_at: None,
             resolution: None,
+            resolved_by: None,
         };
         self.writer
             .commit(

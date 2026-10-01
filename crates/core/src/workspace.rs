@@ -5,10 +5,16 @@
 //! parent workspace. Parallel children must not casually share one writable
 //! workspace.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::artifact::ContentDigest;
 use crate::error::DomainError;
-use crate::ids::{AgentId, ArtifactId, ChangeSetId, PrincipalId, WorkspaceId, WorkspaceTrustId};
+use crate::ids::{
+    AgentId, ArtifactId, ChangeSetId, OperationId, PrincipalId, PublishJournalId, WorkspaceId,
+    WorkspaceTrustId,
+};
 use crate::time::Timestamp;
 
 /// How a workspace view relates to the underlying files.
@@ -68,7 +74,45 @@ pub enum WorkspaceStatus {
     Corrupt,
 }
 
+/// Which mechanism provides a workspace.
+///
+/// Closes the list. A root is the host directory itself; a view is a copy or a
+/// Git worktree of its parent, chosen by whether the root is a Git repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceBackendKind {
+    /// A root: the host directory itself.
+    HostDirectory,
+    /// A view copied from its parent, reflinked where the filesystem allows.
+    Copy,
+    /// A view registered as a Git worktree of its parent's repository.
+    GitWorktree,
+}
+
+impl WorkspaceStatus {
+    /// Whether the workspace can change state again.
+    ///
+    /// `DISCARDED`, `FAILED`, `LOST` and `CORRUPT` end a view. `PUBLISHED` is
+    /// listed as a state a workspace may reach, and it is terminal too, though
+    /// the first implementation never enters it.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Published | Self::Discarded | Self::Failed | Self::Lost | Self::Corrupt
+        )
+    }
+}
+
 /// A runtime view of files and related source-control state.
+///
+/// Two kinds. A **root** is the `LIVE_RW` view of one host directory: one
+/// record per canonical directory, reused by every session on it, carrying the
+/// directory as [`Workspace::host_path`]. A **view** is an isolated workspace
+/// derived from a root or another view, which it names as
+/// [`Workspace::parent_workspace_id`]; its directory is derived from the host's
+/// state directory and its id, so it records none.
 ///
 /// A workspace is not necessarily a Git worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,20 +120,167 @@ pub enum WorkspaceStatus {
 pub struct Workspace {
     /// Stable identity.
     pub id: WorkspaceId,
-    /// Which backend implements the view.
-    pub backend: String,
-    /// The revision the view is based on.
+    /// Which mechanism provides it.
+    pub backend: WorkspaceBackendKind,
+    /// A root's canonical host directory, unique among roots. Absent on a view.
+    pub host_path: Option<String>,
+    /// A view's base revision: a commit for a worktree, the base manifest's
+    /// digest for a copy. Absent on a root.
     pub base_ref: Option<String>,
-    /// The workspace this one was derived from.
+    /// The content manifest recorded when a view was created, against which
+    /// its change sets' conflicts are judged. Absent on a root.
+    pub base_manifest_artifact_id: Option<ArtifactId>,
+    /// The workspace a view was derived from. Absent on a root.
     pub parent_workspace_id: Option<WorkspaceId>,
     /// How the view relates to the underlying files.
     pub mode: WorkspaceMode,
-    /// The agent that owns the view, for isolated child workspaces.
+    /// The agent that owns a view, for isolated child workspaces.
     pub owner_agent_id: Option<AgentId>,
     /// Whether the view is usable.
     pub status: WorkspaceStatus,
     /// When it was created.
     pub created_at: Timestamp,
+    /// When it reached a terminal status.
+    pub ended_at: Option<Timestamp>,
+}
+
+impl Workspace {
+    /// Whether this is a root rather than a view.
+    #[must_use]
+    pub const fn is_root(&self) -> bool {
+        self.parent_workspace_id.is_none()
+    }
+
+    /// Refuse a record whose fields contradict its kind.
+    ///
+    /// A root is a `LIVE_RW` host directory with an absolute path and no
+    /// parent or base; a view has a parent, a base manifest and no host path,
+    /// and is never provided by the host directory itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Malformed`] naming the first contradiction.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let fail = |reason| {
+            Err(DomainError::Malformed {
+                field: "workspace",
+                reason,
+            })
+        };
+        if self.is_root() {
+            if self.backend != WorkspaceBackendKind::HostDirectory {
+                return fail("a root is provided by its host directory");
+            }
+            if self.mode != WorkspaceMode::LiveRw {
+                return fail("a root is LIVE_RW");
+            }
+            match &self.host_path {
+                Some(path) if std::path::Path::new(path).is_absolute() => {}
+                _ => return fail("a root names its absolute host directory"),
+            }
+            if self.base_ref.is_some() || self.base_manifest_artifact_id.is_some() {
+                return fail("a root has no base");
+            }
+        } else {
+            if self.backend == WorkspaceBackendKind::HostDirectory {
+                return fail("a view is a copy or a worktree, not the host directory");
+            }
+            if self.mode == WorkspaceMode::LiveRw {
+                return fail("a view is isolated, never LIVE_RW");
+            }
+            if self.host_path.is_some() {
+                return fail("a view's directory is derived, never recorded");
+            }
+            if self.base_manifest_artifact_id.is_none() {
+                return fail("a view records its base manifest");
+            }
+        }
+        if self.status.is_terminal() != self.ended_at.is_some() {
+            return fail("ended_at is set exactly when the status is terminal");
+        }
+        Ok(())
+    }
+}
+
+/// Check that `path` can name a file in a change set or a manifest.
+///
+/// Relative to the workspace root, written with `/`, with no empty, `.` or
+/// `..` component, no NUL, and nothing under `.git` at any depth: changes to
+/// Git metadata are never part of a change set.
+///
+/// # Errors
+///
+/// Returns [`DomainError::Malformed`] for a path that is not one.
+pub fn check_workspace_path(path: &str) -> Result<(), DomainError> {
+    let fail = |reason| {
+        Err(DomainError::Malformed {
+            field: "workspace_path",
+            reason,
+        })
+    };
+    if path.is_empty() {
+        return fail("empty");
+    }
+    if path.contains('\0') {
+        return fail("contains NUL");
+    }
+    if path.starts_with('/') {
+        return fail("absolute");
+    }
+    for component in path.split('/') {
+        match component {
+            "" | "." | ".." => return fail("an empty, `.` or `..` component"),
+            ".git" => return fail("under .git"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// One regular file in a [`WorkspaceManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ManifestEntry {
+    /// Its content hash.
+    pub hash: ContentDigest,
+    /// Whether it is executable.
+    pub executable: bool,
+}
+
+/// Every regular file in a workspace: path, content hash and executable bit.
+///
+/// A view's base manifest is stored as an artifact when the view is created,
+/// and a workspace's revision is the digest of its current manifest. The map is
+/// ordered, so the canonical form, and therefore the digest, does not depend on
+/// the order files were found in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceManifest {
+    /// Files by workspace-relative path.
+    pub files: BTreeMap<String, ManifestEntry>,
+}
+
+impl WorkspaceManifest {
+    /// The canonical bytes: the manifest as compact JSON, keys in order.
+    ///
+    /// # Panics
+    ///
+    /// Never: the map and its entries serialize infallibly.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a manifest always serializes")
+    }
+
+    /// Refuse a manifest naming a path no change set could carry.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_workspace_path`].
+    pub fn validate(&self) -> Result<(), DomainError> {
+        self.files
+            .keys()
+            .try_for_each(|path| check_workspace_path(path))
+    }
 }
 
 /// What happened to one file in a change set.
@@ -99,7 +290,7 @@ pub struct Workspace {
 pub enum FileChangeKind {
     /// The file did not exist before.
     Added,
-    /// The file existed and its content changed.
+    /// The file existed and its content or executable bit changed.
     Modified,
     /// The file existed and no longer does.
     Deleted,
@@ -108,40 +299,87 @@ pub enum FileChangeKind {
 /// One file's change, with the hashes that make conflict detection possible.
 ///
 /// Multi-file publishing uses base and target hashes so partial writes can be
-/// detected and safely completed, rolled back, or reported as conflicted.
+/// detected and safely completed, rolled back, or reported as conflicted. The
+/// target content is stored as an artifact when the change set is created, so
+/// the change set survives its view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FileChange {
-    /// Workspace-relative path.
+    /// Workspace-relative path, never under `.git`.
     pub path: String,
     /// What happened.
     pub kind: FileChangeKind,
-    /// Content hash the change was made against. `None` for an addition.
-    pub base_hash: Option<String>,
-    /// Content hash after the change. `None` for a deletion.
-    pub target_hash: Option<String>,
+    /// Content hash the change was made against. Absent for an addition.
+    pub base_hash: Option<ContentDigest>,
+    /// Content hash after the change. Absent for a deletion.
+    pub target_hash: Option<ContentDigest>,
+    /// The target's executable bit. Absent for a deletion.
+    pub executable: Option<bool>,
+    /// The target content. Absent for a deletion.
+    pub content_artifact_id: Option<ArtifactId>,
 }
 
-/// Lifecycle of a change set.
+impl FileChange {
+    /// Refuse a change whose fields contradict its kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Malformed`] for a bad path or an inconsistent
+    /// change.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        check_workspace_path(&self.path)?;
+        let target = (
+            self.target_hash.is_some(),
+            self.executable.is_some(),
+            self.content_artifact_id.is_some(),
+        );
+        let consistent = match self.kind {
+            FileChangeKind::Added => self.base_hash.is_none() && target == (true, true, true),
+            FileChangeKind::Modified => self.base_hash.is_some() && target == (true, true, true),
+            FileChangeKind::Deleted => self.base_hash.is_some() && target == (false, false, false),
+        };
+        if consistent {
+            Ok(())
+        } else {
+            Err(DomainError::Malformed {
+                field: "file_change",
+                reason: "an addition has no base, a deletion no target, and a target is a hash, a mode and content together",
+            })
+        }
+    }
+}
+
+/// Lifecycle of a change set. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ChangeSetStatus {
     /// Produced but not yet examined.
     Created,
-    /// Examined and accepted for publication.
+    /// Examined and accepted for publication. Parent review, not entered by the
+    /// first implementation.
     Reviewed,
     /// Being written to the target workspace.
     Publishing,
     /// Written.
     Published,
-    /// The target moved under it; needs resolution.
+    /// The target moved under it. Nothing of it is applied.
     Conflicted,
     /// Declined.
     Rejected,
 }
 
+impl ChangeSetStatus {
+    /// Whether the change set can change state again.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Published | Self::Conflicted | Self::Rejected)
+    }
+}
+
 /// A reviewable set of mutations produced from an isolated workspace.
+///
+/// Immutable once created, except for its status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct WorkspaceChangeSet {
@@ -151,18 +389,97 @@ pub struct WorkspaceChangeSet {
     pub source_workspace_id: WorkspaceId,
     /// Where they would be published.
     pub target_workspace_id: WorkspaceId,
-    /// The revision the changes were made against.
-    pub base_ref: Option<String>,
-    /// The per-file changes.
+    /// The revision the changes were made against: the source view's base.
+    pub base_ref: String,
+    /// The per-file changes, one per path.
     pub file_changes: Vec<FileChange>,
     /// The full diff, held as an artifact.
-    pub diff_artifact_id: Option<ArtifactId>,
+    pub diff_artifact_id: ArtifactId,
     /// Supporting test output, held as artifacts.
     pub test_artifact_ids: Vec<ArtifactId>,
     /// Lifecycle state.
     pub status: ChangeSetStatus,
     /// When the change set was produced.
     pub created_at: Timestamp,
+}
+
+impl WorkspaceChangeSet {
+    /// Refuse a change set that names a path twice or holds a bad change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Malformed`].
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for change in &self.file_changes {
+            change.validate()?;
+            if !seen.insert(change.path.as_str()) {
+                return Err(DomainError::Malformed {
+                    field: "workspace_changeset.file_changes",
+                    reason: "a path appears twice",
+                });
+            }
+        }
+        if self.source_workspace_id == self.target_workspace_id {
+            return Err(DomainError::Malformed {
+                field: "workspace_changeset",
+                reason: "a change set is published somewhere other than where it was made",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The target's content before a publish overwrote one path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PublishBackup {
+    /// Workspace-relative path.
+    pub path: String,
+    /// What was there. Absent for a file the change set adds.
+    pub backup_artifact_id: Option<ArtifactId>,
+}
+
+/// Where a publish got. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PublishJournalStatus {
+    /// Files may be changing.
+    Open,
+    /// Every file was written.
+    Completed,
+    /// Every written file was restored from its backup.
+    RolledBack,
+}
+
+/// What publishing a change set needs in order to be completed or undone
+/// after an interruption.
+///
+/// Base and desired hashes are the change set's own, and whether a file has
+/// been written is read from the file itself, so the journal holds only what
+/// cannot be recovered any other way: what was there before. It is written,
+/// every backup stored, before the first file changes, and nothing is written
+/// to it per file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PublishJournal {
+    /// Stable identity.
+    pub id: PublishJournalId,
+    /// The change set being published.
+    pub changeset_id: ChangeSetId,
+    /// Where it is being published.
+    pub target_workspace_id: WorkspaceId,
+    /// The operation that authorized the publish.
+    pub operation_id: OperationId,
+    /// One per path the change set touches.
+    pub backups: Vec<PublishBackup>,
+    /// Where it got to.
+    pub status: PublishJournalStatus,
+    /// When it was opened.
+    pub started_at: Timestamp,
+    /// When it was closed.
+    pub ended_at: Option<Timestamp>,
 }
 
 /// What a [`WorkspaceTrust`] is granted.
@@ -301,9 +618,8 @@ impl TryFrom<UncheckedTrustSubject> for WorkspaceTrustSubject {
 
 /// Explicit user or administrator trust in a repository.
 ///
-/// Its own record rather than a field on [`Workspace`], because a workspace is a
-/// per-session view of files while trust is granted to a repository and
-/// outlives any view of it.
+/// Its own record rather than a field on [`Workspace`], because trust is
+/// granted to a repository by a person and outlives any view of it.
 ///
 /// **Absence is untrusted.** The design governs that case: a repository with no
 /// record here is not one awaiting a decision, it is one whose `ALLOW` is
@@ -423,14 +739,162 @@ mod tests {
         assert!(!trust.is_in_force(at(100)));
     }
 
-    #[test]
-    fn a_file_change_carries_both_hashes_for_conflict_detection() {
-        let change = FileChange {
-            path: "src/main.rs".into(),
+    fn hash(byte: u8) -> ContentDigest {
+        ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![byte; 32]).unwrap()
+    }
+
+    fn modified(path: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
             kind: FileChangeKind::Modified,
-            base_hash: Some("aaa".into()),
-            target_hash: Some("bbb".into()),
+            base_hash: Some(hash(1)),
+            target_hash: Some(hash(2)),
+            executable: Some(false),
+            content_artifact_id: Some(ArtifactId::generate()),
+        }
+    }
+
+    #[test]
+    fn a_change_set_never_carries_git_metadata_at_any_depth() {
+        // Source write authority does not imply `.git` mutation, so a change
+        // set that could carry one would be a way round it.
+        for path in [".git/hooks/pre-commit", "vendor/lib/.git/config", ".git"] {
+            assert!(modified(path).validate().is_err(), "{path}");
+        }
+        assert!(modified("src/.gitignore").validate().is_ok());
+        assert!(modified("src/git/main.rs").validate().is_ok());
+    }
+
+    #[test]
+    fn a_change_set_path_cannot_leave_its_workspace() {
+        for path in [
+            "/etc/passwd",
+            "../outside",
+            "a/../../b",
+            "a//b",
+            "./a",
+            "",
+            "a\0b",
+        ] {
+            assert!(check_workspace_path(path).is_err(), "{path:?}");
+        }
+        assert!(check_workspace_path("a/b/c.rs").is_ok());
+    }
+
+    #[test]
+    fn a_file_change_carries_exactly_what_its_kind_needs() {
+        // An addition has no base, a deletion has no target, and a target is a
+        // hash, a mode and stored content together: a publish that found one
+        // without the others could not write the file or recognise it written.
+        assert!(modified("a").validate().is_ok());
+        let mut added = modified("a");
+        added.kind = FileChangeKind::Added;
+        assert!(added.validate().is_err());
+        added.base_hash = None;
+        assert!(added.validate().is_ok());
+        let mut deleted = modified("a");
+        deleted.kind = FileChangeKind::Deleted;
+        assert!(deleted.validate().is_err());
+        deleted.target_hash = None;
+        deleted.executable = None;
+        deleted.content_artifact_id = None;
+        assert!(deleted.validate().is_ok());
+        let mut no_content = modified("a");
+        no_content.content_artifact_id = None;
+        assert!(no_content.validate().is_err());
+    }
+
+    #[test]
+    fn a_change_set_names_each_path_once_and_publishes_elsewhere() {
+        let workspace = WorkspaceId::generate();
+        let mut changeset = WorkspaceChangeSet {
+            id: ChangeSetId::generate(),
+            source_workspace_id: WorkspaceId::generate(),
+            target_workspace_id: workspace,
+            base_ref: "blake3:00".into(),
+            file_changes: vec![modified("a"), modified("b")],
+            diff_artifact_id: ArtifactId::generate(),
+            test_artifact_ids: Vec::new(),
+            status: ChangeSetStatus::Created,
+            created_at: Timestamp::from_unix_nanos(0).unwrap(),
         };
-        assert_ne!(change.base_hash, change.target_hash);
+        assert!(changeset.validate().is_ok());
+        changeset.file_changes.push(modified("a"));
+        assert!(changeset.validate().is_err());
+        changeset.file_changes.pop();
+        changeset.source_workspace_id = workspace;
+        assert!(changeset.validate().is_err());
+    }
+
+    fn root() -> Workspace {
+        Workspace {
+            id: WorkspaceId::generate(),
+            backend: WorkspaceBackendKind::HostDirectory,
+            host_path: Some("/home/user/project".into()),
+            base_ref: None,
+            base_manifest_artifact_id: None,
+            parent_workspace_id: None,
+            mode: WorkspaceMode::LiveRw,
+            owner_agent_id: None,
+            status: WorkspaceStatus::Ready,
+            created_at: Timestamp::from_unix_nanos(0).unwrap(),
+            ended_at: None,
+        }
+    }
+
+    #[test]
+    fn a_root_is_a_live_host_directory_and_a_view_is_isolated() {
+        // A rule about a directory binds every session on it only if the
+        // directory has exactly one kind of record.
+        assert!(root().validate().is_ok());
+        let mut relative = root();
+        relative.host_path = Some("project".into());
+        assert!(relative.validate().is_err());
+        let mut copy_root = root();
+        copy_root.backend = WorkspaceBackendKind::Copy;
+        assert!(copy_root.validate().is_err());
+
+        let view = Workspace {
+            backend: WorkspaceBackendKind::Copy,
+            host_path: None,
+            base_ref: Some("blake3:00".into()),
+            base_manifest_artifact_id: Some(ArtifactId::generate()),
+            parent_workspace_id: Some(root().id),
+            mode: WorkspaceMode::OverlayRw,
+            ..root()
+        };
+        assert!(view.validate().is_ok());
+        let mut live_view = view.clone();
+        live_view.mode = WorkspaceMode::LiveRw;
+        assert!(live_view.validate().is_err());
+        let mut located = view.clone();
+        located.host_path = Some("/tmp/view".into());
+        assert!(located.validate().is_err());
+        let mut ended = view;
+        ended.status = WorkspaceStatus::Discarded;
+        assert!(
+            ended.validate().is_err(),
+            "a terminal status needs ended_at"
+        );
+        ended.ended_at = Some(Timestamp::from_unix_nanos(1).unwrap());
+        assert!(ended.validate().is_ok());
+    }
+
+    #[test]
+    fn a_manifest_digest_does_not_depend_on_discovery_order() {
+        let entry = |b| ManifestEntry {
+            hash: hash(b),
+            executable: false,
+        };
+        let mut first = WorkspaceManifest::default();
+        first.files.insert("b".into(), entry(2));
+        first.files.insert("a".into(), entry(1));
+        let mut second = WorkspaceManifest::default();
+        second.files.insert("a".into(), entry(1));
+        second.files.insert("b".into(), entry(2));
+        assert_eq!(first.canonical_bytes(), second.canonical_bytes());
+        assert!(first.validate().is_ok());
+        first.files.insert(".git/config".into(), entry(3));
+        assert!(first.validate().is_err());
     }
 }

@@ -52,7 +52,7 @@ use oath_core::event::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
     CapabilityGrantIssued, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
 };
-use oath_core::ids::{ApprovalRequestId, EventId, OperationId};
+use oath_core::ids::{ApprovalRequestId, EventId, OperationId, PrincipalId};
 use oath_core::time::Clock;
 use oath_store::repository::approval;
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
@@ -151,6 +151,7 @@ impl ApprovalDesk {
             created_at: self.clock.now(),
             resolved_at: None,
             resolution: None,
+            resolved_by: None,
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),
@@ -185,21 +186,30 @@ impl ApprovalDesk {
         &self,
         approval_id: ApprovalRequestId,
         resolution: ApprovalResolution,
+        resolved_by: PrincipalId,
     ) -> Result<ApprovalOutcome, ApprovalError> {
         let request = self.pending(approval_id)?;
 
+        // Who answered is recorded with what they answered. The caller names
+        // them from the connection's peer identity, never from anything a
+        // client said.
         let answer = if resolution == ApprovalResolution::Denied {
-            DomainEvent::ApprovalDenied(ApprovalDenied { approval_id })
+            DomainEvent::ApprovalDenied(ApprovalDenied {
+                approval_id,
+                resolved_by: Some(resolved_by),
+            })
         } else {
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id,
                 resolution,
+                resolved_by: Some(resolved_by),
             })
         };
         let mut answer_event = self.about(&request, StreamRef::task(request.task_id), answer, None);
         let mut mutations = vec![StateMutation::ResolveApprovalRequest {
             approval_id,
             resolution,
+            resolved_by: Some(resolved_by),
         }];
         // A person saying no establishes a constraint, recorded with the answer
         // and naming it as its source. Activating it is the runtime's, which
@@ -371,7 +381,9 @@ impl ApprovalDesk {
             priority: 0,
             trusted: true,
             approved_by: Some(request.id),
+            provenance: None,
             created_at: self.clock.now(),
+            revoked_at: None,
         }
     }
 

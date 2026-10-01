@@ -310,6 +310,25 @@ pub const WITHHELD: &[&str] = &[
     // how much of an artifact a client is sent.
     "task.deliverable.produced",
     "inference.output.rejected",
+    // ── Workspaces and change sets, ───────────────────────────── A
+    // workspace's life, a change set's, and the journal of its publication.
+    // Withheld because a root names its host directory and a change set names
+    // the files it touches and the artifacts that hold them: what a client may
+    // see of a workspace waits for the parent-review flow, which decides it
+    // once for every view.
+    "workspace.created",
+    "workspace.ended",
+    "changeset.created",
+    "changeset.publish.started",
+    "changeset.published",
+    "changeset.conflicted",
+    "changeset.rejected",
+    // A rule withdrawn because its policy file no longer holds it, withheld
+    // with the rest of policy, and a waiting turn resumed, withheld until a
+    // client acts on it: a resumed turn is visible to one already through the
+    // tool and message events that follow.
+    "policy.rule.revoked",
+    "turn.resumed",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a

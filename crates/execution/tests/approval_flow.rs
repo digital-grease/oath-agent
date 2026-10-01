@@ -65,8 +65,9 @@ fn asked(
 fn allow_once_authorizes_exactly_one_request() {
     let w = World::new();
     let (broker, desk, id) = asked(&w);
-    let ApprovalOutcome::Granted { grant } =
-        desk.resolve(id, ApprovalResolution::AllowedOnce).unwrap()
+    let ApprovalOutcome::Granted { grant } = desk
+        .resolve(id, ApprovalResolution::AllowedOnce, w.principal_id)
+        .unwrap()
     else {
         panic!("a grant");
     };
@@ -97,7 +98,7 @@ fn a_minted_grant_and_its_issuance_event_share_one_instant() {
     let w = World::new();
     let (_, desk, id) = asked(&w);
     let ApprovalOutcome::Granted { grant } = desk
-        .resolve(id, ApprovalResolution::AllowedSession)
+        .resolve(id, ApprovalResolution::AllowedSession, w.principal_id)
         .unwrap()
     else {
         panic!("a grant");
@@ -118,8 +119,9 @@ fn allow_once_does_not_carry_past_the_task_that_asked() {
     // not spent trying.
     let w = World::new();
     let (broker, desk, id) = asked(&w);
-    let ApprovalOutcome::Granted { grant } =
-        desk.resolve(id, ApprovalResolution::AllowedOnce).unwrap()
+    let ApprovalOutcome::Granted { grant } = desk
+        .resolve(id, ApprovalResolution::AllowedOnce, w.principal_id)
+        .unwrap()
     else {
         panic!("a grant");
     };
@@ -140,7 +142,8 @@ fn allow_once_does_not_carry_past_the_task_that_asked() {
 fn allow_for_the_task_lasts_until_the_task_ends() {
     let w = World::new();
     let (broker, desk, id) = asked(&w);
-    desk.resolve(id, ApprovalResolution::AllowedTask).unwrap();
+    desk.resolve(id, ApprovalResolution::AllowedTask, w.principal_id)
+        .unwrap();
     for _ in 0..3 {
         assert!(
             broker
@@ -159,7 +162,7 @@ fn allow_for_the_task_lasts_until_the_task_ends() {
 fn allow_for_the_session_outlasts_the_task() {
     let w = World::new();
     let (broker, desk, id) = asked(&w);
-    desk.resolve(id, ApprovalResolution::AllowedSession)
+    desk.resolve(id, ApprovalResolution::AllowedSession, w.principal_id)
         .unwrap();
     w.finish_task();
     assert!(
@@ -175,8 +178,9 @@ fn allow_from_now_on_creates_a_standing_rule_and_stops_the_asking() {
     // what lets it answer the rule that asked.
     let w = World::new();
     let (broker, desk, id) = asked(&w);
-    let ApprovalOutcome::RuleCreated { rule } =
-        desk.resolve(id, ApprovalResolution::AllowedPolicy).unwrap()
+    let ApprovalOutcome::RuleCreated { rule } = desk
+        .resolve(id, ApprovalResolution::AllowedPolicy, w.principal_id)
+        .unwrap()
     else {
         panic!("a rule");
     };
@@ -228,7 +232,8 @@ fn a_standing_user_approval_does_not_waive_an_administrator_s_question() {
         true,
     );
     let (broker, desk, id) = asked(&w);
-    desk.resolve(id, ApprovalResolution::AllowedPolicy).unwrap();
+    desk.resolve(id, ApprovalResolution::AllowedPolicy, w.principal_id)
+        .unwrap();
     assert_eq!(
         broker.authorize(&w.request("filesystem.write")),
         AuthorizationDecision::ApprovalRequired
@@ -240,7 +245,8 @@ fn a_denial_mints_nothing() {
     let w = World::new();
     let (broker, desk, id) = asked(&w);
     assert_eq!(
-        desk.resolve(id, ApprovalResolution::Denied).unwrap(),
+        desk.resolve(id, ApprovalResolution::Denied, w.principal_id)
+            .unwrap(),
         ApprovalOutcome::Denied
     );
     assert!(w.stored_grants().is_empty());
@@ -259,14 +265,15 @@ fn a_question_is_answered_once() {
     // different one, is refused and mints nothing.
     let w = World::new();
     let (_, desk, id) = asked(&w);
-    desk.resolve(id, ApprovalResolution::AllowedOnce).unwrap();
+    desk.resolve(id, ApprovalResolution::AllowedOnce, w.principal_id)
+        .unwrap();
     for second in [
         ApprovalResolution::AllowedOnce,
         ApprovalResolution::AllowedSession,
         ApprovalResolution::Denied,
     ] {
         assert!(matches!(
-            desk.resolve(id, second).unwrap_err(),
+            desk.resolve(id, second, w.principal_id).unwrap_err(),
             ApprovalError::NotPending { .. }
         ));
     }
@@ -299,7 +306,7 @@ fn an_expired_or_cancelled_question_cannot_be_answered_afterwards() {
     );
     for id in [expiring, cancelling] {
         assert!(matches!(
-            desk.resolve(id, ApprovalResolution::AllowedOnce)
+            desk.resolve(id, ApprovalResolution::AllowedOnce, w.principal_id)
                 .unwrap_err(),
             ApprovalError::NotPending { .. }
         ));
@@ -313,7 +320,7 @@ fn an_unknown_question_is_not_found() {
     let desk = desk(&w);
     let nobody = oath_core::ids::ApprovalRequestId::generate();
     assert!(matches!(
-        desk.resolve(nobody, ApprovalResolution::AllowedOnce)
+        desk.resolve(nobody, ApprovalResolution::AllowedOnce, w.principal_id)
             .unwrap_err(),
         ApprovalError::NotFound(_)
     ));
@@ -330,8 +337,9 @@ fn what_an_answer_minted_names_the_answer_as_its_cause() {
     // cause, committed after it, which is the order that fails closed.
     let w = World::new();
     let (_, desk, id) = asked(&w);
-    let ApprovalOutcome::Granted { grant } =
-        desk.resolve(id, ApprovalResolution::AllowedTask).unwrap()
+    let ApprovalOutcome::Granted { grant } = desk
+        .resolve(id, ApprovalResolution::AllowedTask, w.principal_id)
+        .unwrap()
     else {
         panic!("a grant");
     };
