@@ -406,9 +406,10 @@ impl InProcessSessionRuntime {
                 },
                 constraints: GrantConstraints::default(),
                 // Host-configured authority is policy-issued. There is no
-                // `PolicyRule` record behind the id: record arrives policy
-                // engine. The design requires an issuer and a reason, and both
-                // are here.
+                // `PolicyRule` record behind the id: host grants are held in
+                // memory and become stored rules only once policy has a
+                // configuration source. The design requires an issuer and a
+                // reason, and both are here.
                 issued_by: GrantIssuer::Policy {
                     rule_id: self.writer.ids().next(),
                 },

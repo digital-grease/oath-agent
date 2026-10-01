@@ -48,6 +48,11 @@ impl CredentialResolver for CountingResolver {
 /// A loopback server that answers every request with `body`, and records the
 /// raw bytes it was sent.
 async fn serve(body: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    serve_after(body, Duration::ZERO).await
+}
+
+/// As [`serve`], answering only after `delay`.
+async fn serve_after(body: Value, delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -84,6 +89,7 @@ async fn serve(body: Value) -> (String, Arc<Mutex<Vec<String>>>) {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&raw).into_owned());
+                tokio::time::sleep(delay).await;
                 let payload = body.to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nrequest-id: req_rt\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
@@ -280,6 +286,96 @@ async fn a_credential_that_cannot_be_resolved_fails_the_turn_and_sends_nothing()
     let failure = outcome.failure.unwrap_or_default();
     assert!(failure.contains("Authentication"), "{failure}");
     assert!(seen.lock().unwrap().is_empty(), "nothing left the host");
+}
+
+fn invocations(host: &Host) -> Vec<oath_core::inference::InferenceInvocation> {
+    oath_store::SqliteEventStore::from_writer(&host.writer)
+        .read(&EventQuery::after(GlobalSeq::new(0)))
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::InferenceInvocationStarted(s) => Some(s.invocation_id),
+            _ => None,
+        })
+        .map(|id| {
+            inference::get_invocation(&host.db.reader().unwrap(), id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_cancellation_during_a_live_call_abandons_it_and_records_it_cancelled() {
+    // The call in flight is abandoned and the provider asked to stop; the turn
+    // does not wait for the answer, and nothing that arrives later is treated
+    // as final.
+    let (url, _) = serve_after(
+        json!({
+            "id": "msg_late",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "too late" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 50, "output_tokens": 2 }
+        }),
+        Duration::from_secs(30),
+    )
+    .await;
+    let host = host(
+        deployment(&url, "claude-test-model", CredentialBindingId::generate()),
+        Some(Arc::new(CountingResolver::default())),
+    );
+    let session = host.runtime.create_session("answer slowly").await.unwrap();
+    let cancellation = Cancellation::new();
+    let raise = cancellation.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        raise.cancel();
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.runtime.prompt(session, "take your time", cancellation),
+    )
+    .await
+    .expect("the turn stopped promptly, not when the provider answered")
+    .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::Cancelled);
+    assert_eq!(
+        outcome.assistant_message, None,
+        "the late answer is not final"
+    );
+    let invocation = &invocations(&host)[0];
+    assert_eq!(
+        invocation.status,
+        oath_core::inference::InvocationStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn tokens_billed_for_a_refused_answer_are_accounted_for() {
+    // A 200 response stopped at the context window was billed, and the failed
+    // invocation records what it cost rather than zero.
+    let (url, _) = serve(json!({
+        "id": "msg_full",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "partial" }],
+        "stop_reason": "model_context_window_exceeded",
+        "usage": { "input_tokens": 1234, "output_tokens": 56 }
+    }))
+    .await;
+    let host = host(
+        deployment(&url, "claude-test-model", CredentialBindingId::generate()),
+        Some(Arc::new(CountingResolver::default())),
+    );
+    let (_, outcome) = one_turn(&host, "fill the window").await;
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let first = &invocations(&host)[0];
+    assert_eq!(first.status, oath_core::inference::InvocationStatus::Failed);
+    assert_eq!(first.usage.input_tokens, 1234);
+    assert_eq!(first.usage.output_tokens, 56);
+    assert!(first.usage.provider_reported);
 }
 
 /// The acceptance criterion, against the real API. Ignored by default.

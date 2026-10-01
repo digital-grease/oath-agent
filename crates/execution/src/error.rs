@@ -151,6 +151,12 @@ pub enum CapabilityError {
         after_ms: u64,
     },
 
+    /// The work this operation served was cancelled, and the supervisor ended
+    /// it before it finished. Like [`CapabilityError::Timeout`], what it did
+    /// before it was stopped is not known.
+    #[error("cancelled before it finished")]
+    Cancelled,
+
     /// The arguments do not describe a runnable operation.
     #[error("invalid arguments: {detail}")]
     InvalidArguments {

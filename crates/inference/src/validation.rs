@@ -120,7 +120,17 @@ impl SchemaValidator for JsonSchemaValidator {
             ValidationError::InvalidSchema {
                 detail: error.to_string(),
             }
-        })
+        })?;
+        // And compiled, because a schema the meta-schema accepts can still be
+        // unusable: a `$ref` to a definition that does not exist, or to an
+        // external resource this validator will not fetch. Checking only the
+        // meta-schema would accept such a contract and discover the problem
+        // after a model had been called to answer it.
+        jsonschema::draft202012::new(schema)
+            .map(|_| ())
+            .map_err(|error| ValidationError::InvalidSchema {
+                detail: error.to_string(),
+            })
     }
 
     fn validate(&self, schema: &Value, value: &Value) -> Result<(), ValidationError> {

@@ -369,24 +369,46 @@ fn constrainable(schema: &Value) -> bool {
         "minLength",
         "maxLength",
     ];
-    match schema {
-        Value::Object(map) => {
-            if UNSUPPORTED.iter().any(|k| map.contains_key(*k)) {
-                return false;
-            }
-            let is_object = map.get("type").is_some_and(|t| {
-                t == "object"
-                    || t.as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == "object"))
-            }) || map.contains_key("properties");
-            if is_object && map.get("additionalProperties") != Some(&Value::Bool(false)) {
-                return false;
-            }
-            map.values().all(constrainable)
-        }
-        Value::Array(items) => items.iter().all(constrainable),
-        _ => true,
+    let map = match schema {
+        Value::Object(map) => map,
+        // `true` and `false` are schemas in their own right.
+        Value::Bool(_) => return true,
+        _ => return false,
+    };
+    if UNSUPPORTED.iter().any(|k| map.contains_key(*k)) {
+        return false;
     }
+    let is_object = map.get("type").is_some_and(|t| {
+        t == "object"
+            || t.as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "object"))
+    }) || map.contains_key("properties");
+    if is_object && map.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    // Only keywords that hold subschemas are walked. A property's *name* is
+    // not a keyword, and `const`, `enum`, `default` and `examples` hold data,
+    // so a property called `minimum` or a default containing `"$ref"` says
+    // nothing about what the provider can constrain to.
+    map.iter().all(|(keyword, value)| match keyword.as_str() {
+        "properties" | "$defs" | "definitions" | "patternProperties" | "dependentSchemas" => value
+            .as_object()
+            .is_some_and(|members| members.values().all(constrainable)),
+        "items"
+        | "additionalProperties"
+        | "not"
+        | "if"
+        | "then"
+        | "else"
+        | "contains"
+        | "propertyNames"
+        | "unevaluatedItems"
+        | "unevaluatedProperties" => constrainable(value),
+        "prefixItems" | "anyOf" | "oneOf" | "allOf" => value
+            .as_array()
+            .is_some_and(|members| members.iter().all(constrainable)),
+        _ => true,
+    })
 }
 
 fn bounded(text: &str) -> String {
@@ -427,6 +449,31 @@ fn normalize(
         )
     })?;
 
+    // Read first: a 200 response this adapter refuses was still billed, and
+    // the refusal carries what it cost.
+    let usage_body = &body["usage"];
+    let usage = Usage {
+        input_tokens: usage_body["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage_body["output_tokens"].as_u64().unwrap_or(0),
+        reasoning_tokens: None,
+        cached_input_tokens: usage_body["cache_read_input_tokens"].as_u64(),
+        cache_write_tokens: usage_body["cache_creation_input_tokens"].as_u64(),
+        cost_micros: None,
+        provider_reported: true,
+    };
+    normalize_answer(request, &body, names, schema_requested, request_id, usage)
+        .map_err(|error| error.with_usage(usage))
+}
+
+/// The answer of a 200 response, once its usage has been read.
+fn normalize_answer(
+    request: &InferenceRequest,
+    body: &Value,
+    names: &HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+    usage: Usage,
+) -> Result<InferenceResult, ProviderError> {
     let stop_reason = body["stop_reason"].as_str().unwrap_or_default();
     let finish_reason = match stop_reason {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
@@ -508,20 +555,11 @@ fn normalize(
         });
     }
 
-    let usage = &body["usage"];
     Ok(InferenceResult {
         invocation_id: request.invocation_id,
         items,
         finish_reason,
-        usage: Usage {
-            input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
-            output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
-            reasoning_tokens: None,
-            cached_input_tokens: usage["cache_read_input_tokens"].as_u64(),
-            cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
-            cost_micros: None,
-            provider_reported: true,
-        },
+        usage,
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
@@ -540,7 +578,12 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         // An oversized prompt is reported as an ordinary invalid request; the
         // message is the only thing that says it was the window, and the loop
         // needs to know.
-        (400, _) if message.contains("prompt is too long") => ErrorClass::ContextOverflow,
+        (400, _)
+            if message.contains("prompt is too long")
+                || message.contains("exceed context limit") =>
+        {
+            ErrorClass::ContextOverflow
+        }
         (400, _) => ErrorClass::InvalidRequest,
         (401, _) => ErrorClass::Authentication,
         (402 | 403, _) => ErrorClass::Authorization,
@@ -682,6 +725,29 @@ mod tests {
         ] {
             assert!(!constrainable(&schema), "{schema}");
         }
+    }
+
+    #[test]
+    fn property_names_and_data_are_not_mistaken_for_keywords() {
+        // A property called `minimum`, one called `properties`, and data
+        // holding keyword-shaped strings are all constrainable.
+        for schema in [
+            json!({ "type": "object", "properties": { "minimum": { "type": "integer" } }, "required": ["minimum"], "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "properties": { "type": "string" } }, "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "k": { "type": "string", "enum": ["$ref", "maxLength"], "default": "$ref" } }, "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "c": { "const": { "minimum": 1 } } }, "additionalProperties": false }),
+        ] {
+            assert!(constrainable(&schema), "{schema}");
+        }
+        // A bound nested inside a real subschema is still found.
+        assert!(!constrainable(&json!({
+            "type": "object",
+            "properties": { "xs": { "type": "array", "items": { "type": "integer", "maximum": 3 } } },
+            "additionalProperties": false
+        })));
+        assert!(!constrainable(
+            &json!({ "anyOf": [{ "type": "string", "minLength": 2 }] })
+        ));
     }
 
     #[test]

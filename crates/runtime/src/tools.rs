@@ -331,13 +331,23 @@ impl ToolCatalog {
 
     /// Exercise a call whose authority [`Self::prepare`] decided.
     pub async fn execute(&self, prepared: PreparedCall) -> ToolOutcome {
+        self.execute_until(prepared, None).await
+    }
+
+    /// As [`Self::execute`], ending a running process early if `cancel`
+    /// becomes `true`.
+    pub async fn execute_until(
+        &self,
+        prepared: PreparedCall,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> ToolOutcome {
         let PreparedCall {
             operation_id,
             call,
             authorization,
             request,
         } = prepared;
-        match self.run(authorization, request).await {
+        match self.run(authorization, request, cancel).await {
             Ok(success) => ToolOutcome {
                 operation_id,
                 kind: call.name.clone(),
@@ -356,6 +366,7 @@ impl ToolCatalog {
         &self,
         authorization: Authorization,
         request: PreparedRequest,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Success, CapabilityError> {
         match request {
             PreparedRequest::Read(request) => {
@@ -412,7 +423,7 @@ impl ToolCatalog {
             PreparedRequest::Exec(request) => {
                 let outcome = self
                     .process
-                    .exec_authorized(authorization, &request)
+                    .exec_authorized(authorization, &request, cancel)
                     .await?;
                 let artifacts = [&outcome.stdout, &outcome.stderr]
                     .into_iter()
@@ -518,7 +529,7 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: &str) -> Result<T, Capabilit
 /// never opened, a rejected argument never reached the filesystem.
 const fn outcome_status(error: &CapabilityError) -> OperationStatus {
     match error {
-        CapabilityError::Timeout { .. } => OperationStatus::Unknown,
+        CapabilityError::Timeout { .. } | CapabilityError::Cancelled => OperationStatus::Unknown,
         _ => OperationStatus::Failed,
     }
 }

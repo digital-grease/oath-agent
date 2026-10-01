@@ -140,9 +140,12 @@ impl WorkspaceRoot {
     /// refusing to read `.git` would stop an agent answering ordinary questions
     /// about the repository it is working in.
     ///
-    /// This covers the filesystem capability. A command run through
-    /// `process.exec` meets the same rule in the sandbox, which mounts `.git`
-    /// read-only however the workspace is mounted.
+    /// This covers the filesystem capability, at any depth. A command run
+    /// through `process.exec` meets it for the workspace's own `.git`, which
+    /// the sandbox mounts read-only whenever the workspace is writable, and
+    /// covers even where none exists yet. A *nested* repository's `.git` is not
+    /// separately mounted, which as not yet built: the filesystem capability
+    /// refuses it and a process does not.
     #[must_use]
     pub fn is_git_metadata(relative: &str) -> bool {
         Path::new(relative)

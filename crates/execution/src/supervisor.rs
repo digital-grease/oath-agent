@@ -70,6 +70,18 @@ pub struct Launch<'a> {
     pub command: CommandLine,
     /// How long to allow.
     pub timeout: Duration,
+    /// Becomes `true` when the work this process serves is cancelled; the
+    /// supervisor then ends the whole tree.
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// Why the supervisor ended a process, when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// It ran past its timeout.
+    Timeout,
+    /// The work it served was cancelled.
+    Cancelled,
 }
 
 /// How a supervised process went.
@@ -93,13 +105,15 @@ pub struct Supervised {
     pub kept: (Vec<u8>, Vec<u8>),
     /// How long it ran.
     pub duration_ms: u64,
+    /// Why the supervisor ended it, if it did.
+    pub stopped: Option<Stopped>,
 }
 
 impl Supervised {
     /// Whether the supervisor ended it for running too long.
     #[must_use]
     pub fn timed_out(&self) -> bool {
-        self.status == ProcessStatus::Cancelled
+        self.stopped == Some(Stopped::Timeout)
     }
 }
 
@@ -243,15 +257,29 @@ impl ProcessSupervisor {
         // Both pipes are drained concurrently with the wait. Reading one and
         // then the other deadlocks as soon as the child fills the pipe nobody
         // is reading, and waiting before reading deadlocks the same way.
-        let waited = tokio::time::timeout(launch.timeout, async {
-            tokio::join!(
-                capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES),
-                capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES),
-                child.wait(),
-            )
-        })
-        .await;
+        let mut cancel = launch.cancel.clone();
+        let cancelled = async {
+            match cancel.as_mut() {
+                Some(cancel) => {
+                    if cancel.wait_for(|raised| *raised).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let waited = tokio::select! {
+            finished = tokio::time::timeout(launch.timeout, async {
+                tokio::join!(
+                    capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES),
+                    capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES),
+                    child.wait(),
+                )
+            }) => finished.map_err(|_| Stopped::Timeout),
+            () = cancelled => Err(Stopped::Cancelled),
+        };
 
+        let mut stopped = None;
         let (status, exit_code, (out, out_total), (err, err_total)) = match waited {
             Ok((out, err, Ok(exit))) => match exit.code() {
                 Some(code) => (ProcessStatus::Exited, Some(code), out, err),
@@ -266,13 +294,14 @@ impl ProcessSupervisor {
                     detail: format!("{} could not be waited for", launch.command.program),
                 });
             }
-            Err(_) => {
-                // Ending the backend's process ends the sandbox: its PID
-                // namespace's init dies with it, and the kernel kills every
-                // process left inside, however it detached. Waiting here means
-                // that has happened before the supervisor reports.
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+            Err(why) => {
+                // The backend ends the sandbox and returns once nothing in it
+                // is running, however it detached, so the supervisor never
+                // reports a stop that is still happening. A timeout and a
+                // cancellation end it the same way, and both are the
+                // supervisor's doing, so both are `CANCELLED`.
+                stopped = Some(why);
+                self.backend.stop(&mut child).await;
                 (
                     ProcessStatus::Cancelled,
                     None,
@@ -283,18 +312,13 @@ impl ProcessSupervisor {
         };
         let duration_ms = began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let stdout = classify(
-            &out,
-            ArtifactKind::ProcessStdout,
-            "text/plain",
-            &self.artifacts,
-        )?;
-        let stderr = classify(
-            &err,
-            ArtifactKind::ProcessStderr,
-            "text/plain",
-            &self.artifacts,
-        )?;
+        // The command has run. Failing to store its output must not abort
+        // before its end is recorded, and must not turn an effect that happened
+        // into a failure: the output is kept as a bounded preview instead,
+        // saying it was not stored, and the process is ended as it really
+        // ended.
+        let stdout = keep(&out, ArtifactKind::ProcessStdout, &self.artifacts);
+        let stderr = keep(&err, ArtifactKind::ProcessStderr, &self.artifacts);
         self.ended(
             context,
             process_id,
@@ -315,6 +339,7 @@ impl ProcessSupervisor {
             produced: (out_total, err_total),
             kept: (out, err),
             duration_ms,
+            stopped,
         })
     }
 
@@ -405,6 +430,23 @@ impl ProcessSupervisor {
             tracing::warn!(%error, %process_id, "could not record process.ended");
         }
     }
+}
+
+/// Classify captured output, falling back to a bounded inline preview when it
+/// cannot be stored.
+fn keep(bytes: &[u8], kind: ArtifactKind, artifacts: &Arc<dyn ArtifactStore>) -> ResultPayload {
+    classify(bytes, kind, "text/plain", artifacts).unwrap_or_else(|error| {
+        tracing::warn!(%error, "captured output could not be stored; keeping a preview");
+        let text = String::from_utf8_lossy(bytes);
+        let mut preview =
+            crate::capability::truncate_on_char_boundary(&text, crate::capability::PREVIEW_BYTES)
+                .to_owned();
+        preview.push_str(&format!(
+            "\n(the full output, {} bytes, could not be stored: {error})",
+            bytes.len()
+        ));
+        ResultPayload::Inline { text: preview }
+    })
 }
 
 const fn empty_end(status: ProcessStatus) -> ProcessEnd {

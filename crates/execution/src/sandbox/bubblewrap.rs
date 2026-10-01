@@ -24,7 +24,11 @@
 //!   bubblewrap process the supervisor holds. When a PID namespace's init
 //!   dies the kernel kills every process in it, however it detached, so
 //!   ending one child ends the sandbox. That is what makes a timeout a
-//!   cleanup rather than a hope.
+//!   cleanup rather than a hope. The teardown is not instant, and the
+//!   supervisor's process can be reaped before it finishes, so
+//!   [`SandboxBackend::stop`] waits for the init itself to have exited, which
+//!   the kernel allows only once every other process in the namespace is
+//!   gone.
 //! * **Limits:** `prlimit` runs inside the sandbox and applies the spec's
 //!   rlimits before replacing itself with the command, so the limits bind the
 //!   command and everything it starts.
@@ -162,12 +166,21 @@ impl BubblewrapBackend {
                 MountSource::Workspace => push(&[bind.as_ref(), workspace.as_os_str(), target]),
                 MountSource::GitMetadata => {
                     // Read-only whatever the spec's access says: `.git` is
-                    // never writable from a sandbox.
-                    push(&[
-                        "--ro-bind".as_ref(),
-                        workspace.join(".git").as_os_str(),
-                        target,
-                    ]);
+                    // never writable from a sandbox. An existing one is bound
+                    // read-only; where there is none, an empty read-only
+                    // filesystem takes its place, so none can be created. Its
+                    // mountpoint is left behind on the host as an empty
+                    // directory, which git ignores when it looks for a
+                    // repository and reuses when one is initialized there.
+                    // Removing it afterwards would be worse: removing a
+                    // mountpoint another sandbox is using detaches its mount.
+                    let host = workspace.join(".git");
+                    if std::fs::symlink_metadata(&host).is_ok() {
+                        push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                    } else {
+                        push(&["--tmpfs".as_ref(), target]);
+                        push(&["--remount-ro".as_ref(), target]);
+                    }
                 }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
@@ -338,12 +351,134 @@ impl SandboxBackend for BubblewrapBackend {
             .stderr(Stdio::piped())
             .spawn()
     }
+
+    #[cfg(target_os = "linux")]
+    async fn stop(&self, child: &mut tokio::process::Child) {
+        stop_namespace(child).await;
+    }
+}
+
+/// How long [`SandboxBackend::stop`] waits for the namespace to go before it
+/// falls back to killing the supervisor's own child.
+///
+/// **Provisional.** The init appears within milliseconds of the launch and
+/// dies within milliseconds of the kill, even with a fork bomb at the process
+/// limit on a loaded host. Ten seconds only bounds a stop that would otherwise
+/// wait forever on a host that does not behave as documented.
+#[cfg(target_os = "linux")]
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(10);
+
+/// End the sandbox by killing its PID namespace's init, then reap the
+/// supervisor's child.
+///
+/// Killing the supervisor's child first and relying on `--die-with-parent` is
+/// not enough, for two reasons found under load. A stop that arrives while
+/// bubblewrap is still setting up can kill it after it has made the
+/// namespace and before the init has asked to die with its parent, leaving a
+/// sandbox that runs on with nobody supervising it. And even when the init
+/// does follow, the kernel empties the namespace after the supervisor's child
+/// has been reaped, so the supervisor would report a stop that was still
+/// happening.
+///
+/// Killing the init instead closes both. A `SIGKILL` from an ancestor
+/// namespace always reaches a namespace's init, whatever it has set up, and
+/// its death makes the kernel kill everything else in the namespace and
+/// reap it before the init itself can be reaped. bubblewrap's outer process
+/// exits only after reaping the init, so once it has been waited for, nothing
+/// in the sandbox is running.
+#[cfg(target_os = "linux")]
+async fn stop_namespace(child: &mut tokio::process::Child) {
+    let waited = tokio::time::timeout(TEARDOWN_LIMIT, async {
+        loop {
+            // Exited: either it never made a namespace, or it reaped the
+            // init, which happens only after the namespace is empty.
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            if let Some(parent) = child.id()
+                && let Some(init) = namespace_init(parent)
+            {
+                let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
+                let _ = child.wait().await;
+                return;
+            }
+            // Between the launch and the namespace: nothing to kill yet, and
+            // killing bubblewrap now could orphan the namespace it is about
+            // to make.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    if waited.is_err() {
+        tracing::warn!("a stopped sandbox did not end in {TEARDOWN_LIMIT:?}; killing its launcher");
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// A pidfd for the only child of `parent`, which for bubblewrap is the PID
+/// namespace's init.
+///
+/// The child's number is found in `/proc`, then opened, then checked again to
+/// still be `parent`'s child. `parent` is the supervisor's own unreaped child,
+/// so its number cannot have been reused, and a process whose parent it is can
+/// only be its child: the pidfd therefore refers to the init, and signalling it
+/// cannot reach a process that merely inherited the init's old number.
+#[cfg(target_os = "linux")]
+fn namespace_init(parent: u32) -> Option<std::os::fd::OwnedFd> {
+    let child = std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| parent_of(pid) == Some(parent))?;
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child).ok()?)?;
+    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
+    (parent_of(child) == Some(parent)).then_some(pidfd)
+}
+
+/// The parent of `pid`, from `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    parse_parent(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The parent field of a `/proc/<pid>/stat` line. The command name is in
+/// parentheses and may itself contain spaces and parentheses, so fields are
+/// counted from the last `)`: the state, then the parent (`proc(5)`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_parent(line: &str) -> Option<u32> {
+    line[line.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sandbox::{SystemLayout, WorkspaceAccess, derive_spec};
+
+    #[test]
+    fn a_stat_line_is_read_past_a_command_name_that_looks_like_fields() {
+        // A command can name itself anything, including `) R 1 2`; counting
+        // from the first `)` would read part of the name as the parent.
+        let line = "4242 (evil) R 1 2 3) S 77 4242 4242 0 -1 4194560 100 0 0 0";
+        assert_eq!(parse_parent(line), Some(77));
+        assert_eq!(parse_parent("4242 no-parentheses S 77"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_child_of_a_process_is_found_and_opened() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(namespace_init(std::process::id()).is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     fn bindings() -> HostBindings {
         HostBindings {
@@ -415,18 +550,42 @@ mod tests {
 
     #[test]
     fn git_metadata_is_bound_read_only_after_the_workspace() {
-        let rw = rendered(WorkspaceAccess::ReadWrite, true);
+        // An existing `.git` is bound read-only over the workspace.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let bindings = HostBindings {
+            workspace_root: root.path().to_path_buf(),
+            layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+        };
+        let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
+        let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        let host_git = root.path().join(".git").display().to_string();
+        assert!(contains_run(
+            &rw,
+            &["--ro-bind", &host_git, "/workspace/.git"]
+        ));
         let workspace = rw.iter().position(|o| o == "/workspace").unwrap();
+        let git = rw.iter().position(|o| o == "/workspace/.git").unwrap();
+        assert!(git > workspace, "mounted after, so it lies over it");
+    }
+
+    #[test]
+    fn an_absent_git_is_covered_by_an_empty_read_only_filesystem() {
+        // "always": nothing to bind, so nothing may be created.
+        let rw = rendered(WorkspaceAccess::ReadWrite, false);
         assert!(contains_run(
             &rw,
             &[
-                "--ro-bind",
-                "/host/projects/secret-name/.git",
+                "--tmpfs",
+                "/workspace/.git",
+                "--remount-ro",
                 "/workspace/.git"
             ]
         ));
-        let git = rw.iter().position(|o| o == "/workspace/.git").unwrap();
-        assert!(git > workspace);
     }
 
     #[test]

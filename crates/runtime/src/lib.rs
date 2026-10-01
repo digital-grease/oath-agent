@@ -30,8 +30,10 @@
 //! * **A scheduler.** The design owns admission, concurrency, and durable
 //!   budgets. [`budget`] bounds one turn in memory, which is what and no more.
 //! * **The waiting state.** Wake conditions are approvals, child results,
-//!   background processes, and callbacks. The design has none of them, so
-//!   [`oath_core::session::LoopOutcome::Waiting`] is defined and unreachable.
+//!   background processes, and callbacks. The runtime does not yet wait on any
+//!   of them (approvals in the library and carries raising one in a session
+//!   forward), so [`oath_core::session::LoopOutcome::Waiting`] is defined and
+//!   unreachable.
 
 #![forbid(unsafe_code)]
 

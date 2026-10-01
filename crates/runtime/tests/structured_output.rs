@@ -367,12 +367,12 @@ fn a_constrained_value_that_fails_validation_fails_the_turn_and_not_the_invocati
         .state
         .unwrap();
     assert_eq!(state.deliverable_ref, None);
-    // A provider that claimed constrained output and returned something
-    // invalid failed its contract: it is not recorded as a fallback.
-    assert_eq!(
-        h.invocations()[0].structured_output_mechanism,
-        Some(StructuredOutputMechanism::ProviderConstrained)
-    );
+    // The mechanism is absent "when a schema was requested and the result did
+    // not satisfy it". Neither mechanism is recorded for a rejected value: not
+    // FALLBACK_PARSED, because no fallback occurred, and not
+    // PROVIDER_CONSTRAINED, because nothing was produced that a client may be
+    // told about.
+    assert_eq!(h.invocations()[0].structured_output_mechanism, None);
 }
 
 #[test]
@@ -383,6 +383,7 @@ fn a_parsed_value_meets_the_same_validation_as_a_constrained_one() {
     let session = h.open();
     let outcome = h.run(session);
     assert_rejected(&h, &outcome, OutputRejectionReason::ValueRejected);
+    assert_eq!(h.invocations()[0].structured_output_mechanism, None);
 }
 
 #[test]
@@ -493,4 +494,25 @@ fn a_schema_that_is_not_draft_2020_12_is_refused_when_the_task_is_made() {
         matches!(refused, RuntimeError::Configuration(_)),
         "{refused}"
     );
+}
+
+#[test]
+fn a_schema_whose_reference_cannot_be_resolved_is_refused_when_the_task_is_made() {
+    // The meta-schema accepts both of these; neither can be used, and the
+    // model must not be called to find that out.
+    let h = Harness::new(&[], true);
+    for schema in [
+        serde_json::json!({ "$ref": "#/$defs/missing" }),
+        serde_json::json!({ "$ref": "https://example.invalid/schema.json" }),
+    ] {
+        let refused = block_on(h.runtime.create_session_with(
+            None,
+            InitialTask::new("count").with_result_schema(schema.clone()),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(refused, RuntimeError::Configuration(_)),
+            "{schema}: {refused}"
+        );
+    }
 }

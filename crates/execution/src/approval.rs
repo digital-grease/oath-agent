@@ -238,11 +238,12 @@ impl ApprovalDesk {
         if resolution == ApprovalResolution::AllowedPolicy {
             let rule = self.standing_rule(&request);
             self.writer.commit(
-                self.about(
+                self.about_at(
                     &request,
                     StreamRef::system(),
                     DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
                     Some(answered.id),
+                    rule.created_at,
                 ),
                 vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
             )?;
@@ -272,11 +273,12 @@ impl ApprovalDesk {
             status: GrantStatus::Active,
         };
         self.writer.commit(
-            self.about(
+            self.about_at(
                 &request,
                 StreamRef::capability(grant.id),
                 DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
                 Some(answered.id),
+                grant.created_at,
             ),
             vec![StateMutation::InsertCapabilityGrant(Box::new(
                 grant.clone(),
@@ -381,7 +383,24 @@ impl ApprovalDesk {
         payload: DomainEvent,
         caused_by: Option<EventId>,
     ) -> NewEvent {
-        let event = NewEvent::builder(stream, self.clock.now(), payload)
+        self.about_at(request, stream, payload, caused_by, self.clock.now())
+    }
+
+    /// As [`Self::about`], at `at`.
+    ///
+    /// For an event that creates a record: its time is the record's
+    /// `created_at`, which `capability.grant.issued` and `policy.rule.created`
+    /// do not repeat because the event's own time is it (`payload.rs`). Reading
+    /// the clock twice would make the two disagree.
+    fn about_at(
+        &self,
+        request: &ApprovalRequest,
+        stream: StreamRef,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+        at: oath_core::time::Timestamp,
+    ) -> NewEvent {
+        let event = NewEvent::builder(stream, at, payload)
             .principal(request.principal_id)
             .task(request.task_id)
             .agent(request.requesting_agent_id);

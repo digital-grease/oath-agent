@@ -37,8 +37,11 @@ use crate::capability::CapabilityContext;
 
 /// Where the workspace appears inside a sandbox.
 ///
-/// A fixed path rather than the host's, so a process learns nothing about
-/// where the workspace lives on the host ("private paths").
+/// A fixed path rather than the host's, so nothing a process does depends on
+/// where the workspace lives on the host. It does not hide that location: the
+/// sandbox's `/proc` shows bubblewrap's arguments and the mount table, which
+/// name the host path. "private paths" are about the environment, which carries
+/// none.
 pub const WORKSPACE_TARGET: &str = "/workspace";
 
 /// The sandbox's private HOME.
@@ -260,8 +263,11 @@ pub fn derive_spec(
             access: workspace,
         });
         // After the workspace, so it lies over it: read-only whatever the
-        // workspace is.
-        if git_metadata {
+        // workspace is ("always"). A writable workspace gets it even when no
+        // `.git` exists yet, so a process cannot create one: the backend then
+        // mounts an empty read-only filesystem there. A read-only workspace
+        // without one needs nothing, since nothing in it can be created.
+        if git_metadata || workspace == MountAccess::ReadWrite {
             mounts.push(SandboxMount {
                 target: format!("{WORKSPACE_TARGET}/.git"),
                 source: MountSource::GitMetadata,
@@ -369,6 +375,19 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
         cwd: &str,
         command: &CommandLine,
     ) -> std::io::Result<tokio::process::Child>;
+
+    /// End a sandbox the supervisor is stopping, and return only once nothing
+    /// in it is still running.
+    ///
+    /// The default kills and reaps the backend's process, which is enough for
+    /// a backend whose process is the whole sandbox. A backend whose sandbox
+    /// outlives its process for a moment, as a PID namespace being torn down
+    /// does, waits for that too: a supervisor that reports a stop must not be
+    /// reporting it early.
+    async fn stop(&self, child: &mut tokio::process::Child) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +409,19 @@ mod tests {
             spec.mount_at("/workspace/.git").is_none(),
             "no metadata without the workspace it belongs to"
         );
+    }
+
+    #[test]
+    fn a_writable_workspace_covers_git_metadata_even_when_there_is_none() {
+        // "always". Without it, a process could create `.git` and plant a hook
+        // that runs on the host at the next git command.
+        let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &layout());
+        assert_eq!(
+            spec.mount_at("/workspace/.git").map(|m| m.access),
+            Some(MountAccess::ReadOnly)
+        );
+        let read_only = derive_spec(WorkspaceAccess::ReadOnly, false, &layout());
+        assert!(read_only.mount_at("/workspace/.git").is_none());
     }
 
     #[test]

@@ -160,6 +160,15 @@ pub struct ProviderError {
     pub provider_code: Option<String>,
     /// How long the provider asked the caller to wait, in milliseconds.
     pub retry_after_ms: Option<u64>,
+    /// What the provider billed for the call, when it answered before the
+    /// answer was refused.
+    ///
+    /// A provider that returns a successful response the adapter cannot accept,
+    /// such as one stopped at the context window, has still spent the tokens.
+    /// Dropping them would let a turn's budget undercount what it really cost.
+    /// Boxed because it is rare and every fallible inference call returns
+    /// this error by value.
+    pub usage: Option<Box<oath_core::inference::Usage>>,
 }
 
 impl ProviderError {
@@ -171,7 +180,15 @@ impl ProviderError {
             message: message.into(),
             provider_code: None,
             retry_after_ms: None,
+            usage: None,
         }
+    }
+
+    /// Attach the usage the provider reported for the refused answer.
+    #[must_use]
+    pub fn with_usage(mut self, usage: oath_core::inference::Usage) -> Self {
+        self.usage = Some(Box::new(usage));
+        self
     }
 
     /// Attach the provider's own error code.

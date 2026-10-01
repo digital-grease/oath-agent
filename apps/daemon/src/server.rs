@@ -1319,6 +1319,8 @@ fn reflected(text: &str) -> String {
 /// milestone owns it. Where one, it is named.
 const fn arrival(method: Method) -> &'static str {
     match method {
+        // Built approvals and policy as library code and carried the runtime
+        // and client path forward (its milestone record).
         Method::ApprovalResolve | Method::PolicyExplain => "a later version",
         Method::AgentInspect | Method::AgentCancel => "a later version",
         Method::MemoryInspect => "a later version",

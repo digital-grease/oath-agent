@@ -91,12 +91,28 @@ pub struct TurnOutcome {
 
 /// A cooperative cancellation signal.
 ///
-/// Cancellation is cooperative then forceful, to be durable. The design has the
-/// cooperative half and the durable record; the forceful half — signalling child
-/// processes and agents, and the grace period before cleanup — belongs to the
-/// process supervisor and the orchestration.
-#[derive(Debug, Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>);
+/// Cancellation is cooperative then forceful, to be durable. The loop checks
+/// the flag at its safe boundaries; what is in flight when it is raised waits
+/// on [`Cancellation:: watch`] instead: a provider call is abandoned and the
+/// provider asked to stop, and a running process tree is ended by the
+/// supervisor. Child agents, and the grace period before cleanup, belong to the
+/// orchestration.
+#[derive(Debug, Clone)]
+pub struct Cancellation(
+    Arc<AtomicBool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<tokio::sync::watch::Sender<bool>>,
+);
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(0.into()),
+            Arc::new(tokio::sync::watch::channel(false).0),
+        )
+    }
+}
 
 impl Cancellation {
     /// A signal that has not been raised.
@@ -119,12 +135,39 @@ impl Cancellation {
     /// [`Cancellation::cancel`] does before a turn begins.
     #[must_use]
     pub fn after(checks: usize) -> Self {
-        Self(Arc::new(AtomicBool::new(false)), Arc::new(checks.into()))
+        Self(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(checks.into()),
+            Arc::new(tokio::sync::watch::channel(false).0),
+        )
     }
 
-    /// Ask the loop to stop at its next safe boundary.
+    /// Ask the loop to stop at its next safe boundary, and whatever is in
+    /// flight to stop now.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
+        self.2.send_replace(true);
+    }
+
+    /// A receiver that becomes `true` when cancellation is requested, for
+    /// work in flight to wait on.
+    #[must_use]
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        let receiver = self.2.subscribe();
+        if self.0.load(Ordering::SeqCst) {
+            self.2.send_replace(true);
+        }
+        receiver
+    }
+
+    /// Resolves once cancellation has been requested.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.watch();
+        // An error means the sender is gone, which cannot happen while `self`
+        // holds it; waiting forever is then the correct answer.
+        if receiver.wait_for(|raised| *raised).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Whether cancellation has been requested.
@@ -141,7 +184,7 @@ impl Cancellation {
             return false;
         }
         if self.1.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.store(true, Ordering::SeqCst);
+            self.cancel();
             return true;
         }
         false
@@ -193,6 +236,56 @@ struct OutputContract {
     schema: serde_json::Value,
     artifact_id: oath_core::ids::ArtifactId,
     digest: String,
+}
+
+/// What an invocation produced against a requested schema, after the one host
+/// validation both mechanisms pass through.
+enum Checked {
+    /// Nothing to judge.
+    Nothing,
+    /// A value that satisfied the schema.
+    Valid(serde_json::Value),
+    /// An output-contract failure, with the raw value or text it concerned.
+    Rejected {
+        reason: OutputRejectionReason,
+        detail: String,
+        raw: String,
+    },
+}
+
+/// Judge what was produced against the contract. Pure: records nothing.
+fn check(contract: &OutputContract, produced: Produced) -> Checked {
+    match produced {
+        Produced::Nothing => Checked::Nothing,
+        Produced::NotParseable { text, detail } => Checked::Rejected {
+            reason: OutputRejectionReason::NotParseable,
+            detail,
+            raw: text,
+        },
+        Produced::Value(value) => {
+            match JsonSchemaValidator::new().validate(&contract.schema, &value) {
+                Ok(()) => Checked::Valid(value),
+                Err(ValidationError::InvalidSchema { detail }) => Checked::Rejected {
+                    reason: OutputRejectionReason::SchemaInvalid,
+                    detail,
+                    raw: value.to_string(),
+                },
+                Err(ValidationError::ValueRejected {
+                    detail,
+                    instance_path,
+                }) => Checked::Rejected {
+                    reason: OutputRejectionReason::ValueRejected,
+                    detail: format!("{instance_path}: {detail}"),
+                    raw: value.to_string(),
+                },
+                Err(other) => Checked::Rejected {
+                    reason: OutputRejectionReason::ValueRejected,
+                    detail: other.to_string(),
+                    raw: value.to_string(),
+                },
+            }
+        }
+    }
 }
 
 /// What an invocation produced against a requested schema, before validation.
@@ -619,16 +712,59 @@ impl TurnRunner<'_> {
                 request = request.with_output_schema(contract.schema.clone());
             }
 
-            let result = match adapter.invoke(request).await {
+            // A cancellation that arrives while the call is in flight abandons
+            // it, asks the provider to stop, and records the invocation as
+            // cancelled. Partial output is never final.
+            let answered = tokio::select! {
+                answered = adapter.invoke(request) => Some(answered),
+                () = self.cancellation.cancelled() => None,
+            };
+            let Some(answered) = answered else {
+                let _ = adapter.cancel(invocation_id).await;
+                self.close_invocation(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    InvocationCompletion::cancelled(),
+                )?;
+                return Ok(LoopOutcome::Cancelled);
+            };
+            // A cancellation raised as the answer arrived wins over it: the
+            // answer is not acted on, and its usage is still accounted for.
+            if self.cancellation.is_cancelled() {
+                if let Ok(result) = &answered {
+                    budget
+                        .record_usage(&result.usage)
+                        .map_err(StopReason::Budget)?;
+                }
+                self.close_invocation(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    InvocationCompletion::cancelled_after(
+                        answered.as_ref().map_or(Usage::default(), |r| r.usage),
+                    ),
+                )?;
+                return Ok(LoopOutcome::Cancelled);
+            }
+            let result = match answered {
                 Ok(result) => result,
                 Err(error) => {
+                    // A refused answer the provider billed is still accounted
+                    // for, on the record and against the budget.
+                    let spent = error.usage.as_deref().cloned();
                     self.close_invocation(
                         handle,
                         turn_id,
                         progress,
                         invocation_id,
-                        InvocationCompletion::failed(),
+                        InvocationCompletion::failed_after(spent),
                     )?;
+                    if let Some(spent) = &spent {
+                        budget.record_usage(spent).map_err(StopReason::Budget)?;
+                    }
                     // A provider that reports an overflow the estimate did not
                     // predict is not a dead end. Record the mismatch, recompile
                     // against a smaller budget, and retry if budget permits —
@@ -681,9 +817,18 @@ impl TurnRunner<'_> {
                 (Ok(interpreted), Some(mechanism)) => produced(interpreted, mechanism),
                 _ => Produced::Nothing,
             };
-            let recorded_mechanism = match produced {
-                Produced::Value(_) => mechanism,
-                Produced::Nothing | Produced::NotParseable { .. } => None,
+            // Validated before the invocation is closed, because the mechanism
+            // it records belongs only to a value that passed: makes it absent
+            // "when a schema was requested and the result did not satisfy it",
+            // and a client shown a mechanism is told a structured value was
+            // produced.
+            let checked = match &progress.output_contract {
+                Some(contract) => check(contract, produced),
+                None => Checked::Nothing,
+            };
+            let recorded_mechanism = match checked {
+                Checked::Valid(_) => mechanism,
+                Checked::Nothing | Checked::Rejected { .. } => None,
             };
             self.close_invocation(
                 handle,
@@ -707,17 +852,8 @@ impl TurnRunner<'_> {
             // One host validation for both mechanisms, before any action in the
             // same answer runs. A value that fails it is never a deliverable,
             // the turn fails, and the invocation stays `COMPLETED`.
-            if let (Some(contract), Some(mechanism)) = (progress.output_contract.clone(), mechanism)
-            {
-                self.check_output(
-                    handle,
-                    turn_id,
-                    progress,
-                    invocation_id,
-                    &contract,
-                    mechanism,
-                    produced,
-                )?;
+            if let Some(mechanism) = mechanism {
+                self.check_output(handle, turn_id, progress, invocation_id, mechanism, checked)?;
             }
             let acted = self
                 .execute(handle, turn_id, progress, budget, &interpreted)
@@ -1041,7 +1177,10 @@ impl TurnRunner<'_> {
             )?
             .id;
 
-        let outcome = self.catalog.execute(prepared).await;
+        let outcome = self
+            .catalog
+            .execute_until(prepared, Some(self.cancellation.watch()))
+            .await;
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
         // A policy denial during the call may have recorded a constraint.
         self.activate_recorded_constraints(handle, turn_id, progress)?;
@@ -1499,41 +1638,20 @@ impl TurnRunner<'_> {
         turn_id: TurnId,
         progress: &mut TurnProgress,
         invocation_id: InvocationId,
-        contract: &OutputContract,
         mechanism: StructuredOutputMechanism,
-        produced: Produced,
+        checked: Checked,
     ) -> Result<(), StopReason> {
-        let (reason, detail, raw) = match produced {
-            Produced::Nothing => return Ok(()),
-            Produced::NotParseable { text, detail } => {
-                (OutputRejectionReason::NotParseable, detail, text)
+        let (reason, detail, raw) = match checked {
+            Checked::Nothing => return Ok(()),
+            Checked::Valid(value) => {
+                self.deliver(handle, turn_id, progress, invocation_id, mechanism, &value)?;
+                return Ok(());
             }
-            Produced::Value(value) => {
-                match JsonSchemaValidator::new().validate(&contract.schema, &value) {
-                    Ok(()) => {
-                        self.deliver(handle, turn_id, progress, invocation_id, mechanism, &value)?;
-                        return Ok(());
-                    }
-                    Err(ValidationError::InvalidSchema { detail }) => (
-                        OutputRejectionReason::SchemaInvalid,
-                        detail,
-                        value.to_string(),
-                    ),
-                    Err(ValidationError::ValueRejected {
-                        detail,
-                        instance_path,
-                    }) => (
-                        OutputRejectionReason::ValueRejected,
-                        format!("{instance_path}: {detail}"),
-                        value.to_string(),
-                    ),
-                    Err(other) => (
-                        OutputRejectionReason::ValueRejected,
-                        other.to_string(),
-                        value.to_string(),
-                    ),
-                }
-            }
+            Checked::Rejected {
+                reason,
+                detail,
+                raw,
+            } => (reason, detail, raw),
         };
         self.reject(
             handle,
@@ -1803,6 +1921,28 @@ impl InvocationCompletion {
             },
             finish_reason: None,
             structured_output_mechanism: None,
+        }
+    }
+
+    /// Cancelled after the provider answered: the answer is not final, but
+    /// what it cost is real.
+    const fn cancelled_after(usage: Usage) -> Self {
+        Self {
+            status: InvocationStatus::Cancelled,
+            usage,
+            finish_reason: None,
+            structured_output_mechanism: None,
+        }
+    }
+
+    /// The provider failed, having billed `usage` if it reported any.
+    fn failed_after(usage: Option<Usage>) -> Self {
+        match usage {
+            Some(usage) => Self {
+                usage,
+                ..Self::failed()
+            },
+            None => Self::failed(),
         }
     }
 

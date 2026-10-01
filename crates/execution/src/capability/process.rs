@@ -116,17 +116,20 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
     /// Returns [`CapabilityError::Denied`] if authority refuses.
     fn authorize_exec(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 
-    /// Run one process to completion, under an authorization.
+    /// Run one process to completion, under an authorization, ending it early
+    /// if `cancel` becomes `true`.
     ///
     /// # Errors
     ///
     /// Returns [`CapabilityError::NotAuthorized`] if the authorization does not
     /// cover it, [`CapabilityError::Timeout`] if the child outran its limit,
-    /// and [`CapabilityError::ProcessFailed`] if it could not be started.
+    /// [`CapabilityError::Cancelled`] if it was ended by a cancellation, and
+    /// [`CapabilityError::ProcessFailed`] if it could not be started.
     async fn exec_authorized(
         &self,
         authorization: Authorization,
         request: &ExecRequest,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ExecOutcome>;
 
     /// Run one process to completion.
@@ -141,7 +144,7 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         request: &ExecRequest,
     ) -> CapabilityResult<ExecOutcome> {
         let authorization = self.authorize_exec(context)?;
-        self.exec_authorized(authorization, request).await
+        self.exec_authorized(authorization, request, None).await
     }
 }
 
@@ -227,6 +230,7 @@ impl ProcessCapability for LocalProcess {
         &self,
         authorization: Authorization,
         request: &ExecRequest,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ExecOutcome> {
         authorization.require(&[exec_capability()])?;
 
@@ -271,8 +275,15 @@ impl ProcessCapability for LocalProcess {
                     args: arguments.to_vec(),
                 },
                 timeout: std::time::Duration::from_millis(timeout_ms),
+                cancel,
             })
             .await?;
+        if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {
+            // Ended by the supervisor because the work was cancelled. What it
+            // did before then is not known, so like a timeout this is not a
+            // failure the record may promise never happened.
+            return Err(CapabilityError::Cancelled);
+        }
         if supervised.timed_out() {
             // The sandbox, and everything in it, has ended. What it did before
             // it ended is not known, which is why a timed-out operation is

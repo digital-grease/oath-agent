@@ -26,12 +26,20 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "MPL-2.0",
+    # MIT No Attribution: MIT without the notice requirement, OSI-approved.
+    # Allowed by the maintainer on 2026-09-30 for `borrow-or-share`, which
+    # `jsonschema` uses.
+    "MIT-0",
 ]
 confidence-threshold = 0.9
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The workspace's own crates are path dependencies with no version, by design;
+# they are not wildcards in the sense this check guards against. Allowed by the
+# maintainer.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

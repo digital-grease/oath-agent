@@ -1,26 +1,24 @@
 //! The capability broker: grants and policy, decided together.
 //!
-//! The design gives the broker one job, to evaluate a request "against current
-//! grants and policy", answers with exactly one of four outcomes.
-//! [`PolicyBroker`] is that broker.
+//! The design gives the broker one job, to evaluate a request "against current grants and
+//! policy", answers with exactly one of four outcomes. [`PolicyBroker`] is that broker.
 //!
 //! # The order of the questions
 //!
 //! 1. **Can this build enforce the capability at all?** If not, the answer is
-//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which
-//!    capabilities count is [`SupportedCapabilities`].
+//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which capabilities
+//!    count is [`SupportedCapabilities`].
 //! 2. **What does policy say?** The restrictive merge of every stored rule for
 //!    the capability ([`crate::policy::evaluate`]).
 //! 3. **Which grants may answer, given that?**
 //!    * `DENY`: none. The answer is `DENIED`, naming the decisive rule, and a
-//!      grant already held does not survive it: "Authority is checked against
-//!      current policy at use time".
+//!      grant already held does not survive it: "Authority is checked against current policy
+//!      at use time".
 //!    * `REQUIRE_APPROVAL`: only a grant an approval minted. Anything else
 //!      would let authority obtained without asking satisfy a rule that says
 //!      ask. With none, the answer is `APPROVAL_REQUIRED`.
 //!    * `ALLOW`: any grant; with none, the broker mints one under the
-//!      decisive rule ("future matching requests can then mint ordinary runtime
-//!      grants").
+//!      decisive rule ("future matching requests can then mint ordinary runtime grants").
 //!    * no applicable rule: any grant except one policy minted, since the
 //!      rule that justified it no longer says so. With none, `DENIED`.
 //!
@@ -28,21 +26,19 @@
 //!
 //! # Effects are committed by the broker
 //!
-//! Minting a grant and spending a one-use grant are both committed here, with
-//! their events, before the broker answers `AUTHORIZED`. Spending is a
-//! conditional update (`oath_store` refuses to spend a grant twice), so two
-//! requests racing for one one-use grant cannot both be authorized by it: the
-//! loser moves on to the next candidate. If the effect the grant paid for then
-//! fails, the grant stays spent. That is at most one use, which is the direction
-//! a failure to fall.
+//! Minting a grant and spending a one-use grant are both committed here, with their events,
+//! before the broker answers `AUTHORIZED`. Spending is a conditional update (`oath_store`
+//! refuses to spend a grant twice), so two requests racing for one one-use grant cannot both
+//! be authorized by it: the loser moves on to the next candidate. If the effect the grant
+//! paid for then fails, the grant stays spent. That is at most one use, which is the
+//! direction a failure to fall.
 //!
 //! # Host grants
 //!
-//! The grants the host configures for a session are held in memory, held them,
-//! and are not stored. They stay that way until policy has a configuration
-//! source, at which point they become rules. They take part in every decision
-//! exactly as a stored grant does, except that one cannot be spent, so a one-use
-//! host grant is refused rather than honoured forever.
+//! The grants the host configures for a session are held in memory, held them, and are not
+//! stored. They stay that way until policy has a configuration source, at which point they
+//! become rules. They take part in every decision exactly as a stored grant does, except that
+//! one cannot be spent, so a one-use host grant is refused rather than honoured forever.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -212,7 +208,7 @@ impl PolicyBroker {
 
         let mut refusal = DenialReason::NoMatchingGrant;
         for candidate in &candidates {
-            match self.try_use(candidate, request) {
+            match self.try_use(candidate, request, &evaluation.verdict) {
                 Ok(grant_id) => return Ok(AuthorizationDecision::Authorized { grant_id }),
                 Err(Refusal::NotApplicable) => {}
                 Err(Refusal::Specific(reason)) => refusal = reason,
@@ -256,9 +252,10 @@ impl PolicyBroker {
         &self,
         candidate: &Candidate<'_>,
         request: &CapabilityRequest,
+        verdict: &PolicyVerdict,
     ) -> Result<GrantId, Refusal> {
         let grant = candidate.grant;
-        match mismatch(grant, request, self.clock.now()) {
+        match mismatch(&under(grant, verdict), request, self.clock.now()) {
             None => {}
             Some(DenialReason::NoMatchingGrant) => return Err(Refusal::NotApplicable),
             Some(other) => return Err(Refusal::Specific(other)),
@@ -277,7 +274,16 @@ impl PolicyBroker {
             // minted under, or a stronger one, still says yes.
             GrantLifetime::PersistentPolicyDerived => Ok(grant.id),
             GrantLifetime::Task => self.task_grant_is_live(grant, request),
-            GrantLifetime::OneUse if candidate.stored => self.spend(grant, request),
+            // An approval's one-use grant answers the request it was raised
+            // for or the equivalent next execution, so only in the task that
+            // asked, and only while that task is live: an approval answered
+            // after its task ended does not carry into another one.
+            GrantLifetime::OneUse if candidate.stored => {
+                if matches!(grant.issued_by, GrantIssuer::Approval { .. }) {
+                    self.task_grant_is_live(grant, request)?;
+                }
+                self.spend(grant, request)
+            }
             // A one-use grant held only in memory cannot be spent durably, so
             // honouring it would honour it forever. An operation or turn grant
             // names no operation or turn to be bounded by.
@@ -424,6 +430,22 @@ impl PolicyBroker {
             grant_id: minted.id,
         })
     }
+}
+
+/// `grant` as current policy lets it answer: under an `ALLOW`, bounded by the
+/// constraints of every honoured rule as well as its own.
+///
+/// "Authority is checked against current policy at use time", intersects every
+/// term. A grant held before a rule tightened, a host grant or one an earlier
+/// rule minted, otherwise answers with only the bounds it was issued with, and
+/// the same request would be refused or allowed depending on nothing but
+/// whether a grant predated the rule.
+fn under(grant: &CapabilityGrant, verdict: &PolicyVerdict) -> CapabilityGrant {
+    let mut bounded = grant.clone();
+    if let PolicyVerdict::Allow { constraints, .. } = verdict {
+        bounded.constraints = grant.constraints.intersect(*constraints);
+    }
+    bounded
 }
 
 /// Whether a grant may answer at all under `verdict`.
@@ -600,7 +622,9 @@ impl PolicyBroker {
             grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
         let now = self.clock.now();
         for grant in self.host_grants.iter().chain(stored.iter()) {
-            if !eligible(grant, &evaluation.verdict) || mismatch(grant, request, now).is_some() {
+            if !eligible(grant, &evaluation.verdict)
+                || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
+            {
                 continue;
             }
             let standing = match grant.lifetime {

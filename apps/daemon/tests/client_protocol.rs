@@ -755,8 +755,10 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_approval_path_says_which_milestone_it_arrives_in() {
-    // The design lists an approval row. This build has no approvals, and what it
-    // owes a client is the answer defines rather than a pretence of serving.
+    // The design lists an approval row. This build decides approvals in its
+    // library but does not yet raise or answer one in a session (carried
+    // forward), and what it owes a client is the answer defines rather than a
+    // pretence of serving.
     let harness = Harness::start().await;
     let response = harness.raw_call("approval.resolve", 1).await;
     let error = response.error.expect("an unserved method is an error");

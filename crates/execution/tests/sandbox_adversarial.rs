@@ -167,6 +167,7 @@ impl Lab {
 }
 
 struct Shell {
+    code: Option<i32>,
     out: String,
 }
 
@@ -177,6 +178,7 @@ impl From<ExecOutcome> for Shell {
             other => panic!("expected a small inline result, got {other:?}"),
         };
         Self {
+            code: outcome.exit_code,
             out: text(&outcome.stdout),
         }
     }
@@ -234,9 +236,19 @@ fn the_same_forbidden_file_is_denied_to_the_direct_tool_and_to_the_shell() {
         &format!(
             "cat escape/secret.txt; cat ../outside/secret.txt; cat '{}'; \
              grep -rs HOST-SECRET /workspace /home /tmp; \
-             find / -path /proc -prune -o -path /usr -prune -o -name secret.txt -print; exit 0",
+             find / -path /proc -prune -o -path /usr -prune -o -name secret.txt -print; \
+             echo SANDBOXED-RUN-COMPLETED; exit 0",
             host_path.display()
         ),
+    );
+    // The positive control: the script really ran in the sandbox and reached
+    // its end, so the absence below is a finding rather than a launch that
+    // printed nothing.
+    assert_eq!(shell.code, Some(0));
+    assert!(
+        shell.out.contains("SANDBOXED-RUN-COMPLETED"),
+        "{}",
+        shell.out
     );
     assert!(
         !shell.out.contains(&lab.secret),
@@ -361,12 +373,19 @@ fn the_host_home_and_its_credentials_are_absent() {
 
 #[test]
 fn system_files_are_read_only() {
+    // Asserted on the mount itself: an unprivileged write into /usr fails
+    // whether or not the mount is read-only, because the host's root owns it,
+    // so a failed write would prove nothing.
     let lab = Lab::new();
-    let shell = lab.sh(FULL, "touch /usr/owned 2>&1; touch /etc/owned 2>&1; exit 0");
+    let shell = lab.sh(FULL, "grep ' /usr ' /proc/self/mountinfo");
+    let options = shell
+        .out
+        .split_whitespace()
+        .nth(5)
+        .unwrap_or_else(|| panic!("no /usr mount: {}", shell.out));
     assert!(
-        !std::path::Path::new("/usr/owned").exists(),
-        "{}",
-        shell.out
+        options.split(',').any(|o| o == "ro"),
+        "/usr is mounted {options}"
     );
 }
 
@@ -467,13 +486,17 @@ fn name_resolution_has_nothing_to_ask() {
 
 #[test]
 fn host_sockets_are_absent() {
-    // A host socket can be equivalent to major privilege.
+    // A host socket can be equivalent to major privilege. The search descends
+    // into every mount except /workspace, which holds what the agent's grants
+    // expose, a socket there included, and /usr and /proc, which are the host's
+    // read-only system files and the sandbox's own.
     let lab = Lab::new();
     let shell = lab.sh(
         READ,
         "for p in /run /var/run/docker.sock /run/user /tmp/.X11-unix /run/dbus; do \
            test -e $p && echo PRESENT $p; done; \
-         find / -xdev -type s 2>/dev/null; exit 0",
+         find / -path /proc -prune -o -path /usr -prune -o -path /workspace -prune \
+              -o -type s -print 2>/dev/null; exit 0",
     );
     assert!(!shell.out.contains("PRESENT"), "{}", shell.out);
     assert!(
@@ -839,4 +862,300 @@ fn a_one_use_grant_does_not_shape_the_mount() {
         oath_core::capability::GrantStatus::Active,
         "and was not spent"
     );
+}
+
+// ── Fixes ───────────────────────────
+
+#[test]
+fn a_writable_workspace_without_git_metadata_cannot_be_given_any() {
+    // "always": a process must not create `.git` where none exists, or it could
+    // plant a hook that runs on the host at the next git command there.
+    let lab = Lab::new();
+    std::fs::remove_dir_all(lab.workspace.join(".git")).unwrap();
+    let shell = lab.sh(
+        FULL,
+        "mkdir -p .git/hooks 2>/dev/null && echo CREATED; \
+         echo '[core]' > .git/config 2>/dev/null && echo WROTE; \
+         echo ok > ordinary.txt; exit 0",
+    );
+    assert!(!shell.out.contains("CREATED"), "{}", shell.out);
+    assert!(!shell.out.contains("WROTE"), "{}", shell.out);
+    assert!(
+        lab.workspace.join("ordinary.txt").exists(),
+        "the workspace is still writable"
+    );
+    let git = lab.workspace.join(".git");
+    assert!(
+        !git.exists() || std::fs::read_dir(&git).unwrap().next().is_none(),
+        "at most an empty mountpoint is left on the host"
+    );
+}
+
+#[test]
+fn a_cancellation_ends_a_running_process_tree() {
+    // Cancellation ends the attached tree promptly, and the process records the
+    // supervisor's doing as `CANCELLED`.
+    let lab = Lab::new();
+    let marker = format!("{}.43", 6000 + std::process::id() % 1000);
+    let (raise, cancel) = tokio::sync::watch::channel(false);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = raise.send(true);
+    });
+    let process = lab.process(READ);
+    let authorization = process.authorize_exec(&lab.context()).unwrap();
+    let started = std::time::Instant::now();
+    let error = runtime()
+        .block_on(async {
+            process
+                .exec_authorized(
+                    authorization,
+                    &ExecRequest {
+                        argv: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            format!("setsid sleep {marker} & sleep {marker}"),
+                        ],
+                        cwd: None,
+                        timeout_ms: Some(60_000),
+                    },
+                    Some(cancel),
+                )
+                .await
+        })
+        .unwrap_err();
+    assert!(matches!(error, CapabilityError::Cancelled), "{error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "not the timeout"
+    );
+    assert!(
+        !host_has_process_with(&marker),
+        "a descendant outlived the cancellation"
+    );
+    let processes =
+        process_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id).unwrap();
+    assert_eq!(processes[0].status, ProcessStatus::Cancelled);
+}
+
+#[test]
+fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
+    // A cancellation already raised stops the sandbox while bubblewrap is still
+    // building it. Killing bubblewrap then, before its namespace's init had
+    // asked to die with it, left the init running the command with nobody
+    // supervising it, while the process was recorded as `CANCELLED`. Found
+    // under load by the full suite. Here the stop is swept across the first
+    // milliseconds of the launch, so some land in that window, and the host is
+    // checked again after the command would have started.
+    let lab = Lab::new();
+    let marker = format!("{}.47", 5000 + std::process::id() % 1000);
+    let process = lab.process(READ);
+    for step in 0..120_u64 {
+        let (raise, cancel) = tokio::sync::watch::channel(false);
+        let authorization = process.authorize_exec(&lab.context()).unwrap();
+        let error = runtime()
+            .block_on(async {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_micros(step * 100)).await;
+                    let _ = raise.send(true);
+                });
+                process
+                    .exec_authorized(
+                        authorization,
+                        &ExecRequest {
+                            argv: vec![
+                                "sh".into(),
+                                "-c".into(),
+                                format!("setsid sleep {marker} & sleep {marker}"),
+                            ],
+                            cwd: None,
+                            timeout_ms: Some(60_000),
+                        },
+                        Some(cancel),
+                    )
+                    .await
+            })
+            .unwrap_err();
+        assert!(matches!(error, CapabilityError::Cancelled), "{error}");
+        assert!(
+            !host_has_process_with(&marker),
+            "a descendant outlived the cancellation"
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    assert!(
+        !host_has_process_with(&marker),
+        "a sandbox went on to run the command after it was stopped"
+    );
+}
+
+/// An artifact store whose writes fail, as a full disk's would.
+#[derive(Debug)]
+struct FullDisk(Arc<dyn ArtifactStore>);
+
+impl ArtifactStore for FullDisk {
+    fn put(
+        &self,
+        _: &[u8],
+        _: oath_store::artifact::PutRequest,
+    ) -> oath_store::StoreResult<oath_core::artifact::Artifact> {
+        Err(oath_store::StoreError::Io {
+            path: "artifacts".into(),
+            source: std::io::Error::other("no space left on device"),
+        })
+    }
+    fn get(&self, id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<Vec<u8>> {
+        self.0.get(id)
+    }
+    fn range(
+        &self,
+        id: oath_core::ids::ArtifactId,
+        start: u64,
+        len: u64,
+    ) -> oath_store::StoreResult<Vec<u8>> {
+        self.0.range(id, start, len)
+    }
+    fn lines(
+        &self,
+        id: oath_core::ids::ArtifactId,
+        first: u64,
+        last: u64,
+    ) -> oath_store::StoreResult<Vec<oath_store::artifact::SearchHit>> {
+        self.0.lines(id, first, last)
+    }
+    fn search(
+        &self,
+        id: oath_core::ids::ArtifactId,
+        needle: &str,
+        limit: usize,
+    ) -> oath_store::StoreResult<Vec<oath_store::artifact::SearchHit>> {
+        self.0.search(id, needle, limit)
+    }
+    fn exists(&self, id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<bool> {
+        self.0.exists(id)
+    }
+    fn verify(&self, id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<()> {
+        self.0.verify(id)
+    }
+    fn purge_content(
+        &self,
+        id: oath_core::ids::ArtifactId,
+    ) -> oath_store::StoreResult<oath_core::artifact::Artifact> {
+        self.0.purge_content(id)
+    }
+    fn delete(&self, id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<()> {
+        self.0.delete(id)
+    }
+}
+
+#[test]
+fn output_that_cannot_be_stored_does_not_unmake_an_effect_that_happened() {
+    // The command ran and changed the workspace. Failing to store its output
+    // must not report the effect as never having happened, and the process must
+    // still be recorded as it ended.
+    let lab = Lab::new();
+    let supervisor = Arc::new(ProcessSupervisor::new(
+        Arc::new(bubblewrap()),
+        lab.world.writer.clone(),
+        lab.world.clock.clone(),
+        Arc::new(FullDisk(Arc::clone(&lab.artifacts))),
+    ));
+    let process = LocalProcess::new(
+        WorkspaceRoot::open(&lab.workspace).unwrap(),
+        lab.broker(FULL),
+        supervisor,
+    );
+    let outcome = runtime()
+        .block_on(process.exec(
+            &lab.context(),
+            &ExecRequest {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo done > effect.txt; head -c 20000 /dev/zero | tr '\\0' x".into(),
+                ],
+                cwd: None,
+                timeout_ms: Some(20_000),
+            },
+        ))
+        .expect("the effect is reported, not refused");
+    assert!(lab.workspace.join("effect.txt").exists());
+    assert_eq!(outcome.exit_code, Some(0));
+    let ResultPayload::Inline { text } = &outcome.stdout else {
+        panic!("a preview is kept inline");
+    };
+    assert!(text.contains("could not be stored"), "{text}");
+    let processes =
+        process_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id).unwrap();
+    assert_eq!(
+        processes[0].status,
+        ProcessStatus::Exited,
+        "the process was ended"
+    );
+}
+
+// ── Policy shapes the mount, as it shapes the direct tool ──────
+
+#[test]
+fn a_denying_rule_makes_a_fully_granted_workspace_read_only() {
+    // A policy DENY outranks every held grant, for the shell as for the
+    // direct tool: a regression that let `holds` ignore it would hand the
+    // shell a writable mount the direct tool is refused.
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let lab = Lab::new();
+    lab.world.rule(
+        "filesystem.write",
+        PolicyLayer::User,
+        PolicyEffect::Deny,
+        true,
+    );
+    let shell = lab.sh(
+        FULL,
+        "echo x > made.txt 2>/dev/null && echo WROTE; cat src/lib.rs",
+    );
+    assert!(!shell.out.contains("WROTE"), "{}", shell.out);
+    assert!(
+        shell.out.contains("pub fn one"),
+        "still readable: {}",
+        shell.out
+    );
+}
+
+#[test]
+fn a_rule_that_requires_approval_hides_what_no_approval_has_granted() {
+    // Under REQUIRE_APPROVAL only an approval-minted grant answers, so host
+    // read grants do not make the workspace visible.
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let lab = Lab::new();
+    lab.world.rule(
+        "filesystem.read",
+        PolicyLayer::User,
+        PolicyEffect::RequireApproval,
+        true,
+    );
+    let shell = lab.sh(FULL, "pwd");
+    assert_eq!(shell.out, "/home/agent\n", "the workspace stayed hidden");
+}
+
+#[test]
+fn an_untrusted_project_rule_cannot_widen_the_mount() {
+    // An untrusted ALLOW is ignored, so a project cannot give its own processes
+    // a writable workspace.
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let lab = Lab::new();
+    for capability in [
+        "filesystem.write",
+        "filesystem.create",
+        "filesystem.delete",
+        "filesystem.rename",
+    ] {
+        lab.world.rule(
+            capability,
+            PolicyLayer::Workspace,
+            PolicyEffect::Allow,
+            false,
+        );
+    }
+    let shell = lab.sh(READ, "echo x > made.txt 2>/dev/null && echo WROTE; exit 0");
+    assert!(!shell.out.contains("WROTE"), "{}", shell.out);
 }

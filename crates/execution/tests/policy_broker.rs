@@ -171,6 +171,34 @@ fn an_allow_carrying_a_bound_this_build_cannot_enforce_mints_nothing() {
 }
 
 #[test]
+fn a_held_grant_answers_only_within_the_bounds_current_policy_sets() {
+    // Authority is checked against current policy at use time. An unconstrained
+    // grant held before a bounded ALLOW was written must not answer past that
+    // bound, or the same request would be refused or allowed depending only on
+    // whether a grant predated the rule. Neither may the sandbox's view
+    // (`holds`) widen past it.
+    let w = World::new();
+    let mut allow = w.rule(
+        "filesystem.write",
+        PolicyLayer::System,
+        PolicyEffect::Allow,
+        true,
+    );
+    allow.id = w.ids.next_id::<PolicyRuleId>();
+    allow.constraints.max_operations = Some(100);
+    w.store_rule(&allow);
+    let broker = w.broker(vec![w.host_grant("filesystem.write")]);
+    let request = w.request("filesystem.write");
+    assert!(matches!(
+        broker.authorize(&request),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::UnenforceableConstraint { .. }
+        }
+    ));
+    assert!(!broker.holds(&request));
+}
+
+#[test]
 fn a_policy_minted_grant_does_not_outlive_the_allow_that_justified_it() {
     // With no rule speaking any more, a grant that existed only because a rule
     // said yes has nothing behind it.

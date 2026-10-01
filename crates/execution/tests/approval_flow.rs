@@ -91,6 +91,52 @@ fn allow_once_authorizes_exactly_one_request() {
 }
 
 #[test]
+fn a_minted_grant_and_its_issuance_event_share_one_instant() {
+    // `capability.grant.issued` omits `created_at` because the event's own
+    // time is it; a ledger reader must be able to recover the row's value.
+    let w = World::new();
+    let (_, desk, id) = asked(&w);
+    let ApprovalOutcome::Granted { grant } = desk
+        .resolve(id, ApprovalResolution::AllowedSession)
+        .unwrap()
+    else {
+        panic!("a grant");
+    };
+    let issued = oath_store::SqliteEventStore::from_writer(&w.writer)
+        .read(&oath_store::EventQuery::after(oath_core::event::GlobalSeq::new(0)))
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(&e.payload, DomainEvent::CapabilityGrantIssued(g) if g.grant_id == grant.id))
+        .unwrap();
+    assert_eq!(issued.occurred_at, grant.created_at);
+}
+
+#[test]
+fn allow_once_does_not_carry_past_the_task_that_asked() {
+    // The one use answers the request it was raised for or the equivalent next
+    // execution. Answered after its task ended, it authorizes nothing, and is
+    // not spent trying.
+    let w = World::new();
+    let (broker, desk, id) = asked(&w);
+    let ApprovalOutcome::Granted { grant } =
+        desk.resolve(id, ApprovalResolution::AllowedOnce).unwrap()
+    else {
+        panic!("a grant");
+    };
+    w.finish_task();
+    assert!(
+        !broker
+            .authorize(&w.request("filesystem.write"))
+            .is_allowed()
+    );
+    assert_eq!(
+        w.stored_grant(grant.id).status,
+        oath_core::capability::GrantStatus::Active,
+        "not spent by a request it does not answer"
+    );
+}
+
+#[test]
 fn allow_for_the_task_lasts_until_the_task_ends() {
     let w = World::new();
     let (broker, desk, id) = asked(&w);
