@@ -304,6 +304,25 @@ impl InProcessSessionRuntime {
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
     ) -> RuntimeResult<Self> {
         let workspace_root = WorkspaceRoot::open(&config.workspace_root)?;
+        // Policy files are read before any session runs, so the first request
+        // is already decided under them. A broken one refuses to build the
+        // runtime, and so the host refuses to start.
+        if config.policy_directories != crate::policy_files::PolicyDirectories::none() {
+            let root = oath_execution::isolation::open_root(
+                &db,
+                &writer,
+                clock.as_ref(),
+                workspace_root.path(),
+                None,
+            )?;
+            crate::policy_files::load(
+                &db,
+                &writer,
+                clock.as_ref(),
+                &root,
+                &config.policy_directories,
+            )?;
+        }
         let router = Router::new(build_registry(
             &config.model,
             writer.ids().as_ref(),

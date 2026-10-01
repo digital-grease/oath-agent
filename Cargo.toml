@@ -60,6 +60,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 thiserror = "2"
+# Policy files. Parsing only: nothing here writes TOML.
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = [
     "rt",

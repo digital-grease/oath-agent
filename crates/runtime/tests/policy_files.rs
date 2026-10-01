@@ -1,0 +1,477 @@
+//! Policy rules read from files.
+//!
+//! The acceptance criterion first: a project's policy file can deny but not
+//! allow until its root is trusted. Around it, what makes stored file rules
+//! trustworthy as citations: an unchanged file records nothing, a removed rule
+//! is withdrawn and stops deciding, a trust change re-records, and another
+//! root's rules are not this load's to withdraw. And the refusals: a broken
+//! file stops the host rather than half-loading, and says where without
+//! quoting a repository's text.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use oath_core::capability::{PolicyEffect, PolicyLayer, PolicyScope, PolicySubject, PolicyTarget};
+use oath_core::event::{DomainEvent, NewEvent, StreamRef, WorkspaceTrustGranted};
+use oath_core::principal::{LOCAL_USER, Principal, PrincipalKind, PrincipalStatus};
+use oath_core::time::{Clock, FixedClock, Timestamp};
+use oath_core::workspace::{Workspace, WorkspaceTrust, WorkspaceTrustSubject};
+use oath_execution::{PolicyVerdict, evaluate};
+use oath_runtime::RuntimeError;
+use oath_runtime::policy_files::{PolicyDirectories, PolicyLoadReport, load};
+use oath_store::repository::policy;
+use oath_store::{Database, DatabaseConfig, EventWriter, StateMutation};
+
+struct Lab {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<FixedClock>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        for sub in [
+            "system",
+            "user",
+            "project/.oath/policies",
+            "other/.oath/policies",
+        ] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        Self {
+            dir,
+            db,
+            writer,
+            clock,
+        }
+    }
+
+    fn path(&self, sub: &str) -> PathBuf {
+        self.dir.path().join(sub)
+    }
+
+    fn write(&self, sub: &str, text: &str) {
+        std::fs::write(self.path(sub), text).unwrap();
+    }
+
+    fn root(&self, sub: &str) -> Workspace {
+        oath_execution::isolation::open_root(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &self.path(sub),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn directories(&self) -> PolicyDirectories {
+        PolicyDirectories {
+            system: Some(self.path("system")),
+            user: Some(self.path("user")),
+            project: true,
+        }
+    }
+
+    fn load(&self, root: &Workspace) -> Result<PolicyLoadReport, RuntimeError> {
+        load(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            root,
+            &self.directories(),
+        )
+    }
+
+    fn trust(&self, root: &Workspace) {
+        let principal = Principal {
+            id: LOCAL_USER,
+            kind: PrincipalKind::User,
+            display_name: None,
+            tenant_scope: None,
+            status: PrincipalStatus::Active,
+            created_at: self.clock.now(),
+        };
+        let record = WorkspaceTrust {
+            id: self.writer.ids().next(),
+            subject: WorkspaceTrustSubject::repository_path(root.host_path.clone().unwrap())
+                .unwrap(),
+            granted_by: LOCAL_USER,
+            granted_at: self.clock.now(),
+            revoked_at: None,
+        };
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    self.clock.now(),
+                    DomainEvent::WorkspaceTrustGranted(WorkspaceTrustGranted::from(&record)),
+                )
+                .build(),
+                vec![
+                    StateMutation::InsertPrincipal(Box::new(principal)),
+                    StateMutation::InsertWorkspaceTrust(Box::new(record)),
+                ],
+            )
+            .unwrap();
+    }
+
+    /// The merge's verdict on `capability` in `root`, over every stored rule.
+    fn verdict(&self, root: &Workspace, capability: &str) -> PolicyVerdict {
+        let capability = capability.parse().unwrap();
+        let rules = policy::list_for_capability(&self.db.reader().unwrap(), &capability).unwrap();
+        evaluate(
+            &rules,
+            &PolicySubject {
+                principal_id: LOCAL_USER,
+                session_id: None,
+                task_id: None,
+                workspace_id: Some(root.id),
+                target: PolicyTarget::Capability {
+                    capability: &capability,
+                    resource_scope: &oath_core::capability::ResourceScope::Workspace {
+                        workspace_id: root.id,
+                    },
+                },
+            },
+        )
+        .verdict
+    }
+
+    fn in_force(&self) -> Vec<oath_core::capability::PolicyRule> {
+        policy::list_file_rules_in_force(&self.db.reader().unwrap()).unwrap()
+    }
+}
+
+const DENY_NETWORK_ALLOW_EXEC: &str = r#"
+schema_version = 1
+
+[[rule]]
+effect = "deny"
+capability = "network.connect"
+
+[[rule]]
+effect = "allow"
+capability = "process.exec"
+"#;
+
+#[test]
+fn a_project_file_can_deny_but_not_allow_until_its_root_is_trusted() {
+    // Roadmap: "a project's policy file can deny but not allow until its root
+    // is trusted"..
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/project.toml",
+        DENY_NETWORK_ALLOW_EXEC,
+    );
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    assert!(matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+    assert!(
+        !matches!(
+            lab.verdict(&root, "process.exec"),
+            PolicyVerdict::Allow { .. }
+        ),
+        "an untrusted project allowed itself something"
+    );
+
+    lab.trust(&root);
+    let report = lab.load(&root).unwrap();
+    assert_eq!(
+        report.recorded.len(),
+        2,
+        "trusted now, so recorded again as trusted"
+    );
+    assert_eq!(
+        report.withdrawn.len(),
+        2,
+        "and the untrusted records withdrawn"
+    );
+    assert!(matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+    assert!(matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+}
+
+#[test]
+fn a_project_cannot_be_trusted_by_naming_a_trusted_identity() {
+    // Identity and revision are read from the repository's own `.git`, which it
+    // controls, so only the path trusts.
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/project.toml",
+        DENY_NETWORK_ALLOW_EXEC,
+    );
+    let root = lab.root("project");
+    for subject in [
+        WorkspaceTrustSubject::repository_identity("https://example.invalid/project.git").unwrap(),
+        WorkspaceTrustSubject::repository_revision("0123456789abcdef0123456789abcdef01234567")
+            .unwrap(),
+    ] {
+        let record = WorkspaceTrust {
+            id: lab.writer.ids().next(),
+            subject,
+            granted_by: LOCAL_USER,
+            granted_at: lab.clock.now(),
+            revoked_at: None,
+        };
+        let principal = Principal {
+            id: LOCAL_USER,
+            kind: PrincipalKind::User,
+            display_name: None,
+            tenant_scope: None,
+            status: PrincipalStatus::Active,
+            created_at: lab.clock.now(),
+        };
+        let mut mutations = vec![StateMutation::InsertWorkspaceTrust(Box::new(
+            record.clone(),
+        ))];
+        if oath_store::repository::principal::get(&lab.db.reader().unwrap(), LOCAL_USER)
+            .unwrap()
+            .is_none()
+        {
+            mutations.insert(0, StateMutation::InsertPrincipal(Box::new(principal)));
+        }
+        lab.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    lab.clock.now(),
+                    DomainEvent::WorkspaceTrustGranted(WorkspaceTrustGranted::from(&record)),
+                )
+                .build(),
+                mutations,
+            )
+            .unwrap();
+    }
+    lab.load(&root).unwrap();
+    assert!(lab.in_force().iter().all(|rule| !rule.trusted));
+    assert!(!matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+}
+
+#[test]
+fn each_directory_speaks_with_its_own_layer_and_scope() {
+    // The layer and the scope come from where a file is.
+    let lab = Lab::new();
+    let rule =
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n";
+    lab.write("system/a.toml", rule);
+    lab.write("user/a.toml", rule);
+    lab.write("project/.oath/policies/a.toml", rule);
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    let mut seen: Vec<(PolicyLayer, PolicyScope, bool)> = lab
+        .in_force()
+        .iter()
+        .map(|r| (r.source, r.scope, r.trusted))
+        .collect();
+    seen.sort_by_key(|(layer, _, _)| format!("{layer:?}"));
+    assert_eq!(
+        seen,
+        [
+            (PolicyLayer::System, PolicyScope::Global, true),
+            (PolicyLayer::User, PolicyScope::Global, true),
+            (
+                PolicyLayer::Workspace,
+                PolicyScope::Workspace {
+                    workspace_id: root.id
+                },
+                false
+            ),
+        ]
+    );
+    for rule in lab.in_force() {
+        let provenance = PathBuf::from(rule.provenance.unwrap());
+        assert!(provenance.is_absolute() && provenance.ends_with("a.toml"));
+    }
+}
+
+#[test]
+fn an_unchanged_file_loaded_again_records_nothing() {
+    // Every decision citing a rule resolves to one stored record, not one per
+    // start.
+    let lab = Lab::new();
+    lab.write("user/net.toml", DENY_NETWORK_ALLOW_EXEC);
+    let root = lab.root("project");
+    let first = lab.load(&root).unwrap();
+    assert_eq!(first.recorded.len(), 2);
+    let again = lab.load(&root).unwrap();
+    assert!(again.recorded.is_empty() && again.withdrawn.is_empty());
+    assert_eq!(again.kept, 2);
+    assert_eq!(lab.in_force().len(), 2);
+}
+
+#[test]
+fn a_rule_removed_from_its_file_is_withdrawn_and_stops_deciding() {
+    let lab = Lab::new();
+    lab.write("user/net.toml", DENY_NETWORK_ALLOW_EXEC);
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    assert!(matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+
+    lab.write(
+        "user/net.toml",
+        "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"process.exec\"\n",
+    );
+    let report = lab.load(&root).unwrap();
+    assert_eq!(report.withdrawn.len(), 1);
+    assert_eq!(report.kept, 1);
+    assert!(!matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+    let withdrawn = policy::get(&lab.db.reader().unwrap(), report.withdrawn[0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        withdrawn.revoked_at.is_some(),
+        "kept, so a decision citing it resolves"
+    );
+
+    std::fs::remove_file(lab.path("user/net.toml")).unwrap();
+    assert_eq!(
+        lab.load(&root).unwrap().withdrawn.len(),
+        1,
+        "a deleted file holds no rules"
+    );
+    assert!(lab.in_force().is_empty());
+}
+
+#[test]
+fn another_roots_project_rules_are_not_this_loads_to_withdraw() {
+    let lab = Lab::new();
+    lab.write("other/.oath/policies/p.toml", DENY_NETWORK_ALLOW_EXEC);
+    let other = lab.root("other");
+    lab.load(&other).unwrap();
+    let project = lab.root("project");
+    let report = lab.load(&project).unwrap();
+    assert!(report.withdrawn.is_empty());
+    assert_eq!(lab.in_force().len(), 2);
+}
+
+#[test]
+fn constraints_narrow_what_an_allow_mints() {
+    let lab = Lab::new();
+    lab.write(
+        "user/c.toml",
+        "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"filesystem.write\"\n\
+         priority = 5\n[rule.constraints]\nmax_operations = 100\nread_only = true\n",
+    );
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    let rule = &lab.in_force()[0];
+    assert_eq!(rule.effect, PolicyEffect::Allow);
+    assert_eq!(rule.priority, 5);
+    assert_eq!(rule.constraints.max_operations, Some(100));
+    assert!(rule.constraints.read_only);
+}
+
+fn refusal(lab: &Lab, text: &str) -> String {
+    lab.write("project/.oath/policies/bad.toml", text);
+    let root = lab.root("project");
+    match lab.load(&root) {
+        Err(RuntimeError::Configuration(message)) => message,
+        other => panic!("{text:?} was not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn a_broken_file_refuses_to_start_rather_than_half_load() {
+    // A policy that half-loaded could drop a deny unnoticed.
+    let lab = Lab::new();
+    for text in [
+        "schema_version = 2\n",
+        "[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"maybe\"\ncapability = \"network.connect\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"git.commit\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\nsetting = \"inference.structured_output.fallback_parsing\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\nsetting = \"made.up\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n[rule.constraints]\nmax_bytes = 1\n",
+        "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"network.connect\"\n[rule.constraints]\nmax_bytes = -1\n",
+        "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"network.connect\"\npriority = 99999999999\n",
+        "schema_version = 1\nrule = 3\n",
+    ] {
+        let message = refusal(&lab, text);
+        assert!(message.contains("bad.toml"), "{message}");
+    }
+    assert!(
+        lab.in_force().is_empty(),
+        "nothing from a refused load was recorded"
+    );
+}
+
+#[test]
+fn a_refusal_names_the_line_and_never_quotes_the_file() {
+    // A project's policy file is a repository's text; an error that echoed it
+    // would put whatever it holds into the host's output.
+    let lab = Lab::new();
+    let message = refusal(
+        &lab,
+        "schema_version = 1\n# a comment\nSECRET-CANARY-VALUE = = broken\n",
+    );
+    assert!(message.contains("line 3"), "{message}");
+    assert!(!message.contains("SECRET-CANARY-VALUE"), "{message}");
+}
+
+#[test]
+fn an_unknown_key_warns_and_the_rule_still_loads() {
+    let lab = Lab::new();
+    lab.write(
+        "user/w.toml",
+        "schema_version = 1\ncolour = \"blue\"\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\nnote = \"why\"\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert_eq!(report.recorded.len(), 1);
+}
+
+#[test]
+fn a_project_policy_link_is_refused() {
+    // A link in a repository's policy directory could name any file on the
+    // host; reading it as policy is a refusal, not a guess.
+    let lab = Lab::new();
+    lab.write("user/real.toml", DENY_NETWORK_ALLOW_EXEC);
+    std::os::unix::fs::symlink(
+        lab.path("user/real.toml"),
+        lab.path("project/.oath/policies/l.toml"),
+    )
+    .unwrap();
+    let root = lab.root("project");
+    assert!(matches!(
+        lab.load(&root),
+        Err(RuntimeError::Configuration(_))
+    ));
+}
+
+#[test]
+fn no_directories_reads_nothing() {
+    // The default: a runtime built for a test reads nothing from its host.
+    assert_eq!(PolicyDirectories::default(), PolicyDirectories::none());
+    let dirs = PolicyDirectories::host();
+    assert_eq!(
+        dirs.system.as_deref(),
+        Some(Path::new("/etc/oath/policies"))
+    );
+    assert!(dirs.project);
+}

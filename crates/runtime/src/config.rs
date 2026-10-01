@@ -83,6 +83,12 @@ pub struct RuntimeConfig {
     pub system_policy: String,
     /// The bounds one turn runs under.
     pub limits: TurnLimits,
+    /// Where policy rules are read.
+    ///
+    /// None by default, so a runtime built for a test or an embedding reads
+    /// nothing from the machine it runs on; the hosts that serve a person ask
+    /// for [`crate::policy_files::PolicyDirectories::host`].
+    pub policy_directories: crate::policy_files::PolicyDirectories,
 }
 
 impl RuntimeConfig {
@@ -99,7 +105,18 @@ impl RuntimeConfig {
             granted_capabilities: Vec::new(),
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
+            policy_directories: crate::policy_files::PolicyDirectories::none(),
         }
+    }
+
+    /// Read policy rules from `directories` when the runtime is built.
+    #[must_use]
+    pub fn with_policy_directories(
+        mut self,
+        directories: crate::policy_files::PolicyDirectories,
+    ) -> Self {
+        self.policy_directories = directories;
+        self
     }
 
     /// Grant `capabilities`, named as `namespace.action`.

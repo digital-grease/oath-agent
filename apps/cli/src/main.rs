@@ -890,7 +890,10 @@ fn runtime_config(
     } else {
         allow.to_vec()
     };
+    // A host that serves a person reads the policy files a person or an
+    // administrator wrote.
     RuntimeConfig::new(workspace, model)
+        .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .granting(allow)
         .map_err(CliError::Runtime)
 }
