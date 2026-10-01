@@ -37,6 +37,10 @@ pub struct RegisteredDeployment {
     /// overriding hard policy — neither is at risk from a number a human wrote
     /// down.
     pub quality: u32,
+    /// The credential binding its calls use, recorded on every route decision
+    /// that selects it. `None` for a deployment that needs no credential, such
+    /// as the scripted model.
+    pub credential_binding_id: Option<oath_core::ids::CredentialBindingId>,
 }
 
 impl RegisteredDeployment {
@@ -57,7 +61,18 @@ impl RegisteredDeployment {
             deployment,
             adapter,
             quality: 100,
+            credential_binding_id: None,
         }
+    }
+
+    /// Record the credential binding this deployment's calls use.
+    #[must_use]
+    pub const fn with_credential_binding(
+        mut self,
+        binding: oath_core::ids::CredentialBindingId,
+    ) -> Self {
+        self.credential_binding_id = Some(binding);
+        self
     }
 
     /// Set the static quality score.

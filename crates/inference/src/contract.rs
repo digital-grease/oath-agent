@@ -290,6 +290,16 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// already reserves headroom for exactly that uncertainty.
     fn estimate_text_tokens(&self, text: &str) -> u64;
 
+    /// Whether this route can natively constrain its output to `schema`.
+    ///
+    /// A question about the schema as well as the deployment: a provider that
+    /// constrains output in general may not support every Draft 2020-12
+    /// keyword. The default is the deployment's general claim; an adapter whose
+    /// provider supports only part of the dialect narrows it.
+    fn natively_represents(&self, _schema: &serde_json::Value) -> bool {
+        self.constraints().supports_structured_output
+    }
+
     /// Run `request` to completion.
     ///
     /// # Errors

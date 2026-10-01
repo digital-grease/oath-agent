@@ -52,7 +52,10 @@ What works today:
 - task contracts and execution state as two records, with model proposals
   validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference
-  contract;
+  contract, and a live Anthropic Messages adapter: the operator names the model
+  and its limits, and the key is read from the Secret Service keyring or an
+  environment variable by the host at the moment of a call, never by the agent
+  loop and never persisted;
 - the client protocol schema with deterministic generation and a CI drift check;
 - a daemon serving that protocol over a Unix socket, with a session registry,
   per-session workers, snapshot and replay, and a slow client that cannot stall
@@ -63,7 +66,7 @@ What works today:
   `events`, and `daemon` subcommands, running each session either in process or
   through the daemon.
 
-What deliberately does not exist yet: a live provider adapter, persistent Python, memory, subagents, MCP, and
+What deliberately does not exist yet: persistent Python, memory, subagents, MCP, and
 multi-provider routing..
 
 ## Building

@@ -395,6 +395,7 @@ impl TurnRunner<'_> {
                     route_id,
                     &intent,
                     &demand,
+                    progress.output_contract.as_ref().map(|c| &c.schema),
                     permissions,
                     &tried,
                     self.clock.now(),
@@ -605,7 +606,7 @@ impl TurnRunner<'_> {
             let mechanism = progress
                 .output_contract
                 .as_ref()
-                .map(|_| output_mechanism(&adapter.constraints()));
+                .map(|contract| output_mechanism(adapter.as_ref(), &contract.schema));
             let mut request = InferenceRequest::new(
                 invocation_id,
                 compiled.context.clone(),

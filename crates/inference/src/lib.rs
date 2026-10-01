@@ -24,29 +24,27 @@
 //! it excluded and why. [`script`] gives the scripted model a serialized form,
 //! so the CLI can drive a session without a live provider.
 //!
-//! # No live provider adapter yet
+//! # The first live provider adapter
 //!
-//! The design lists "one provider adapter" among deliverables puts a "second
-//! provider adapter". The design builds everything around the adapter — the
-//! registry, the hard filter, the reasoning-level rule, the invocation
-//! lifecycle, usage accounting, normalized error handling — and registers the
-//! scripted model behind it. A live vendor adapter needs an HTTP stack and the
-//! credential path that puts in the inference broker, neither of which exists
-//! yet, and adding it here would make the acceptance suite depend on a network.
-//!
-//! That is a **recorded deferral**, not an omission: the boundary is built and
-//! exercised, and the milestone that adds a live adapter changes what is
-//! registered rather than what surrounds it.
+//! Built the layer around an adapter and registered the scripted model behind
+//! it; moved the first live adapter, with the credential path puts in the
+//! inference broker. That milestone adds [`anthropic`], the Anthropic Messages
+//! adapter, over the HTTPS transport in [`http`], with its credential read per
+//! call by a [`credential`] resolver from the Secret Service keyring or an
+//! environment variable. It changed what is registered, not what surrounds it.
 //!
 //! Model catalog discovery, health tracking, quota, stickiness, and the fallback
 //! chain likewise arrive.
 
 #![forbid(unsafe_code)]
 
+pub mod anthropic;
 pub mod catalog;
 pub mod contract;
+pub mod credential;
 pub mod error;
 pub mod fallback;
+pub mod http;
 pub mod routing;
 pub mod script;
 pub mod scripted;

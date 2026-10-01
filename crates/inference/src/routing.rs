@@ -86,12 +86,13 @@ impl RoutingPermissions {
     };
 }
 
-/// How a route will produce a requested structured value.
+/// How a route will produce a value for `schema`.
 #[must_use]
 pub fn output_mechanism(
-    constraints: &ModelConstraints,
+    adapter: &dyn crate::contract::ProviderAdapter,
+    schema: &serde_json::Value,
 ) -> oath_core::inference::StructuredOutputMechanism {
-    if constraints.supports_structured_output {
+    if adapter.natively_represents(schema) {
         oath_core::inference::StructuredOutputMechanism::ProviderConstrained
     } else {
         oath_core::inference::StructuredOutputMechanism::FallbackParsed
@@ -130,7 +131,7 @@ impl Router {
         demand: &ContextDemand,
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, RoutingPermissions::NONE, &[], now)
+        self.select_excluding(id, intent, demand, None, RoutingPermissions::NONE, &[], now)
     }
 
     /// Choose a route under what policy permits for this invocation, ignoring
@@ -139,16 +140,18 @@ impl Router {
     /// # Errors
     ///
     /// As [`Router::select`].
+    #[allow(clippy::too_many_arguments)]
     pub fn select_with(
         &self,
         id: RouteDecisionId,
         intent: &InferenceIntent,
         demand: &ContextDemand,
+        schema: Option<&serde_json::Value>,
         permissions: RoutingPermissions,
         already_tried: &[DeploymentId],
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, permissions, already_tried, now)
+        self.select_excluding(id, intent, demand, schema, permissions, already_tried, now)
     }
 
     /// Choose a route, ignoring deployments that have already been tried.
@@ -172,17 +175,20 @@ impl Router {
             id,
             intent,
             demand,
+            None,
             RoutingPermissions::NONE,
             already_tried,
             now,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_excluding(
         &self,
         id: RouteDecisionId,
         intent: &InferenceIntent,
         demand: &ContextDemand,
+        schema: Option<&serde_json::Value>,
         permissions: RoutingPermissions,
         already_tried: &[DeploymentId],
         now: Timestamp,
@@ -201,7 +207,13 @@ impl Router {
             let exclusion = if already_tried.contains(&entry.id()) {
                 Some("already attempted for this invocation".to_owned())
             } else {
-                hard_filter(&constraints, intent, demand, permissions)
+                hard_filter(
+                    &constraints,
+                    native(entry, schema),
+                    intent,
+                    demand,
+                    permissions,
+                )
             };
 
             match exclusion {
@@ -229,14 +241,10 @@ impl Router {
         // so rather than letting a score decide it quietly.
         let schema_required =
             intent.requirements.requires_structured_output || demand.structured_output_required;
-        if schema_required
-            && viable
-                .iter()
-                .any(|(entry, _, _)| entry.adapter.constraints().supports_structured_output)
-        {
+        if schema_required && viable.iter().any(|(entry, _, _)| native(entry, schema)) {
             let (native, fallback): (Vec<_>, Vec<_>) = viable
                 .into_iter()
-                .partition(|(entry, _, _)| entry.adapter.constraints().supports_structured_output);
+                .partition(|(entry, _, _)| native(entry, schema));
             for (entry, _, _) in fallback {
                 candidate_scores.retain(|c| c.deployment_id != entry.id());
                 exclusions.push(RouteExclusion {
@@ -266,11 +274,9 @@ impl Router {
             inference_intent_id: intent.id,
             selected_model_id: entry.model_id(),
             selected_deployment_id: entry.id(),
-            // Credential selection is auditable and empty here: there is no
-            // credential pool because there is no live provider to authenticate
-            // to. The design fills it, where puts the first live adapter and
-            // the broker resolves its credential.
-            selected_credential_binding_id: None,
+            // The selected binding is recorded, never its material. Pools and
+            // rotation arrive with stored bindings.
+            selected_credential_binding_id: entry.credential_binding_id,
             candidate_scores,
             exclusions,
             reasoning_effort,
@@ -283,6 +289,18 @@ impl Router {
     }
 }
 
+/// Whether `entry` can natively constrain its output to the requested schema.
+///
+/// Per schema where there is one: a provider may constrain output in general
+/// and not support every keyword a schema uses. With no schema in hand, the
+/// deployment's general claim.
+fn native(entry: &RegisteredDeployment, schema: Option<&serde_json::Value>) -> bool {
+    match schema {
+        Some(schema) => entry.adapter.natively_represents(schema),
+        None => entry.adapter.constraints().supports_structured_output,
+    }
+}
+
 /// Why `constraints` cannot satisfy the request, or `None` if they can.
 ///
 /// Hard filter. Every check here is a *capability* question the deployment
@@ -290,6 +308,7 @@ impl Router {
 /// true.
 fn hard_filter(
     constraints: &ModelConstraints,
+    natively_constrains: bool,
     intent: &InferenceIntent,
     demand: &ContextDemand,
     permissions: RoutingPermissions,
@@ -335,7 +354,7 @@ fn hard_filter(
     }
     // The one entry policy can change, and only in one direction.
     if (requirements.requires_structured_output || demand.structured_output_required)
-        && !constraints.supports_structured_output
+        && !natively_constrains
         && !permissions.structured_output_fallback
     {
         return Some(
@@ -521,6 +540,7 @@ mod tests {
                 RouteDecisionId::generate(),
                 &intent(InferenceRequirements::default()),
                 &schema_demand(),
+                None,
                 RoutingPermissions {
                     structured_output_fallback: true,
                 },
@@ -545,6 +565,7 @@ mod tests {
                 RouteDecisionId::generate(),
                 &intent(InferenceRequirements::default()),
                 &schema_demand(),
+                None,
                 RoutingPermissions {
                     structured_output_fallback: true,
                 },
@@ -579,6 +600,7 @@ mod tests {
                 RouteDecisionId::generate(),
                 &intent(InferenceRequirements::default()),
                 &demand(100, Vec::new()),
+                None,
                 RoutingPermissions {
                     structured_output_fallback: true,
                 },

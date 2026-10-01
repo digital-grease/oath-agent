@@ -47,11 +47,8 @@ rather than trying a different route to the same effect.";
 
 /// Where the model behind a session comes from.
 ///
-/// One variant today. "one provider adapter" is built as the layer *around* an
-/// adapter — registry, router, invocation lifecycle — with the deterministic
-/// scripted model registered behind it; a live vendor adapter needs an HTTP
-/// stack and the credential path puts in the inference broker, and arrives with
-/// the milestone that has both.
+/// The deterministic scripted model, for development and tests, or a live
+/// Anthropic deployment the operator configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelSource {
@@ -61,6 +58,13 @@ pub enum ModelSource {
         /// The script, as JSON.
         script: String,
     },
+    /// A live Anthropic Messages deployment.
+    ///
+    /// Host configuration: the operator names the model, the endpoint, the
+    /// declared limits and the credential binding. Configuring it is the
+    /// consent to send workspace content to that endpoint, which is why a
+    /// workspace can never supply one.
+    Anthropic(oath_inference::anthropic::AnthropicDeployment),
 }
 
 /// Everything a session runtime needs to be built.

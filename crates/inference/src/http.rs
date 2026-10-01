@@ -1,0 +1,244 @@
+//! The HTTPS transport live provider adapters send requests through.
+//!
+//! hyper and rustls over `ring`, with the operating system's certificate store
+//! (why not `reqwest`). One operation, a JSON POST, because that is all the
+//! first adapter needs.
+//!
+//! # HTTPS, except to this machine
+//!
+//! A provider request carries a credential and workspace content, so it goes
+//! over TLS. The one exception is a loopback address, which never leaves the
+//! host: the adapter's tests run against a local server there. Any other
+//! plain-HTTP URL is refused before a connection is attempted.
+//!
+//! # Bounded
+//!
+//! The response body is read up to [`MAX_RESPONSE_BYTES`], and the whole
+//! exchange is bounded by the caller's timeout, so a misbehaving endpoint can
+//! neither exhaust memory nor hold an invocation open forever.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use http::header::{HeaderName, HeaderValue};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Bytes;
+
+/// The largest response body accepted.
+///
+/// **Provisional.** A Messages API response is bounded by the requested output
+/// tokens, and even a very long answer is a few hundred kilobytes; 16 MiB is
+/// far beyond that and still small enough that a hostile endpoint cannot use
+/// the body to exhaust the host.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// What came back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// The status code.
+    pub status: u16,
+    /// Response headers the adapter reads, by lowercase name.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The first value of header `name`, if present.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Why no response arrived.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    /// The request was refused before it was sent.
+    #[error("refused before sending: {0}")]
+    Refused(String),
+    /// The connection could not be made, or failed.
+    #[error("connection failed: {0}")]
+    Connect(String),
+    /// The exchange did not finish in time.
+    #[error("timed out after {0:?}")]
+    Timeout(Duration),
+    /// The response could not be read.
+    #[error("the response could not be read: {0}")]
+    Read(String),
+}
+
+/// A JSON-over-HTTPS POST. A seam, so an adapter can be tested against a
+/// local server without a certificate.
+#[async_trait]
+pub trait HttpTransport: Send + Sync + std::fmt::Debug {
+    /// POST `body` to `url` with `headers`, within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when no complete response arrived.
+    async fn post(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError>;
+}
+
+type Connector = hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
+
+/// The real transport.
+#[derive(Debug, Clone)]
+pub struct HyperTransport {
+    client: hyper_util::client::legacy::Client<Connector, Full<Bytes>>,
+}
+
+impl HyperTransport {
+    /// A transport trusting the operating system's certificate store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Refused`] if the certificate store cannot be
+    /// read, because a TLS client with no roots would trust nothing, or the
+    /// wrong thing.
+    pub fn new() -> Result<Self, TransportError> {
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
+            .map_err(|e| TransportError::Refused(format!("no certificate store: {e}")))?
+            // Plain HTTP is admitted by the connector so that a loopback test
+            // server works; `post` refuses it for every other host.
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(connector);
+        Ok(Self { client })
+    }
+}
+
+/// Refuse a URL that would send a request in the clear off this machine.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Refused`] for a malformed URL, a scheme other
+/// than HTTPS, or plain HTTP to anything but a loopback address.
+pub fn check_url(url: &str) -> Result<hyper::Uri, TransportError> {
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| TransportError::Refused(format!("not a URL: {e}")))?;
+    match uri.scheme_str() {
+        Some("https") => Ok(uri),
+        Some("http") if uri.host().is_some_and(is_loopback) => Ok(uri),
+        Some("http") => Err(TransportError::Refused(
+            "plain HTTP is allowed only to a loopback address".to_owned(),
+        )),
+        _ => Err(TransportError::Refused(
+            "only HTTPS is supported".to_owned(),
+        )),
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[async_trait]
+impl HttpTransport for HyperTransport {
+    async fn post(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError> {
+        let uri = check_url(url)?;
+        let mut request = hyper::Request::post(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let request = request
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| TransportError::Refused(e.to_string()))?;
+
+        let exchange = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|e| TransportError::Connect(e.to_string()))?;
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(n, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|v| (n.as_str().to_owned(), v.to_owned()))
+                })
+                .collect();
+            let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+                .collect()
+                .await
+                .map_err(|e| TransportError::Read(e.to_string()))?
+                .to_bytes()
+                .to_vec();
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| TransportError::Timeout(timeout))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_is_accepted_anywhere() {
+        assert!(check_url("https://api.anthropic.com/v1/messages").is_ok());
+    }
+
+    #[test]
+    fn plain_http_is_accepted_only_to_this_machine() {
+        // A credential and workspace content in the clear must not leave the
+        // host.
+        for local in [
+            "http://127.0.0.1:8080/v1/messages",
+            "http://localhost:1/v1/messages",
+            "http://[::1]:9/v1/messages",
+        ] {
+            assert!(check_url(local).is_ok(), "{local}");
+        }
+        for remote in [
+            "http://api.anthropic.com/v1/messages",
+            "http://10.0.0.1/v1/messages",
+            "http://127.0.0.1.example.com/v1/messages",
+            "ftp://api.anthropic.com/",
+        ] {
+            assert!(
+                matches!(check_url(remote), Err(TransportError::Refused(_))),
+                "{remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_transport_can_be_built_from_the_system_store() {
+        HyperTransport::new().expect("the operating system's certificate store is readable");
+    }
+}

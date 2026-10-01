@@ -93,6 +93,26 @@ zstd = "0.13"
 # behaviour, not this dependency; `oath_inference::validation` is the seam.
 jsonschema = { version = "0.56", default-features = false }
 
+# The first live provider adapter's HTTP stack.
+#
+# hyper and rustls over `ring`, with the operating system's certificate store
+# (`native-tokio`). Not `reqwest`: its rustls configurations pull in either
+# `aws-lc`, whose licence includes OpenSSL's, or `webpki-root-certs`, under
+# CDLA-Permissive-2.0, and neither is in `deny.toml`'s allowlist. Widening the
+# licence policy is a maintainer's decision, not a dependency's side effect.
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Host credential storage: the Secret Service keyring, over D-Bus in pure Rust,
+# and memory that is wiped when a credential is dropped.
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+zeroize = "1"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

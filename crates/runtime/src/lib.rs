@@ -48,6 +48,12 @@ pub mod turn;
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
 pub use config::{ModelSource, RuntimeConfig, tool_capabilities};
+/// What a host needs to configure a live deployment, re-exported so a host
+/// application configures one without depending on the inference crate.
+pub mod live {
+    pub use oath_inference::anthropic::{AnthropicDeployment, DEFAULT_ENDPOINT, DEFAULT_TIMEOUT};
+    pub use oath_inference::credential::{CredentialBinding, CredentialSource};
+}
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
     InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,

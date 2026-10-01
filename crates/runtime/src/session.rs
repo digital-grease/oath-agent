@@ -276,8 +276,39 @@ impl InProcessSessionRuntime {
         clock: Arc<dyn Clock>,
         config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
+        Self::with_credential_resolver(
+            db,
+            writer,
+            artifacts,
+            clock,
+            config,
+            Arc::new(oath_inference::credential::HostCredentialResolver::system()),
+        )
+    }
+
+    /// Build a runtime whose live deployments resolve credentials through
+    /// `resolver` rather than the host's keyring and environment.
+    ///
+    /// For a host with another credential store, and for tests, which cannot
+    /// safely change a running process's environment.
+    ///
+    /// # Errors
+    ///
+    /// As [`InProcessSessionRuntime::new`].
+    pub fn with_credential_resolver(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        clock: Arc<dyn Clock>,
+        config: RuntimeConfig,
+        resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+    ) -> RuntimeResult<Self> {
         let workspace_root = WorkspaceRoot::open(&config.workspace_root)?;
-        let router = Router::new(build_registry(&config.model, writer.ids().as_ref())?);
+        let router = Router::new(build_registry(
+            &config.model,
+            writer.ids().as_ref(),
+            resolver,
+        )?);
         let events = SqliteEventStore::from_writer(&writer);
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused
@@ -755,7 +786,11 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     }
 }
 
-fn build_registry(model: &ModelSource, ids: &dyn IdSource) -> RuntimeResult<ModelRegistry> {
+fn build_registry(
+    model: &ModelSource,
+    ids: &dyn IdSource,
+    resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+) -> RuntimeResult<ModelRegistry> {
     match model {
         ModelSource::Scripted { script } => {
             let file = ScriptFile::parse(script).map_err(|e| {
@@ -801,5 +836,59 @@ fn build_registry(model: &ModelSource, ids: &dyn IdSource) -> RuntimeResult<Mode
                 adapter,
             )]))
         }
+        ModelSource::Anthropic(deployment) => {
+            let transport = oath_inference::http::HyperTransport::new().map_err(|e| {
+                RuntimeError::Configuration(format!("the HTTPS transport could not be built: {e}"))
+            })?;
+            let binding_id = deployment.binding.id;
+            let adapter = Arc::new(oath_inference::anthropic::AnthropicAdapter::new(
+                deployment.clone(),
+                // The resolver is the host's: it reads the credential at the
+                // moment of a call, and the loop that drives the adapter never
+                // holds the material.
+                resolver,
+                Arc::new(transport),
+            ));
+            Ok(ModelRegistry::new(vec![
+                live_deployment(adapter, &deployment.model, &deployment.endpoint, ids)
+                    .with_credential_binding(binding_id),
+            ]))
+        }
     }
+}
+
+/// Register a live deployment under the descriptors ask for.
+fn live_deployment(
+    adapter: Arc<dyn oath_inference::contract::ProviderAdapter>,
+    model: &str,
+    endpoint: &str,
+    ids: &dyn IdSource,
+) -> RegisteredDeployment {
+    let constraints = adapter.constraints();
+    let model_id: oath_core::ids::ModelId = ids.next();
+    RegisteredDeployment::new(
+        ModelDescriptor {
+            id: model_id,
+            family: adapter.name().to_owned(),
+            version: model.to_owned(),
+            modalities: constraints.supported_modalities.clone(),
+            context_limit: constraints.context_limit,
+            output_limit: constraints.output_limit,
+            // The operator's declaration, until the provider contract suite
+            // proves it.
+            capability_claim_source: CapabilityClaimSource::Declared,
+        },
+        DeploymentDescriptor {
+            id: ids.next(),
+            model_id,
+            provider: adapter.name().to_owned(),
+            endpoint: endpoint.to_owned(),
+            region: None,
+            credential_pool_id: None,
+            service_tier: None,
+            policy_tags: Vec::new(),
+            capability_claim_source: CapabilityClaimSource::Declared,
+        },
+        adapter,
+    )
 }

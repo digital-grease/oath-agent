@@ -7,10 +7,8 @@
 //!
 //! **This is a development affordance, not a product surface.** No document in
 //! the design suite specifies a script file, so nothing here is a public
-//! contract: it exists because ships a CLI and no live provider adapter, and a
-//! person exercising the loop needs some way to say what the model should do.
-//! When a live adapter lands, this stops being the only way to run a session and
-//! becomes what it reads like — a fixture format.
+//! contract: it is a fixture format, for the tests and for a person exercising
+//! the loop without a live provider.
 
 use oath_core::inference::FinishReason;
 use serde::{Deserialize, Serialize};

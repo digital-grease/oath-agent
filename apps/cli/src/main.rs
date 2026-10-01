@@ -41,11 +41,12 @@
 //! Authority nobody can see is authority nobody audits, and this is a program
 //! whose one user is the person who typed the command.
 //!
-//! # The model comes from a script
+//! # Where the model comes from
 //!
-//! There is no live provider adapter yet, so `--model-script` is how a person
-//! drives the loop. It is a development affordance, not a product surface, and
-//! it is the visible edge of the deferral recorded in `oath_inference`.
+//! `--anthropic-model` names a live Anthropic deployment, with its limits
+//! declared by the operator and its key read from the keyring or an
+//! environment variable by the host's resolver. `--model-script` drives the
+//! deterministic scripted model instead, for development and tests.
 
 // A command-line program's output *is* stdout and stderr. The workspace lint
 // exists to keep library and daemon code from printing; here it would only
@@ -58,12 +59,14 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
-use oath_core::ids::{SessionId, TaskId};
+use oath_core::ids::{CredentialBindingId, SessionId, TaskId};
+use oath_core::inference::{Modality, ModelConstraints, ReasoningIntensity};
 use oath_core::time::SystemClock;
 use oath_protocol::client::Client;
 use oath_protocol::command::{Request, Response, SessionCreateParams, SessionPromptParams};
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::transport::Endpoint;
+use oath_runtime::live::{AnthropicDeployment, CredentialBinding};
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
     tool_capabilities,
@@ -86,8 +89,8 @@ const FAILURE: u8 = 1;
                   what it did. `daemon run` serves the same sessions to clients over a \
                   socket, and `--socket` or `--daemon` sends a session command there \
                   instead of running it here.\n\n\
-                  There is no live provider adapter yet, so a session is driven by a \
-                  model script."
+                  A session is driven by a live Anthropic model (--anthropic-model) or \
+                  by a model script (--model-script)."
 )]
 struct Cli {
     /// Override the data directory holding the database and artifact store.
@@ -143,6 +146,9 @@ enum Command {
     Daemon(DaemonCommand),
 }
 
+// Parsed once per process from the command line; boxing `RunArgs` would
+// save nothing that matters and cost a layer of indirection at every use.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
     /// Serve the client protocol until interrupted.
@@ -176,11 +182,55 @@ struct RunArgs {
 
     /// A model script, in the scripted-model file form.
     ///
-    /// There is no live provider adapter yet; this is how a person drives the
-    /// loop until one lands. Required wherever this process hosts the runtime,
-    /// and unused with `--socket`, where the daemon holds the model.
-    #[arg(long, value_name = "FILE")]
+    /// The deterministic model, for development and tests. One of this and
+    /// `--anthropic-model` is required wherever this process hosts the
+    /// runtime, and neither is used with `--socket`, where the daemon holds
+    /// the model.
+    #[arg(long, value_name = "FILE", conflicts_with = "anthropic_model")]
     model_script: Option<PathBuf>,
+
+    /// A live Anthropic Messages model, by the name the API knows it by.
+    ///
+    /// Naming one here is the consent to send this workspace's content to the
+    /// Anthropic API. Its limits are declared with `--context-limit` and
+    /// `--output-limit`, because nothing in this program assumes what a model
+    /// can do. The key is read from the keyring entry `oath`/`<--credential>`,
+    /// then from `--credential-env`.
+    #[arg(long, value_name = "MODEL")]
+    anthropic_model: Option<String>,
+
+    /// The Messages endpoint. HTTPS, or plain HTTP to a loopback address.
+    #[arg(long, value_name = "URL", default_value = oath_runtime::live::DEFAULT_ENDPOINT)]
+    anthropic_endpoint: String,
+
+    /// The model's context window, in tokens, as the operator declares it.
+    #[arg(long, value_name = "TOKENS", requires = "anthropic_model")]
+    context_limit: Option<u64>,
+
+    /// The most output tokens one call may ask for.
+    #[arg(long, value_name = "TOKENS", requires = "anthropic_model")]
+    output_limit: Option<u64>,
+
+    /// The reasoning levels the model accepts: any of off, low, medium, high.
+    #[arg(
+        long,
+        value_name = "LEVELS",
+        value_delimiter = ',',
+        default_value = "medium"
+    )]
+    reasoning: Vec<String>,
+
+    /// Declare that the model can constrain its output to a JSON schema.
+    #[arg(long, requires = "anthropic_model")]
+    structured_output: bool,
+
+    /// The credential binding's name, and its keyring account.
+    #[arg(long, value_name = "NAME", default_value = "anthropic")]
+    credential: String,
+
+    /// The environment variable the credential falls back to.
+    #[arg(long, value_name = "VAR", default_value = "ANTHROPIC_API_KEY")]
+    credential_env: String,
 
     /// Capabilities to grant this turn, as `namespace.action`.
     ///
@@ -193,6 +243,9 @@ struct RunArgs {
     allow: Vec<String>,
 }
 
+// Parsed once per process from the command line; boxing `RunArgs` would
+// save nothing that matters and cost a layer of indirection at every use.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum SessionCommand {
     /// Create a session and the task contract it works to.
@@ -405,6 +458,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &RunArgs {
                     workspace: run.workspace.clone(),
                     model_script: None,
+                    anthropic_model: None,
+                    anthropic_endpoint: oath_runtime::live::DEFAULT_ENDPOINT.to_owned(),
+                    context_limit: None,
+                    output_limit: None,
+                    reasoning: vec!["medium".to_owned()],
+                    structured_output: false,
+                    credential: "anthropic".to_owned(),
+                    credential_env: "ANTHROPIC_API_KEY".to_owned(),
                     allow: vec!["filesystem.read".to_owned()],
                 },
             )?;
@@ -420,7 +481,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }) => {
             // This process is about to host the runtime, so it needs a model,
             // and it must not be the second host writing the same state.
-            required_script(run)?;
+            required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
 
@@ -596,7 +657,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let config = oath_daemon::DaemonConfig::new(
                 endpoint.clone(),
                 data_dir,
-                runtime_config(&run.workspace, Some(required_script(run)?), &run.allow)?,
+                runtime_config(&run.workspace, required_model(run)?, &run.allow)?,
             );
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
@@ -816,22 +877,11 @@ fn write_cursor(
 }
 
 /// The runtime configuration a host-side command supplies.
-///
-/// `model_script` is `None` only for a command that invokes no model: an empty
-/// script makes an unplanned model call fail loudly, which is what the scripted
-/// model is for.
 fn runtime_config(
     workspace: &std::path::Path,
-    model_script: Option<&std::path::Path>,
+    model: ModelSource,
     allow: &[String],
 ) -> Result<RuntimeConfig, CliError> {
-    let script = match model_script {
-        Some(path) => std::fs::read_to_string(path).map_err(|source| CliError::Io {
-            what: path.display().to_string(),
-            source,
-        })?,
-        None => "{\"turns\":[]}".to_owned(),
-    };
     // The default is the set tools need. It is a default the *host* applies,
     // not one the runtime assumes: `RuntimeConfig` grants nothing until
     // something asks.
@@ -840,16 +890,67 @@ fn runtime_config(
     } else {
         allow.to_vec()
     };
-    RuntimeConfig::new(workspace, ModelSource::Scripted { script })
+    RuntimeConfig::new(workspace, model)
         .granting(allow)
         .map_err(CliError::Runtime)
 }
 
-/// The model script a command that hosts the runtime must have been given.
-fn required_script(run: &RunArgs) -> Result<&std::path::Path, CliError> {
-    run.model_script
-        .as_deref()
-        .ok_or(CliError::ModelScriptRequired)
+/// The model `run` names, if it names one.
+fn model_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
+    if let Some(model) = &run.anthropic_model {
+        let (Some(context_limit), Some(output_limit)) = (run.context_limit, run.output_limit)
+        else {
+            return Err(CliError::LimitsRequired);
+        };
+        let supported_reasoning = run
+            .reasoning
+            .iter()
+            .map(|level| match level.trim() {
+                "off" => Ok(ReasoningIntensity::Off),
+                "low" => Ok(ReasoningIntensity::Low),
+                "medium" => Ok(ReasoningIntensity::Medium),
+                "high" => Ok(ReasoningIntensity::High),
+                other => Err(CliError::UnknownReasoning(other.to_owned())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Some(ModelSource::Anthropic(AnthropicDeployment {
+            model: model.clone(),
+            endpoint: run.anthropic_endpoint.clone(),
+            constraints: ModelConstraints {
+                context_limit,
+                output_limit,
+                supported_modalities: vec![Modality::Text],
+                supported_reasoning,
+                supports_tools: true,
+                supports_structured_output: run.structured_output,
+            },
+            binding: CredentialBinding::for_provider(
+                // A binding is host configuration, minted per invocation
+                // until bindings are stored; the route decision records this
+                // identity.
+                CredentialBindingId::generate(),
+                run.credential.clone(),
+                "anthropic",
+                Some(run.credential_env.clone()),
+            ),
+            timeout: oath_runtime::live::DEFAULT_TIMEOUT,
+        })));
+    }
+    match &run.model_script {
+        Some(path) => {
+            let script = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+                what: path.display().to_string(),
+                source,
+            })?;
+            Ok(Some(ModelSource::Scripted { script }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The model a command that hosts the runtime must have been given.
+fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
+    model_source(run)?.ok_or(CliError::ModelRequired)
 }
 
 fn open_database(cli: &Cli) -> Result<Database, CliError> {
@@ -876,7 +977,12 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         .map_err(CliError::Store)?,
     );
 
-    let config = runtime_config(&run.workspace, run.model_script.as_deref(), &run.allow)?;
+    // A command that invokes no model is given an empty script: an unplanned
+    // model call then fails loudly, which is what the scripted model is for.
+    let model = model_source(run)?.unwrap_or(ModelSource::Scripted {
+        script: "{\"turns\":[]}".to_owned(),
+    });
+    let config = runtime_config(&run.workspace, model, &run.allow)?;
 
     InProcessSessionRuntime::new(db, writer, artifacts, clock, config).map_err(CliError::Runtime)
 }
@@ -1046,10 +1152,19 @@ enum CliError {
     TurnDidNotComplete { outcome: String },
 
     #[error(
-        "this command runs the agent in this process and needs --model-script; \
-         with --socket the daemon supplies the model"
+        "this command runs the agent in this process and needs --model-script or \
+         --anthropic-model; with --socket the daemon supplies the model"
     )]
-    ModelScriptRequired,
+    ModelRequired,
+
+    #[error(
+        "--anthropic-model needs --context-limit and --output-limit: the model's limits are \
+         the operator's to declare, not this program's to assume"
+    )]
+    LimitsRequired,
+
+    #[error("unknown reasoning level {0:?}; use off, low, medium or high")]
+    UnknownReasoning(String),
 
     #[error(
         "a daemon is already serving this state at {endpoint}; run the command with --daemon, \

@@ -15,7 +15,16 @@ workspace = true
 oath-core = { workspace = true }
 
 async-trait = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
 jsonschema = { workspace = true }
+keyring-core = { workspace = true }
+rustls = { workspace = true }
+zbus-secret-service-keyring-store = { workspace = true }
+zeroize = { workspace = true }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
