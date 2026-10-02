@@ -363,6 +363,17 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Resume a turn that waited for an approval, once it is answered.
+    ///
+    /// In process only: a daemon resumes a waiting turn on its own when the
+    /// last approval it waits on is answered.
+    Resume {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
@@ -623,27 +634,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
 
             let outcome = block_on(runtime.prompt(*session, instruction, Cancellation::new()))?;
-            println!(
-                "turn {} {:?} ({} model call(s), {} tool call(s))",
-                outcome.turn_id, outcome.outcome, outcome.model_calls, outcome.tool_calls
-            );
-            if let Some(message) = &outcome.assistant_message {
-                println!();
-                println!("{message}");
-            }
-            if let Some(failure) = &outcome.failure {
-                eprintln!();
-                eprintln!("{failure}");
-            }
-            // A turn that did not produce a result is a failed command, so a
-            // script driving this can tell without parsing the text.
-            if outcome.status == oath_core::session::TurnStatus::Completed {
-                Ok(())
-            } else {
-                Err(CliError::TurnDidNotComplete {
-                    outcome: format!("{:?}", outcome.outcome),
-                })
-            }
+            report_turn(&outcome, *session)
+        }
+
+        Command::Session(SessionCommand::Resume { .. }) if remote.is_some() => {
+            println!("a daemon resumes a waiting turn itself once its approval is answered");
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Resume { session, run }) => {
+            required_model(run)?;
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let outcome = block_on(runtime.resume(*session, Cancellation::new()))?;
+            report_turn(&outcome, *session)
         }
 
         Command::Session(SessionCommand::Show { session }) if remote.is_some() => {
@@ -1205,6 +1209,39 @@ fn block_on<T>(
         })?
         .block_on(future)
         .map_err(CliError::Runtime)
+}
+
+/// Print how a turn ended, and fail the command if it produced no result.
+fn report_turn(outcome: &oath_runtime::TurnOutcome, session: SessionId) -> Result<(), CliError> {
+    println!(
+        "turn {} {:?} ({} model call(s), {} tool call(s))",
+        outcome.turn_id, outcome.outcome, outcome.model_calls, outcome.tool_calls
+    );
+    if let Some(message) = &outcome.assistant_message {
+        println!();
+        println!("{message}");
+    }
+    if let Some(failure) = &outcome.failure {
+        eprintln!();
+        eprintln!("{failure}");
+    }
+    match outcome.status {
+        oath_core::session::TurnStatus::Completed => Ok(()),
+        // Not a failure: the turn holds a call for an approval.
+        oath_core::session::TurnStatus::Waiting => {
+            println!();
+            println!(
+                "waiting on an approval: answer it with `oath approval resolve`, then run \
+                 `oath session resume {session}`"
+            );
+            Ok(())
+        }
+        // A turn that did not produce a result is a failed command, so a
+        // script driving this can tell without parsing the text.
+        _ => Err(CliError::TurnDidNotComplete {
+            outcome: format!("{:?}", outcome.outcome),
+        }),
+    }
 }
 
 /// The protocol request a person's act about authority is, and the directory

@@ -447,3 +447,110 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
     let _ = served.await;
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answered_approval_resumes_the_waiting_turn_on_its_own() {
+    // The prompt's turn waits on a question; answering it over the socket is
+    // all a client does, and the host resumes the same call without the model
+    // asking again.
+    let script = serde_json::json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                      "arguments": "{\"path\":\"notes.txt\"}" }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "read it" }] }
+    ]})
+    .to_string();
+    let harness = Harness::start_with(&script).await;
+    std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    let rule = oath_core::capability::PolicyRule {
+        id: store.writer.ids().next(),
+        scope: oath_core::capability::PolicyScope::Global,
+        effect: oath_core::capability::PolicyEffect::RequireApproval,
+        matcher: oath_core::capability::PolicyMatcher::Capability {
+            capability: "filesystem.read".parse().unwrap(),
+            resource: oath_core::capability::ResourceMatch::Any,
+        },
+        constraints: oath_core::capability::GrantConstraints::default(),
+        source: oath_core::capability::PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: store.clock.now(),
+        revoked_at: None,
+    };
+    store
+        .writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                store.clock.now(),
+                oath_core::event::DomainEvent::PolicyRuleCreated(
+                    oath_core::event::PolicyRuleCreated::from(&rule),
+                ),
+            )
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+
+    client
+        .call(Request::SessionPrompt(
+            oath_protocol::command::SessionPromptParams {
+                session_id,
+                text: "read notes.txt".into(),
+                attachments: Vec::new(),
+            },
+        ))
+        .await
+        .expect("the prompt is answered while its turn waits");
+    let reader = store.db.reader().unwrap();
+    let task_id = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let waiting = approval::list_for_task(&reader, task_id).unwrap();
+    drop(reader);
+    assert_eq!(waiting.len(), 1);
+
+    client
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id: waiting[0].id,
+            answer: ApprovalAnswer::AllowedOnce,
+        }))
+        .await
+        .unwrap();
+
+    // The host resumes in the background; give it a bounded while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let turns = session::list_turns(&store.db.reader().unwrap(), session_id).unwrap();
+        if turns.last().map(|t| t.status) == Some(oath_core::session::TurnStatus::Completed) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never resumed: {turns:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let events = oath_store::SqliteEventStore::from_writer(&store.writer);
+    let types: Vec<String> =
+        oath_store::EventStore::read(&events, &oath_store::EventQuery::for_session(session_id))
+            .unwrap()
+            .iter()
+            .map(|e| e.event_type.as_str().to_owned())
+            .collect();
+    assert_eq!(
+        types.iter().filter(|t| *t == "tool.call.requested").count(),
+        1
+    );
+    assert_eq!(types.iter().filter(|t| *t == "turn.resumed").count(), 1);
+    assert!(types.contains(&"operation.completed".to_owned()));
+    harness.stop().await;
+}

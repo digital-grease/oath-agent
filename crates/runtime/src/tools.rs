@@ -72,6 +72,12 @@ pub struct ToolOutcome {
     /// [`oath_core::session::LoopOutcome::PolicyBlocked`] condition and a
     /// failure is not.
     pub denied: bool,
+    /// The capability a principal must approve before the call can proceed,
+    /// when that is why it did not.
+    ///
+    /// Not a refusal: "ask" apart from "no". A runtime that can wait holds the
+    /// call and raises an approval for it rather than recording this outcome.
+    pub approval_required: Option<oath_core::capability::Capability>,
 }
 
 impl ToolOutcome {
@@ -357,6 +363,7 @@ impl ToolCatalog {
                 error: None,
                 artifacts: success.artifacts,
                 denied: false,
+                approval_required: None,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -486,6 +493,10 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         error: Some(truncate(&error.to_string())),
         artifacts: Vec::new(),
         denied: error.is_denial(),
+        approval_required: match error {
+            CapabilityError::ApprovalRequired { capability } => Some(capability.clone()),
+            _ => None,
+        },
     }
 }
 

@@ -110,6 +110,13 @@ pub struct TurnBudget {
 }
 
 impl TurnBudget {
+    /// A budget under `limits` that has already spent `spend`: a turn resumed
+    /// after waiting goes on spending from where it stopped, not from nothing.
+    #[must_use]
+    pub const fn resumed(limits: TurnLimits, spend: TurnSpend) -> Self {
+        Self { limits, spend }
+    }
+
     /// A budget under `limits`, with nothing spent.
     #[must_use]
     pub const fn new(limits: TurnLimits) -> Self {

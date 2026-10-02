@@ -203,6 +203,8 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) system_policy: &'a str,
     pub(crate) limits: TurnLimits,
     pub(crate) cancellation: Cancellation,
+    /// Where a call that needs a principal's answer raises its question.
+    pub(crate) approvals: &'a oath_execution::ApprovalDesk,
 }
 
 /// State carried between iterations of one turn.
@@ -374,7 +376,18 @@ impl TurnRunner<'_> {
         let stop = self
             .iterate(handle, turn_id, &mut progress, instruction, &mut budget)
             .await;
+        self.finish(handle, turn_id, progress, &budget, stop)
+    }
 
+    /// Record why the loop stopped, and report it.
+    fn finish(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: TurnProgress,
+        budget: &TurnBudget,
+        stop: Result<LoopOutcome, StopReason>,
+    ) -> RuntimeResult<TurnOutcome> {
         let (outcome, failure) = match stop {
             Ok(outcome) => (outcome, None),
             Err(StopReason::Budget(exhausted)) => {
@@ -414,6 +427,134 @@ impl TurnRunner<'_> {
             tool_calls: budget.spend().tool_calls,
             task_status: progress.state.status,
         })
+    }
+
+    /// Resume a turn that waited for answers.
+    ///
+    /// The turn's working state is rebuilt from its own events, so a host that
+    /// restarted while it waited resumes it the same way one that did not
+    /// does: the observations its calls produced, what it has spent, whether
+    /// it delivered. Then each held call is authorized again, under the
+    /// operation it was held as, and run if the answer granted it; a call
+    /// whose question expired or was withdrawn is refused, so the model is told
+    /// rather than left to wonder. Then the loop continues.
+    ///
+    /// What the rebuild cannot recover is an observation that was never an
+    /// event: a call to an action this build does not offer, refused before it
+    /// became an operation. The model is not shown that refusal again.
+    pub(crate) async fn resume(
+        &self,
+        handle: &SessionHandle,
+        resumption: Resumption,
+    ) -> RuntimeResult<TurnOutcome> {
+        let Resumption {
+            turn_id,
+            task,
+            state,
+            instruction,
+            history,
+            held,
+            caused_by,
+        } = resumption;
+        let resumed = self.commit(
+            NewEvent::builder(
+                StreamRef::turn(turn_id),
+                self.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id }),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .task(task.id)
+            .agent(handle.agent_id)
+            .workspace(handle.workspace_id)
+            .caused_by(caused_by),
+            vec![StateMutation::ResumeTurn { turn_id }],
+        )?;
+
+        let mut progress = TurnProgress {
+            task,
+            state,
+            observations: Vec::new(),
+            seen_observations: std::collections::BTreeSet::new(),
+            last_event: resumed.id,
+            consecutive_refused: 0,
+            assistant_message: None,
+            constraints: Vec::new(),
+            output_contract: None,
+            delivered: history.delivered,
+        };
+        progress.output_contract = self.output_contract(&progress.task)?;
+        for (name, operation_id, text) in &history.observations {
+            progress.observations.push(situation::observation_fragment(
+                format!("operation:{operation_id} ({name})"),
+                text,
+            ));
+            progress.seen_observations.insert(format!("{name}:{text}"));
+        }
+        self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
+        let mut budget = TurnBudget::resumed(self.limits, history.spend);
+
+        let mut stop = None;
+        for call in held {
+            if self.cancellation.is_cancelled() {
+                stop = Some(Ok(LoopOutcome::Cancelled));
+                break;
+            }
+            if call.answered {
+                match self
+                    .authorize_and_run(
+                        handle,
+                        turn_id,
+                        &mut progress,
+                        call.operation_id,
+                        &call.call,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    // Asked again: the answer covered one capability and the
+                    // call needs another, which is a new question.
+                    Ok(None) => {
+                        stop = Some(Ok(LoopOutcome::Waiting));
+                        break;
+                    }
+                    Err(reason) => {
+                        stop = Some(Err(reason));
+                        break;
+                    }
+                }
+            } else {
+                let refused = ToolOutcome {
+                    operation_id: call.operation_id,
+                    kind: call.call.name.clone(),
+                    recovery_strategy: crate::tools::recovery_for(&call.call.name),
+                    status: OperationStatus::Failed,
+                    observation: format!(
+                        "{} was not run: the approval it waited for expired or was withdrawn \
+                         without an answer",
+                        call.call.name
+                    ),
+                    error: Some("the approval was not answered".to_owned()),
+                    artifacts: Vec::new(),
+                    denied: true,
+                    approval_required: None,
+                };
+                if let Err(reason) =
+                    self.record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
+                {
+                    stop = Some(Err(reason));
+                    break;
+                }
+            }
+        }
+        let stop = match stop {
+            Some(stop) => stop,
+            None => {
+                self.iterate(handle, turn_id, &mut progress, &instruction, &mut budget)
+                    .await
+            }
+        };
+        self.finish(handle, turn_id, progress, &budget, stop)
     }
 
     /// The loop proper: plan, route, compile, invoke, act, decide.
@@ -918,6 +1059,13 @@ impl TurnRunner<'_> {
                 return Ok(LoopOutcome::Refused);
             }
 
+            // A call waits on a principal's answer. The turn stops here holding
+            // no model slot, and resumes the same call once every question it
+            // raised is answered.
+            if acted.held {
+                return Ok(LoopOutcome::Waiting);
+            }
+
             if acted.every_action_refused && !interpreted.has_answer() {
                 progress.consecutive_refused += 1;
                 if progress.consecutive_refused >= MAX_CONSECUTIVE_REFUSED_ITERATIONS {
@@ -979,6 +1127,7 @@ impl TurnRunner<'_> {
         let mut summary = ActionSummary {
             every_action_refused: interpreted.has_actions(),
             made_progress: false,
+            held: false,
         };
 
         for action in &interpreted.actions {
@@ -993,7 +1142,14 @@ impl TurnRunner<'_> {
                 }
                 HarnessAction::DirectToolCall(call) => {
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
-                    let outcome = self.run_tool(handle, turn_id, progress, call).await?;
+                    let Some(outcome) = self.run_tool(handle, turn_id, progress, call).await?
+                    else {
+                        // Held for an answer, not refused: the other calls of
+                        // this response still run, and the turn then waits.
+                        summary.held = true;
+                        summary.every_action_refused = false;
+                        continue;
+                    };
                     if !outcome.denied {
                         summary.every_action_refused = false;
                     }
@@ -1052,7 +1208,7 @@ impl TurnRunner<'_> {
         turn_id: TurnId,
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
-    ) -> Result<ToolOutcome, StopReason> {
+    ) -> Result<Option<ToolOutcome>, StopReason> {
         let operation_id: OperationId = self.writer.ids().next();
         let arguments = externalize(
             self.artifacts,
@@ -1098,6 +1254,26 @@ impl TurnRunner<'_> {
             )?
             .id;
 
+        self.authorize_and_run(handle, turn_id, progress, operation_id, call)
+            .await
+    }
+
+    /// Authorize a requested call, journal the authorization, run it, and
+    /// record its outcome; or hold it for an answer.
+    ///
+    /// `None` when the call was held: an approval was raised for it and the
+    /// operation stays `REQUESTED`, to be authorized again, under the same
+    /// identity, when the turn resumes. Used for a fresh call and for a held
+    /// one alike, so a resumed call goes through exactly the path a first one
+    /// does.
+    async fn authorize_and_run(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
         let requested_by = progress.last_event;
         let context = CapabilityContext {
             principal_id: handle.principal_id,
@@ -1119,9 +1295,13 @@ impl TurnRunner<'_> {
         let prepared = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => prepared,
             Err(refused) => {
+                if let Some(capability) = &refused.approval_required {
+                    self.hold(handle, progress, operation_id, call, capability)?;
+                    return Ok(None);
+                }
                 self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
                 self.activate_recorded_constraints(handle, turn_id, progress)?;
-                return Ok(*refused);
+                return Ok(Some(*refused));
             }
         };
 
@@ -1184,7 +1364,48 @@ impl TurnRunner<'_> {
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
         // A policy denial during the call may have recorded a constraint.
         self.activate_recorded_constraints(handle, turn_id, progress)?;
-        Ok(outcome)
+        Ok(Some(outcome))
+    }
+
+    /// Raise an approval for a held call.
+    ///
+    /// The question names the capability the broker asked about, over the
+    /// workspace the call was made in, and the operation it holds, so the
+    /// grant an answer mints is for exactly this.
+    fn hold(
+        &self,
+        handle: &SessionHandle,
+        progress: &TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        capability: &oath_core::capability::Capability,
+    ) -> Result<(), StopReason> {
+        let request = oath_execution::CapabilityRequest {
+            principal_id: handle.principal_id,
+            agent_id: handle.agent_id,
+            task_id: progress.task.id,
+            session_id: Some(handle.session_id),
+            workspace_id: Some(handle.workspace_id),
+            capability: capability.clone(),
+            resource_scope: oath_core::capability::ResourceScope::Workspace {
+                workspace_id: handle.workspace_id,
+            },
+            operation: None,
+        };
+        self.approvals
+            .raise(
+                &request,
+                Some(operation_id),
+                format!("`{}` needs {capability}", call.name),
+                // No classifier rates a call's risk yet; saying so is better
+                // than a guess a person might trust.
+                oath_core::capability::ApprovalRisk::Unknown,
+            )
+            .map_err(|error| match error {
+                oath_execution::ApprovalError::Store(error) => StopReason::Host(error.into()),
+                other => StopReason::Host(RuntimeError::Refused(other.to_string())),
+            })?;
+        Ok(())
     }
 
     /// Bring recorded constraints into force, and load the ones in force.
@@ -1971,6 +2192,48 @@ struct ActionSummary {
     every_action_refused: bool,
     /// Something actually happened.
     made_progress: bool,
+    /// A call waits on a principal's answer, so the turn waits too.
+    held: bool,
+}
+
+/// What a waiting turn needs to resume, read from the ledger by the session.
+pub(crate) struct Resumption {
+    /// The turn.
+    pub(crate) turn_id: TurnId,
+    /// Its task's contract, now.
+    pub(crate) task: Task,
+    /// Its task's execution state, now.
+    pub(crate) state: TaskState,
+    /// What the user asked the turn to do.
+    pub(crate) instruction: String,
+    /// What the turn did before it waited.
+    pub(crate) history: TurnHistory,
+    /// The calls it held, in the order it held them.
+    pub(crate) held: Vec<HeldCall>,
+    /// The event that let it resume: the last answer to its questions.
+    pub(crate) caused_by: EventId,
+}
+
+/// What a turn did before it waited, rebuilt from its events.
+#[derive(Default)]
+pub(crate) struct TurnHistory {
+    /// Each finished call's tool, operation, and observation, in order.
+    pub(crate) observations: Vec<(String, OperationId, String)>,
+    /// What it had spent.
+    pub(crate) spend: crate::budget::TurnSpend,
+    /// Whether it recorded a deliverable.
+    pub(crate) delivered: bool,
+}
+
+/// A call held for an answer.
+pub(crate) struct HeldCall {
+    /// The operation it was held as.
+    pub(crate) operation_id: OperationId,
+    /// The call, as the model made it.
+    pub(crate) call: oath_inference::contract::ToolCall,
+    /// Whether its question was answered, rather than expiring or being
+    /// withdrawn.
+    pub(crate) answered: bool,
 }
 
 /// Why the loop stopped short of a clean outcome.

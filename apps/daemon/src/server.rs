@@ -942,16 +942,60 @@ impl Daemon {
             | Request::PolicyExplain(_)
             | Request::WorkspaceTrust(_)
             | Request::WorkspaceUntrust(_)
-            | Request::GrantRevoke(_)) => Ok((
-                answer_authority_request(&self.authority, connection.principal, authority)?,
-                None,
-            )),
+            | Request::GrantRevoke(_)) => {
+                let answered = match &authority {
+                    Request::ApprovalResolve(params) => Some(params.approval_id),
+                    _ => None,
+                };
+                let response =
+                    answer_authority_request(&self.authority, connection.principal, authority)?;
+                if let Some(approval_id) = answered {
+                    self.resume_after_answer(approval_id);
+                }
+                Ok((response, None))
+            }
 
             other => Err(DaemonError::MethodNotServed {
                 method: other.method().as_str().to_owned(),
                 arrival: arrival(other.method()),
             }),
         }
+    }
+
+    /// Resume the turn an answered approval was holding, once nothing else
+    /// it raised is still unanswered.
+    ///
+    /// In the background and through the session's worker, so the resumed
+    /// turn takes its place behind anything the session is already doing, as
+    /// a prompt would. A refusal is not a failure here: the turn waits on
+    /// another answer, or none is waiting, and either way there is nothing to
+    /// do yet.
+    fn resume_after_answer(self: &Arc<Self>, approval_id: oath_core::ids::ApprovalRequestId) {
+        let session_id = (|| -> DaemonResult<Option<SessionId>> {
+            let reader = self.db.reader()?;
+            let Some(request) = oath_store::repository::approval::get(&reader, approval_id)? else {
+                return Ok(None);
+            };
+            Ok(task_repo::get(&reader, request.task_id)?.map(|task| task.session_id))
+        })();
+        let Ok(Some(session_id)) = session_id else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            let worker = daemon.registry.worker_for(session_id);
+            let runtime = Arc::clone(&daemon.runtime);
+            let resumed = worker
+                .run_turn(Cancellation::new(), |cancellation| async move {
+                    runtime.resume(session_id, cancellation).await
+                })
+                .await;
+            daemon.registry.release(session_id);
+            match resumed {
+                Ok(_) | Err(oath_runtime::RuntimeError::Refused(_)) => {}
+                Err(error) => tracing::warn!(%error, "a waiting turn could not be resumed"),
+            }
+        });
     }
 
     /// Whether this session's history still holds the position a client handed

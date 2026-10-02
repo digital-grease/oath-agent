@@ -234,6 +234,19 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome>;
 
+    /// Resume the session's waiting turn, once every question it raised has
+    /// been answered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] when no turn is waiting, or one still
+    /// waits on an answer, naming the approval.
+    async fn resume(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<TurnOutcome>;
+
     /// Read a session's current state.
     ///
     /// # Errors
@@ -531,6 +544,13 @@ impl SessionRuntime for InProcessSessionRuntime {
         // Loaded from the store, never carried between calls. A restarted
         // process reaches exactly this code path.
         let identity = self.identity(session_id)?;
+        // One continuation at a time, and a waiting turn is one: its question
+        // is answered, or withdrawn, before anything new starts.
+        if self.waiting_turn(session_id)?.is_some() {
+            return Err(RuntimeError::Refused(
+                "the session is waiting on an approval; answer it first".to_owned(),
+            ));
+        }
         let snapshot = self.snapshot(session_id).await?;
         let task = snapshot
             .task
@@ -570,6 +590,7 @@ impl SessionRuntime for InProcessSessionRuntime {
 
         let estimator = self.estimator();
         let catalog = self.catalog_for(&identity);
+        let approvals = self.approval_desk();
         let runner = TurnRunner {
             writer: &self.writer,
             events: &self.events,
@@ -581,10 +602,52 @@ impl SessionRuntime for InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: self.config.limits,
             cancellation,
+            approvals: &approvals,
         };
         runner
             .run(&handle, task, state, instruction, trigger.id)
             .await
+    }
+
+    async fn resume(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        let identity = self.identity(session_id)?;
+        let turn = self.waiting_turn(session_id)?.ok_or_else(|| {
+            RuntimeError::Refused("no turn of this session is waiting".to_owned())
+        })?;
+        let snapshot = self.snapshot(session_id).await?;
+        let task = snapshot
+            .task
+            .ok_or(RuntimeError::NoCurrentTask(session_id))?;
+        let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
+        let resumption = self.resumption(session_id, &turn, task, state)?;
+        let handle = SessionHandle {
+            session_id,
+            principal_id: identity.principal_id,
+            agent_id: identity.agent_id,
+            workspace_id: identity.workspace_id,
+            trigger_event: turn.trigger_event_id,
+        };
+        let estimator = self.estimator();
+        let catalog = self.catalog_for(&identity);
+        let approvals = self.approval_desk();
+        let runner = TurnRunner {
+            writer: &self.writer,
+            events: &self.events,
+            artifacts: &self.artifacts,
+            router: &self.router,
+            catalog: &catalog,
+            clock: self.clock.as_ref(),
+            estimator: &estimator,
+            system_policy: &self.config.system_policy,
+            limits: self.config.limits,
+            cancellation,
+            approvals: &approvals,
+        };
+        runner.resume(&handle, resumption).await
     }
 
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords> {
@@ -607,6 +670,167 @@ impl SessionRuntime for InProcessSessionRuntime {
 }
 
 impl InProcessSessionRuntime {
+    fn approval_desk(&self) -> oath_execution::ApprovalDesk {
+        oath_execution::ApprovalDesk::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+        )
+    }
+
+    /// The session's latest turn, if it is waiting.
+    fn waiting_turn(
+        &self,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<oath_core::session::Turn>> {
+        let turns = session_repo::list_turns(&self.db.reader()?, session_id)?;
+        Ok(turns
+            .into_iter()
+            .last()
+            .filter(|turn| turn.status == oath_core::session::TurnStatus::Waiting))
+    }
+
+    /// What a waiting turn needs to resume, read from the ledger, or the
+    /// refusal that says what it still waits on.
+    fn resumption(
+        &self,
+        session_id: SessionId,
+        turn: &oath_core::session::Turn,
+        task: Task,
+        state: TaskState,
+    ) -> RuntimeResult<crate::turn::Resumption> {
+        use oath_core::capability::ApprovalStatus;
+        use oath_core::event::DomainEvent as E;
+        use oath_store::EventStore as _;
+
+        let events: Vec<_> = self
+            .events
+            .read(&oath_store::EventQuery::for_session(session_id))?
+            .into_iter()
+            .filter(|event| event.turn_id == Some(turn.id))
+            .collect();
+        let reader = self.db.reader()?;
+        let approvals = oath_store::repository::approval::list_for_task(&reader, task.id)?;
+
+        let mut history = crate::turn::TurnHistory::default();
+        let mut names = std::collections::HashMap::new();
+        let mut held = Vec::new();
+        let mut answers = Vec::new();
+        for event in &events {
+            match &event.payload {
+                E::ToolCallRequested(requested) => {
+                    names.insert(requested.operation_id, requested.tool_name.clone());
+                    history.spend.tool_calls += 1;
+                    let operation =
+                        oath_store::repository::operation::get(&reader, requested.operation_id)?;
+                    let still_requested = operation.is_some_and(|op| {
+                        op.status == oath_core::operation::OperationStatus::Requested
+                    });
+                    let Some(approval) = approvals
+                        .iter()
+                        .filter(|a| a.operation_id == Some(requested.operation_id))
+                        .max_by_key(|a| a.created_at)
+                    else {
+                        continue;
+                    };
+                    if !still_requested {
+                        continue;
+                    }
+                    if approval.status == ApprovalStatus::Pending {
+                        return Err(RuntimeError::Refused(format!(
+                            "the turn is still waiting on approval {}",
+                            approval.id
+                        )));
+                    }
+                    answers.push(approval.id);
+                    held.push(crate::turn::HeldCall {
+                        operation_id: requested.operation_id,
+                        call: oath_inference::contract::ToolCall {
+                            call_id: requested.operation_id.to_string(),
+                            name: requested.tool_name.clone(),
+                            arguments: self.content_text(&requested.arguments)?,
+                        },
+                        answered: approval.status == ApprovalStatus::Resolved,
+                    });
+                }
+                E::OperationCompleted(completed) => {
+                    let name = names
+                        .get(&completed.operation_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let text = self.content_text(&completed.observation)?;
+                    history
+                        .observations
+                        .push((name, completed.operation_id, text));
+                }
+                E::OperationFailed(failed) => {
+                    let name = names.get(&failed.operation_id).cloned().unwrap_or_default();
+                    history
+                        .observations
+                        .push((name, failed.operation_id, failed.error.clone()));
+                }
+                E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
+                E::InferenceInvocationCompleted(completed) => {
+                    history.spend.input_tokens += completed.usage.input_tokens;
+                    history.spend.output_tokens += completed.usage.output_tokens;
+                    history.spend.cost_micros += completed.usage.cost_micros.unwrap_or(0);
+                }
+                E::TaskDeliverableProduced(_) => history.delivered = true,
+                _ => {}
+            }
+        }
+        if held.is_empty() {
+            return Err(RuntimeError::Refused(
+                "the waiting turn holds no call to resume".to_owned(),
+            ));
+        }
+
+        // Caused by the last answer to its questions.
+        let caused_by = self
+            .events
+            .read(&oath_store::EventQuery {
+                task_id: Some(task.id),
+                ..oath_store::EventQuery::default()
+            })?
+            .into_iter()
+            .filter(|event| match &event.payload {
+                E::ApprovalGranted(answer) => answers.contains(&answer.approval_id),
+                E::ApprovalDenied(answer) => answers.contains(&answer.approval_id),
+                E::ApprovalExpired(answer) => answers.contains(&answer.approval_id),
+                E::ApprovalCancelled(answer) => answers.contains(&answer.approval_id),
+                _ => false,
+            })
+            .map(|event| event.id)
+            .next_back()
+            .or_else(|| events.last().map(|event| event.id))
+            .ok_or_else(|| RuntimeError::Refused("the waiting turn has no events".to_owned()))?;
+
+        let trigger = self.events.read_one(turn.trigger_event_id)?;
+        let instruction = match trigger.map(|event| event.payload) {
+            Some(E::UserMessageReceived(message)) => self.content_text(&message.content)?,
+            _ => String::new(),
+        };
+        Ok(crate::turn::Resumption {
+            turn_id: turn.id,
+            task,
+            state,
+            instruction,
+            history,
+            held,
+            caused_by,
+        })
+    }
+
+    /// The text a content reference holds, inline or in the artifact store.
+    fn content_text(&self, content: &oath_core::event::ContentRef) -> RuntimeResult<String> {
+        Ok(match content {
+            oath_core::event::ContentRef::Inline { text, .. } => text.clone(),
+            oath_core::event::ContentRef::Artifact { artifact_id, .. } => {
+                String::from_utf8_lossy(&self.artifacts.get(*artifact_id)?).into_owned()
+            }
+        })
+    }
+
     /// One attempt at creating a session and the records it needs.
     ///
     /// Separate from the trait method so that method can retry it: the
