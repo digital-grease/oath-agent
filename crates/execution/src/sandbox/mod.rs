@@ -219,6 +219,20 @@ impl SystemLayout {
     }
 }
 
+/// `spec` with the managed Python runtime laid over it, read-only at
+/// [`crate::python::provision::SANDBOX_RUNTIME`]: what a kernel's sandbox adds
+/// to the one an `exec` gets.
+#[must_use]
+pub fn with_python_runtime(mut spec: SandboxSpec) -> SandboxSpec {
+    spec.mounts.push(SandboxMount {
+        target: crate::python::provision::SANDBOX_RUNTIME.to_owned(),
+        source: MountSource::PythonRuntime,
+        host_path: None,
+        access: MountAccess::ReadOnly,
+    });
+    spec
+}
+
 /// Derive what a sandbox enforces.
 ///
 /// The inputs are authority (`access`), whether the workspace has repository

@@ -63,6 +63,10 @@ pub enum RuntimeError {
     /// Workspaces could not be recovered at start, or a root recorded.
     #[error(transparent)]
     Workspace(#[from] oath_execution::isolation::WorkspaceError),
+
+    /// The managed Python runtime could not be provisioned.
+    #[error(transparent)]
+    Python(#[from] oath_execution::python::provision::ProvisionError),
 }
 
 /// The result of a runtime call.

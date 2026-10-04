@@ -44,6 +44,7 @@ pub mod error;
 pub mod eval;
 pub mod host_commands;
 pub mod policy_files;
+pub mod python;
 pub mod session;
 pub mod situation;
 pub mod tools;

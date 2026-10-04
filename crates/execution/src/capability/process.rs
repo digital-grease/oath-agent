@@ -429,6 +429,7 @@ impl ProcessCapability for LocalProcess {
                 // Not waited for: it runs until it exits or is stopped.
                 timeout: std::time::Duration::MAX,
                 cancel: None,
+                python_runtime: None,
             })
             .await?;
         Ok(StartOutcome {
@@ -562,6 +563,7 @@ impl ProcessCapability for LocalProcess {
                 },
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 cancel,
+                python_runtime: None,
             })
             .await?;
         if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {

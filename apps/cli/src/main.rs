@@ -160,6 +160,22 @@ enum Command {
     /// Revoke a grant.
     #[command(subcommand)]
     Grant(GrantCommand),
+
+    /// Provision and inspect the managed Python runtime.
+    #[command(subcommand)]
+    Python(PythonCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum PythonCommand {
+    /// Install this build's Python runtime with uv, if it is not installed.
+    ///
+    /// Downloads a pinned CPython and a hash-locked package list into the
+    /// data directory. A Python execution that finds no runtime installs it
+    /// too, unless policy denies `runtime.python.auto_install`.
+    Install,
+    /// Say whether this build's runtime is installed, and where.
+    Status,
 }
 
 /// An answer to an approval request.
@@ -540,6 +556,33 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             };
             print_authority_response(&response);
+            Ok(())
+        }
+
+        Command::Python(PythonCommand::Install) => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            if oath_runtime::python::installed(&data_dir).is_none() {
+                eprintln!(
+                    "installing CPython {} and the kernel's packages with uv",
+                    oath_runtime::python::PYTHON_VERSION
+                );
+            }
+            let runtime = oath_runtime::python::install(&data_dir).map_err(CliError::Runtime)?;
+            print_python(&runtime);
+            Ok(())
+        }
+
+        Command::Python(PythonCommand::Status) => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            match oath_runtime::python::installed(&data_dir) {
+                Some(runtime) => print_python(&runtime),
+                None => println!(
+                    "not installed: run `oath python install` (CPython {})",
+                    oath_runtime::python::PYTHON_VERSION
+                ),
+            }
             Ok(())
         }
 
@@ -1220,6 +1263,13 @@ fn shut_down(runtime: &InProcessSessionRuntime) {
         runtime.shutdown().await;
         Ok::<(), oath_runtime::RuntimeError>(())
     });
+}
+
+fn print_python(runtime: &oath_runtime::python::Runtime) {
+    println!("runtime   {}", runtime.id);
+    println!("python    {}", runtime.version);
+    println!("packages  {}", runtime.package_fingerprint);
+    println!("path      {}", runtime.dir.display());
 }
 
 /// Wait for whichever stop signal arrives first.

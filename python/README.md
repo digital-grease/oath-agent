@@ -2,18 +2,28 @@
 
 The Python side is thin. Convenience lives in Python; authority lives in Rust.
 
-| Directory      | What it will be                              |
-| -------------- | -------------------------------------------- |
-| `runtime-sdk/` | the thin host-call API the model's code uses  |
-| `kernel/`      | the managed persistent interpreter process    |
+| Directory      | What it is                                      |
+| -------------- | ----------------------------------------------- |
+| `runtime-sdk/` | `oath`, the thin host-call API the model's code uses |
+| `kernel/`      | `oath_kernel`, the managed persistent interpreter, and its locked packages |
 | `skill-sdk/`   | the invocation-scoped SDK for executable skills |
 
-Nothing here exists yet, and that ordering is deliberate. The design puts the
-Python kernel inside the execution sandbox with no privileged bypass,
-persistent code execution must not enter the project as an unsandboxed
-shortcut. The capability and sandbox foundations and the workspace abstraction
-come first.
+Nothing here is installed from this directory. The host embeds these sources
+in its binary and writes them out when it provisions the managed runtime with
+`uv`, beside a pinned CPython and the packages `kernel/requirements.lock`
+names, every one pinned and hashed. So the Python a kernel runs is the Python
+its host was built with.
 
-Also leaves the managed Python distribution mechanism unresolved — `uv`, a
-standalone CPython build, or another reproducible mechanism — so no tooling is
-committed here yet.
+`kernel/requirements.in` is what the lock is made from. To change it:
+
+```console
+$ uv pip compile python/kernel/requirements.in --generate-hashes \
+    --python-version 3.13 --universal --no-header -o python/kernel/requirements.lock
+```
+
+A new source file must also be listed in
+`crates/execution/src/python/sources.rs`; a test fails until it is.
+
+The kernel runs inside the session's sandbox with no privileged bypass, speaks
+newline-delimited JSON over its standard streams, and holds working state only:
+the host holds everything canonical.

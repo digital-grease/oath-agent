@@ -75,6 +75,9 @@ pub struct Launch<'a> {
     /// Becomes `true` when the work this process serves is cancelled; the
     /// supervisor then ends the whole tree.
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The managed Python runtime to mount read-only, for a kernel. `None` for
+    /// every other process.
+    pub python_runtime: Option<PathBuf>,
 }
 
 /// Why the supervisor ended a process, when it did.
@@ -173,6 +176,7 @@ impl ProcessSupervisor {
                 launch.access,
                 launch.workspace_root,
                 &launch.command,
+                launch.python_runtime.as_deref(),
             )
             .await?;
 
@@ -217,6 +221,7 @@ impl ProcessSupervisor {
                 launch.access,
                 launch.workspace_root,
                 &launch.command,
+                launch.python_runtime.as_deref(),
             )
             .await?;
         let child = match self
@@ -265,14 +270,18 @@ impl ProcessSupervisor {
         access: WorkspaceAccess,
         workspace_root: &Path,
         command: &CommandLine,
+        python_runtime: Option<&Path>,
     ) -> CapabilityResult<(crate::sandbox::PreparedSandbox, ProcessId, SandboxId)> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
-        let spec = derive_spec(access, git_metadata, &self.layout);
+        let mut spec = derive_spec(access, git_metadata, &self.layout);
+        if python_runtime.is_some() {
+            spec = crate::sandbox::with_python_runtime(spec);
+        }
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
-            python_runtime: None,
+            python_runtime: python_runtime.map(Path::to_path_buf),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
