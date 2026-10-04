@@ -169,6 +169,7 @@ impl ProcessSupervisor {
         let bindings = HostBindings {
             workspace_root: PathBuf::from(launch.workspace_root),
             layout: self.layout.clone(),
+            python_runtime: None,
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

@@ -672,6 +672,10 @@ pub enum PolicySetting {
     /// per invocation.
     #[serde(rename = "inference.structured_output.fallback_parsing")]
     StructuredOutputFallbackParsing,
+    /// Whether the host may provision the managed Python runtime at the first
+    /// execution that needs it. Provisioning consults it.
+    #[serde(rename = "runtime.python.auto_install")]
+    PythonAutoInstall,
 }
 
 impl PolicySetting {
@@ -680,15 +684,32 @@ impl PolicySetting {
     pub const fn name(self) -> &'static str {
         match self {
             Self::StructuredOutputFallbackParsing => "inference.structured_output.fallback_parsing",
+            Self::PythonAutoInstall => "runtime.python.auto_install",
+        }
+    }
+
+    /// What silence answers: whether the setting is permitted when no rule
+    /// in force speaks about it.
+    ///
+    /// Fallback parsing is never assumed. Automatic provisioning is on unless
+    /// denied. Either way a `DENY` decides.
+    #[must_use]
+    pub const fn permitted_by_default(self) -> bool {
+        match self {
+            Self::StructuredOutputFallbackParsing => false,
+            Self::PythonAutoInstall => true,
         }
     }
 
     /// The setting a durable name denotes, if any.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::StructuredOutputFallbackParsing]
-            .into_iter()
-            .find(|s| s.name() == name)
+        [
+            Self::StructuredOutputFallbackParsing,
+            Self::PythonAutoInstall,
+        ]
+        .into_iter()
+        .find(|s| s.name() == name)
     }
 }
 

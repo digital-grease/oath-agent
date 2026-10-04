@@ -22,6 +22,7 @@ pub mod changeset;
 pub mod constraint;
 pub mod grant;
 pub mod inference;
+pub mod kernel;
 pub mod operation;
 pub mod policy;
 pub mod principal;

@@ -7,9 +7,11 @@
 //! `ALLOW` is ignored, so project configuration cannot turn a setting on for
 //! itself.
 //!
-//! Only an `ALLOW` permits. `REQUIRE_APPROVAL` raises no approval here and is
-//! read as not permitted, and silence is not permission: with no rule at all,
-//! the answer is no.
+//! An `ALLOW` permits and a `DENY` refuses. `REQUIRE_APPROVAL` raises no
+//! approval here and is read as not permitted. Silence answers what the setting
+//! declares ([`PolicySetting::permitted_by_default`]): no for fallback parsing,
+//! whose permission is never assumed, and yes for automatic Python
+//! provisioning, which is on unless denied.
 
 use oath_core::capability::{PolicySetting, PolicySubject, PolicyTarget};
 use oath_core::ids::{PrincipalId, SessionId, TaskId, WorkspaceId};
@@ -54,7 +56,11 @@ pub fn permits(
         },
     )
     .verdict;
-    Ok(matches!(verdict, PolicyVerdict::Allow { .. }))
+    Ok(match verdict {
+        PolicyVerdict::Allow { .. } => true,
+        PolicyVerdict::NoApplicableRule => setting.permitted_by_default(),
+        PolicyVerdict::Deny { .. } | PolicyVerdict::RequireApproval { .. } => false,
+    })
 }
 
 /// [`permits`], failing closed: a store that cannot be read permits nothing.

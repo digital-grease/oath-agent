@@ -307,6 +307,9 @@ pub struct HostBindings {
     pub workspace_root: PathBuf,
     /// The host's system layout.
     pub layout: SystemLayout,
+    /// The provisioned Python runtime, for [`MountSource::PythonRuntime`].
+    /// `None` for a process that runs no kernel.
+    pub python_runtime: Option<PathBuf>,
 }
 
 /// Why a backend would not launch.

@@ -355,6 +355,25 @@ pub enum StateMutation {
         /// Which turn.
         turn_id: oath_core::ids::TurnId,
     },
+    /// Record a kernel that announced itself. Commits with `kernel.started`.
+    InsertKernel(Box<oath_core::kernel::PythonKernel>),
+    /// End a running kernel. Commits with `kernel.ended`.
+    EndKernel {
+        /// Which kernel.
+        kernel_id: oath_core::ids::KernelId,
+        /// Why.
+        reason: oath_core::kernel::KernelEndReason,
+    },
+    /// Record a saved namespace. Commits with `kernel.snapshot.created`.
+    InsertKernelSnapshot(Box<oath_core::kernel::KernelSnapshot>),
+    /// Record that a running kernel was restored from a save of its session.
+    /// Commits with `kernel.restored`.
+    RestoreKernel {
+        /// Which kernel.
+        kernel_id: oath_core::ids::KernelId,
+        /// The save it was restored from.
+        snapshot_id: oath_core::ids::KernelSnapshotId,
+    },
     /// Stop a running turn to wait. Commits with `turn.waiting`.
     ///
     /// Refused unless the turn is `RUNNING`. Not an ending: the turn keeps no
@@ -676,8 +695,8 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, changeset, constraint, grant, inference, operation, policy, principal,
-        process, projection, sandbox, session, task, trust, workspace,
+        agent, approval, changeset, constraint, grant, inference, kernel, operation, policy,
+        principal, process, projection, sandbox, session, task, trust, workspace,
     };
 
     match mutation {
@@ -882,6 +901,15 @@ fn apply_mutation(
         StateMutation::RevokePolicyRule { rule_id } => policy::revoke(tx, *rule_id, now)?,
         StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
         StateMutation::WaitTurn { turn_id } => session::wait_turn(tx, *turn_id)?,
+        StateMutation::InsertKernel(k) => kernel::insert(tx, k)?,
+        StateMutation::EndKernel { kernel_id, reason } => {
+            kernel::end(tx, *kernel_id, *reason, now)?
+        }
+        StateMutation::InsertKernelSnapshot(s) => kernel::insert_snapshot(tx, s)?,
+        StateMutation::RestoreKernel {
+            kernel_id,
+            snapshot_id,
+        } => kernel::restore(tx, *kernel_id, *snapshot_id)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

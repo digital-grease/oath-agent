@@ -204,6 +204,20 @@ impl BubblewrapBackend {
                         }
                     }
                 }
+                MountSource::PythonRuntime => {
+                    // Read-only whatever the spec's access says: a kernel never
+                    // alters the interpreter or its packages.
+                    let Some(runtime) = &bindings.python_runtime else {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!(
+                                "no Python runtime is bound for the mount at {}",
+                                mount.target
+                            ),
+                        ));
+                    };
+                    push(&["--ro-bind".as_ref(), runtime.as_os_str(), target]);
+                }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
@@ -330,6 +344,7 @@ impl SandboxBackend for BubblewrapBackend {
         let bindings = HostBindings {
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
+            python_runtime: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         self.trial(&prepared).await.map_err(|(kind, detail)| {
@@ -506,6 +521,7 @@ mod tests {
         HostBindings {
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
         }
     }
 
@@ -578,6 +594,7 @@ mod tests {
         let bindings = HostBindings {
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -600,6 +617,7 @@ mod tests {
         let bindings = HostBindings {
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?

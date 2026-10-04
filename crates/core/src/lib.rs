@@ -39,6 +39,7 @@ pub mod error;
 pub mod event;
 pub mod ids;
 pub mod inference;
+pub mod kernel;
 pub mod operation;
 pub mod principal;
 pub mod process;

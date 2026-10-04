@@ -26,12 +26,13 @@ pub use payload::{
     CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetConflicted,
     ChangeSetCreated, ChangeSetPublishStarted, ChangeSetPublished, ChangeSetRejected, ContentRef,
     ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
-    InferenceInvocationCompleted, InferenceInvocationStarted, InferenceOutputRejected,
-    MAX_INLINE_CONTENT_BYTES, OperationAuthorized, OperationCompleted, OperationFailed,
-    OperationStarted, PolicyRuleCreated, PolicyRuleRevoked, ProcessEnded, ProcessStarted,
-    RouteSelected, SandboxDenied, SessionCreated, TaskDeliverableProduced, TaskStateUpdated,
-    ToolCallRequested, TurnCompleted, TurnResumed, TurnStarted, TurnWaiting, UserMessageReceived,
-    WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    InferenceInvocationCompleted, InferenceInvocationStarted, InferenceOutputRejected, KernelEnded,
+    KernelRestored, KernelSnapshotCreated, KernelStarted, MAX_INLINE_CONTENT_BYTES,
+    OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
+    PolicyRuleRevoked, ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated,
+    TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnResumed,
+    TurnStarted, TurnWaiting, UserMessageReceived, WorkspaceCreated, WorkspaceEnded,
+    WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

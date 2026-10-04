@@ -85,6 +85,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "approval_expiry",
         sql: include_str!("migrations/0012_approval_expiry.sql"),
     },
+    Migration {
+        version: 13,
+        name: "python_kernels_and_snapshots",
+        sql: include_str!("migrations/0013_python_kernels_and_snapshots.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

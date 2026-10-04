@@ -333,6 +333,14 @@ pub const WITHHELD: &[&str] = &[
     // tool and message events that follow.
     "policy.rule.revoked",
     "turn.resumed",
+    // ── The Python kernel, ────────────────────────────────────── A kernel's
+    // life and its saved namespaces. Withheld: a client sees executions through
+    // the tool and operation events it already receives, and a snapshot names
+    // the variables of a namespace no client is shown.
+    "kernel.started",
+    "kernel.ended",
+    "kernel.snapshot.created",
+    "kernel.restored",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a

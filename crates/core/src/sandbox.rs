@@ -54,6 +54,10 @@ pub enum MountSource {
     /// The workspace's `.oath`, its project's policy files, which is always
     /// read-only.
     PolicyConfiguration,
+    /// The managed Python runtime a kernel runs, always read-only at
+    /// `/opt/oath/python`. Symbolic, like the workspace: where the runtime is
+    /// on the host is not recorded.
+    PythonRuntime,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.

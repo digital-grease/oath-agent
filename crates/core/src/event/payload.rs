@@ -26,13 +26,14 @@ use crate::capability::{
 };
 use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextDemandId, ContextManifestId,
-    DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, ModelId, OperationId,
-    PolicyRuleId, PrincipalId, ProcessId, PublishJournalId, RouteDecisionId, SandboxId, SessionId,
-    TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
+    DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, KernelId, KernelSnapshotId,
+    ModelId, OperationId, PolicyRuleId, PrincipalId, ProcessId, PublishJournalId, RouteDecisionId,
+    SandboxId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
 };
+use crate::kernel::{KernelEndReason, KernelSnapshot, PythonKernel, SkippedVariable};
 use crate::operation::{OperationStatus, RecoveryStrategy};
 use crate::process::{CommandLine, ProcessLifecycleClass, ProcessStatus};
 use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
@@ -1075,6 +1076,167 @@ pub struct TurnWaiting {
     pub approval_ids: Vec<ApprovalRequestId>,
 }
 
+/// A Python kernel announced itself and is `RUNNING`.
+///
+/// Inserts the `PythonKernel`, after its process was registered by
+/// `process.started`. On its session's stream; `started_at` is the event's
+/// `occurred_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelStarted {
+    /// The kernel.
+    pub kernel_id: KernelId,
+    /// Its session.
+    pub session_id: SessionId,
+    /// Its agent.
+    pub agent_id: AgentId,
+    /// Its workspace.
+    pub workspace_id: WorkspaceId,
+    /// The process it runs as.
+    pub process_id: ProcessId,
+    /// The provisioned runtime's digest.
+    pub runtime_id: String,
+    /// The CPython version.
+    pub runtime_version: String,
+    /// The locked package list's digest.
+    pub package_fingerprint: String,
+    /// The kernel protocol version it announced.
+    pub protocol_version: String,
+}
+
+impl From<&PythonKernel> for KernelStarted {
+    fn from(kernel: &PythonKernel) -> Self {
+        Self {
+            kernel_id: kernel.id,
+            session_id: kernel.session_id,
+            agent_id: kernel.agent_id,
+            workspace_id: kernel.workspace_id,
+            process_id: kernel.process_id,
+            runtime_id: kernel.runtime_id.clone(),
+            runtime_version: kernel.runtime_version.clone(),
+            package_fingerprint: kernel.package_fingerprint.clone(),
+            protocol_version: kernel.protocol_version.clone(),
+        }
+    }
+}
+
+/// A Python kernel ended.
+///
+/// Sets its `ENDED` status, reason and time; its process's `process.ended`
+/// follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelEnded {
+    /// The kernel.
+    pub kernel_id: KernelId,
+    /// Why.
+    pub reason: KernelEndReason,
+}
+
+/// A durable namespace was saved.
+///
+/// Inserts the `KernelSnapshot`. The names are bounded here; the store holds
+/// them all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelSnapshotCreated {
+    /// The snapshot.
+    pub snapshot_id: KernelSnapshotId,
+    /// The kernel that saved it.
+    pub kernel_id: KernelId,
+    /// The saved namespace.
+    pub artifact_id: ArtifactId,
+    /// The first [`KernelSnapshotCreated::LISTED`] names saved.
+    pub variables: Vec<String>,
+    /// How many were saved in all.
+    pub variable_count: u32,
+    /// The first [`KernelSnapshotCreated::LISTED`] names skipped, with why.
+    pub skipped: Vec<SkippedVariable>,
+    /// How many were skipped in all.
+    pub skipped_count: u32,
+}
+
+impl KernelSnapshotCreated {
+    /// How many names of each kind an event lists.
+    ///
+    /// **Provisional**, for the reason [`ChangeSetConflicted::LISTED_PATHS`]
+    /// gives: a namespace can hold more names than an event may be large.
+    pub const LISTED: usize = 64;
+}
+
+impl From<&KernelSnapshot> for KernelSnapshotCreated {
+    fn from(snapshot: &KernelSnapshot) -> Self {
+        Self {
+            snapshot_id: snapshot.id,
+            kernel_id: snapshot.kernel_id,
+            artifact_id: snapshot.artifact_id,
+            variables: snapshot
+                .variables
+                .iter()
+                .take(Self::LISTED)
+                .cloned()
+                .collect(),
+            variable_count: u32::try_from(snapshot.variables.len()).unwrap_or(u32::MAX),
+            skipped: snapshot
+                .skipped
+                .iter()
+                .take(Self::LISTED)
+                .cloned()
+                .collect(),
+            skipped_count: u32::try_from(snapshot.skipped.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// A kernel was restored from a snapshot.
+///
+/// Sets the kernel's `restored_from_snapshot_id?`, and says what came back
+/// and what was dropped, each bounded as [`KernelSnapshotCreated`]'s are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelRestored {
+    /// The kernel.
+    pub kernel_id: KernelId,
+    /// The snapshot it was restored from.
+    pub snapshot_id: KernelSnapshotId,
+    /// The first names restored.
+    pub restored: Vec<String>,
+    /// How many were restored in all.
+    pub restored_count: u32,
+    /// The first names dropped, with why.
+    pub dropped: Vec<SkippedVariable>,
+    /// How many were dropped in all.
+    pub dropped_count: u32,
+}
+
+impl KernelRestored {
+    /// A restore listing at most [`KernelSnapshotCreated::LISTED`] of each.
+    #[must_use]
+    pub fn new(
+        kernel_id: KernelId,
+        snapshot_id: KernelSnapshotId,
+        restored: &[String],
+        dropped: &[SkippedVariable],
+    ) -> Self {
+        Self {
+            kernel_id,
+            snapshot_id,
+            restored: restored
+                .iter()
+                .take(KernelSnapshotCreated::LISTED)
+                .cloned()
+                .collect(),
+            restored_count: u32::try_from(restored.len()).unwrap_or(u32::MAX),
+            dropped: dropped
+                .iter()
+                .take(KernelSnapshotCreated::LISTED)
+                .cloned()
+                .collect(),
+            dropped_count: u32::try_from(dropped.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
 /// A waiting turn returned to `RUNNING`.
 ///
 /// Caused by the event that answered what it waited for, such as an
@@ -1227,6 +1389,18 @@ pub enum DomainEvent {
     /// See [`TurnWaiting`].
     #[serde(rename = "turn.waiting")]
     TurnWaiting(TurnWaiting),
+    /// See [`KernelStarted`].
+    #[serde(rename = "kernel.started")]
+    KernelStarted(KernelStarted),
+    /// See [`KernelEnded`].
+    #[serde(rename = "kernel.ended")]
+    KernelEnded(KernelEnded),
+    /// See [`KernelSnapshotCreated`].
+    #[serde(rename = "kernel.snapshot.created")]
+    KernelSnapshotCreated(KernelSnapshotCreated),
+    /// See [`KernelRestored`].
+    #[serde(rename = "kernel.restored")]
+    KernelRestored(KernelRestored),
 }
 
 impl DomainEvent {
@@ -1291,6 +1465,10 @@ impl DomainEvent {
             Self::PolicyRuleRevoked(_) => "policy.rule.revoked",
             Self::TurnResumed(_) => "turn.resumed",
             Self::TurnWaiting(_) => "turn.waiting",
+            Self::KernelStarted(_) => "kernel.started",
+            Self::KernelEnded(_) => "kernel.ended",
+            Self::KernelSnapshotCreated(_) => "kernel.snapshot.created",
+            Self::KernelRestored(_) => "kernel.restored",
         }
     }
 
@@ -1326,6 +1504,7 @@ impl DomainEvent {
             Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
+            Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
             Self::ChangeSetCreated(e) => {
                 return std::iter::once(e.diff_artifact_id)
                     .chain(e.test_artifact_ids.iter().copied())
@@ -1628,6 +1807,36 @@ mod tests {
                 turn_id: TurnId::generate(),
                 approval_ids: vec![ApprovalRequestId::generate()],
             }),
+            DomainEvent::KernelStarted(KernelStarted {
+                kernel_id: KernelId::generate(),
+                session_id: SessionId::generate(),
+                agent_id: AgentId::generate(),
+                workspace_id: WorkspaceId::generate(),
+                process_id: ProcessId::generate(),
+                runtime_id: "blake3:00".into(),
+                runtime_version: "3.13.7".into(),
+                package_fingerprint: "blake3:11".into(),
+                protocol_version: "1.0".into(),
+            }),
+            DomainEvent::KernelEnded(KernelEnded {
+                kernel_id: KernelId::generate(),
+                reason: KernelEndReason::Crashed,
+            }),
+            DomainEvent::KernelSnapshotCreated(KernelSnapshotCreated {
+                snapshot_id: KernelSnapshotId::generate(),
+                kernel_id: KernelId::generate(),
+                artifact_id: ArtifactId::generate(),
+                variables: vec!["x".into()],
+                variable_count: 1,
+                skipped: Vec::new(),
+                skipped_count: 0,
+            }),
+            DomainEvent::KernelRestored(KernelRestored::new(
+                KernelId::generate(),
+                KernelSnapshotId::generate(),
+                &["x".to_owned()],
+                &[],
+            )),
         ]
     }
 
@@ -1706,11 +1915,15 @@ mod tests {
                 DomainEvent::PolicyRuleRevoked(_) => 42,
                 DomainEvent::TurnResumed(_) => 43,
                 DomainEvent::TurnWaiting(_) => 44,
+                DomainEvent::KernelStarted(_) => 45,
+                DomainEvent::KernelEnded(_) => 46,
+                DomainEvent::KernelSnapshotCreated(_) => 47,
+                DomainEvent::KernelRestored(_) => 48,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 45);
+        assert_eq!(listed.len(), 49);
     }
 
     #[test]
@@ -1734,8 +1947,9 @@ mod tests {
         // Event model: the sixteen events, and the seventeen authority, trust,
         // broker-decision, operation-authorization, process, sandbox and
         // structured-output rows now writes, and the ten workspace, change-set,
-        // rule-withdrawal, turn-waiting and turn-resumption rows.
-        assert_eq!(all_variants().len(), 45);
+        // rule-withdrawal, turn-waiting and turn-resumption rows, and the four
+        // kernel rows.
+        assert_eq!(all_variants().len(), 49);
     }
 
     #[test]
@@ -1789,6 +2003,10 @@ mod tests {
                 "inference.invocation.started",
                 "inference.output.rejected",
                 "inference.route.selected",
+                "kernel.ended",
+                "kernel.restored",
+                "kernel.snapshot.created",
+                "kernel.started",
                 "operation.authorized",
                 "operation.completed",
                 "operation.failed",
@@ -1843,6 +2061,7 @@ mod tests {
                         | "changeset"
                         | "process"
                         | "sandbox"
+                        | "kernel"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

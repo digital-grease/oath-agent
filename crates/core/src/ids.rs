@@ -297,6 +297,14 @@ define_id!(
     ProcessId => "process"
 );
 define_id!(
+    /// One run of a session's persistent Python environment.
+    KernelId => "kernel"
+);
+define_id!(
+    /// A saved durable Python namespace.
+    KernelSnapshotId => "ksnapshot"
+);
+define_id!(
     /// One effectful host action with explicit lifecycle.
     OperationId => "operation"
 );
