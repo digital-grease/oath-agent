@@ -9,7 +9,12 @@
 //! its parent is a Git repository with a commit and host Git is installed, and
 //! a copy otherwise (as amended). A view is materialized, its content manifest
 //! stored, and only then recorded, so a record never names a directory that
-//! does not exist.
+//! does not exist. A copy is made in a staging directory; a worktree is made at
+//! its final path, where Git registers it, and recovery removes the
+//! registration of one no record owns.
+//!
+//! A `SNAPSHOT_RO` view is read-only on disk: its files and directories lose
+//! their write bits once it is materialized, and it is never finalized.
 //!
 //! # Change sets
 //!
@@ -23,28 +28,43 @@
 //! # Publishing is all-or-nothing
 //!
 //! [`WorkspaceService::publish`] needs an [`Authorization`] for
-//! `workspace.publish`, bound to an operation, and then:
+//! `workspace.publish`, bound to an operation, and the `operation.authorized`
+//! that journaled it, and then:
 //!
 //! 1. judges every path against the target as it is now: a path still at its
 //!    base is safe, one already at its desired content is applied, and anything
 //!    else is a conflict. A conflict now publishes nothing and records
 //!    `changeset.conflicted`;
-//! 2. stores what is there, and writes the journal with those backups before
-//!    any file changes (`changeset.publish.started`);
-//! 3. writes each file through a temporary file and a rename, so a file is
-//!    always either old or new;
+//! 2. stores what is there, content and permissions, and writes the journal
+//!    with those backups before any file changes (`changeset.publish.started`);
+//! 3. removes what the change set deletes, then writes each file through a
+//!    temporary file and a rename, so a file is always either old or new;
 //! 4. records `changeset.published`.
 //!
-//! An interruption between 2 and 4, a crash or a write that failed, is
-//! reconciled by [`WorkspaceService::recover`] (or at once, for a failed
-//! write): completed if every file not yet written still matches its base,
-//! and otherwise undone from the backups and recorded `CONFLICTED`. Whether a
-//! file was written is read from the file, so nothing is recorded per file.
+//! Every event of one publish carries the same correlation, made from its
+//! journal's identity, and names the target as its workspace, so a publish is
+//! found from its target.
+//!
+//! Deletions come first so that a change set may turn a directory into a file
+//! or a file into a directory: a directory the change set's own deletions
+//! empty is where a file may go, and a file it deletes is where a directory
+//! may. A written file keeps the permissions its target had, and changes only
+//! its executable bit, and only when the change set changed it.
+//!
+//! A write that fails part way is undone at once: what was written is restored
+//! from the backups and the change set is recorded `CONFLICTED`. A crash
+//! between 2 and 4 is reconciled by [`WorkspaceService::recover`]: completed if
+//! every file not yet written still matches its base, and otherwise undone
+//! the same way. Whether a file was written is read from the file, so nothing
+//! is recorded per file. Only a journal that can be neither completed nor
+//! undone stops a recovery.
 //!
 //! A path in the target is followed only through real directories. A link or
 //! a file standing where the change set needs a directory makes that path a
 //! conflict, so a publish never writes through a link the target gained after
-//! the view was made.
+//! the view was made and before it was judged. Writing through directory
+//! handles, so that a link swapped in after the judgement is not followed
+//! either, is carried forward to the milestone that gives publishing a caller.
 
 mod copy;
 pub mod diff;
@@ -56,15 +76,18 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use oath_core::artifact::{ArtifactKind, ContentDigest};
 use oath_core::capability::Capability;
 use oath_core::event::{
     ChangeSetConflicted, ChangeSetCreated, ChangeSetPublishStarted, ChangeSetPublished,
-    ChangeSetRejected, DomainEvent, NewEvent, StreamRef, WorkspaceCreated, WorkspaceEnded,
+    ChangeSetRejected, DomainEvent, NewEvent, NewEventBuilder, StreamRef, WorkspaceCreated,
+    WorkspaceEnded,
 };
 use oath_core::ids::{
-    AgentId, ArtifactId, ChangeSetId, EventId, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, ArtifactId, ChangeSetId, CorrelationId, EventId, PrincipalId, PublishJournalId,
+    SessionId, TaskId, WorkspaceId,
 };
 use oath_core::sensitivity::RetentionClass;
 use oath_core::time::Clock;
@@ -162,8 +185,12 @@ pub struct RecoveryReport {
     pub rolled_back: Vec<ChangeSetId>,
     /// Views whose directory was gone.
     pub lost: Vec<WorkspaceId>,
-    /// Views whose base manifest could not be read.
+    /// Views whose base manifest is missing or does not decode.
     pub corrupt: Vec<WorkspaceId>,
+    /// Views whose base manifest could not be read this time, for a reason
+    /// that says nothing about the manifest itself, such as a permission or
+    /// an I/O error. Left as they are for the next start.
+    pub unverified: Vec<WorkspaceId>,
     /// Directories removed because no live view owns them.
     pub removed_directories: usize,
 }
@@ -292,10 +319,12 @@ impl WorkspaceService {
         let (backend, commit) = match worktree {
             Some((git, commit)) => {
                 // A worktree is registered at its final path, so it is made
-                // there; a failure removes it and forgets the registration.
+                // there; a failure forgets that registration and removes it.
                 if let Err(error) = git.materialize(&source, &dir, &commit) {
+                    if let Err(forget) = git.forget_worktree(&source, &dir) {
+                        tracing::warn!(%forget, "a worktree registration could not be removed");
+                    }
                     remove_dir(&dir);
-                    let _ = git.prune(&source);
                     return Err(error.into());
                 }
                 (WorkspaceBackendKind::GitWorktree, Some(commit))
@@ -313,6 +342,11 @@ impl WorkspaceService {
         };
 
         let recorded = (|| {
+            // "no writes" is enforced on disk, before anything is recorded, so
+            // no view is ever recorded writable by mistake.
+            if mode == WorkspaceMode::SnapshotRo {
+                make_read_only(&dir)?;
+            }
             let manifest = manifest::scan(&dir)?;
             manifest.validate().map_err(StoreError::from)?;
             let manifest_id = self.store_durable(
@@ -386,10 +420,10 @@ impl WorkspaceService {
     /// # Errors
     ///
     /// Returns [`WorkspaceError::Refused`] for a view that is not
-    /// `OVERLAY_RW` (a snapshot is read-only, and an ephemeral view is not
-    /// published), [`WorkspaceError::Unpublishable`] when nothing changed or a
-    /// change touches something that is not a regular file, and the error that
-    /// stopped it being recorded.
+    /// `OVERLAY_RW` (a snapshot is read-only, and an ephemeral view is not published),
+    /// [`WorkspaceError::Unpublishable`] when nothing changed or a change touches
+    /// something that is not a regular file, and the error that stopped it being
+    /// recorded.
     pub fn finalize(
         &self,
         view_id: WorkspaceId,
@@ -397,6 +431,11 @@ impl WorkspaceService {
         by: &Attribution,
     ) -> WorkspaceResult<WorkspaceChangeSet> {
         let view = self.live(view_id)?;
+        if view.mode == WorkspaceMode::SnapshotRo {
+            return Err(refused(
+                "a SNAPSHOT_RO view is read-only and is never made into a change set",
+            ));
+        }
         if view.mode != WorkspaceMode::OverlayRw {
             return Err(refused(
                 "only an OVERLAY_RW view is made into a change set: a snapshot is read-only \
@@ -571,8 +610,8 @@ impl WorkspaceService {
     /// Publish a change set into its target, all or nothing (module
     /// documentation).
     ///
-    /// `caused_by` is the event the publish follows, normally the
-    /// `operation.authorized` the caller journaled for it.
+    /// `caused_by` is the `operation.authorized` the caller journaled for the
+    /// publish, which `changeset.publish.started` names as its cause.
     ///
     /// # Errors
     ///
@@ -580,12 +619,13 @@ impl WorkspaceService {
     /// cover `workspace.publish`, [`WorkspaceError::Refused`] if it is bound to
     /// no operation or the change set cannot be published from where it is,
     /// and the error that stopped it. A write that failed part way has
-    /// already been reconciled when this returns.
+    /// already been undone when this returns, and is reported as
+    /// [`PublishOutcome::Conflicted`].
     pub fn publish(
         &self,
         authorization: Authorization,
         changeset_id: ChangeSetId,
-        caused_by: Option<EventId>,
+        caused_by: EventId,
     ) -> WorkspaceResult<PublishOutcome> {
         self.publish_inner(authorization, changeset_id, caused_by, None)
     }
@@ -602,16 +642,17 @@ impl WorkspaceService {
         &self,
         authorization: Authorization,
         changeset_id: ChangeSetId,
+        caused_by: EventId,
         files: usize,
     ) -> WorkspaceResult<PublishOutcome> {
-        self.publish_inner(authorization, changeset_id, None, Some(files))
+        self.publish_inner(authorization, changeset_id, caused_by, Some(files))
     }
 
     fn publish_inner(
         &self,
         authorization: Authorization,
         changeset_id: ChangeSetId,
-        caused_by: Option<EventId>,
+        caused_by: EventId,
         stop_after: Option<usize>,
     ) -> WorkspaceResult<PublishOutcome> {
         authorization.require(&[publish_capability()])?;
@@ -625,7 +666,6 @@ impl WorkspaceService {
             task_id: Some(context.task_id),
             agent_id: Some(context.agent_id),
         };
-        let cause = caused_by.unwrap_or(binding.requested_by);
 
         let changeset = self.changeset(changeset_id)?;
         if !matches!(
@@ -643,16 +683,18 @@ impl WorkspaceService {
             ));
         }
         let dir = self.directory(&target);
+        // The journal's identity is chosen first: the publish's correlation is
+        // made from it, and a conflict found before any journal is written is
+        // still one publish's event.
+        let journal_id: PublishJournalId = self.writer.ids().next();
+        let publish = PublishTag::new(journal_id, target.id);
 
-        let dispositions = changeset
-            .file_changes
-            .iter()
-            .map(|change| disposition(&dir, change))
-            .collect::<std::io::Result<Vec<_>>>()?;
+        let executable_changes = self.executable_changes(&changeset)?;
+        let dispositions = dispositions(&dir, &changeset, &executable_changes)?;
         let foreign = foreign_paths(&changeset, &dispositions);
         if !foreign.is_empty() {
             self.commit(
-                self.event(
+                publish.event(self.event_builder(
                     StreamRef::workspace(changeset.source_workspace_id),
                     DomainEvent::ChangeSetConflicted(ChangeSetConflicted::new(
                         changeset_id,
@@ -660,8 +702,8 @@ impl WorkspaceService {
                         &foreign,
                     )),
                     &by,
-                    Some(cause),
-                ),
+                    Some(caused_by),
+                )),
                 vec![StateMutation::ConflictChangeSet {
                     changeset_id,
                     journal_id: None,
@@ -674,21 +716,25 @@ impl WorkspaceService {
         let mut backups = Vec::with_capacity(changeset.file_changes.len());
         for change in &changeset.file_changes {
             let path = dir.join(&change.path);
-            let backup_artifact_id = match manifest::file_state(&path)? {
-                FileState::File { .. } => Some(self.store_durable(
-                    &std::fs::read(&path)?,
-                    ArtifactKind::Blob,
-                    "application/octet-stream",
-                )?),
-                FileState::Absent | FileState::Other => None,
+            let (backup_artifact_id, mode) = match reach(&dir, &change.path)? {
+                Reach::Real(FileState::File { .. }) => (
+                    Some(self.store_durable(
+                        &std::fs::read(&path)?,
+                        ArtifactKind::Blob,
+                        "application/octet-stream",
+                    )?),
+                    Some(std::fs::symlink_metadata(&path)?.permissions().mode() & MODE_BITS),
+                ),
+                _ => (None, None),
             };
             backups.push(PublishBackup {
                 path: change.path.clone(),
                 backup_artifact_id,
+                mode,
             });
         }
         let journal = PublishJournal {
-            id: self.writer.ids().next(),
+            id: journal_id,
             changeset_id,
             target_workspace_id: target.id,
             operation_id: binding.operation_id,
@@ -698,7 +744,7 @@ impl WorkspaceService {
             ended_at: None,
         };
         self.commit(
-            self.event(
+            publish.event(self.event_builder(
                 StreamRef::workspace(changeset.source_workspace_id),
                 DomainEvent::ChangeSetPublishStarted(ChangeSetPublishStarted {
                     changeset_id,
@@ -706,22 +752,25 @@ impl WorkspaceService {
                     operation_id: binding.operation_id,
                 }),
                 &by,
-                Some(cause),
-            ),
+                Some(caused_by),
+            )),
             vec![StateMutation::StartPublish(Box::new(journal.clone()))],
         )?;
 
         let mut written = 0;
-        for (change, disposition) in changeset.file_changes.iter().zip(&dispositions) {
-            if *disposition != Disposition::Unwritten {
+        for index in application_order(&changeset) {
+            if dispositions[index] != Disposition::Unwritten {
                 continue;
             }
             if stop_after == Some(written) {
                 return Ok(PublishOutcome::Interrupted);
             }
-            if let Err(error) = self.apply(&dir, change) {
-                tracing::warn!(%error, "a publish write failed; reconciling");
-                return self.reconcile(&journal, &by);
+            let change = &changeset.file_changes[index];
+            if let Err(error) = self.apply(&dir, change, executable_changes[index]) {
+                // Undone here, where it failed, rather than left for a recovery
+                // that would meet the same failure.
+                tracing::warn!(%error, "a publish write failed; undoing the publish");
+                return self.undo(&changeset, &journal, &by, vec![change.path.clone()]);
             }
             written += 1;
         }
@@ -738,67 +787,111 @@ impl WorkspaceService {
         let changeset = self.changeset(journal.changeset_id)?;
         let target = self.get(journal.target_workspace_id)?;
         let dir = self.directory(&target);
-        let dispositions = changeset
-            .file_changes
-            .iter()
-            .map(|change| disposition(&dir, change))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let foreign = foreign_paths(&changeset, &dispositions);
+        remove_temporaries(&dir, &changeset);
+        // A source whose base cannot be read leaves the executable bits as
+        // the target has them; it does not leave the journal open.
+        let executable_changes = self.executable_changes(&changeset).unwrap_or_else(|error| {
+            tracing::warn!(%error, "a change set's base cannot be read; keeping target modes");
+            vec![false; changeset.file_changes.len()]
+        });
+        let dispositions = dispositions(&dir, &changeset, &executable_changes)?;
+        let mut foreign = foreign_paths(&changeset, &dispositions);
 
         if foreign.is_empty() {
-            for (change, disposition) in changeset.file_changes.iter().zip(&dispositions) {
-                if *disposition == Disposition::Unwritten {
-                    self.apply(&dir, change)?;
+            let mut failed = None;
+            for index in application_order(&changeset) {
+                if dispositions[index] != Disposition::Unwritten {
+                    continue;
+                }
+                let change = &changeset.file_changes[index];
+                if let Err(error) = self.apply(&dir, change, executable_changes[index]) {
+                    tracing::warn!(%error, "an interrupted publish cannot be completed; undoing it");
+                    failed = Some(change.path.clone());
+                    break;
                 }
             }
-            self.complete(&changeset, journal, by)?;
-            return Ok(PublishOutcome::Published);
+            match failed {
+                None => {
+                    self.complete(&changeset, journal, by)?;
+                    return Ok(PublishOutcome::Published);
+                }
+                Some(path) => foreign.push(path),
+            }
+        }
+        self.undo(&changeset, journal, by, foreign)
+    }
+
+    /// Restore what this publish wrote, and nothing else, then record the
+    /// change set `CONFLICTED` over `paths` and close the journal.
+    ///
+    /// A path that matches neither side is someone else's, and is left as
+    /// they left it. Files written are restored before files deleted, so that
+    /// a file standing where a directory was is gone before the directory's
+    /// files come back.
+    fn undo(
+        &self,
+        changeset: &WorkspaceChangeSet,
+        journal: &PublishJournal,
+        by: &Attribution,
+        paths: Vec<String>,
+    ) -> WorkspaceResult<PublishOutcome> {
+        let target = self.get(journal.target_workspace_id)?;
+        let dir = self.directory(&target);
+        let unchanged = vec![false; changeset.file_changes.len()];
+        let dispositions = dispositions(&dir, changeset, &unchanged)?;
+        let backup_of = |path: &str| journal.backups.iter().find(|b| b.path == path);
+        let written: Vec<&FileChange> = changeset
+            .file_changes
+            .iter()
+            .zip(&dispositions)
+            .filter(|(_, d)| **d == Disposition::Written)
+            .map(|(c, _)| c)
+            .collect();
+
+        for change in written.iter().filter(|c| c.kind != FileChangeKind::Deleted) {
+            let path = dir.join(&change.path);
+            match backup_of(&change.path).and_then(|b| b.backup_artifact_id.map(|id| (id, b.mode)))
+            {
+                Some((artifact_id, mode)) => {
+                    let content = self.artifacts.get(artifact_id)?;
+                    write_replacing(&path, &content, restored_mode(mode))?;
+                }
+                None => remove_if_present(&path)?,
+            }
+        }
+        for change in written.iter().filter(|c| c.kind == FileChangeKind::Deleted) {
+            let Some((artifact_id, mode)) =
+                backup_of(&change.path).and_then(|b| b.backup_artifact_id.map(|id| (id, b.mode)))
+            else {
+                // It was already gone when the publish began.
+                continue;
+            };
+            let path = dir.join(&change.path);
+            let content = self.artifacts.get(artifact_id)?;
+            if let Some(parent) = path.parent() {
+                create_real_dirs(&dir, parent)?;
+            }
+            write_replacing(&path, &content, restored_mode(mode))?;
         }
 
-        // Undo what this publish wrote, and nothing else: a path that matches
-        // neither side is someone else's, and is left as they left it.
-        let source = self.get(changeset.source_workspace_id)?;
-        let base = self.base_manifest(&source)?;
-        for (change, disposition) in changeset.file_changes.iter().zip(&dispositions) {
-            if *disposition != Disposition::Written {
-                continue;
-            }
-            let backup = journal
-                .backups
-                .iter()
-                .find(|b| b.path == change.path)
-                .and_then(|b| b.backup_artifact_id);
-            let path = dir.join(&change.path);
-            match backup {
-                Some(artifact_id) => {
-                    let content = self.artifacts.get(artifact_id)?;
-                    let executable = base.files.get(&change.path).is_some_and(|e| e.executable);
-                    write_replacing(&path, &content, executable)?;
-                }
-                None => match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
-            }
-        }
+        let publish = PublishTag::new(journal.id, journal.target_workspace_id);
         self.commit(
-            self.event(
+            publish.event(self.event_builder(
                 StreamRef::workspace(changeset.source_workspace_id),
                 DomainEvent::ChangeSetConflicted(ChangeSetConflicted::new(
                     changeset.id,
                     Some(journal.id),
-                    &foreign,
+                    &paths,
                 )),
                 by,
                 None,
-            ),
+            )),
             vec![StateMutation::ConflictChangeSet {
                 changeset_id: changeset.id,
                 journal_id: Some(journal.id),
             }],
         )?;
-        Ok(PublishOutcome::Conflicted { paths: foreign })
+        Ok(PublishOutcome::Conflicted { paths })
     }
 
     fn complete(
@@ -807,8 +900,9 @@ impl WorkspaceService {
         journal: &PublishJournal,
         by: &Attribution,
     ) -> WorkspaceResult<()> {
+        let publish = PublishTag::new(journal.id, journal.target_workspace_id);
         self.commit(
-            self.event(
+            publish.event(self.event_builder(
                 StreamRef::workspace(changeset.source_workspace_id),
                 DomainEvent::ChangeSetPublished(ChangeSetPublished {
                     changeset_id: changeset.id,
@@ -816,7 +910,7 @@ impl WorkspaceService {
                 }),
                 by,
                 None,
-            ),
+            )),
             vec![StateMutation::CompletePublish {
                 changeset_id: changeset.id,
                 journal_id: journal.id,
@@ -825,13 +919,50 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// For each change, whether it changes the file's executable bit from its
+    /// base, read from the source view's base manifest. An addition always
+    /// sets it, and a deletion has none.
+    fn executable_changes(&self, changeset: &WorkspaceChangeSet) -> WorkspaceResult<Vec<bool>> {
+        let source = self.get(changeset.source_workspace_id)?;
+        let base = self.base_manifest(&source)?;
+        Ok(changeset
+            .file_changes
+            .iter()
+            .map(|change| match change.kind {
+                FileChangeKind::Added => true,
+                FileChangeKind::Deleted => false,
+                FileChangeKind::Modified => base
+                    .files
+                    .get(&change.path)
+                    .is_none_or(|entry| Some(entry.executable) != change.executable),
+            })
+            .collect())
+    }
+
     /// Write one change into the target.
-    fn apply(&self, dir: &Path, change: &FileChange) -> WorkspaceResult<()> {
+    ///
+    /// A deletion removes the file. A write replaces it through a temporary
+    /// file, first removing a directory the change set's deletions emptied:
+    /// one with anything else in it fails the write, which the caller undoes.
+    fn apply(
+        &self,
+        dir: &Path,
+        change: &FileChange,
+        executable_changed: bool,
+    ) -> WorkspaceResult<()> {
         let path = dir.join(&change.path);
         if change.kind == FileChangeKind::Deleted {
             return match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                // Already gone, or gone with a parent that is now a file.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(())
+                }
                 Err(error) => Err(error.into()),
             };
         }
@@ -844,22 +975,46 @@ impl WorkspaceService {
         if Some(manifest::hash_bytes(&content)) != change.target_hash {
             return Err(refused("stored content no longer matches its change set"));
         }
+        let executable = change.executable == Some(true);
+        let mode = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                remove_empty_dirs(&path)?;
+                NewMode::Default { executable }
+            }
+            Ok(metadata) if metadata.file_type().is_file() => {
+                // The person's permissions stay; only an executable bit the
+                // change set changed is changed.
+                let current = metadata.permissions().mode() & MODE_BITS;
+                NewMode::Exact(if executable_changed {
+                    with_executable(current, executable)
+                } else {
+                    current
+                })
+            }
+            _ => NewMode::Default { executable },
+        };
         if let Some(parent) = path.parent() {
             create_real_dirs(dir, parent)?;
         }
-        write_replacing(&path, &content, change.executable == Some(true))?;
+        write_replacing(&path, &content, mode)?;
         Ok(())
     }
 
     // ── Recovery ──────────────────────────────────────────────────────────
 
     /// Validate every view, reconcile every interrupted publish, and remove
-    /// directories no live view owns. Run at host start.
+    /// directories no view owns. Run at host start.
+    ///
+    /// A view is ended `LOST` when its directory is gone, and `CORRUPT` only
+    /// when its base manifest is definitely missing or does not decode; a
+    /// failure to read it is not evidence, and the view is left for the next
+    /// start. Recovery never deletes a view's directory: a `CORRUPT` view's
+    /// files stay for a person to inspect.
     ///
     /// # Errors
     ///
-    /// Returns the first error that stopped it. A journal it could not
-    /// reconcile stays open for the next run.
+    /// Returns the first error that stopped it. A journal that could be
+    /// neither completed nor undone stays open for the next run.
     pub fn recover(&self) -> WorkspaceResult<RecoveryReport> {
         let mut report = RecoveryReport::default();
         for journal in changeset_repo::list_open_journals(&self.db.reader()?)? {
@@ -878,25 +1033,44 @@ impl WorkspaceService {
             }
         }
 
-        let mut live = BTreeSet::new();
+        let mut owned = BTreeSet::new();
         for view in workspace_repo::list_live_views(&self.db.reader()?)? {
             let dir = self.directory(&view);
             if !dir.is_dir() {
                 self.end(&view, WorkspaceStatus::Lost, "its directory is gone", None)?;
                 report.lost.push(view.id);
-            } else if self.base_manifest(&view).is_err() {
-                self.end(
-                    &view,
-                    WorkspaceStatus::Corrupt,
-                    "its base manifest cannot be read",
-                    None,
-                )?;
-                report.corrupt.push(view.id);
-                let parent = self.root_of(&view)?;
-                self.remove_view_dir(&dir, view.backend, &parent);
-            } else {
-                live.insert(view.id.to_string());
+                // Its registration names a directory that will never return.
+                self.forget_registration(&view, &dir);
+                continue;
             }
+            owned.insert(view.id.to_string());
+            match self.base_manifest(&view) {
+                Ok(_) => {}
+                Err(error) if definitely_unreadable(&error) => {
+                    self.end(
+                        &view,
+                        WorkspaceStatus::Corrupt,
+                        "its base manifest is missing or does not decode",
+                        None,
+                    )?;
+                    report.corrupt.push(view.id);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        workspace = %view.id,
+                        "a view's base manifest could not be read; leaving it for the next start"
+                    );
+                    report.unverified.push(view.id);
+                }
+            }
+        }
+        // A corrupt view's directory is kept, at this start and every later
+        // one, until a person removes it.
+        for view in
+            workspace_repo::list_views_ended_as(&self.db.reader()?, WorkspaceStatus::Corrupt)?
+        {
+            owned.insert(view.id.to_string());
         }
 
         for entry in std::fs::read_dir(self.views.join(STAGING))? {
@@ -906,7 +1080,12 @@ impl WorkspaceService {
         for entry in std::fs::read_dir(&self.views)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != STAGING && !live.contains(&name) {
+            if name != STAGING && !owned.contains(&name) {
+                // A worktree view made at its final path by a host that
+                // stopped before recording it: its registration goes with it.
+                if let Err(error) = git::forget_by_pointer(&entry.path()) {
+                    tracing::warn!(%error, "an orphaned worktree registration could not be removed");
+                }
                 remove_dir(&entry.path());
                 report.removed_directories += 1;
             }
@@ -971,12 +1150,35 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// Remove a view's directory, and its worktree registration first, while
+    /// its pointer is still there to name it.
     fn remove_view_dir(&self, dir: &Path, backend: WorkspaceBackendKind, root: &Workspace) {
-        remove_dir(dir);
         if backend == WorkspaceBackendKind::GitWorktree
             && let Some(git) = &self.git
+            && let Err(error) = git.forget_worktree(&self.directory(root), dir)
         {
-            let _ = git.prune(&self.directory(root));
+            tracing::warn!(%error, "a worktree registration could not be removed");
+        }
+        remove_dir(dir);
+    }
+
+    /// Remove the worktree registration of a view whose directory is gone.
+    fn forget_registration(&self, view: &Workspace, dir: &Path) {
+        if view.backend != WorkspaceBackendKind::GitWorktree {
+            return;
+        }
+        let Some(git) = &self.git else {
+            return;
+        };
+        let forgotten = self
+            .root_of(view)
+            .map_err(|e| e.to_string())
+            .and_then(|root| {
+                git.forget_worktree(&self.directory(&root), dir)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(error) = forgotten {
+            tracing::warn!(%error, "a lost view's worktree registration could not be removed");
         }
     }
 
@@ -1001,6 +1203,16 @@ impl WorkspaceService {
         by: &Attribution,
         caused_by: Option<EventId>,
     ) -> NewEvent {
+        self.event_builder(stream, payload, by, caused_by).build()
+    }
+
+    fn event_builder(
+        &self,
+        stream: StreamRef,
+        payload: DomainEvent,
+        by: &Attribution,
+        caused_by: Option<EventId>,
+    ) -> NewEventBuilder {
         let mut event =
             NewEvent::builder(stream, self.clock.now(), payload).principal(by.principal_id);
         if let Some(session_id) = by.session_id {
@@ -1015,7 +1227,7 @@ impl WorkspaceService {
         if let Some(cause) = caused_by {
             event = event.caused_by(cause);
         }
-        event.build()
+        event
     }
 
     fn commit(&self, event: NewEvent, mutations: Vec<StateMutation>) -> WorkspaceResult<EventId> {
@@ -1106,11 +1318,110 @@ fn bounded(reason: &str) -> String {
     crate::capability::truncate_on_char_boundary(reason, MAX_REASON_BYTES).to_owned()
 }
 
+/// Remove a workspace directory. A read-only snapshot's directories are made
+/// writable again first, since a directory without its write bit cannot have
+/// its entries removed.
 fn remove_dir(dir: &Path) {
-    if let Err(error) = std::fs::remove_dir_all(dir)
+    let removed = match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_writable(dir);
+            std::fs::remove_dir_all(dir)
+        }
+        other => other,
+    };
+    if let Err(error) = removed
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(%error, "a workspace directory could not be removed");
+    }
+}
+
+/// Take the write bits from every file and directory under `dir`, and from
+/// `dir`, following no link.
+fn make_read_only(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            make_read_only(&entry.path())?;
+        } else if kind.is_file() {
+            strip_write_bits(&entry.path())?;
+        }
+    }
+    strip_write_bits(dir)
+}
+
+fn strip_write_bits(path: &Path) -> std::io::Result<()> {
+    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & MODE_BITS;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222))
+}
+
+/// Give every directory under `dir`, and `dir`, back its owner's bits, so it
+/// can be emptied. Best effort: what cannot be changed is left for the
+/// removal to report.
+fn make_writable(dir: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !metadata.file_type().is_dir() {
+        return;
+    }
+    let mode = metadata.permissions().mode() & MODE_BITS;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                make_writable(&entry.path());
+            }
+        }
+    }
+}
+
+/// Whether a failure to read a view's base manifest says the manifest itself
+/// is gone or damaged, which is what makes a view `CORRUPT`. A permission or an
+/// I/O failure says nothing about the manifest, and is not evidence.
+fn definitely_unreadable(error: &WorkspaceError) -> bool {
+    match error {
+        // No manifest recorded, or one that does not decode.
+        WorkspaceError::Refused { .. } | WorkspaceError::Unpublishable { .. } => true,
+        WorkspaceError::Store(store) => match store {
+            StoreError::NotFound { .. }
+            | StoreError::ArtifactCorrupt { .. }
+            | StoreError::ArtifactPurged { .. }
+            | StoreError::Domain(_) => true,
+            StoreError::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The permission bits a publish reads and writes: the file mode without its
+/// type.
+const MODE_BITS: u32 = 0o7777;
+
+/// One publish's tag on its events: the correlation every one of them carries,
+/// made from the journal's identity, and the target as the workspace they
+/// concern.
+#[derive(Debug, Clone, Copy)]
+struct PublishTag {
+    correlation: CorrelationId,
+    target: WorkspaceId,
+}
+
+impl PublishTag {
+    const fn new(journal_id: PublishJournalId, target: WorkspaceId) -> Self {
+        Self {
+            correlation: CorrelationId::from_uuid(journal_id.as_uuid()),
+            target,
+        }
+    }
+
+    fn event(self, builder: NewEventBuilder) -> NewEvent {
+        builder
+            .correlated_with(self.correlation)
+            .workspace(self.target)
+            .build()
     }
 }
 
@@ -1125,34 +1436,144 @@ enum Disposition {
     Foreign,
 }
 
-fn disposition(dir: &Path, change: &FileChange) -> std::io::Result<Disposition> {
-    if !through_real_dirs(dir, &change.path)? {
-        return Ok(Disposition::Foreign);
-    }
-    let state = manifest::file_state(&dir.join(&change.path))?;
-    let desired = match change.kind {
-        FileChangeKind::Deleted => matches!(state, FileState::Absent),
-        _ => matches!(
-            &state,
-            FileState::File { hash, executable }
-                if Some(hash) == change.target_hash.as_ref()
-                    && Some(*executable) == change.executable
-        ),
-    };
-    if desired {
-        return Ok(Disposition::Written);
-    }
-    let base = match change.kind {
-        FileChangeKind::Added => matches!(state, FileState::Absent),
-        _ => {
-            matches!(&state, FileState::File { hash, .. } if Some(hash) == change.base_hash.as_ref())
+/// How a path in the target is reached from the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reach {
+    /// Through real directories, or not at all because one is missing; what
+    /// is at the path, `Absent` when a directory on the way is missing.
+    Real(FileState),
+    /// Through a regular file standing where a directory is needed, at this
+    /// workspace-relative path.
+    ThroughFile(String),
+    /// Through a link or anything else that is not a directory.
+    ThroughOther,
+}
+
+fn reach(dir: &Path, path: &str) -> std::io::Result<Reach> {
+    let mut current = dir.to_path_buf();
+    let mut components: Vec<&str> = path.split('/').collect();
+    components.pop();
+    let mut walked = Vec::new();
+    for component in components {
+        current.push(component);
+        walked.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.file_type().is_file() => {
+                return Ok(Reach::ThroughFile(walked.join("/")));
+            }
+            Ok(_) => return Ok(Reach::ThroughOther),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Reach::Real(FileState::Absent));
+            }
+            Err(error) => return Err(error),
         }
-    };
-    Ok(if base {
-        Disposition::Unwritten
-    } else {
-        Disposition::Foreign
-    })
+    }
+    Ok(Reach::Real(manifest::file_state(&dir.join(path))?))
+}
+
+/// Every change's disposition. Deletions are judged first, because what they
+/// remove is what the other changes may stand on: a file the change set
+/// deletes may be where a directory goes, and a directory its deletions empty
+/// may be where a file goes.
+///
+/// `executable_changes` says, per change, whether the change set changed the
+/// file's executable bit; one it did not change is not part of whether the
+/// file is already written, because a publish keeps the target's own.
+fn dispositions(
+    dir: &Path,
+    changeset: &WorkspaceChangeSet,
+    executable_changes: &[bool],
+) -> std::io::Result<Vec<Disposition>> {
+    let changes = &changeset.file_changes;
+    let mut out = vec![Disposition::Foreign; changes.len()];
+    let mut removed = BTreeSet::new();
+    for (index, change) in changes.iter().enumerate() {
+        if change.kind != FileChangeKind::Deleted {
+            continue;
+        }
+        out[index] = match reach(dir, &change.path)? {
+            Reach::ThroughOther => Disposition::Foreign,
+            // Nothing can be at a path whose parent is a file.
+            Reach::ThroughFile(_) | Reach::Real(FileState::Absent) => Disposition::Written,
+            Reach::Real(FileState::File { hash, .. })
+                if Some(&hash) == change.base_hash.as_ref() =>
+            {
+                Disposition::Unwritten
+            }
+            Reach::Real(_) => Disposition::Foreign,
+        };
+        if out[index] != Disposition::Foreign {
+            removed.insert(change.path.clone());
+        }
+    }
+    for (index, change) in changes.iter().enumerate() {
+        if change.kind == FileChangeKind::Deleted {
+            continue;
+        }
+        let state = match reach(dir, &change.path)? {
+            Reach::Real(state) => state,
+            Reach::ThroughFile(file) if removed.contains(&file) => FileState::Absent,
+            Reach::ThroughFile(_) | Reach::ThroughOther => {
+                out[index] = Disposition::Foreign;
+                continue;
+            }
+        };
+        out[index] = match state {
+            FileState::File { hash, executable }
+                if Some(&hash) == change.target_hash.as_ref()
+                    && (!executable_changes[index] || Some(executable) == change.executable) =>
+            {
+                Disposition::Written
+            }
+            FileState::File { hash, .. }
+                if change.kind == FileChangeKind::Modified
+                    && Some(&hash) == change.base_hash.as_ref() =>
+            {
+                Disposition::Unwritten
+            }
+            FileState::Absent if change.kind == FileChangeKind::Added => Disposition::Unwritten,
+            FileState::Directory
+                if change.kind == FileChangeKind::Added
+                    && vacated(&dir.join(&change.path), &change.path, &removed)? =>
+            {
+                Disposition::Unwritten
+            }
+            _ => Disposition::Foreign,
+        };
+    }
+    Ok(out)
+}
+
+/// Whether the directory at `path` holds nothing but directories and files in
+/// `removed`, so the change set's own deletions leave it empty.
+fn vacated(path: &Path, relative: &str, removed: &BTreeSet<String>) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        let child = format!("{relative}/{name}");
+        let kind = entry.file_type()?;
+        let gone = if kind.is_dir() {
+            vacated(&entry.path(), &child, removed)?
+        } else {
+            kind.is_file() && removed.contains(&child)
+        };
+        if !gone {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The order changes are applied in: every deletion, then every write, each in
+/// path order.
+fn application_order(changeset: &WorkspaceChangeSet) -> Vec<usize> {
+    let changes = &changeset.file_changes;
+    let deletions = (0..changes.len()).filter(|i| changes[*i].kind == FileChangeKind::Deleted);
+    let writes = (0..changes.len()).filter(|i| changes[*i].kind != FileChangeKind::Deleted);
+    deletions.chain(writes).collect()
 }
 
 fn foreign_paths(changeset: &WorkspaceChangeSet, dispositions: &[Disposition]) -> Vec<String> {
@@ -1163,25 +1584,6 @@ fn foreign_paths(changeset: &WorkspaceChangeSet, dispositions: &[Disposition]) -
         .filter(|(_, d)| **d == Disposition::Foreign)
         .map(|(c, _)| c.path.clone())
         .collect()
-}
-
-/// Whether every existing directory component of `path` below `dir` is a
-/// real directory. A link or a file where a directory is needed is a target
-/// that moved under the change set.
-fn through_real_dirs(dir: &Path, path: &str) -> std::io::Result<bool> {
-    let mut current = dir.to_path_buf();
-    let mut components: Vec<&str> = path.split('/').collect();
-    components.pop();
-    for component in components {
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
 }
 
 /// Create `path` and its parents below `root` as real directories.
@@ -1204,25 +1606,143 @@ fn create_real_dirs(root: &Path, path: &Path) -> WorkspaceResult<()> {
     Ok(())
 }
 
+/// Remove the directory at `path` and the directories in it, refusing to
+/// remove anything else: a file still in it is not this change set's to
+/// remove.
+fn remove_empty_dirs(path: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?;
+        }
+    }
+    std::fs::remove_dir(path)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove temporary files a crashed publish left beside the paths of
+/// `changeset`. Only regular files with this module's temporary prefix are
+/// removed, and a failure is only logged.
+fn remove_temporaries(dir: &Path, changeset: &WorkspaceChangeSet) {
+    let parents: BTreeSet<PathBuf> = changeset
+        .file_changes
+        .iter()
+        .filter_map(|c| dir.join(&c.path).parent().map(Path::to_path_buf))
+        .collect();
+    for parent in parents {
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let ours = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(TEMPORARY_PREFIX));
+            if ours
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && let Err(error) = std::fs::remove_file(entry.path())
+            {
+                tracing::warn!(%error, "a publish's temporary file could not be removed");
+            }
+        }
+    }
+}
+
+/// The permissions a file is written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewMode {
+    /// Exactly these permission bits.
+    Exact(u32),
+    /// What the host gives a new file, executable where it can be read if
+    /// `executable`.
+    Default {
+        /// Whether to set the executable bits.
+        executable: bool,
+    },
+}
+
+/// The mode a rollback restores: the one recorded with the backup, or, for a
+/// journal written before modes were recorded, the host's default.
+const fn restored_mode(mode: Option<u32>) -> NewMode {
+    match mode {
+        Some(mode) => NewMode::Exact(mode),
+        None => NewMode::Default { executable: false },
+    }
+}
+
+/// `mode` with its executable bits set where it can be read, or cleared.
+const fn with_executable(mode: u32, executable: bool) -> u32 {
+    if executable {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    }
+}
+
+/// The prefix of a publish's temporary files.
+const TEMPORARY_PREFIX: &str = ".oath-publish.";
+
+/// Distinguishes this process's temporary files from one another.
+static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
+
 /// Replace the file at `path` with `content`, through a temporary file in the
 /// same directory and a rename, so the file is always either old or new.
-fn write_replacing(path: &Path, content: &[u8], executable: bool) -> std::io::Result<()> {
+///
+/// The temporary file is named for this process and attempt, not for the
+/// file, so a long name cannot make it too long to create, and one a crashed
+/// host left behind is never in the way: recovery removes it
+/// ([`remove_temporaries`]). The directory is synchronized after the rename,
+/// so a recorded publish is not undone by a power loss.
+fn write_replacing(path: &Path, content: &[u8], mode: NewMode) -> std::io::Result<()> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = directory.join(format!(".oath-publish.{name}.{}", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    let mut tries = 0;
+    let (temporary, mut file) = loop {
+        tries += 1;
+        if tries > 64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "no free name for a publish's temporary file",
+            ));
+        }
+        let attempt = TEMPORARIES.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            "{TEMPORARY_PREFIX}{}.{attempt}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temporary)?;
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
         file.write_all(content)?;
         file.sync_all()?;
-        let mode = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))?;
-        std::fs::rename(&temporary, path)
+        let bits = match mode {
+            NewMode::Exact(bits) => bits,
+            NewMode::Default { executable } => {
+                let created = file.metadata()?.permissions().mode() & MODE_BITS;
+                if executable {
+                    with_executable(created, true)
+                } else {
+                    created
+                }
+            }
+        };
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(bits))?;
+        std::fs::rename(&temporary, path)?;
+        std::fs::File::open(directory)?.sync_all()
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

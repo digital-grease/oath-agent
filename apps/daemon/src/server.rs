@@ -46,8 +46,8 @@ use oath_protocol::command::{
     PolicyExplainResult, Request, Response, SessionAttachParams, SessionAttachResult,
     SessionCancelParams, SessionCreateParams, SessionCreateResult, SessionDetachParams,
     SessionListParams, SessionListResult, SessionPromptParams, SessionPromptResult,
-    TaskInspectParams, TaskInspectResult, WorkspaceTrustParams, WorkspaceTrustResult,
-    WorkspaceUntrustResult,
+    SessionResumeParams, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
+    WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -380,6 +380,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown.clone());
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
+        self.resume_what_waited();
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
@@ -867,8 +868,44 @@ impl Daemon {
                 if let Some(worker) = self.registry.running(session_id) {
                     let stopped = worker.cancel();
                     tracing::info!(%session_id, stopped, "cancelled at a client's request");
+                } else if session_repo::get(&self.db.reader()?, session_id)?.is_some() {
+                    // A turn waiting on an approval runs on no worker, so a
+                    // signal would reach nothing. It is ended here, its
+                    // questions withdrawn, through the session's worker so it
+                    // cannot race a resumption.
+                    let worker = self.registry.worker_for(session_id);
+                    let runtime = Arc::clone(&self.runtime);
+                    let ended = worker
+                        .run_turn(Cancellation::new(), |_| async move {
+                            runtime.cancel_waiting(session_id).await
+                        })
+                        .await;
+                    self.registry.release(session_id);
+                    if ended?.is_some() {
+                        tracing::info!(%session_id, "a waiting turn was cancelled");
+                    }
                 }
                 Ok((Response::SessionCancel, None))
+            }
+
+            Request::SessionResume(SessionResumeParams { session_id }) => {
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Through the session's worker, behind anything it is doing,
+                // as a prompt is. A turn still waiting on an answer, or none
+                // waiting, is refused with the runtime's reason, which names
+                // the approvals.
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let resumed = worker
+                    .run_turn(Cancellation::new(), |cancellation| async move {
+                        runtime.resume(session_id, cancellation).await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                resumed?;
+                Ok((Response::SessionResume, None))
             }
 
             Request::TaskInspect(TaskInspectParams { task_id }) => {
@@ -962,6 +999,33 @@ impl Daemon {
         }
     }
 
+    /// At start: expire every question past its time, then resume every
+    /// waiting turn none of whose questions is still pending. An answer given
+    /// while no daemon ran, or an expiry, would otherwise strand the turn until
+    /// someone thought to resume it.
+    ///
+    /// In the background, each through its session's worker. A failure is
+    /// logged and the turn left waiting: `session.resume` can try again.
+    fn resume_what_waited(self: &Arc<Self>) {
+        match self.runtime.expire_lapsed_approvals() {
+            Ok(expired) if !expired.is_empty() => {
+                tracing::info!(count = expired.len(), "expired approvals past their time");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not expire lapsed approvals"),
+        }
+        let sessions = match self.runtime.resumable_sessions() {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(%error, "could not find waiting turns to resume");
+                return;
+            }
+        };
+        for session_id in sessions {
+            self.resume_in_background(session_id);
+        }
+    }
+
     /// Resume the turn an answered approval was holding, once nothing else
     /// it raised is still unanswered.
     ///
@@ -981,6 +1045,12 @@ impl Daemon {
         let Ok(Some(session_id)) = session_id else {
             return;
         };
+        self.resume_in_background(session_id);
+    }
+
+    /// Resume `session_id`'s waiting turn through its worker, in the
+    /// background. A refusal means it still waits, or nothing does.
+    fn resume_in_background(self: &Arc<Self>, session_id: SessionId) {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             let worker = daemon.registry.worker_for(session_id);
@@ -1318,7 +1388,7 @@ fn result_of(response: &Response) -> serde_json::Value {
 const fn starts_work(method: Method) -> bool {
     matches!(
         method,
-        Method::SessionCreate | Method::SessionPrompt | Method::SessionFork
+        Method::SessionCreate | Method::SessionPrompt | Method::SessionResume | Method::SessionFork
     )
 }
 

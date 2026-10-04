@@ -133,18 +133,7 @@ impl CapabilityContext {
         broker: &dyn CapabilityBroker,
         capability: &Capability,
     ) -> CapabilityResult<oath_core::ids::GrantId> {
-        let request = CapabilityRequest {
-            principal_id: self.principal_id,
-            agent_id: self.agent_id,
-            task_id: self.task_id,
-            session_id: Some(self.session_id),
-            workspace_id: Some(self.workspace_id),
-            capability: capability.clone(),
-            resource_scope: ResourceScope::Workspace {
-                workspace_id: self.workspace_id,
-            },
-            operation: self.operation,
-        };
+        let request = self.request_for(capability);
         match broker.authorize(&request) {
             AuthorizationDecision::Authorized { grant_id } => Ok(grant_id),
             AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
@@ -162,6 +151,22 @@ impl CapabilityContext {
 }
 
 impl CapabilityContext {
+    /// The broker request for `capability` over this context's workspace.
+    fn request_for(&self, capability: &Capability) -> CapabilityRequest {
+        CapabilityRequest {
+            principal_id: self.principal_id,
+            agent_id: self.agent_id,
+            task_id: self.task_id,
+            session_id: Some(self.session_id),
+            workspace_id: Some(self.workspace_id),
+            capability: capability.clone(),
+            resource_scope: ResourceScope::Workspace {
+                workspace_id: self.workspace_id,
+            },
+            operation: self.operation,
+        }
+    }
+
     /// This context, for a call made on behalf of `operation`.
     #[must_use]
     pub const fn for_operation(mut self, operation: OperationBinding) -> Self {
@@ -175,18 +180,34 @@ impl CapabilityContext {
     /// # Errors
     ///
     /// As [`CapabilityContext::authorize`], for the first capability refused.
+    ///
+    /// A capability the broker expects to refuse or ask about is asked for
+    /// first, so that a one-use grant is not spent on another capability of
+    /// the same call only for the call to stop at this one. The proof lists
+    /// them in the order given.
     pub(crate) fn authorize_all(
         &self,
         broker: &dyn CapabilityBroker,
         capabilities: &[Capability],
     ) -> CapabilityResult<Authorization> {
-        let mut granted = Vec::with_capacity(capabilities.len());
-        for capability in capabilities {
-            granted.push((capability.clone(), self.authorize(broker, capability)?));
+        let mut order: Vec<usize> = (0..capabilities.len()).collect();
+        if capabilities.len() > 1 {
+            // Stable: doubtful first, otherwise as given.
+            order.sort_by_key(|&i| {
+                broker.preview(&self.request_for(&capabilities[i])) != Some(false)
+            });
         }
+        let mut granted = Vec::with_capacity(capabilities.len());
+        for i in order {
+            granted.push((i, self.authorize(broker, &capabilities[i])?));
+        }
+        granted.sort_by_key(|(i, _)| *i);
         Ok(Authorization {
             context: *self,
-            granted,
+            granted: granted
+                .into_iter()
+                .map(|(i, grant_id)| (capabilities[i].clone(), grant_id))
+                .collect(),
         })
     }
 }

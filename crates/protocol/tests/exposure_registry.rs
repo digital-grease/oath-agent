@@ -16,7 +16,7 @@
 use oath_core::event::{
     AssistantMessageCompleted, ContentRef, DomainEvent, InferenceInvocationCompleted,
     OperationCompleted, OperationFailed, OperationStarted, SessionCreated, TaskStateUpdated,
-    ToolCallRequested, TurnCompleted, TurnStarted, UserMessageReceived,
+    ToolCallRequested, TurnCompleted, TurnStarted, TurnWaiting, UserMessageReceived,
 };
 use oath_core::ids::{EventId, InvocationId, OperationId, PrincipalId, SessionId, TaskId, TurnId};
 use oath_core::inference::{FinishReason, Usage};
@@ -62,6 +62,10 @@ fn samples() -> Vec<DomainEvent> {
             turn_id: TurnId::generate(),
             status: TurnStatus::Completed,
             outcome: LoopOutcome::TurnComplete,
+        }),
+        DomainEvent::TurnWaiting(TurnWaiting {
+            turn_id: TurnId::generate(),
+            approval_ids: vec![oath_core::ids::ApprovalRequestId::generate()],
         }),
         DomainEvent::ToolCallRequested(ToolCallRequested {
             operation_id: OperationId::generate(),

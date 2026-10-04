@@ -39,16 +39,20 @@
 //! * [`setting`] — policy settings, questions only policy answers, evaluated
 //!   under the same merge and trust rule as capability rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
-//!   and its sandbox before launching it and records how it ended.
+//!   and its sandbox before launching it and records how it ended;
+//! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
+//!   publish journal and the recovery a host runs before it serves.
 //!
 //! # What is still deliberately absent
 //!
-//! No overlay or snapshot workspace backend, no presenter that puts an approval
-//! in front of a person, no secret broker, no egress gateway, no seccomp filter
-//! and no cgroups. The first two are later milestones; the rest are recorded as
-//! not yet built. None of them is stubbed permissively: warns against "an
-//! unsandboxed shortcut", and a host that cannot build a sandbox runs no process
-//! at all.
+//! Workspace views, change sets and publishing are built ([`isolation`]), but
+//! nothing yet mounts a view into a sandbox or publishes on an agent's
+//! behalf: that is the parent-review flow of later work. There is no presenter
+//! that puts an approval in front of a person, no secret broker, no egress
+//! gateway, no seccomp filter and no cgroups. The presenter is later work; the
+//! rest are recorded as not yet built. None of them is stubbed permissively:
+//! warns against "an unsandboxed shortcut", and a host that cannot build a
+//! sandbox runs no process at all.
 
 #![forbid(unsafe_code)]
 
@@ -67,7 +71,7 @@ pub mod setting;
 pub mod supervisor;
 pub mod workspace;
 
-pub use approval::{ApprovalDesk, ApprovalError, ApprovalOutcome};
+pub use approval::{APPROVAL_LIFETIME, ApprovalDesk, ApprovalError, ApprovalOutcome};
 pub use authority::{PolicyBroker, SupportedCapabilities};
 pub use broker::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason, DenyAllBroker,

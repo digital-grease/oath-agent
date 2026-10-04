@@ -1014,6 +1014,10 @@ pub struct ApprovalRequest {
     pub status: ApprovalStatus,
     /// When it was raised.
     pub created_at: Timestamp,
+    /// When it stops being answerable, if it is still pending then. Absent on a
+    /// request raised before the field existed, which never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     /// When it was decided. Set with `resolution`, and only when
     /// [`ApprovalStatus::Resolved`].
     pub resolved_at: Option<Timestamp>,

@@ -519,3 +519,166 @@ fn no_directories_reads_nothing() {
     );
     assert!(dirs.project);
 }
+
+#[test]
+fn an_unknown_constraint_refuses_the_file_rather_than_widening_the_allow() {
+    // (owner, 2026-10-01). `readonly` for `read_only` was ignored, and the
+    // allow minted a writable, unbounded grant.
+    let lab = Lab::new();
+    let message = refusal(
+        &lab,
+        "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"filesystem.write\"\n\
+         [rule.constraints]\nreadonly = true\n",
+    );
+    assert!(message.contains("unknown constraint"), "{message}");
+    assert!(lab.in_force().is_empty());
+}
+
+#[test]
+fn a_warning_or_refusal_cannot_carry_control_characters_from_a_file() {
+    // Keys and values were echoed verbatim, so a repository's file could put
+    // escape sequences on a terminal or forge a log line.
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/w.toml",
+        "schema_version = 1\n\"\\u001b[2Jforged\\nline\" = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert_eq!(report.warnings.len(), 1);
+    for warning in &report.warnings {
+        assert!(!warning.chars().any(char::is_control), "{warning:?}");
+    }
+
+    let message = refusal(
+        &lab,
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"\\u001b[31mSECRET-CANARY\"\n",
+    );
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert!(!message.contains("SECRET-CANARY"), "{message}");
+}
+
+#[test]
+fn a_linked_project_configuration_directory_is_refused() {
+    // With `.oath` a link, the rules loaded under a path that never matched the
+    // directory configured, so none of them could ever be withdrawn.
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("elsewhere/policies")).unwrap();
+    lab.write("elsewhere/policies/p.toml", DENY_NETWORK_ALLOW_EXEC);
+    std::fs::create_dir_all(lab.path("linked")).unwrap();
+    std::os::unix::fs::symlink(lab.path("elsewhere"), lab.path("linked/.oath")).unwrap();
+    let root = lab.root("linked");
+    assert!(matches!(
+        lab.load(&root),
+        Err(RuntimeError::Configuration(_))
+    ));
+    assert!(lab.in_force().is_empty());
+}
+
+#[test]
+fn rules_read_through_a_linked_directory_are_still_withdrawn() {
+    // A user directory reached through a link (stow-style dotfiles) stored
+    // canonical paths that never began with the configured directory, so
+    // removing an allow never took effect.
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("dotfiles/policies")).unwrap();
+    lab.write("dotfiles/policies/u.toml", DENY_NETWORK_ALLOW_EXEC);
+    std::fs::remove_dir(lab.path("user")).unwrap();
+    std::os::unix::fs::symlink(lab.path("dotfiles/policies"), lab.path("user")).unwrap();
+    let root = lab.root("project");
+    lab.load(&root).unwrap();
+    assert!(matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+
+    std::fs::remove_file(lab.path("dotfiles/policies/u.toml")).unwrap();
+    let report = lab.load(&root).unwrap();
+    assert_eq!(report.withdrawn.len(), 2, "{report:?}");
+    assert!(!matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+}
+
+#[test]
+fn untrusting_withdraws_the_roots_allows_even_when_the_reload_fails() {
+    // Untrust committed, then a broken file made the reload fail, and the
+    // trusted allow stayed in force while a retry reported nothing trusted.
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/project.toml",
+        DENY_NETWORK_ALLOW_EXEC,
+    );
+    let root = lab.root("project");
+    let authority = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn Clock>,
+    )
+    .reloading(lab.path("project"), lab.directories());
+    authority
+        .trust_workspace(LOCAL_USER, &lab.path("project"))
+        .unwrap();
+    assert!(matches!(
+        lab.verdict(&root, "process.exec"),
+        PolicyVerdict::Allow { .. }
+    ));
+
+    lab.write("project/.oath/policies/broken.toml", "schema_version = 7\n");
+    assert!(
+        authority
+            .untrust_workspace(LOCAL_USER, &lab.path("project"))
+            .is_err(),
+        "the reload is refused"
+    );
+    assert!(
+        !matches!(
+            lab.verdict(&root, "process.exec"),
+            PolicyVerdict::Allow { .. }
+        ),
+        "an untrusted root's allow stayed in force"
+    );
+    assert!(lab.in_force().iter().all(|rule| !rule.trusted));
+}
+
+#[test]
+fn a_runtime_hands_its_policy_warnings_to_the_host() {
+    // A warning reaches the person running the host, not only its log. End to
+    // end through the runtime a host builds.
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/w.toml",
+        "schema_version = 1\ncolour = \"blue\"\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n",
+    );
+    let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+        oath_store::artifact::LocalCasArtifactStore::open(
+            lab.path("artifacts"),
+            Arc::clone(&lab.db),
+            lab.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let config = oath_runtime::RuntimeConfig::new(
+        lab.path("project"),
+        oath_runtime::ModelSource::Scripted {
+            script: "{\"turns\":[]}".to_owned(),
+        },
+    )
+    .with_policy_directories(lab.directories());
+    let runtime = oath_runtime::InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        artifacts,
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    assert_eq!(runtime.policy_warnings().len(), 1);
+    assert!(runtime.policy_warnings()[0].contains("w.toml"));
+    let root = lab.root("project");
+    assert!(matches!(
+        lab.verdict(&root, "network.connect"),
+        PolicyVerdict::Deny { .. }
+    ));
+}

@@ -6,14 +6,15 @@
 //! "reflinked where the filesystem allows", without a second code path for it.
 //!
 //! A link is copied as a link to the same target, never followed. Anything
-//! named `.git`, at any depth, is not copied: a view has no Git metadata of its
-//! own. A socket or a device is not copied either, because there is nothing a
-//! view could do with one; the manifest lists it if the parent has one, so a
-//! change involving it is refused.
+//! named `.git` or `.oath`, in any case and at any depth, is not copied: a view
+//! has no Git metadata of its own, and does not carry a root's policy files. A
+//! socket or a device is not copied either, because there is nothing a view
+//! could do with one. A publish never touches what a view did not receive, so
+//! the parent's socket stays where it is.
 
 use std::path::Path;
 
-use super::manifest::GIT_DIR;
+use super::manifest::skipped;
 
 /// Copy the tree at `from` into the directory `to`, which must exist and be
 /// empty.
@@ -25,7 +26,7 @@ use super::manifest::GIT_DIR;
 pub(super) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        if entry.file_name() == GIT_DIR {
+        if skipped(&entry.file_name()) {
             continue;
         }
         let source = entry.path();
@@ -51,12 +52,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_copy_keeps_content_modes_and_links_and_leaves_git_behind() {
+    fn a_copy_keeps_content_modes_and_links_and_leaves_git_and_policy_behind() {
         let from = tempfile::tempdir().unwrap();
         let to = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(from.path().join(".git/hooks")).unwrap();
         std::fs::write(from.path().join(".git/hooks/pre-commit"), "evil").unwrap();
         std::fs::create_dir_all(from.path().join("src/nested/.git")).unwrap();
+        std::fs::create_dir_all(from.path().join("src/.Git")).unwrap();
+        std::fs::create_dir_all(from.path().join(".oath/policies")).unwrap();
+        std::fs::write(from.path().join(".oath/policies/allow.toml"), "x").unwrap();
         std::fs::write(from.path().join("src/lib.rs"), "fn main() {}").unwrap();
         std::fs::write(from.path().join("run"), "#!/bin/sh").unwrap();
         std::fs::set_permissions(
@@ -82,5 +86,7 @@ mod tests {
         );
         assert!(!to.path().join(".git").exists());
         assert!(!to.path().join("src/nested/.git").exists());
+        assert!(!to.path().join("src/.Git").exists());
+        assert!(!to.path().join(".oath").exists());
     }
 }

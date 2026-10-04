@@ -67,6 +67,10 @@
     "rule_standing": {
       "description": "See [`RuleStanding`].",
       "$ref": "#/$defs/RuleStanding"
+    },
+    "approval_risk": {
+      "description": "See [`ApprovalRiskLevel`].",
+      "$ref": "#/$defs/ApprovalRiskLevel"
     }
   },
   "required": [
@@ -85,7 +89,8 @@
     "policy_verdict",
     "policy_source",
     "rule_effect",
-    "rule_standing"
+    "rule_standing",
+    "approval_risk"
   ],
   "$defs": {
     "SessionState": {
@@ -517,6 +522,7 @@
         "session.assistant_message.completed",
         "turn.started",
         "turn.completed",
+        "turn.waiting",
         "tool.call.requested",
         "operation.started",
         "operation.completed",
@@ -669,6 +675,36 @@
           "description": "A requirement for approval that a standing approval answered.",
           "type": "string",
           "const": "SATISFIED"
+        }
+      ]
+    },
+    "ApprovalRiskLevel": {
+      "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
+      "oneOf": [
+        {
+          "description": "Little.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "Some.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "Much.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "The most.",
+          "type": "string",
+          "const": "CRITICAL"
+        },
+        {
+          "description": "Nothing has rated it.",
+          "type": "string",
+          "const": "UNKNOWN"
         }
       ]
     }

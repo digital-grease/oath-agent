@@ -12,13 +12,17 @@
 //!
 //! # What does not do
 //!
-//! The workspace is a single [`oath_core::workspace::WorkspaceMode::LiveRw`]
-//! view, so a write lands in the user's directory rather than in an overlay that
-//! produces a reviewable [`oath_core::workspace::WorkspaceChangeSet`]. The
-//! design requires the change set for an *isolated* workspace, and isolation
-//! arrives together with the backends that can produce one. `workspace_revision`
-//! waits for the same milestone: there is no workspace abstraction yet to have a
-//! revision.
+//! This capability works on the directory it is given. A session's is its
+//! root, the [`oath_core::workspace::WorkspaceMode::LiveRw`] view, so a write
+//! lands in the user's directory. The design requires a reviewable
+//! [`oath_core::workspace::WorkspaceChangeSet`] for an *isolated* workspace,
+//! built the views and change sets (`crate::isolation`); a session working in a
+//! view arrives with the child agents that are given one.
+//!
+//! `workspace_revision` is not on a patch's result. A workspace's revision is
+//! its whole content manifest's digest, which would cost a scan of the workspace
+//! per patch, and nothing yet compares one; it is carried forward to the parent
+//! review that would.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -214,8 +218,8 @@ pub struct PatchOutcome {
     pub changed_ranges: Vec<LineRange>,
     /// The unified diff, stored so it never travels inline.
     pub diff_artifact_id: Option<ArtifactId>,
-    // Also lists `workspace_revision`. There is no workspace abstraction to have
-    // a revision, and a per-session counter invented here would be a number
+    // Also lists `workspace_revision`, carried forward: see the module
+    // documentation. A per-session counter invented here would be a number
     // nothing else could interpret.
 }
 
@@ -686,23 +690,31 @@ impl FilesystemCapability for LocalFilesystem {
         }
         authorization.require(&required_capabilities(&request.operations))?;
 
-        // Write access to source files does not imply `.git` mutation. Checked
-        // after authorization and before anything is touched, and checked on the
-        // destination too — a rename is a write wherever it lands.
-        if WorkspaceRoot::is_git_metadata(&request.path) {
+        // Write access to source files does not imply `.git` mutation, and
+        // nothing writes a project's `.oath`. Checked after authorization and
+        // before anything is touched, and checked on the destination too — a
+        // rename is a write wherever it lands. Each is checked as named and
+        // again as resolved, so a link inside the root that leads into either
+        // is refused too.
+        if WorkspaceRoot::is_protected(&request.path) {
             return Err(CapabilityError::ProtectedPath {
                 path: request.path.clone(),
             });
         }
         for operation in &request.operations {
             if let PatchOperation::Rename { to } = operation
-                && WorkspaceRoot::is_git_metadata(to)
+                && (WorkspaceRoot::is_protected(to) || self.resolves_protected(to)?)
             {
                 return Err(CapabilityError::ProtectedPath { path: to.clone() });
             }
         }
 
         let resolved = self.root.resolve(&request.path)?;
+        if self.resolves_protected(&request.path)? {
+            return Err(CapabilityError::ProtectedPath {
+                path: request.path.clone(),
+            });
+        }
         let creating = request
             .operations
             .iter()
@@ -811,6 +823,16 @@ impl FilesystemCapability for LocalFilesystem {
 }
 
 impl LocalFilesystem {
+    /// Whether `relative`, resolved through any link in the root, lands in a
+    /// protected path ([`WorkspaceRoot::is_protected`]).
+    fn resolves_protected(&self, relative: &str) -> CapabilityResult<bool> {
+        let resolved = self.root.resolve(relative)?;
+        Ok(self
+            .root
+            .relativize(&resolved)
+            .is_some_and(|inside| WorkspaceRoot::is_protected(&inside)))
+    }
+
     fn store_diff(&self, diff: &diff::Diff) -> CapabilityResult<Option<ArtifactId>> {
         if diff.text.is_empty() {
             return Ok(None);

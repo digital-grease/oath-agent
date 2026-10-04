@@ -23,7 +23,7 @@ use oath_core::session::TurnStatus;
 use oath_core::task::TaskStatus;
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
-    AgentSummary, SessionSnapshot, SessionSummary, TaskSummary, UsageSummary,
+    AgentSummary, PendingApproval, SessionSnapshot, SessionSummary, TaskSummary, UsageSummary,
 };
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
 use oath_store::{Database, EventQuery, EventStore};
@@ -32,13 +32,14 @@ use crate::error::{DaemonError, DaemonResult};
 
 /// Build the attach projection for one session.
 ///
-/// List ten things a snapshot carries. This builds the six that have something
-/// behind them: the session, its root task, the tasks in flight, its agents,
-/// usage, and the cursor. The other four wait for what produces them, and the
-/// wait is recorded rather than assumed: processes with workspace isolation,
-/// pending approvals with the approval path, unread child results with child
-/// agents, and the current model route with the model catalog that would let it
-/// be named as anything other than an opaque id.
+/// List ten things a snapshot carries. This builds the seven that have
+/// something behind them: the session, its root task, the tasks in flight, its
+/// agents, usage, its pending approvals, and the cursor. The other three wait
+/// for what produces them, and the wait is recorded rather than assumed:
+/// processes with the process registry a client may see (they are withheld
+/// today), unread child results with child agents, and the current model route
+/// with the model catalog that would let it be named as anything other than an
+/// opaque id. Pending approvals waited for the approval path, which built.
 ///
 /// # Errors
 ///
@@ -103,6 +104,12 @@ pub fn build(
         agents,
         current_turn_id,
         usage: usage_for(events, session_id)?,
+        pending_approvals: oath_store::repository::approval::list_pending_for_session(
+            &reader, session_id,
+        )?
+        .iter()
+        .map(PendingApproval::from_domain)
+        .collect(),
         cursor,
     })
 }

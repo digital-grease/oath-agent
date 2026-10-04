@@ -145,11 +145,32 @@ impl WorkspaceRoot {
     /// covers even where none exists yet. A *nested* repository's `.git` is not
     /// separately mounted, which as not yet built: the filesystem capability
     /// refuses it and a process does not.
+    ///
+    /// The name is matched without regard to ASCII case, and so is its 8.3
+    /// short form `git~N`: on a filesystem that folds case, `.GIT` is `.git`.
     #[must_use]
     pub fn is_git_metadata(relative: &str) -> bool {
-        Path::new(relative)
-            .components()
-            .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
+        has_component(relative, oath_core::workspace::is_git_name)
+    }
+
+    /// Whether `relative` names anything inside a project's policy
+    /// configuration, `.oath`.
+    ///
+    /// Protected as `.git` is, and for a stronger reason: a policy file the
+    /// agent could write would be repository text granting authority
+    /// (invariant 10). Only the root's `.oath` is read, and every depth is
+    /// refused, as for `.git`, so that the rule is the same wherever a root
+    /// happens to be.
+    #[must_use]
+    pub fn is_policy_configuration(relative: &str) -> bool {
+        has_component(relative, oath_core::workspace::is_oath_name)
+    }
+
+    /// Whether the filesystem capability refuses to mutate `relative`:
+    /// [`Self::is_git_metadata`] or [`Self::is_policy_configuration`].
+    #[must_use]
+    pub fn is_protected(relative: &str) -> bool {
+        Self::is_git_metadata(relative) || Self::is_policy_configuration(relative)
     }
 
     /// The workspace-relative form of `path`, if it is inside the root.
@@ -165,6 +186,14 @@ impl WorkspaceRoot {
             .collect();
         Some(parts.join("/"))
     }
+}
+
+/// Whether any component of `relative` satisfies `matches`, one of core's
+/// protected-name tests, which fold ASCII case and know the 8.3 short forms.
+fn has_component(relative: &str, matches: fn(&str) -> bool) -> bool {
+    Path::new(relative).components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_str().is_some_and(matches))
+    })
 }
 
 #[cfg(test)]

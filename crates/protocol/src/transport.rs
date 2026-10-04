@@ -312,6 +312,19 @@ pub enum Peer {
     Unidentified,
 }
 
+impl Peer {
+    /// Who a Unix peer is: the local user when its user id, which the kernel
+    /// reports, is the host's own, and another user otherwise.
+    #[must_use]
+    pub const fn of_uid(peer_uid: u32, host_uid: u32) -> Self {
+        if peer_uid == host_uid {
+            Self::LocalUser
+        } else {
+            Self::OtherUser { uid: peer_uid }
+        }
+    }
+}
+
 /// An accepted connection, as its two halves.
 pub type Halves = (
     FrameReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
@@ -355,11 +368,7 @@ impl Listener {
                 let host_uid = std::fs::metadata(path)
                     .map_err(|e| TransportError::io("reading the socket's owner", e))?
                     .uid();
-                let peer = if peer_uid == host_uid {
-                    Peer::LocalUser
-                } else {
-                    Peer::OtherUser { uid: peer_uid }
-                };
+                let peer = Peer::of_uid(peer_uid, host_uid);
                 let (read, write) = stream.into_split();
                 Ok((
                     (
@@ -538,6 +547,33 @@ mod tests {
     struct Probe {
         n: u64,
         text: String,
+    }
+
+    #[test]
+    fn a_peer_of_another_user_is_never_the_local_user() {
+        // Only the host's own user is the local user; any other uid is another
+        // user, which the host refuses, root included.
+        assert_eq!(Peer::of_uid(1000, 1000), Peer::LocalUser);
+        assert_eq!(Peer::of_uid(1001, 1000), Peer::OtherUser { uid: 1001 });
+        assert_eq!(Peer::of_uid(0, 1000), Peer::OtherUser { uid: 0 });
+        assert_eq!(Peer::of_uid(1000, 0), Peer::OtherUser { uid: 1000 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unix_peer_is_identified_by_the_kernel_not_by_what_it_sends() {
+        // The connecting process is this test's, the same user that bound the
+        // socket, so it is the local user before it has sent a byte.
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::unix(dir.path().join("s"));
+        let listener = listen(&endpoint).unwrap();
+        let connecting = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move { connect(&endpoint).await.unwrap() }
+        });
+        let (_halves, peer) = listener.accept_with_peer().await.unwrap();
+        let _client = connecting.await.unwrap();
+        assert_eq!(peer, Peer::LocalUser);
     }
 
     #[tokio::test]

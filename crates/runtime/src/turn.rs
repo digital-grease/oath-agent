@@ -87,6 +87,10 @@ pub struct TurnOutcome {
     pub tool_calls: u64,
     /// The task's status when the turn ended.
     pub task_status: TaskStatus,
+    /// The approvals a waiting turn waits for, which a person answers to let
+    /// it resume. Empty unless [`TurnOutcome::outcome`] is
+    /// [`LoopOutcome::Waiting`].
+    pub waiting_on: Vec<oath_core::ids::ApprovalRequestId>,
 }
 
 /// A cooperative cancellation signal.
@@ -229,6 +233,10 @@ struct TurnProgress {
     /// Whether a structured value that validated was recorded this turn. A
     /// schema-bearing turn that finishes without one fails (`MISSING`).
     delivered: bool,
+    /// The questions this turn raised and has not yet seen answered, with
+    /// the operation each holds: what `turn.waiting` names, and what is
+    /// withdrawn if the turn ends instead.
+    held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -359,6 +367,7 @@ impl TurnRunner<'_> {
             constraints: Vec::new(),
             output_contract: None,
             delivered: false,
+            held: Vec::new(),
         };
         progress.output_contract = self.output_contract(&progress.task)?;
 
@@ -398,24 +407,59 @@ impl TurnRunner<'_> {
             Err(StopReason::Host(error)) => return Err(error),
         };
 
+        // Cancelled while it held a call: the cancellation wins, and the
+        // question is withdrawn below rather than left waiting.
+        let outcome = if outcome == LoopOutcome::Waiting && self.cancellation.is_cancelled() {
+            LoopOutcome::Cancelled
+        } else {
+            outcome
+        };
         let status = outcome.turn_status();
-        self.commit(
-            NewEvent::builder(
-                StreamRef::turn(turn_id),
-                self.clock.now(),
-                DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
-                    turn_id,
-                    status,
-                    outcome,
-                }),
-            )
-            .principal(handle.principal_id)
-            .session(handle.session_id)
-            .task(progress.task.id)
-            .agent(handle.agent_id)
-            .caused_by(progress.last_event),
-            vec![StateMutation::CompleteTurn { turn_id, status }],
-        )?;
+        let mut progress = progress;
+        let waiting_on: Vec<_> = progress
+            .held
+            .iter()
+            .map(|(approval, _)| *approval)
+            .collect();
+        if outcome == LoopOutcome::Waiting {
+            // Not an ending: `turn.waiting` names what the turn waits for, and
+            // `turn.completed` waits for the real end.
+            self.commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    self.clock.now(),
+                    DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                        turn_id,
+                        approval_ids: waiting_on.clone(),
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::WaitTurn { turn_id }],
+            )?;
+        } else {
+            self.withdraw_held(handle, turn_id, &mut progress)?;
+            self.commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    self.clock.now(),
+                    DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
+                        turn_id,
+                        status,
+                        outcome,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::CompleteTurn { turn_id, status }],
+            )?;
+        }
 
         Ok(TurnOutcome {
             turn_id,
@@ -426,7 +470,58 @@ impl TurnRunner<'_> {
             model_calls: budget.spend().model_calls,
             tool_calls: budget.spend().tool_calls,
             task_status: progress.state.status,
+            waiting_on: if outcome == LoopOutcome::Waiting {
+                waiting_on
+            } else {
+                Vec::new()
+            },
         })
+    }
+
+    /// Withdraw every question this turn still waits on, and record the call
+    /// each held as cancelled: the turn is ending without them. No question
+    /// outlives the turn that asked it.
+    fn withdraw_held(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+    ) -> RuntimeResult<()> {
+        for (approval_id, operation_id) in std::mem::take(&mut progress.held) {
+            match self.approvals.cancel(approval_id) {
+                // Answered, expired or withdrawn by someone else meanwhile:
+                // either way it no longer waits.
+                Ok(()) | Err(oath_execution::ApprovalError::NotPending { .. }) => {}
+                Err(oath_execution::ApprovalError::Store(error)) => return Err(error.into()),
+                Err(other) => return Err(RuntimeError::Refused(other.to_string())),
+            }
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::operation(operation_id),
+                        self.clock.now(),
+                        DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                            operation_id,
+                            status: OperationStatus::Cancelled,
+                            error: "the turn ended before its approval was answered".to_owned(),
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .workspace(handle.workspace_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::SetOperationStatus {
+                        operation_id,
+                        status: OperationStatus::Cancelled,
+                        error: Some("the turn ended before its approval was answered".to_owned()),
+                    }],
+                )?
+                .id;
+        }
+        Ok(())
     }
 
     /// Resume a turn that waited for answers.
@@ -434,14 +529,19 @@ impl TurnRunner<'_> {
     /// The turn's working state is rebuilt from its own events, so a host that
     /// restarted while it waited resumes it the same way one that did not
     /// does: the observations its calls produced, what it has spent, whether
-    /// it delivered. Then each held call is authorized again, under the
-    /// operation it was held as, and run if the answer granted it; a call
-    /// whose question expired or was withdrawn is refused, so the model is told
-    /// rather than left to wonder. Then the loop continues.
+    /// it delivered. Then each held call is decided by its own answer: run if
+    /// the answer granted it and its task is still live, refused otherwise, so
+    /// the model is told rather than left to wonder. Then the loop continues. A
+    /// turn whose question was withdrawn is not resumed: the session ends it.
     ///
-    /// What the rebuild cannot recover is an observation that was never an
-    /// event: a call to an action this build does not offer, refused before it
-    /// became an operation. The model is not shown that refusal again.
+    /// If the resumption stops before reaching every held call, cancelled or
+    /// failed, the calls it did not reach are recorded cancelled with the
+    /// turn's end, rather than left requested.
+    ///
+    /// What the rebuild cannot recover is anything that was never an event:
+    /// a call to an action this build does not offer, a task proposal's
+    /// observation, and the loop's no-progress counters, which restart. The
+    /// model is not shown those again.
     pub(crate) async fn resume(
         &self,
         handle: &SessionHandle,
@@ -482,6 +582,7 @@ impl TurnRunner<'_> {
             constraints: Vec::new(),
             output_contract: None,
             delivered: history.delivered,
+            held: Vec::new(),
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for (name, operation_id, text) in &history.observations {
@@ -495,12 +596,34 @@ impl TurnRunner<'_> {
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
 
         let mut stop = None;
-        for call in held {
+        let mut held = held.into_iter();
+        for call in held.by_ref() {
             if self.cancellation.is_cancelled() {
                 stop = Some(Ok(LoopOutcome::Cancelled));
+                progress.held.push((call.approval_id, call.operation_id));
                 break;
             }
-            if call.answered {
+            // A call's own answer decides it: one answered no, or never
+            // answered, is refused without asking the broker, where a grant
+            // another answer minted could otherwise run it. So is one whose
+            // task ended in the response that held it: nothing it was allowed
+            // for is still live.
+            let refusal = match call.answer {
+                HeldAnswer::Granted if progress.state.status.is_terminal() => Some((
+                    "its task ended before it could run".to_owned(),
+                    OperationStatus::Failed,
+                )),
+                HeldAnswer::Granted => None,
+                HeldAnswer::Denied => Some((
+                    "the person asked denied it".to_owned(),
+                    OperationStatus::Failed,
+                )),
+                HeldAnswer::Unanswered => Some((
+                    "the approval it waited for expired without an answer".to_owned(),
+                    OperationStatus::Failed,
+                )),
+            };
+            if refusal.is_none() {
                 match self
                     .authorize_and_run(
                         handle,
@@ -523,18 +646,14 @@ impl TurnRunner<'_> {
                         break;
                     }
                 }
-            } else {
+            } else if let Some((why, status)) = refusal {
                 let refused = ToolOutcome {
                     operation_id: call.operation_id,
                     kind: call.call.name.clone(),
                     recovery_strategy: crate::tools::recovery_for(&call.call.name),
-                    status: OperationStatus::Failed,
-                    observation: format!(
-                        "{} was not run: the approval it waited for expired or was withdrawn \
-                         without an answer",
-                        call.call.name
-                    ),
-                    error: Some("the approval was not answered".to_owned()),
+                    status,
+                    observation: format!("{} was not run: {why}", call.call.name),
+                    error: Some(why),
                     artifacts: Vec::new(),
                     denied: true,
                     approval_required: None,
@@ -546,6 +665,14 @@ impl TurnRunner<'_> {
                     break;
                 }
             }
+        }
+        // Stopped short of a new wait: the calls not reached end with the
+        // turn, recorded cancelled by `finish`. A new wait leaves them
+        // requested, for the next resumption to decide.
+        if matches!(stop, Some(Ok(LoopOutcome::Cancelled)) | Some(Err(_))) {
+            progress
+                .held
+                .extend(held.map(|call| (call.approval_id, call.operation_id)));
         }
         let stop = match stop {
             Some(stop) => stop,
@@ -1375,7 +1502,7 @@ impl TurnRunner<'_> {
     fn hold(
         &self,
         handle: &SessionHandle,
-        progress: &TurnProgress,
+        progress: &mut TurnProgress,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
         capability: &oath_core::capability::Capability,
@@ -1392,7 +1519,8 @@ impl TurnRunner<'_> {
             },
             operation: None,
         };
-        self.approvals
+        let raised = self
+            .approvals
             .raise(
                 &request,
                 Some(operation_id),
@@ -1405,6 +1533,7 @@ impl TurnRunner<'_> {
                 oath_execution::ApprovalError::Store(error) => StopReason::Host(error.into()),
                 other => StopReason::Host(RuntimeError::Refused(other.to_string())),
             })?;
+        progress.held.push((raised.id, operation_id));
         Ok(())
     }
 
@@ -2229,11 +2358,24 @@ pub(crate) struct TurnHistory {
 pub(crate) struct HeldCall {
     /// The operation it was held as.
     pub(crate) operation_id: OperationId,
+    /// The question it waited on.
+    pub(crate) approval_id: oath_core::ids::ApprovalRequestId,
     /// The call, as the model made it.
     pub(crate) call: oath_inference::contract::ToolCall,
-    /// Whether its question was answered, rather than expiring or being
-    /// withdrawn.
-    pub(crate) answered: bool,
+    /// What became of the question it waited on.
+    pub(crate) answer: HeldAnswer,
+}
+
+/// What became of a held call's own question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldAnswer {
+    /// Answered with an allowing resolution: the call is authorized again.
+    Granted,
+    /// Answered `DENIED`: the call is refused without asking again.
+    Denied,
+    /// Expired with nobody's answer: refused. A withdrawn question never
+    /// reaches a resumption; the session ends its turn instead.
+    Unanswered,
 }
 
 /// Why the loop stopped short of a clean outcome.

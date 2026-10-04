@@ -29,11 +29,11 @@
 //! * **Memory.**. Shadow pipeline has nothing to append to yet.
 //! * **A scheduler.** The design owns admission, concurrency, and durable
 //!   budgets. [`budget`] bounds one turn in memory, which is what and no more.
-//! * **The waiting state.** Wake conditions are approvals, child results,
-//!   background processes, and callbacks. The runtime does not yet wait on any
-//!   of them (approvals in the library and carries raising one in a session
-//!   forward), so [`oath_core::session::LoopOutcome::Waiting`] is defined and
-//!   unreachable.
+//! * **Waiting on anything but an approval.** Wake conditions are approvals,
+//!   child results, background processes, and callbacks. Built the first: a call
+//!   that needs an approval holds the turn
+//!   [`oath_core::session::LoopOutcome::Waiting`], and an answer resumes it.
+//!   Child results arrive, and the rest with the work that produces them.
 
 #![forbid(unsafe_code)]
 

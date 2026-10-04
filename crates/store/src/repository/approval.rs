@@ -34,7 +34,7 @@ const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
                        resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
-                       resolved_by";
+                       resolved_by, expires_at";
 
 /// Record a request raised to a principal.
 ///
@@ -48,7 +48,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             request.id.to_string(),
@@ -65,6 +65,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.resolved_at.map(|at| at.to_rfc3339()),
             request.resolution.as_ref().map(enum_to_sql).transpose()?,
             request.resolved_by.map(|id| id.to_string()),
+            request.expires_at.map(|at| at.to_rfc3339()),
         ],
     );
     result
@@ -207,6 +208,46 @@ pub fn list_pending(connection: &Connection) -> StoreResult<Vec<ApprovalRequest>
     collect(statement.query([])?)
 }
 
+/// Every request still pending whose `expires_at?` is at or before `now`,
+/// oldest first: what an expiry sweep ends.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_lapsed(connection: &Connection, now: Timestamp) -> StoreResult<Vec<ApprovalRequest>> {
+    // RFC 3339 UTC text with a fixed format compares in time order, which is
+    // why every timestamp is stored that way.
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM approval_requests
+         WHERE status = 'PENDING' AND expires_at IS NOT NULL AND expires_at <= ?1
+         ORDER BY created_at, id"
+    ))?;
+    collect(statement.query([now.to_rfc3339()])?)
+}
+
+/// Every request still pending for any task of `session_id`, oldest first:
+/// what a client is shown to answer (pending approvals).
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_pending_for_session(
+    connection: &Connection,
+    session_id: oath_core::ids::SessionId,
+) -> StoreResult<Vec<ApprovalRequest>> {
+    let columns = COLUMNS
+        .split(", ")
+        .map(|c| format!("a.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statement = connection.prepare(&format!(
+        "SELECT {columns} FROM approval_requests a JOIN tasks t ON t.id = a.task_id
+         WHERE t.session_id = ?1 AND a.status = 'PENDING'
+         ORDER BY a.created_at, a.id"
+    ))?;
+    collect(statement.query([session_id.to_string()])?)
+}
+
 /// Every request raised for `task_id`, in any status, oldest first.
 ///
 /// # Errors
@@ -265,5 +306,6 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
             .map(|raw| enum_from_sql(TABLE, "resolution", &raw))
             .transpose()?,
         resolved_by: opt_id_from_sql::<PrincipalId>(TABLE, "resolved_by", opt_text(row, 13)?)?,
+        expires_at: opt_timestamp_from_sql(TABLE, "expires_at", opt_text(row, 14)?)?,
     })
 }

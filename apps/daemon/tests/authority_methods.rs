@@ -410,25 +410,54 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
             break;
         }
     }
-    let (trust_id, trust_frame) = ask(
-        "trust",
-        "workspace.trust",
-        serde_json::json!({ "path": harness.workspace().to_str().unwrap() }),
-    );
-    writer.write(&trust_frame).await.unwrap();
-    let mut answered = None;
-    while answered.is_none() {
-        let value: serde_json::Value = reader.read().await.unwrap().unwrap();
-        if value.get("id").and_then(|v| v.as_str()) == Some(trust_id) {
-            answered = Some(value);
+    // Every act on authority, not only one: each is refused before anything it
+    // names is looked at.
+    let path = harness.workspace().to_str().unwrap().to_owned();
+    for (id, method, params) in [
+        (
+            "answer",
+            "approval.resolve",
+            serde_json::json!({
+                "approval_id": oath_core::ids::ApprovalRequestId::generate(),
+                "answer": "ALLOWED_ONCE",
+            }),
+        ),
+        (
+            "trust",
+            "workspace.trust",
+            serde_json::json!({ "path": path }),
+        ),
+        (
+            "untrust",
+            "workspace.untrust",
+            serde_json::json!({ "path": path }),
+        ),
+        (
+            "revoke",
+            "grant.revoke",
+            serde_json::json!({
+                "grant_id": oath_core::ids::GrantId::generate(),
+                "reason": "test",
+            }),
+        ),
+    ] {
+        let (id, frame) = ask(id, method, params);
+        writer.write(&frame).await.unwrap();
+        let mut answered = None;
+        while answered.is_none() {
+            let value: serde_json::Value = reader.read().await.unwrap().unwrap();
+            if value.get("id").and_then(|v| v.as_str()) == Some(id) {
+                answered = Some(value);
+            }
         }
+        let response: oath_protocol::envelope::ResponseEnvelope =
+            serde_json::from_value(answered.unwrap()).unwrap();
+        assert_eq!(
+            response.error.expect("refused").code,
+            ProtocolErrorCode::UnauthorizedClient,
+            "{method} acted with no identified principal"
+        );
     }
-    let response: oath_protocol::envelope::ResponseEnvelope =
-        serde_json::from_value(answered.unwrap()).unwrap();
-    assert_eq!(
-        response.error.expect("refused").code,
-        ProtocolErrorCode::UnauthorizedClient
-    );
     let store = Store::open(&harness);
     let subject = oath_core::workspace::WorkspaceTrustSubject::repository_path(
         std::fs::canonicalize(harness.workspace())
@@ -552,5 +581,302 @@ async fn an_answered_approval_resumes_the_waiting_turn_on_its_own() {
     );
     assert_eq!(types.iter().filter(|t| *t == "turn.resumed").count(), 1);
     assert!(types.contains(&"operation.completed".to_owned()));
+    harness.stop().await;
+}
+
+/// A script whose first response reads a file, then answers.
+fn read_then_answer() -> String {
+    serde_json::json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                      "arguments": "{\"path\":\"notes.txt\"}" }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "read it" }] }
+    ]})
+    .to_string()
+}
+
+impl Store {
+    /// A user rule that makes every read ask first.
+    fn require_approval_to_read(&self) {
+        let rule = oath_core::capability::PolicyRule {
+            id: self.writer.ids().next(),
+            scope: oath_core::capability::PolicyScope::Global,
+            effect: oath_core::capability::PolicyEffect::RequireApproval,
+            matcher: oath_core::capability::PolicyMatcher::Capability {
+                capability: "filesystem.read".parse().unwrap(),
+                resource: oath_core::capability::ResourceMatch::Any,
+            },
+            constraints: oath_core::capability::GrantConstraints::default(),
+            source: oath_core::capability::PolicyLayer::User,
+            priority: 0,
+            trusted: true,
+            approved_by: None,
+            provenance: None,
+            created_at: self.clock.now(),
+            revoked_at: None,
+        };
+        self.writer
+            .commit(
+                oath_core::event::NewEvent::builder(
+                    oath_core::event::StreamRef::system(),
+                    self.clock.now(),
+                    oath_core::event::DomainEvent::PolicyRuleCreated(
+                        oath_core::event::PolicyRuleCreated::from(&rule),
+                    ),
+                )
+                .build(),
+                vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+            )
+            .unwrap();
+    }
+
+    fn questions(&self, session_id: SessionId) -> Vec<oath_core::capability::ApprovalRequest> {
+        let reader = self.db.reader().unwrap();
+        let task_id = session::get(&reader, session_id)
+            .unwrap()
+            .unwrap()
+            .current_task_id
+            .unwrap();
+        approval::list_for_task(&reader, task_id).unwrap()
+    }
+
+    fn last_turn(&self, session_id: SessionId) -> Option<oath_core::session::TurnStatus> {
+        session::list_turns(&self.db.reader().unwrap(), session_id)
+            .unwrap()
+            .last()
+            .map(|t| t.status)
+    }
+}
+
+/// Prompt `session_id` to read, which waits on a question.
+async fn prompt_to_read(client: &Client, session_id: SessionId) {
+    client
+        .call(Request::SessionPrompt(
+            oath_protocol::command::SessionPromptParams {
+                session_id,
+                text: "read notes.txt".into(),
+                attachments: Vec::new(),
+            },
+        ))
+        .await
+        .expect("the prompt is answered while its turn waits");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_answered_while_no_daemon_ran_is_resumed_when_one_starts() {
+    // Sweep findings R1-3 and R5-6: an answer given while the daemon was down
+    // stranded the turn, because the daemon resumed only straight after an
+    // answer it received.
+    let harness = Harness::start_with(&read_then_answer()).await;
+    std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    store.require_approval_to_read();
+    prompt_to_read(&client, session_id).await;
+    let held = store.questions(session_id);
+    assert_eq!(held.len(), 1);
+    drop(client);
+
+    // Answered by another process while no daemon serves.
+    let harness = harness.restart_with("{\"turns\":[]}").await;
+    ApprovalDesk::new(
+        Arc::clone(&store.db),
+        Arc::clone(&store.writer),
+        Arc::clone(&store.clock),
+    )
+    .resolve(
+        held[0].id,
+        oath_core::capability::ApprovalResolution::Denied,
+        LOCAL_USER,
+    )
+    .unwrap();
+    let harness = harness
+        .restart_with(
+            &serde_json::json!({ "turns": [
+                { "kind": "RESPOND", "finish_reason": "STOP",
+                  "items": [{ "kind": "ASSISTANT_TEXT", "text": "I was not allowed" }] }
+            ]})
+            .to_string(),
+        )
+        .await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while store.last_turn(session_id) != Some(oath_core::session::TurnStatus::Completed) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn was never resumed: {:?}",
+            store.last_turn(session_id)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_resume_is_served_and_refused_while_a_question_is_pending() {
+    // `session.resume` resumes a waiting turn, and is refused, naming the
+    // approval, while any of its questions is still pending.
+    let harness = Harness::start_with(&read_then_answer()).await;
+    std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    store.require_approval_to_read();
+    prompt_to_read(&client, session_id).await;
+    let held = store.questions(session_id);
+
+    let refused = client
+        .call(Request::SessionResume(
+            oath_protocol::command::SessionResumeParams { session_id },
+        ))
+        .await
+        .unwrap_err();
+    match refused {
+        ClientError::Server(error) => {
+            assert_eq!(error.code, ProtocolErrorCode::Conflict);
+            assert!(
+                error.message.contains(&held[0].id.to_string()),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_waiting_session_over_the_socket_withdraws_its_question() {
+    // (owner, 2026-10-01), sweep findings R3-3 and R5-5: a cancel reached
+    // nothing, and a later answer resumed the cancelled work.
+    let harness = Harness::start_with(&read_then_answer()).await;
+    std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    store.require_approval_to_read();
+    prompt_to_read(&client, session_id).await;
+    let held = store.questions(session_id);
+    assert_eq!(
+        store.last_turn(session_id),
+        Some(oath_core::session::TurnStatus::Waiting)
+    );
+
+    client
+        .call(Request::SessionCancel(
+            oath_protocol::command::SessionCancelParams {
+                session_id,
+                reason: None,
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.last_turn(session_id),
+        Some(oath_core::session::TurnStatus::Cancelled)
+    );
+    assert_eq!(
+        store.questions(session_id)[0].status,
+        ApprovalStatus::Cancelled
+    );
+    let answered = client
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id: held[0].id,
+            answer: ApprovalAnswer::AllowedOnce,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(answered), ProtocolErrorCode::Conflict);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_learns_what_a_turn_waits_for_from_the_socket_alone() {
+    // No client could learn the approval id without reading the host's
+    // database. The waiting turn says which questions, and the snapshot says
+    // what each asks.
+    let harness = Harness::start_with(&read_then_answer()).await;
+    std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
+    let (client, mut events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    store.require_approval_to_read();
+    client
+        .call(Request::SessionAttach(
+            oath_protocol::command::SessionAttachParams {
+                session_id,
+                cursor: None,
+            },
+        ))
+        .await
+        .unwrap();
+    prompt_to_read(&client, session_id).await;
+
+    let waiting = common::wait_for(&mut events, |frame| {
+        frame.session_id == Some(session_id) && frame.event.as_str() == "turn.waiting"
+    })
+    .await;
+    let named: Vec<String> = waiting.data["approval_ids"]
+        .as_array()
+        .expect("the frame names the approvals")
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(named.len(), 1);
+
+    let attached = client
+        .call(Request::SessionAttach(
+            oath_protocol::command::SessionAttachParams {
+                session_id,
+                cursor: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let Response::SessionAttach(attached) = attached else {
+        panic!("{attached:?}");
+    };
+    let pending = &attached.snapshot.pending_approvals;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].approval_id.to_string(), named[0]);
+    assert_eq!(pending[0].capability, "filesystem.read");
+    assert!(pending[0].expires_at.is_some());
+
+    // And it can answer with nothing else.
+    client
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id: pending[0].approval_id,
+            answer: ApprovalAnswer::AllowedOnce,
+        }))
+        .await
+        .unwrap();
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_recovers_workspaces_before_it_serves() {
+    // Recovery at host start was tested only by calling it directly. A view
+    // directory nothing records, and a staging directory a crash left, are gone
+    // by the time a restarted daemon answers.
+    let harness = Harness::start().await;
+    let views = harness.data_dir().join("workspaces");
+    let harness = harness.restart_with("{\"turns\":[]}").await;
+    std::fs::create_dir_all(views.join(".staging").join("half-made")).unwrap();
+    std::fs::create_dir_all(views.join("stray-view").join("src")).unwrap();
+    std::fs::write(views.join("stray-view").join("src").join("lib.rs"), "x").unwrap();
+
+    let harness = harness.restart_with("{\"turns\":[]}").await;
+    let (client, _events) = harness.client().await;
+    session(&client).await;
+    assert!(
+        !views.join("stray-view").exists(),
+        "an unrecorded view was left"
+    );
+    assert!(
+        !views.join(".staging").join("half-made").exists(),
+        "a staging directory was left"
+    );
     harness.stop().await;
 }

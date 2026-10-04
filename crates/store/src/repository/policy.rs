@@ -37,14 +37,15 @@ const COLUMNS: &str = "id, scope_kind, scope_id, effect, subject, resource_match
                        source, priority, trusted, created_at, approved_by, subject_kind, \
                        provenance, revoked_at, file_rule_digest";
 
-/// The digest identifying a file rule within its file: what it says, and
-/// whose authority and which scope it says it with, but not its identity,
-/// trust or times, which a reload does not change the meaning of.
+/// The digest of a file rule's content: what it says, and whose authority
+/// and which scope it says it with, but not its identity or times, which a
+/// reload does not change.
 ///
-/// Trust is excluded on purpose. A project rule loaded while its root is
-/// untrusted and again after trust is granted is a different *evaluation* of
-/// the same rule, not a different rule; storage keeps one row and the loader
-/// records the new trust by withdrawing and re-recording only if it changed.
+/// Trust is not in the digest because it is stored beside it, in its own
+/// column, and the loader compares the two together: a rule is the same rule
+/// across loads only when its digest and its trust both match. A rule whose
+/// root was trusted or untrusted since is withdrawn and recorded again as a new
+/// row, so a decision's citation names the trust it was evaluated with.
 #[must_use]
 pub fn file_rule_digest(rule: &PolicyRule) -> String {
     let canonical = serde_json::json!({

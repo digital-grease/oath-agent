@@ -18,7 +18,7 @@ use oath_core::capability::{
 use oath_core::event::{
     ChangeSetConflicted, ChangeSetCreated, ChangeSetPublishStarted, ChangeSetPublished,
     ChangeSetRejected, DomainEvent, NewEvent, PolicyRuleCreated, PolicyRuleRevoked, StreamRef,
-    TurnCompleted, TurnResumed, TurnStarted, WorkspaceCreated, WorkspaceEnded,
+    TurnCompleted, TurnResumed, TurnStarted, TurnWaiting, WorkspaceCreated, WorkspaceEnded,
 };
 use oath_core::ids::{ArtifactId, ChangeSetId, OperationId, PublishJournalId, WorkspaceId};
 use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
@@ -179,6 +179,12 @@ fn a_view_ends_once_and_a_root_never_ends() {
         end(&h, other.id, WorkspaceStatus::Active).unwrap_err(),
         StoreError::InvalidTransition { .. }
     ));
+    // Nor does `PUBLISHED`, which a change set carries and a view never
+    // enters in this build.
+    assert!(matches!(
+        end(&h, other.id, WorkspaceStatus::Published).unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
 }
 
 #[test]
@@ -299,14 +305,17 @@ fn journal(h: &Harness, s: &Scene) -> PublishJournal {
             PublishBackup {
                 path: "old.txt".into(),
                 backup_artifact_id: Some(blob(h, b"old")),
+                mode: Some(0o600),
             },
             PublishBackup {
                 path: "src/lib.rs".into(),
                 backup_artifact_id: Some(blob(h, b"lib")),
+                mode: Some(0o755),
             },
             PublishBackup {
                 path: "src/new.rs".into(),
                 backup_artifact_id: None,
+                mode: None,
             },
         ],
         status: PublishJournalStatus::Open,
@@ -379,6 +388,42 @@ fn a_publish_completes_once_from_publishing() {
             }],
         )
     };
+    // A journal closes only with its own change set: another change set's
+    // publish, naming this journal, changes nothing.
+    let other = changeset_in(&h, &s.source, &s.target);
+    commit(
+        &h,
+        StreamRef::workspace(s.source.id),
+        DomainEvent::ChangeSetCreated(ChangeSetCreated::from(&other)),
+        vec![StateMutation::InsertChangeSet(Box::new(other.clone()))],
+    )
+    .unwrap();
+    let other_scene = Scene {
+        target: s.target.clone(),
+        source: s.source.clone(),
+        changeset: other.clone(),
+        operation_id: s.operation_id,
+    };
+    start(&h, &other_scene, &journal(&h, &other_scene)).unwrap();
+    let crossed = commit(
+        &h,
+        StreamRef::workspace(s.source.id),
+        DomainEvent::ChangeSetPublished(ChangeSetPublished {
+            changeset_id: other.id,
+            journal_id: j.id,
+        }),
+        vec![StateMutation::CompletePublish {
+            changeset_id: other.id,
+            journal_id: j.id,
+        }],
+    );
+    assert!(crossed.is_err(), "another change set closed this journal");
+    assert_eq!(
+        status(&h, other.id),
+        ChangeSetStatus::Publishing,
+        "nothing moved"
+    );
+
     published().unwrap();
     assert_eq!(status(&h, s.changeset.id), ChangeSetStatus::Published);
     let closed = changeset::get_journal(&h.db.reader().unwrap(), j.id)
@@ -389,12 +434,38 @@ fn a_publish_completes_once_from_publishing() {
     assert!(
         changeset::list_open_journals(&h.db.reader().unwrap())
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|open| open.id != j.id),
+        "only the other change set's journal is still open"
     );
     assert!(matches!(
         published().unwrap_err(),
         StoreError::InvalidTransition { .. }
     ));
+}
+
+#[test]
+fn a_backup_keeps_its_mode_and_a_mode_needs_a_backup() {
+    // A rollback restores a file's permissions with its content, so the mode is
+    // stored with the backup, and a mode for a file that had nothing saved is
+    // malformed.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let s = scene(&h, &b);
+    let j = journal(&h, &s);
+    start(&h, &s, &j).unwrap();
+    let stored = changeset::get_journal(&h.db.reader().unwrap(), j.id)
+        .unwrap()
+        .unwrap();
+    let modes: Vec<_> = stored.backups.iter().map(|b| b.mode).collect();
+    assert_eq!(modes, [Some(0o600), Some(0o755), None]);
+
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let s = scene(&h, &b);
+    let mut bad = journal(&h, &s);
+    bad.backups[2].mode = Some(0o644);
+    assert!(start(&h, &s, &bad).is_err());
 }
 
 #[test]
@@ -646,13 +717,38 @@ fn only_a_waiting_turn_resumes() {
             vec![StateMutation::ResumeTurn { turn_id: turn.id }],
         )
     };
+    let wait = || {
+        commit(
+            &h,
+            StreamRef::session(b.session_id),
+            DomainEvent::TurnWaiting(TurnWaiting {
+                turn_id: turn.id,
+                approval_ids: Vec::new(),
+            }),
+            vec![StateMutation::WaitTurn { turn_id: turn.id }],
+        )
+    };
     // Running: nothing to resume.
     assert!(matches!(
         resume().unwrap_err(),
         StoreError::InvalidTransition { .. }
     ));
+    // A wait is not an ending, so `turn.completed` never carries it.
+    assert!(matches!(
+        complete(LoopOutcome::Waiting).unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
 
-    complete(LoopOutcome::Waiting).unwrap();
+    wait().unwrap();
+    assert!(
+        matches!(wait().unwrap_err(), StoreError::InvalidTransition { .. }),
+        "only a running turn stops to wait"
+    );
+    let waiting = session::get_turn(&h.db.reader().unwrap(), turn.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert_eq!(waiting.completed_at, None, "a waiting turn has not ended");
     resume().unwrap();
     let resumed = session::get_turn(&h.db.reader().unwrap(), turn.id)
         .unwrap()
@@ -665,4 +761,11 @@ fn only_a_waiting_turn_resumes() {
         resume().unwrap_err(),
         StoreError::InvalidTransition { .. }
     ));
+    assert!(
+        matches!(
+            complete(LoopOutcome::Failed).unwrap_err(),
+            StoreError::InvalidTransition { .. }
+        ),
+        "a turn ends once"
+    );
 }

@@ -33,12 +33,20 @@
 //! two deciders answering at once cannot both mint: the second is refused
 //! before it reaches the mint.
 //!
-//! # What this does not do yet
+//! # A question does not wait forever
 //!
-//! It does not decide *who* may answer. No decider, and the presenter that puts
-//! a request in front of a person is the client that will need one (on
-//! `ApprovalPresented`). It does not route to an automated reviewer, which
-//! defers.
+//! Every request is raised with an `expires_at?` [`APPROVAL_LIFETIME`] ahead.
+//! Past it, an answer is refused and the request is expired. Nothing watches
+//! the clock: [`ApprovalDesk::expire_lapsed`] ends every lapsed request, and a
+//! host runs it when it starts and whenever an answer or a resumption arrives,
+//! which are the moments a lapsed question would otherwise be acted on.
+//!
+//! # Who answers
+//!
+//! The desk records who answered (`resolved_by?`), as its caller names them. It
+//! does not decide who *may* answer: the host does, from the connection's peer
+//! identity and the request's principal (`oath_runtime::host_commands`). It
+//! does not route to an automated reviewer, which defers.
 
 use std::sync::Arc;
 
@@ -60,6 +68,14 @@ use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreEr
 use crate::broker::CapabilityRequest;
 use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
 
+/// How long a request stays answerable.
+///
+/// **Provisional**. Nothing in the design fixes a period. A turn waiting on an
+/// answer holds no model slot, so a long wait costs only the open question, and
+/// a day covers a person who steps away overnight. A host constant
+/// configuration system can carry it.
+pub const APPROVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Why an approval could not be raised or answered.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -69,9 +85,10 @@ pub enum ApprovalError {
     NotFound(ApprovalRequestId),
     /// The request is no longer waiting for an answer.
     ///
-    /// Already answered, expired, or cancelled. A second answer is refused
-    /// rather than applied, because the first may already have minted
-    /// authority.
+    /// Already answered, expired, or cancelled, including one whose
+    /// `expires_at?` has just passed, which is expired as the answer arrives.
+    /// A second answer is refused rather than applied, because the first may
+    /// already have minted authority.
     #[error("approval request {approval_id} is no longer pending")]
     NotPending {
         /// Which request.
@@ -149,6 +166,7 @@ impl ApprovalDesk {
             risk,
             status: ApprovalStatus::Pending,
             created_at: self.clock.now(),
+            expires_at: Some(self.clock.now().saturating_add(APPROVAL_LIFETIME)),
             resolved_at: None,
             resolution: None,
             resolved_by: None,
@@ -189,6 +207,13 @@ impl ApprovalDesk {
         resolved_by: PrincipalId,
     ) -> Result<ApprovalOutcome, ApprovalError> {
         let request = self.pending(approval_id)?;
+        // Past its time, an answer is refused and the request ends unanswered:
+        // a lapsed question is not answerable just because nobody had swept it
+        // yet.
+        if lapsed(&request, self.clock.now()) {
+            self.expire(approval_id)?;
+            return Err(ApprovalError::NotPending { approval_id });
+        }
 
         // Who answered is recorded with what they answered. The caller names
         // them from the connection's peer identity, never from anything a
@@ -320,6 +345,27 @@ impl ApprovalDesk {
         Ok(())
     }
 
+    /// Expire every pending request whose time has passed, returning which.
+    ///
+    /// A request another caller ended first is skipped rather than reported
+    /// as a failure: it is no longer pending either way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApprovalError::Store`] if the store fails.
+    pub fn expire_lapsed(&self) -> Result<Vec<ApprovalRequestId>, ApprovalError> {
+        let now = self.clock.now();
+        let mut expired = Vec::new();
+        for request in approval::list_lapsed(&self.db.reader()?, now)? {
+            match self.expire(request.id) {
+                Ok(()) => expired.push(request.id),
+                Err(ApprovalError::NotPending { .. } | ApprovalError::NotFound(_)) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(expired)
+    }
+
     /// Withdraw a request before anyone answers, normally because its task
     /// ended.
     ///
@@ -422,6 +468,11 @@ impl ApprovalDesk {
         }
         .build()
     }
+}
+
+/// Whether `request` is past its `expires_at?` at `now`.
+fn lapsed(request: &ApprovalRequest, now: oath_core::time::Timestamp) -> bool {
+    request.expires_at.is_some_and(|at| at <= now)
 }
 
 /// A resolution in the words a grant's reason uses.

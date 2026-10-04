@@ -96,7 +96,9 @@ pub enum CapabilityError {
     /// about who was asking — and distinct from
     /// [`CapabilityError::PathOutsideWorkspace`] because the path is squarely
     /// inside the workspace.
-    #[error("{path}: protected; this capability does not mutate repository metadata")]
+    #[error(
+        "{path}: protected; this capability does not mutate repository metadata or policy configuration"
+    )]
     ProtectedPath {
         /// The workspace-relative path.
         path: String,

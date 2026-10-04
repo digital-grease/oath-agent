@@ -79,7 +79,13 @@ pub(crate) fn end(
         entity: ENTITY,
         id: id.clone(),
     })?;
-    if !status.is_terminal() || current.is_root() || current.status.is_terminal() {
+    // `PUBLISHED` is terminal and not an ending this build enters: a change
+    // set carries publishing state, not its view.
+    if !status.is_terminal()
+        || status == WorkspaceStatus::Published
+        || current.is_root()
+        || current.status.is_terminal()
+    {
         return Err(StoreError::InvalidTransition {
             entity: ENTITY,
             id,
@@ -131,6 +137,31 @@ pub fn list_live_views(connection: &Connection) -> StoreResult<Vec<Workspace>> {
          ORDER BY created_at, id"
     ))?;
     let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// Every view ended with `status`, oldest first.
+///
+/// Recovery reads the `CORRUPT` ones: their directories are kept for a person
+/// to inspect, so they are not swept as unowned.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_views_ended_as(
+    connection: &Connection,
+    status: WorkspaceStatus,
+) -> StoreResult<Vec<Workspace>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM workspaces
+         WHERE parent_workspace_id IS NOT NULL AND status = ?1
+         ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([enum_to_sql(&status)?])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(from_row(row)?);

@@ -83,9 +83,10 @@ pub(crate) fn insert(tx: &Transaction<'_>, operation: &Operation) -> StoreResult
 /// Record where an operation ended up, with its outcome detail.
 ///
 /// This table carries no `version` column: an operation's status is advanced by
-/// the one component performing the effect, so there is no second writer to race
-/// with and nothing for optimistic concurrency to arbitrate. A row that is not
-/// there at all is still an error, which is what the rows-affected check catches.
+/// the one component performing the effect. That component can still be two
+/// hosts, or one acting on state it read before another moved it, so the
+/// update names the statuses it may move from: forward only, and never out of
+/// a settled status.
 ///
 /// `error` and `finished_at` are written exactly as given, `None` included, so a
 /// single call states the whole outcome instead of leaving a stale detail from
@@ -93,7 +94,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, operation: &Operation) -> StoreResult
 ///
 /// # Errors
 ///
-/// Returns [`crate::StoreError::NotFound`] if the operation does not exist, and
+/// Returns [`crate::StoreError::NotFound`] if the operation does not exist,
+/// [`crate::StoreError::InvalidTransition`] for a move that is not forward, and
 /// [`crate::StoreError::Sqlite`] for any other failure.
 pub(crate) fn set_status(
     tx: &Transaction<'_>,
@@ -103,19 +105,73 @@ pub(crate) fn set_status(
     finished_at: Option<Timestamp>,
 ) -> StoreResult<()> {
     let id = operation_id.to_string();
-    let changed = tx.execute(
-        "UPDATE operations SET status = ?1, error = ?2, finished_at = ?3 WHERE id = ?4",
-        params![
-            enum_to_sql(&status)?,
-            error,
-            finished_at.map(|at| at.to_rfc3339()),
-            &id
+    // Forward only: a settled operation never moves again, and nothing returns
+    // to an earlier step. A writer that read stale state, such as a resumption
+    // racing another host's, is refused here rather than allowed to run a
+    // completed operation a second time.
+    let from: &[OperationStatus] = match status {
+        OperationStatus::Requested => &[],
+        OperationStatus::Authorized => &[OperationStatus::Requested],
+        OperationStatus::Started => &[OperationStatus::Requested, OperationStatus::Authorized],
+        OperationStatus::Completed
+        | OperationStatus::Failed
+        | OperationStatus::Cancelled
+        | OperationStatus::Unknown => &[
+            OperationStatus::Requested,
+            OperationStatus::Authorized,
+            OperationStatus::Started,
+            OperationStatus::Unknown,
         ],
-    )?;
-    if changed == 0 {
-        return Err(StoreError::NotFound { entity: ENTITY, id });
+    };
+    let from: Vec<String> = from.iter().map(enum_to_sql).collect::<StoreResult<_>>()?;
+    let placeholders = (0..from.len())
+        .map(|i| format!("?{}", i + 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(enum_to_sql(&status)?),
+        Box::new(error.map(str::to_owned)),
+        Box::new(finished_at.map(|at| at.to_rfc3339())),
+        Box::new(id.clone()),
+    ];
+    values.extend(
+        from.into_iter()
+            .map(|s| Box::new(s) as Box<dyn rusqlite::ToSql>),
+    );
+    let changed = if placeholders.is_empty() {
+        0
+    } else {
+        tx.execute(
+            &format!(
+                "UPDATE operations SET status = ?1, error = ?2, finished_at = ?3
+                 WHERE id = ?4 AND status IN ({placeholders})"
+            ),
+            rusqlite::params_from_iter(values.iter().map(AsRef::as_ref)),
+        )?
+    };
+    if changed == 1 {
+        return Ok(());
     }
-    Ok(())
+    let actual: Option<String> = tx
+        .query_row(
+            "SELECT status FROM operations WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    match actual {
+        None => Err(StoreError::NotFound { entity: ENTITY, id }),
+        Some(actual) => Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual,
+            target: "a later status; an operation's status moves only forward",
+        }),
+    }
 }
 
 /// Mark an operation as under way, before the effect is attempted.
@@ -128,23 +184,40 @@ pub(crate) fn set_status(
 ///
 /// # Errors
 ///
-/// Returns [`crate::StoreError::NotFound`] if the operation does not exist, and
-/// [`crate::StoreError::Sqlite`] for any other failure.
+/// Returns [`crate::StoreError::NotFound`] if the operation does not exist,
+/// [`crate::StoreError::InvalidTransition`] if it is already under way or
+/// settled, and [`crate::StoreError::Sqlite`] for any other failure.
 pub(crate) fn set_started(
     tx: &Transaction<'_>,
     operation_id: OperationId,
     started_at: Timestamp,
 ) -> StoreResult<()> {
     let id = operation_id.to_string();
+    // Forward only, as [`set_status`] is: from REQUESTED or AUTHORIZED.
     let changed = tx.execute(
-        "UPDATE operations SET status = ?1, started_at = ?2 WHERE id = ?3",
+        "UPDATE operations SET status = ?1, started_at = ?2 WHERE id = ?3 AND status IN (?4, ?5)",
         params![
             enum_to_sql(&OperationStatus::Started)?,
             started_at.to_rfc3339(),
-            &id
+            &id,
+            enum_to_sql(&OperationStatus::Requested)?,
+            enum_to_sql(&OperationStatus::Authorized)?,
         ],
     )?;
     if changed == 0 {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM operations WHERE id = ?1)",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::InvalidTransition {
+                entity: ENTITY,
+                id,
+                actual: "a later status".to_owned(),
+                target: "STARTED, which only a REQUESTED or AUTHORIZED operation may reach",
+            });
+        }
         return Err(StoreError::NotFound { entity: ENTITY, id });
     }
     Ok(())

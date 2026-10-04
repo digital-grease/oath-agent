@@ -48,6 +48,14 @@
       "description": "Token and cost totals.",
       "$ref": "#/$defs/UsageSummary"
     },
+    "pending_approvals": {
+      "description": "The session's questions still waiting for an answer, oldest first: what a\nclient answers with `approval.resolve`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PendingApproval"
+      },
+      "default": []
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -419,6 +427,90 @@
         "reasoning_tokens",
         "provider_reported",
         "invocations"
+      ]
+    },
+    "PendingApproval": {
+      "description": "A question waiting for a person's answer, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "description": "What `approval.resolve` names.",
+          "$ref": "#/$defs/ApprovalRequestId"
+        },
+        "capability": {
+          "description": "The capability asked for, in its textual form.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "What it would apply to, described.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is asked for: the concrete action.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "How much is at stake, as far as anything has rated it.",
+          "$ref": "#/$defs/ApprovalRiskLevel"
+        },
+        "created_at": {
+          "description": "When it was raised.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expires_at": {
+          "description": "When it stops being answerable, if it does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "approval_id",
+        "capability",
+        "resource",
+        "reason",
+        "risk",
+        "created_at"
+      ]
+    },
+    "ApprovalRequestId": {
+      "description": "Opaque durable identifier of the form `approval_<uuid>`.",
+      "type": "string",
+      "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ApprovalRiskLevel": {
+      "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
+      "oneOf": [
+        {
+          "description": "Little.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "Some.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "Much.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "The most.",
+          "type": "string",
+          "const": "CRITICAL"
+        },
+        {
+          "description": "Nothing has rated it.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
       ]
     },
     "EventCursor": {

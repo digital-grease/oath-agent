@@ -182,6 +182,28 @@ impl BubblewrapBackend {
                         push(&["--remount-ro".as_ref(), target]);
                     }
                 }
+                MountSource::PolicyConfiguration => {
+                    // As `.git` above, with one difference: `.oath` is never
+                    // legitimately anything but a directory, and binding a
+                    // link would follow it, so a link or a file there refuses
+                    // the sandbox, as it refuses the root's policy.
+                    let host = workspace.join(".oath");
+                    match std::fs::symlink_metadata(&host) {
+                        Ok(metadata) if metadata.is_dir() => {
+                            push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                        }
+                        Ok(_) => {
+                            return Err(SandboxRefusal::new(
+                                SandboxDenialReason::BackendFailed,
+                                "the workspace's .oath is not a directory".to_owned(),
+                            ));
+                        }
+                        Err(_) => {
+                            push(&["--tmpfs".as_ref(), target]);
+                            push(&["--remount-ro".as_ref(), target]);
+                        }
+                    }
+                }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
@@ -571,6 +593,53 @@ mod tests {
         let workspace = rw.iter().position(|o| o == "/workspace").unwrap();
         let git = rw.iter().position(|o| o == "/workspace/.git").unwrap();
         assert!(git > workspace, "mounted after, so it lies over it");
+    }
+
+    /// The options for a writable workspace at `root`.
+    fn writable_options(root: &Path) -> Result<Vec<String>, SandboxRefusal> {
+        let bindings = HostBindings {
+            workspace_root: root.to_path_buf(),
+            layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+        };
+        let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
+        Ok(BubblewrapBackend::options(&spec, &bindings)?
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    #[test]
+    fn policy_configuration_is_bound_read_only_or_covered_when_absent() {
+        // A process cannot write its project's policy files, and cannot create
+        // them where there are none.
+        let root = tempfile::tempdir().unwrap();
+        let absent = writable_options(root.path()).unwrap();
+        assert!(contains_run(&absent, &["--tmpfs", "/workspace/.oath"]));
+        assert!(contains_run(&absent, &["--remount-ro", "/workspace/.oath"]));
+
+        std::fs::create_dir(root.path().join(".oath")).unwrap();
+        let present = writable_options(root.path()).unwrap();
+        let host = root.path().join(".oath").display().to_string();
+        assert!(contains_run(
+            &present,
+            &["--ro-bind", &host, "/workspace/.oath"]
+        ));
+        let workspace = present.iter().position(|o| o == "/workspace").unwrap();
+        let oath = present
+            .iter()
+            .position(|o| o == "/workspace/.oath")
+            .unwrap();
+        assert!(oath > workspace, "mounted after, so it lies over it");
+    }
+
+    #[test]
+    fn a_policy_configuration_link_refuses_the_sandbox_rather_than_following_it() {
+        // Binding a link would bind wherever it points.
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join(".oath")).unwrap();
+        let refusal = writable_options(root.path()).unwrap_err();
+        assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
     }
 
     #[test]

@@ -4,7 +4,10 @@
 //! when it opens its state, and the CLI when it runs a session in-process. A
 //! host that crashed part way through publishing a change set must not serve
 //! a workspace with half of it applied, so a recovery that fails stops the
-//! host from starting rather than being logged and passed over.
+//! host from starting rather than being logged and passed over. Recovery fails
+//! only for a journal it can neither complete nor undo: anything else it can
+//! settle, it settles, and a view it cannot check this time is left for the
+//! next start.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -39,6 +42,7 @@ pub fn recover_workspaces(
             rolled_back = report.rolled_back.len(),
             lost = report.lost.len(),
             corrupt = report.corrupt.len(),
+            unverified = report.unverified.len(),
             removed = report.removed_directories,
             "recovered workspaces"
         );

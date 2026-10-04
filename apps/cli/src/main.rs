@@ -365,9 +365,19 @@ enum SessionCommand {
     },
     /// Resume a turn that waited for an approval, once it is answered.
     ///
-    /// In process only: a daemon resumes a waiting turn on its own when the
-    /// last approval it waits on is answered.
+    /// A daemon also resumes one on its own, when the last approval it waits
+    /// on is answered and when it starts; this asks it to now.
     Resume {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// End a session's waiting turn, withdrawing the approvals it waits on.
+    ///
+    /// Through a daemon this also stops a turn that is running.
+    Cancel {
         /// The session.
         session: SessionId,
 
@@ -637,8 +647,46 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             report_turn(&outcome, *session)
         }
 
-        Command::Session(SessionCommand::Resume { .. }) if remote.is_some() => {
-            println!("a daemon resumes a waiting turn itself once its approval is answered");
+        Command::Session(SessionCommand::Resume { session, .. }) if remote.is_some() => {
+            // `session.resume`: refused, naming the approvals, while any is
+            // still pending.
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionResume(
+                        oath_protocol::command::SessionResumeParams { session_id },
+                    ))
+                    .await
+            })?;
+            println!("resumed; the turn's events say what it did");
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Cancel { session, .. }) if remote.is_some() => {
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionCancel(
+                        oath_protocol::command::SessionCancelParams {
+                            session_id,
+                            reason: None,
+                        },
+                    ))
+                    .await
+            })?;
+            println!("cancelled");
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Cancel { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            match block_on(runtime.cancel_waiting(*session))? {
+                Some(outcome) => println!("turn {} cancelled", outcome.turn_id),
+                None => println!("no turn of this session is waiting"),
+            }
             Ok(())
         }
 
@@ -725,6 +773,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 Some(agent) => println!("agent     {agent}"),
                 None => println!("agent     none"),
             }
+            let pending =
+                oath_store::repository::approval::list_pending_for_session(&reader, *session)
+                    .map_err(CliError::Store)?;
             match record.current_task_id {
                 Some(task) => {
                     println!("task      {task}");
@@ -732,6 +783,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     print_task(&db, task)?;
                 }
                 None => println!("task      none"),
+            }
+            for request in &pending {
+                print_pending(&oath_protocol::dto::PendingApproval::from_domain(request));
             }
             Ok(())
         }
@@ -883,7 +937,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
-/// Print the snapshot defines.
+/// Print the snapshot defines. One question waiting for an answer: what `oath
+/// approval resolve` names, and what it asks.
+fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
+    println!(
+        "approval  {} {} on {}: {}",
+        pending.approval_id, pending.capability, pending.resource, pending.reason
+    );
+}
+
 fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     println!("session   {}", snapshot.session.session_id);
     println!("principal {}", snapshot.session.principal_id);
@@ -910,6 +972,9 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     if let Some(turn) = snapshot.current_turn_id {
         println!("turn      {turn}");
+    }
+    for pending in &snapshot.pending_approvals {
+        print_pending(pending);
     }
     println!(
         "usage     {} in / {} out over {} invocation(s){}",
@@ -1127,7 +1192,19 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         &data_dir,
     )
     .map_err(CliError::Runtime)?;
-    InProcessSessionRuntime::new(db, writer, artifacts, clock, config).map_err(CliError::Runtime)
+    let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
+        .map_err(CliError::Runtime)?;
+    // The person running the command is who can fix a misspelled key; the log
+    // alone would hide it from them.
+    for warning in runtime.policy_warnings() {
+        eprintln!("oath: warning: {warning}");
+    }
+    // A host starting, as the daemon does: a question past its time is expired
+    // before anything acts on it.
+    runtime
+        .expire_lapsed_approvals()
+        .map_err(CliError::Runtime)?;
+    Ok(runtime)
 }
 
 /// Wait for whichever stop signal arrives first.
@@ -1230,8 +1307,11 @@ fn report_turn(outcome: &oath_runtime::TurnOutcome, session: SessionId) -> Resul
         // Not a failure: the turn holds a call for an approval.
         oath_core::session::TurnStatus::Waiting => {
             println!();
+            for approval_id in &outcome.waiting_on {
+                println!("waiting   approval {approval_id}");
+            }
             println!(
-                "waiting on an approval: answer it with `oath approval resolve`, then run \
+                "answer each with `oath approval resolve <approval>`, then run \
                  `oath session resume {session}`"
             );
             Ok(())

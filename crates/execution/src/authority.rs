@@ -649,7 +649,71 @@ impl PolicyBroker {
     }
 }
 
+impl PolicyBroker {
+    /// Whether [`PolicyBroker::decide`] would authorize `request`, asking the
+    /// same questions with every effect removed: a one-use grant counts as it
+    /// would be spent, and an allow as it would mint, but nothing is spent,
+    /// minted, asked or recorded.
+    fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        let reader = self.db.reader()?;
+        let rules = policy::list_for_capability(&reader, &request.capability)?;
+        let evaluation = evaluate(
+            &rules,
+            &PolicySubject {
+                principal_id: request.principal_id,
+                session_id: request.session_id,
+                task_id: Some(request.task_id),
+                workspace_id: request.workspace_id,
+                target: PolicyTarget::Capability {
+                    capability: &request.capability,
+                    resource_scope: &request.resource_scope,
+                },
+            },
+        );
+        if let PolicyVerdict::Deny { .. } = evaluation.verdict {
+            return Ok(false);
+        }
+        let stored =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let now = self.clock.now();
+        let host = self.host_grants.iter().map(|grant| (grant, false));
+        for (grant, is_stored) in host.chain(stored.iter().map(|grant| (grant, true))) {
+            if !eligible(grant, &evaluation.verdict)
+                || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
+            {
+                continue;
+            }
+            if grant.parent_grant_id.is_some() && !matches!(self.chain_is_live(grant), Ok(true)) {
+                continue;
+            }
+            let usable = match grant.lifetime {
+                GrantLifetime::Session
+                | GrantLifetime::TimeLease
+                | GrantLifetime::PersistentPolicyDerived => true,
+                GrantLifetime::Task => self.task_grant_is_live(grant, request).is_ok(),
+                GrantLifetime::OneUse if is_stored => {
+                    !matches!(grant.issued_by, GrantIssuer::Approval { .. })
+                        || self.task_grant_is_live(grant, request).is_ok()
+                }
+                _ => false,
+            };
+            if usable {
+                return Ok(true);
+            }
+        }
+        Ok(matches!(evaluation.verdict, PolicyVerdict::Allow { .. }))
+    }
+}
+
 impl CapabilityBroker for PolicyBroker {
+    fn preview(&self, request: &CapabilityRequest) -> Option<bool> {
+        if !self.supported.contains(&request.capability) {
+            return Some(false);
+        }
+        // A store that cannot be read would refuse; say so.
+        Some(self.would_authorize(request).unwrap_or(false))
+    }
+
     fn holds(&self, request: &CapabilityRequest) -> bool {
         if !self.supported.contains(&request.capability) {
             return false;

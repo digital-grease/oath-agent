@@ -33,7 +33,9 @@ use oath_execution::{ApprovalDesk, ApprovalError, ApprovalOutcome, PolicyEvaluat
 use oath_store::repository::{
     agent as agent_repo, grant as grant_repo, policy, session as session_repo,
 };
-use oath_store::repository::{approval as approval_repo, trust as trust_repo};
+use oath_store::repository::{
+    approval as approval_repo, trust as trust_repo, workspace as workspace_repo,
+};
 use oath_store::{Database, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
@@ -221,6 +223,17 @@ impl HostAuthority {
         let Some(record) = trust_repo::find_in_force(&self.db.reader()?, &subject)? else {
             return Ok(None);
         };
+        // The root's trusted rules go first, so that a reload failing below
+        // leaves none of them standing. Whichever host recorded the root, its
+        // rules are this directory's.
+        if let Some(root) = workspace_repo::find_root(&self.db.reader()?, &canonical_dir(dir)?)? {
+            crate::policy_files::withdraw_trusted_project_rules(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                &root,
+            )?;
+        }
         self.writer.commit(
             NewEvent::builder(
                 StreamRef::system(),
@@ -347,6 +360,11 @@ fn bounded(text: &str) -> &str {
 /// The trust subject for the directory at `dir`: its canonical path, the one
 /// subject the first implementation matches.
 fn subject_for(dir: &Path) -> RuntimeResult<WorkspaceTrustSubject> {
+    Ok(WorkspaceTrustSubject::repository_path(canonical_dir(dir)?)?)
+}
+
+/// The canonical form of the directory at `dir`, as a root records it.
+fn canonical_dir(dir: &Path) -> RuntimeResult<String> {
     let canonical = std::fs::canonicalize(dir)
         .map_err(|_| RuntimeError::Refused("the path does not name a directory".to_owned()))?;
     if !canonical.is_dir() {
@@ -354,8 +372,8 @@ fn subject_for(dir: &Path) -> RuntimeResult<WorkspaceTrustSubject> {
             "a workspace is trusted by its directory".to_owned(),
         ));
     }
-    let path = canonical
+    canonical
         .to_str()
-        .ok_or_else(|| RuntimeError::Refused("the path is not UTF-8".to_owned()))?;
-    Ok(WorkspaceTrustSubject::repository_path(path)?)
+        .map(str::to_owned)
+        .ok_or_else(|| RuntimeError::Refused("the path is not UTF-8".to_owned()))
 }

@@ -82,6 +82,7 @@
         "session.assistant_message.completed",
         "turn.started",
         "turn.completed",
+        "turn.waiting",
         "tool.call.requested",
         "operation.started",
         "operation.completed",

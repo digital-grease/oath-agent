@@ -123,6 +123,21 @@ pub trait CapabilityBroker: Send + Sync + std::fmt::Debug {
     fn holds(&self, _request: &CapabilityRequest) -> bool {
         false
     }
+
+    /// Whether `request` would be authorized as things stand, deciding
+    /// nothing: no spending, no minting, no question, no record.
+    ///
+    /// For a call that needs several capabilities, so that one a person would
+    /// be asked about, or that would be refused, is decided before a one-use
+    /// grant is spent on another. A guess, not a decision:
+    /// [`CapabilityBroker::authorize`] still decides, and the state may change
+    /// between the two.
+    ///
+    /// `None`, the default, is a broker that cannot say; the capabilities are
+    /// then asked for in the order given.
+    fn preview(&self, _request: &CapabilityRequest) -> Option<bool> {
+        None
+    }
 }
 
 /// A broker that refuses everything.

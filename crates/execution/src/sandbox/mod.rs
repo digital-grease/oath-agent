@@ -275,6 +275,18 @@ pub fn derive_spec(
                 access: MountAccess::ReadOnly,
             });
         }
+        // The project's policy files, the same way and for a stronger reason:
+        // a policy file a process could write would be repository text
+        // granting authority (invariant 10). Nothing reads one from a read-only
+        // workspace that it could have changed.
+        if workspace == MountAccess::ReadWrite {
+            mounts.push(SandboxMount {
+                target: format!("{WORKSPACE_TARGET}/.oath"),
+                source: MountSource::PolicyConfiguration,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+        }
     }
     SandboxSpec {
         mounts,
@@ -422,6 +434,29 @@ mod tests {
         );
         let read_only = derive_spec(WorkspaceAccess::ReadOnly, false, &layout());
         assert!(read_only.mount_at("/workspace/.git").is_none());
+    }
+
+    #[test]
+    fn a_writable_workspace_covers_policy_configuration_read_only() {
+        // The agent cannot write its own project's policy files, even where no
+        // `.oath` exists yet.
+        let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &layout());
+        assert_eq!(
+            spec.mount_at("/workspace/.oath")
+                .map(|m| (m.source, m.access)),
+            Some((MountSource::PolicyConfiguration, MountAccess::ReadOnly))
+        );
+        let workspace_at = spec
+            .mounts
+            .iter()
+            .position(|m| m.target == WORKSPACE_TARGET);
+        let oath_at = spec
+            .mounts
+            .iter()
+            .position(|m| m.target == "/workspace/.oath");
+        assert!(oath_at > workspace_at, "mounted after, so it lies over it");
+        let read_only = derive_spec(WorkspaceAccess::ReadOnly, true, &layout());
+        assert!(read_only.mount_at("/workspace/.oath").is_none());
     }
 
     #[test]

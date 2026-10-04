@@ -75,6 +75,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspaces_changesets_and_file_rules",
         sql: include_str!("migrations/0010_workspaces_changesets_and_file_rules.sql"),
     },
+    Migration {
+        version: 11,
+        name: "publish_backup_modes",
+        sql: include_str!("migrations/0011_publish_backup_modes.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "approval_expiry",
+        sql: include_str!("migrations/0012_approval_expiry.sql"),
+    },
 ];
 
 /// The schema version this build expects after migrating.

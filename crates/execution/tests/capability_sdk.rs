@@ -955,6 +955,141 @@ fn git_metadata_cannot_be_mutated_through_the_filesystem_capability() {
 }
 
 #[test]
+fn the_file_tools_cannot_write_a_projects_policy_files() {
+    // A policy file the agent wrote for itself would be repository text
+    // granting authority (invariant 10). The patch tool created
+    // `.oath/policies/x.toml`.
+    let f = Fixture::with(&[
+        "filesystem.create",
+        "filesystem.write",
+        "filesystem.delete",
+        "filesystem.rename",
+    ]);
+    let patch = |path: &str, operations: Vec<PatchOperation>| {
+        runtime().block_on(f.filesystem().patch(
+            &f.context,
+            &PatchRequest {
+                path: path.into(),
+                expected_hash: None,
+                operations,
+            },
+        ))
+    };
+    let allow = "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"process.exec\"\n";
+    for path in [
+        ".oath/policies/x.toml",
+        ".OATH/policies/x.toml",
+        "oath~1/policies/x.toml",
+    ] {
+        let error = patch(
+            path,
+            vec![PatchOperation::CreateFile {
+                content: allow.into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CapabilityError::ProtectedPath { .. }),
+            "{path}: {error}"
+        );
+    }
+    assert!(!f.root.path().join(".oath").exists());
+
+    // Nor by renaming a file in, nor deleting one a person wrote.
+    std::fs::write(f.root.path().join("x.toml"), allow).unwrap();
+    let renamed = patch(
+        "x.toml",
+        vec![PatchOperation::Rename {
+            to: ".oath/policies/x.toml".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(matches!(renamed, CapabilityError::ProtectedPath { .. }));
+    std::fs::create_dir_all(f.root.path().join(".oath/policies")).unwrap();
+    std::fs::write(f.root.path().join(".oath/policies/deny.toml"), "x").unwrap();
+    let deleted = patch(".oath/policies/deny.toml", vec![PatchOperation::DeleteFile]).unwrap_err();
+    assert!(matches!(deleted, CapabilityError::ProtectedPath { .. }));
+    assert!(f.root.path().join(".oath/policies/deny.toml").exists());
+}
+
+#[test]
+fn a_link_inside_the_root_does_not_reach_protected_paths() {
+    // The check is made on the path as resolved, so a link to `.git` or `.oath`
+    // is refused as they are.
+    let f = Fixture::with(&["filesystem.create", "filesystem.write"]);
+    std::fs::create_dir_all(f.root.path().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(f.root.path().join(".oath/policies")).unwrap();
+    std::os::unix::fs::symlink(".git/hooks", f.root.path().join("hooks")).unwrap();
+    std::os::unix::fs::symlink(".oath", f.root.path().join("config")).unwrap();
+    for path in ["hooks/post-checkout", "config/policies/x.toml"] {
+        let error = runtime()
+            .block_on(f.filesystem().patch(
+                &f.context,
+                &PatchRequest {
+                    path: path.into(),
+                    expected_hash: None,
+                    operations: vec![PatchOperation::CreateFile {
+                        content: "owned\n".into(),
+                    }],
+                },
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, CapabilityError::ProtectedPath { .. }),
+            "{path}: {error}"
+        );
+    }
+    assert!(!f.root.path().join(".git/hooks/post-checkout").exists());
+    assert!(!f.root.path().join(".oath/policies/x.toml").exists());
+}
+
+#[test]
+fn a_sandboxed_process_cannot_write_or_replace_policy_files() {
+    // An exec created a policy file and a `.oath` link on the host, because
+    // only `.git` was mounted read-only. Every file grant, so the workspace is
+    // mounted writable.
+    let f = Fixture::with(&[
+        "filesystem.read",
+        "filesystem.create",
+        "filesystem.write",
+        "filesystem.delete",
+        "filesystem.rename",
+        "process.exec",
+    ]);
+    let outcome = runtime()
+        .block_on(f.process().exec(
+            &f.context,
+            &ExecRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "mkdir -p .oath/policies 2>/dev/null; \
+                     printf 'schema_version = 1\\n' > .oath/policies/y.toml 2>/dev/null; \
+                     rmdir .oath 2>/dev/null; ln -s cfg .oath 2>/dev/null; \
+                     test -e .oath/policies/y.toml && echo wrote; exit 0"
+                        .into(),
+                ],
+                cwd: None,
+                timeout_ms: Some(10_000),
+            },
+        ))
+        .unwrap();
+    assert!(outcome.succeeded());
+    assert_ne!(
+        outcome.stdout,
+        ResultPayload::Inline {
+            text: "wrote\n".into()
+        }
+    );
+    assert!(!f.root.path().join(".oath/policies/y.toml").exists());
+    let left = std::fs::symlink_metadata(f.root.path().join(".oath"));
+    assert!(
+        left.as_ref().map_or(true, std::fs::Metadata::is_dir),
+        "nothing but the empty mountpoint is left: {left:?}"
+    );
+}
+
+#[test]
 fn rename_is_not_a_substitute_for_write_and_delete() {
     // Separates the capabilities. The implementation was `write(destination)` +
     // `remove_file(source)` with no destination check, so a rename grant alone
@@ -1098,4 +1233,56 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
         });
         assert!(!decision.is_allowed(), "{lifetime:?} must not authorize");
     }
+}
+
+#[test]
+fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the_second_must_be_asked()
+ {
+    // A patch that both edits and deletes spent its approved one-use edit grant
+    // and then stopped to ask about the delete, so the answer it had already
+    // been given authorized nothing.
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let f = Fixture::with(&[]);
+    f.world.rule(
+        "filesystem.write",
+        PolicyLayer::User,
+        PolicyEffect::RequireApproval,
+        true,
+    );
+    f.world.rule(
+        "filesystem.delete",
+        PolicyLayer::User,
+        PolicyEffect::RequireApproval,
+        true,
+    );
+    let once = f
+        .world
+        .approved_grant("filesystem.write", GrantLifetime::OneUse, f.world.task_id);
+
+    let error = f
+        .filesystem()
+        .authorize_patch(
+            &f.context,
+            &PatchRequest {
+                path: "src/lib.rs".into(),
+                expected_hash: None,
+                operations: vec![
+                    PatchOperation::Delete {
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                    PatchOperation::DeleteFile,
+                ],
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, CapabilityError::ApprovalRequired { capability } if capability.to_string() == "filesystem.delete"),
+        "{error}"
+    );
+    assert_eq!(
+        f.world.stored_grant(once.id).status,
+        GrantStatus::Active,
+        "the one-use grant is still there for the call once the delete is answered"
+    );
 }

@@ -2,9 +2,10 @@
 //!
 //! A scan walks a directory without following a link, records every regular
 //! file's content hash and executable bit, and lists the path of anything that
-//! is neither a regular file nor a directory. Anything named `.git`, at any
-//! depth, is skipped and nothing inside it is read: Git metadata is never part
-//! of a workspace's content as a change set sees it.
+//! is neither a regular file nor a directory. Anything named `.git` or `.oath`,
+//! in any case and at any depth, is skipped and nothing inside it is read: Git
+//! metadata and a root's policy files are never part of a workspace's content
+//! as a change set sees it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -12,10 +13,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
-use oath_core::workspace::{ManifestEntry, WorkspaceManifest, check_workspace_path};
+use oath_core::workspace::{
+    ManifestEntry, WorkspaceManifest, check_workspace_path, is_protected_name,
+};
 
-/// The name skipped at every depth.
-pub(crate) const GIT_DIR: &str = ".git";
+/// Whether an entry named `name` is skipped, at every depth, by a scan and by
+/// a copy.
+pub(crate) fn skipped(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(is_protected_name)
+}
 
 /// The content hash of `bytes`, as every manifest and change set writes it.
 #[must_use]
@@ -50,8 +56,12 @@ pub fn hash_file(path: &Path) -> std::io::Result<ContentDigest> {
 /// What is at a workspace path right now, as far as a change set can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileState {
-    /// Nothing, or a directory.
+    /// Nothing.
     Absent,
+    /// A directory. Never what a change set expects at a file's path: a
+    /// publish writes a file there only once the change set's own deletions
+    /// have emptied it.
+    Directory,
     /// A regular file.
     File {
         /// Its content hash.
@@ -78,7 +88,7 @@ pub fn file_state(path: &Path) -> std::io::Result<FileState> {
     };
     let kind = metadata.file_type();
     if kind.is_dir() {
-        Ok(FileState::Absent)
+        Ok(FileState::Directory)
     } else if kind.is_file() {
         Ok(FileState::File {
             hash: hash_file(path)?,
@@ -111,7 +121,7 @@ fn walk(directory: &Path, prefix: &str, manifest: &mut WorkspaceManifest) -> std
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == GIT_DIR {
+        if skipped(&name) {
             continue;
         }
         let (name, readable) = match name.to_str() {
@@ -156,13 +166,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_scan_skips_git_metadata_at_every_depth_and_follows_no_link() {
+    fn a_scan_skips_git_metadata_and_policy_in_any_case_at_every_depth_and_follows_no_link() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join(".git/config"), "[core]").unwrap();
         std::fs::create_dir_all(root.join("vendor/lib/.git")).unwrap();
         std::fs::write(root.join("vendor/lib/.git/HEAD"), "ref").unwrap();
+        // In any case, and the policy directory alike.
+        std::fs::create_dir_all(root.join("vendor/.GIT/hooks")).unwrap();
+        std::fs::write(root.join("vendor/.GIT/hooks/post-checkout"), "x").unwrap();
+        std::fs::create_dir_all(root.join(".oath/policies")).unwrap();
+        std::fs::write(root.join(".oath/policies/allow.toml"), "x").unwrap();
+        std::fs::create_dir_all(root.join("GIT~1")).unwrap();
+        std::fs::write(root.join("GIT~1/config"), "x").unwrap();
         std::fs::write(root.join("vendor/lib/a.rs"), "a").unwrap();
         std::fs::write(root.join("run.sh"), "#!/bin/sh").unwrap();
         std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755))

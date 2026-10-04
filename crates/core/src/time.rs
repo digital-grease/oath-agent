@@ -67,6 +67,17 @@ impl Timestamp {
         self.0.unix_timestamp_nanos()
     }
 
+    /// This moment plus `duration`, or the latest representable moment if
+    /// that would overflow. A deadline that cannot be represented is one that
+    /// never arrives, which is the direction a bound on a question can fail.
+    #[must_use]
+    pub fn saturating_add(&self, duration: std::time::Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(time::Duration::try_from(duration).unwrap_or(time::Duration::MAX)),
+        )
+    }
+
     /// The canonical RFC 3339 UTC textual form, with nine subsecond digits.
     #[must_use]
     pub fn to_rfc3339(&self) -> String {
@@ -170,6 +181,8 @@ pub struct FixedClock {
     start_nanos: i128,
     step_nanos: i64,
     ticks: AtomicI64,
+    /// Time moved forward by [`FixedClock::advance`], beyond the ticks.
+    advanced_nanos: AtomicI64,
     // Guards `set` so a reset is observed atomically alongside the tick counter.
     reset_lock: Mutex<()>,
 }
@@ -182,6 +195,7 @@ impl FixedClock {
             start_nanos: start.unix_nanos(),
             step_nanos,
             ticks: AtomicI64::new(0),
+            advanced_nanos: AtomicI64::new(0),
             reset_lock: Mutex::new(()),
         }
     }
@@ -196,13 +210,27 @@ impl FixedClock {
     pub fn reset(&self) {
         let _guard = self.reset_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ticks.store(0, Ordering::SeqCst);
+        self.advanced_nanos.store(0, Ordering::SeqCst);
+    }
+
+    /// Move the clock forward by `by`, as if that much time had passed, for a
+    /// test about a deadline. Saturates rather than wrapping.
+    pub fn advance(&self, by: std::time::Duration) {
+        let by = i64::try_from(by.as_nanos()).unwrap_or(i64::MAX);
+        let _ = self
+            .advanced_nanos
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
+                Some(now.saturating_add(by))
+            });
     }
 }
 
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
         let tick = self.ticks.fetch_add(1, Ordering::SeqCst);
-        let nanos = self.start_nanos + i128::from(self.step_nanos) * i128::from(tick);
+        let nanos = self.start_nanos
+            + i128::from(self.step_nanos) * i128::from(tick)
+            + i128::from(self.advanced_nanos.load(Ordering::SeqCst));
         Timestamp::from_unix_nanos(nanos).unwrap_or(Timestamp::UNIX_EPOCH)
     }
 }

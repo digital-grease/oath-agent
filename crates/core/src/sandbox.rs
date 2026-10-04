@@ -51,6 +51,9 @@ pub enum MountSource {
     Workspace,
     /// The workspace's `.git`, which is always read-only.
     GitMetadata,
+    /// The workspace's `.oath`, its project's policy files, which is always
+    /// read-only.
+    PolicyConfiguration,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.

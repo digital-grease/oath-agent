@@ -1252,3 +1252,61 @@ fn an_operation_id_cannot_be_recorded_twice() {
         "the original row was not overwritten"
     );
 }
+
+#[test]
+fn an_operations_status_moves_only_forward() {
+    // A writer that read stale state could set a completed operation back and
+    // run it again. A settled operation never moves, and nothing returns to an
+    // earlier step.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let op = operation(&h, b, "filesystem.read", OperationStatus::Requested);
+    insert_operation(&h, b, &op).unwrap();
+
+    set_operation_status(&h, b, op.id, OperationStatus::Authorized, None).unwrap();
+    assert!(
+        matches!(
+            set_operation_status(&h, b, op.id, OperationStatus::Authorized, None),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "not twice"
+    );
+    set_operation_status(&h, b, op.id, OperationStatus::Completed, None).unwrap();
+    for status in [
+        OperationStatus::Requested,
+        OperationStatus::Authorized,
+        OperationStatus::Started,
+        OperationStatus::Failed,
+        OperationStatus::Cancelled,
+        OperationStatus::Unknown,
+    ] {
+        assert!(
+            matches!(
+                set_operation_status(&h, b, op.id, status, None),
+                Err(StoreError::InvalidTransition { .. })
+            ),
+            "a completed operation moved to {status:?}"
+        );
+    }
+    let stored = oath_store::repository::operation::get(&h.db.reader().unwrap(), op.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, OperationStatus::Completed);
+
+    // An outcome nobody could determine may still be settled later.
+    let unknown = operation(&h, b, "process.exec", OperationStatus::Requested);
+    insert_operation(&h, b, &unknown).unwrap();
+    set_operation_status(&h, b, unknown.id, OperationStatus::Unknown, None).unwrap();
+    set_operation_status(&h, b, unknown.id, OperationStatus::Failed, Some("checked")).unwrap();
+    assert!(is_not_found(
+        &set_operation_status(
+            &h,
+            b,
+            OperationId::generate(),
+            OperationStatus::Failed,
+            None
+        )
+        .unwrap_err(),
+        "operation"
+    ));
+}

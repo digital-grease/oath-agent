@@ -15,8 +15,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use common::World;
-use oath_core::event::{ContentRef, DomainEvent, NewEvent, StreamRef, ToolCallRequested};
-use oath_core::ids::{OperationId, WorkspaceId};
+use oath_core::event::{
+    ContentRef, DomainEvent, NewEvent, OperationAuthorized, StreamRef, ToolCallRequested,
+};
+use oath_core::ids::{EventId, OperationId, WorkspaceId};
 use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
 use oath_core::time::Clock;
 use oath_core::workspace::{
@@ -162,6 +164,39 @@ impl Lab {
         }
     }
 
+    /// Journal `operation.authorized` for `authorization`, as the runtime
+    /// does before an effect starts, and return its event: what a publish names
+    /// as its cause.
+    fn journal_authorized(&self, authorization: &oath_execution::Authorization) -> EventId {
+        let binding = authorization
+            .context()
+            .operation
+            .expect("bound to an operation");
+        self.w
+            .writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(binding.operation_id),
+                    self.w.now(),
+                    DomainEvent::OperationAuthorized(OperationAuthorized {
+                        operation_id: binding.operation_id,
+                        capabilities: authorization.capabilities(),
+                        grant_ids: authorization.grant_ids(),
+                    }),
+                )
+                .principal(self.w.principal_id)
+                .caused_by(binding.requested_by)
+                .build(),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id: binding.operation_id,
+                    status: OperationStatus::Authorized,
+                    error: None,
+                }],
+            )
+            .unwrap()
+            .id
+    }
+
     /// Publish `changeset` into `root` with a service that may.
     fn publish(&self, root: &Workspace, changeset: oath_core::ids::ChangeSetId) -> PublishOutcome {
         let service = self.service_for(Some(root.id)).without_git();
@@ -171,7 +206,8 @@ impl Lab {
                 &self.context(root.id, Some(self.operation())),
             )
             .unwrap();
-        service.publish(auth, changeset, None).unwrap()
+        let authorized = self.journal_authorized(&auth);
+        service.publish(auth, changeset, authorized).unwrap()
     }
 
     fn read(&self, path: &str) -> String {
@@ -311,8 +347,11 @@ fn interrupt_after(
             &lab.context(root.id, Some(lab.operation())),
         )
         .unwrap();
+    let authorized = lab.journal_authorized(&auth);
     assert_eq!(
-        service.publish_interrupted(auth, changeset, files).unwrap(),
+        service
+            .publish_interrupted(auth, changeset, authorized, files)
+            .unwrap(),
         PublishOutcome::Interrupted
     );
 }
@@ -323,9 +362,11 @@ fn a_crash_mid_publish_is_completed_on_recovery() {
     // matches its base, so the publish is finished.
     let lab = Lab::new();
     let (root, changeset) = three_file_changeset(&lab);
-    interrupt_after(&lab, &root, changeset.id, 1);
+    interrupt_after(&lab, &root, changeset.id, 2);
     assert_eq!(status(&lab, changeset.id), ChangeSetStatus::Publishing);
-    // Paths are in order, so README.md was written and the rest were not.
+    // Deletions first, then writes in path order: notes.txt was removed and
+    // README.md written, and the rest were not.
+    assert!(!lab.host.join("notes.txt").exists());
     assert_eq!(lab.read("README.md"), "# changed\n");
     assert_eq!(lab.read("src/lib.rs"), "pub fn one() {}\n");
 
@@ -390,13 +431,16 @@ fn a_change_already_in_the_target_is_not_a_conflict() {
 // ── What a change set cannot carry, and where a publish cannot write ───────
 
 #[test]
-fn a_view_never_carries_git_metadata_into_a_change_set() {
+fn a_view_never_carries_git_metadata_or_policy_into_a_change_set() {
     // Write authority over source files never becomes `.git` mutation. A view
     // has no `.git` of its own, and one made in it is not part of the change
-    // set.
+    // set, in any case. `.oath`, which holds the root's policy files, is
+    // protected alike.
     let lab = Lab::new();
     std::fs::create_dir_all(lab.host.join(".git/hooks")).unwrap();
     std::fs::write(lab.host.join(".git/config"), "[core]\n").unwrap();
+    std::fs::create_dir_all(lab.host.join(".oath/policies")).unwrap();
+    std::fs::write(lab.host.join(".oath/policies/deny.toml"), "x\n").unwrap();
     let service = lab.service();
     let root = lab.root(&service);
     let view = service
@@ -411,6 +455,13 @@ fn a_view_never_carries_git_metadata_into_a_change_set() {
     std::fs::write(dir.join(".git/hooks/pre-commit"), "#!/bin/sh\nevil\n").unwrap();
     std::fs::create_dir_all(dir.join("vendor/.git")).unwrap();
     std::fs::write(dir.join("vendor/.git/config"), "[core]\n").unwrap();
+    assert!(!dir.join(".oath").exists(), "a view has no policy files");
+    std::fs::create_dir_all(dir.join(".GIT/hooks")).unwrap();
+    std::fs::write(dir.join(".GIT/hooks/post-checkout"), "evil\n").unwrap();
+    std::fs::create_dir_all(dir.join(".oath/policies")).unwrap();
+    std::fs::write(dir.join(".oath/policies/allow.toml"), "allow\n").unwrap();
+    std::fs::create_dir_all(dir.join("Oath~1")).unwrap();
+    std::fs::write(dir.join("Oath~1/allow.toml"), "allow\n").unwrap();
     assert!(
         matches!(
             service
@@ -418,9 +469,10 @@ fn a_view_never_carries_git_metadata_into_a_change_set() {
                 .unwrap_err(),
             WorkspaceError::Unpublishable { .. }
         ),
-        "with only .git changes, nothing changed"
+        "with only .git and .oath changes, nothing changed"
     );
     assert!(!lab.host.join(".git/hooks/pre-commit").exists());
+    assert!(!lab.host.join(".oath/policies/allow.toml").exists());
 }
 
 #[test]
@@ -480,22 +532,87 @@ fn only_an_overlay_view_is_made_into_a_change_set() {
     let lab = Lab::new();
     let service = lab.service();
     let root = lab.root(&service);
-    for mode in [WorkspaceMode::SnapshotRo, WorkspaceMode::Ephemeral] {
-        let view = service.create_view(root.id, mode, None, &lab.by()).unwrap();
-        std::fs::write(service.directory(&view).join("README.md"), "x\n").unwrap();
-        assert!(matches!(
-            service
-                .finalize(view.id, Vec::new(), &lab.by())
-                .unwrap_err(),
-            WorkspaceError::Refused { .. }
-        ));
-    }
+    let ephemeral = service
+        .create_view(root.id, WorkspaceMode::Ephemeral, None, &lab.by())
+        .unwrap();
+    std::fs::write(service.directory(&ephemeral).join("README.md"), "x\n").unwrap();
+    assert!(matches!(
+        service
+            .finalize(ephemeral.id, Vec::new(), &lab.by())
+            .unwrap_err(),
+        WorkspaceError::Refused { .. }
+    ));
+    let snapshot = service
+        .create_view(root.id, WorkspaceMode::SnapshotRo, None, &lab.by())
+        .unwrap();
+    assert!(matches!(
+        service
+            .finalize(snapshot.id, Vec::new(), &lab.by())
+            .unwrap_err(),
+        WorkspaceError::Refused { .. }
+    ));
     assert!(matches!(
         service
             .create_view(root.id, WorkspaceMode::LiveRw, None, &lab.by())
             .unwrap_err(),
         WorkspaceError::Refused { .. }
     ));
+}
+
+#[test]
+fn a_snapshot_view_is_read_only_on_disk_and_still_discarded() {
+    // "no writes" is enforced, not assumed. Its files and directories have no
+    // write bits, so neither a change to a file nor a new file lands, and a
+    // discard still removes it.
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::SnapshotRo, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    for path in [dir.clone(), dir.join("src"), dir.join("src/lib.rs")] {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o222, 0, "{} is writable", path.display());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn one() {}\n",
+        "still readable"
+    );
+    // The superuser ignores permission bits, so the writes are only expected
+    // to fail for anyone else.
+    if !rustix::process::geteuid().is_root() {
+        assert!(std::fs::write(dir.join("README.md"), "x\n").is_err());
+        assert!(std::fs::write(dir.join("src/new.rs"), "x\n").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "# project\n"
+        );
+    }
+
+    service.discard(view.id, "done", &lab.by()).unwrap();
+    assert!(!dir.exists(), "a read-only view is still removed");
+}
+
+#[test]
+fn recovery_removes_a_read_only_view_no_record_owns() {
+    // A host that stopped after making a snapshot read-only and before
+    // recording it leaves a directory recovery must still be able to remove.
+    let lab = Lab::new();
+    let orphan = lab.state.join("workspaces").join("workspace_orphan");
+    std::fs::create_dir_all(orphan.join("src")).unwrap();
+    std::fs::write(orphan.join("src/lib.rs"), "x").unwrap();
+    for path in [
+        orphan.join("src/lib.rs"),
+        orphan.join("src"),
+        orphan.clone(),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let report = lab.service().recover().unwrap();
+    assert_eq!(report.removed_directories, 1);
+    assert!(!orphan.exists());
 }
 
 // ── Authority ──────────────────────────────────────────────────────────────
@@ -528,8 +645,11 @@ fn publishing_needs_workspace_publish_over_the_target_and_an_operation() {
     let unbound = granted
         .authorize_publish(&lab.broker(Some(root.id)), &lab.context(root.id, None))
         .unwrap();
+    let some_event = lab.operation().requested_by;
     assert!(matches!(
-        granted.publish(unbound, changeset.id, None).unwrap_err(),
+        granted
+            .publish(unbound, changeset.id, some_event)
+            .unwrap_err(),
         WorkspaceError::Refused { .. }
     ));
     // Authorized over another workspace.
@@ -540,8 +660,11 @@ fn publishing_needs_workspace_publish_over_the_target_and_an_operation() {
             &lab.context(view.id, Some(lab.operation())),
         )
         .unwrap();
+    let authorized = lab.journal_authorized(&wrong);
     assert!(matches!(
-        elsewhere.publish(wrong, changeset.id, None).unwrap_err(),
+        elsewhere
+            .publish(wrong, changeset.id, authorized)
+            .unwrap_err(),
         WorkspaceError::Refused { .. }
     ));
     assert_eq!(lab.read("README.md"), "# project\n");
@@ -839,4 +962,505 @@ fn a_journal_records_its_backups_before_any_file_changes() {
         ]
     );
     assert_eq!(lab.read("README.md"), "# project\n", "nothing written yet");
+}
+
+// ── Hardening ──────────────────────────────────
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn open_journals(lab: &Lab) -> usize {
+    changeset_repo::list_open_journals(&lab.w.db.reader().unwrap())
+        .unwrap()
+        .len()
+}
+
+/// Make `dir` a repository with one commit of everything in it.
+fn committed(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn registrations(repo: &Path) -> String {
+    git(repo, &["worktree", "list", "--porcelain"])
+}
+
+#[test]
+fn a_partial_clone_never_fetches_so_no_remote_it_names_runs() {
+    // A repository that calls itself a partial clone, with an object missing,
+    // makes `cat-file` fetch from its promisor remote, and the remote's URL or
+    // upload program is a program the repository names. Host Git never fetches,
+    // whatever `protocol.*` the repository allows.
+    Git::find().expect("host Git is installed where the backend looks");
+    for variant in ["ext", "upload-pack"] {
+        let lab = Lab::new();
+        let marker = lab.w.dir.path().join("ran");
+        committed(&lab.host);
+        let blob = git(&lab.host, &["rev-parse", "HEAD:src/lib.rs"]);
+        std::fs::remove_file(
+            lab.host
+                .join(".git/objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        git(&lab.host, &["config", "core.repositoryformatversion", "1"]);
+        git(&lab.host, &["config", "extensions.partialClone", "origin"]);
+        git(&lab.host, &["config", "remote.origin.promisor", "true"]);
+        if variant == "ext" {
+            let url = format!("ext::sh -c touch% {}", marker.display());
+            git(&lab.host, &["config", "remote.origin.url", &url]);
+            git(&lab.host, &["config", "protocol.ext.allow", "always"]);
+        } else {
+            let other = lab.w.dir.path().join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            git(&other, &["init", "-q", "--bare"]);
+            git(
+                &lab.host,
+                &["config", "remote.origin.url", other.to_str().unwrap()],
+            );
+            let upload = format!("touch {}; git-upload-pack", marker.display());
+            git(&lab.host, &["config", "remote.origin.uploadpack", &upload]);
+            git(&lab.host, &["config", "protocol.file.allow", "always"]);
+        }
+        // The control: an ordinary read of the missing object does run it.
+        let _ = Command::new("git")
+            .current_dir(&lab.host)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["cat-file", "-p", &blob])
+            .output()
+            .unwrap();
+        assert!(
+            marker.exists(),
+            "{variant}: the trap fires for ordinary Git"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        let service = lab.service_for(None);
+        let root = lab.root(&service);
+        let made = service.create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by());
+        assert!(
+            matches!(made, Err(WorkspaceError::Git(_))),
+            "{variant}: {made:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "{variant}: a remote the repository named ran"
+        );
+        assert_eq!(
+            registrations(&lab.host).matches("worktree ").count(),
+            1,
+            "{variant}: the failed view's registration is gone"
+        );
+    }
+}
+
+#[test]
+fn a_root_inside_another_repository_is_copied_not_taken_for_it() {
+    // An empty `.git`, which the sandbox leaves in a root that is not a
+    // repository, does not make host Git use the repository around the root.
+    Git::find().expect("host Git is installed where the backend looks");
+    let lab = Lab::new();
+    let outer = lab.w.dir.path();
+    std::fs::write(outer.join("outside-secret.txt"), "secret\n").unwrap();
+    git(outer, &["init", "-q"]);
+    git(outer, &["add", "outside-secret.txt"]);
+    git(outer, &["commit", "-q", "-m", "outer"]);
+    std::fs::create_dir_all(lab.host.join(".git")).unwrap();
+
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(view.backend, WorkspaceBackendKind::Copy);
+    let dir = service.directory(&view);
+    assert!(!dir.join("outside-secret.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn one() {}\n",
+        "the root's own files"
+    );
+    assert_eq!(
+        registrations(outer).matches("worktree ").count(),
+        1,
+        "nothing registered in the repository around the root"
+    );
+}
+
+#[test]
+fn discarding_a_view_never_forgets_the_persons_own_worktrees() {
+    // A view's registration is removed exactly. `git worktree prune` would also
+    // forget a worktree of the person's whose directory is only missing for
+    // now, on a drive that is not mounted.
+    Git::find().expect("host Git is installed where the backend looks");
+    let lab = Lab::new();
+    committed(&lab.host);
+    let feature = lab.w.dir.path().join("feature");
+    git(
+        &lab.host,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            feature.to_str().unwrap(),
+        ],
+    );
+    std::fs::rename(&feature, lab.w.dir.path().join("unmounted")).unwrap();
+
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(view.backend, WorkspaceBackendKind::GitWorktree);
+    let dir = service.directory(&view);
+    service.discard(view.id, "done", &lab.by()).unwrap();
+
+    let listed = registrations(&lab.host);
+    assert!(listed.contains("feature"), "{listed}");
+    assert!(!listed.contains(&view.id.to_string()), "{listed}");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn recovery_removes_the_registration_of_a_worktree_no_record_owns_or_whose_directory_is_lost() {
+    // A worktree view is made at its final path, so a host that stopped before
+    // recording it leaves a registration; and a lost view's registration names
+    // a directory that will never come back.
+    Git::find().expect("host Git is installed where the backend looks");
+    let lab = Lab::new();
+    committed(&lab.host);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let lost = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(lost.backend, WorkspaceBackendKind::GitWorktree);
+    std::fs::remove_dir_all(service.directory(&lost)).unwrap();
+    let orphan = lab.state.join("workspaces").join("workspace_orphan");
+    git(
+        &lab.host,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            "--detach",
+            orphan.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(registrations(&lab.host).matches("worktree ").count(), 3);
+
+    let report = lab.service_for(None).recover().unwrap();
+    assert_eq!(report.lost, vec![lost.id]);
+    assert_eq!(report.removed_directories, 1);
+    assert!(!orphan.exists());
+    let listed = registrations(&lab.host);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+}
+
+#[test]
+fn a_change_set_may_turn_a_directory_into_a_file_and_a_file_into_a_directory() {
+    // Deletions come first, so a directory the change set empties is where a
+    // file may go, and a file it deletes is where a directory may. Before, the
+    // first wedged the publish and every later recovery, and the second always
+    // conflicted.
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src"), "now a file\n").unwrap();
+    std::fs::remove_file(dir.join("notes.txt")).unwrap();
+    std::fs::create_dir_all(dir.join("notes.txt")).unwrap();
+    std::fs::write(dir.join("notes.txt/a"), "now a directory\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+
+    assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
+    assert_eq!(lab.read("src"), "now a file\n");
+    assert_eq!(lab.read("notes.txt/a"), "now a directory\n");
+    assert_eq!(open_journals(&lab), 0);
+    assert!(lab.service().recover().unwrap().completed.is_empty());
+}
+
+#[test]
+fn a_directory_holding_someone_elses_file_is_a_conflict_not_a_wedge() {
+    // V2's probe, from the person's side: the change set turns `src` into a
+    // file, and the person has meanwhile added a file to `src`. That
+    // directory is not the change set's to remove, so the publish conflicts
+    // before anything is written, and recovery has nothing to do.
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src"), "now a file\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    std::fs::write(lab.host.join("src/person.rs"), "mine\n").unwrap();
+
+    assert_eq!(
+        lab.publish(&root, changeset.id),
+        PublishOutcome::Conflicted {
+            paths: vec!["src".to_owned()]
+        }
+    );
+    assert_eq!(lab.read("README.md"), "# project\n");
+    assert_eq!(lab.read("src/person.rs"), "mine\n");
+    assert_eq!(open_journals(&lab), 0);
+    lab.service().recover().unwrap();
+}
+
+#[test]
+fn a_write_that_fails_mid_publish_is_undone_at_once_and_leaves_no_journal_open() {
+    // A failed write is undone where it failed, not left for a recovery that
+    // would meet the same failure at every start.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    // README.md is written first; then `src` refuses the temporary file.
+    chmod(&lab.host.join("src"), 0o555);
+    let outcome = lab.publish(&root, changeset.id);
+    chmod(&lab.host.join("src"), 0o755);
+
+    assert_eq!(
+        outcome,
+        PublishOutcome::Conflicted {
+            paths: vec!["src/lib.rs".to_owned()]
+        }
+    );
+    assert_eq!(lab.read("README.md"), "# project\n", "undone");
+    assert_eq!(lab.read("src/lib.rs"), "pub fn one() {}\n");
+    assert_eq!(status(&lab, changeset.id), ChangeSetStatus::Conflicted);
+    assert_eq!(open_journals(&lab), 0);
+    let report = lab.service().recover().unwrap();
+    assert!(report.completed.is_empty() && report.rolled_back.is_empty());
+}
+
+#[test]
+fn a_publish_keeps_the_targets_permissions_and_changes_only_what_the_change_set_changed() {
+    // A person's 0600 secret stays 0600, a `chmod +x` the person made after the
+    // view was taken is kept, and an executable bit the change set set is set.
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".env"), "KEY=1\n").unwrap();
+    chmod(&lab.host.join(".env"), 0o600);
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join(".env"), "KEY=2\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "changed\n").unwrap();
+    chmod(&dir.join("README.md"), 0o755);
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    chmod(&lab.host.join("notes.txt"), 0o744);
+
+    assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
+    assert_eq!(lab.read(".env"), "KEY=2\n");
+    assert_eq!(mode(&lab.host.join(".env")), 0o600);
+    assert_eq!(lab.read("notes.txt"), "changed\n");
+    assert_eq!(mode(&lab.host.join("notes.txt")), 0o744, "the person's +x");
+    assert_eq!(lab.read("README.md"), "# project\n");
+    assert_eq!(
+        mode(&lab.host.join("README.md")) & 0o111,
+        0o111,
+        "the change set's +x"
+    );
+}
+
+#[test]
+fn a_rollback_restores_each_file_with_the_permissions_it_had() {
+    // A backup records its file's mode, so undoing a publish restores the file
+    // as it was, not only its content.
+    let lab = Lab::new();
+    std::fs::write(lab.host.join("run.sh"), "#!/bin/sh\n").unwrap();
+    chmod(&lab.host.join("run.sh"), 0o750);
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::write(dir.join("run.sh"), "#!/bin/sh\necho changed\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    interrupt_after(&lab, &root, changeset.id, 2);
+    assert_eq!(lab.read("run.sh"), "#!/bin/sh\necho changed\n");
+    std::fs::write(lab.host.join("src/lib.rs"), "pub fn person() {}\n").unwrap();
+
+    let report = lab.service().recover().unwrap();
+    assert_eq!(report.rolled_back, vec![changeset.id]);
+    assert_eq!(lab.read("run.sh"), "#!/bin/sh\n");
+    assert_eq!(mode(&lab.host.join("run.sh")), 0o750);
+}
+
+#[test]
+fn a_crashed_publishs_temporary_files_are_removed_and_a_long_name_publishes() {
+    // R1-7, R2-2: a temporary file is named for the attempt, not for the file,
+    // so a 250-byte name is not made too long to create; one a crashed host
+    // left beside a journaled path is removed when that journal is reconciled.
+    let lab = Lab::new();
+    let long = "n".repeat(250);
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join(&long), "long\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    interrupt_after(&lab, &root, changeset.id, 1);
+    let stale = [
+        lab.host.join(".oath-publish.1.0"),
+        lab.host.join("src/.oath-publish.99999.7"),
+    ];
+    for path in &stale {
+        std::fs::write(path, "half").unwrap();
+    }
+
+    let report = lab.service().recover().unwrap();
+    assert_eq!(report.completed, vec![changeset.id]);
+    assert_eq!(lab.read(&long), "long\n");
+    assert_eq!(lab.read("src/lib.rs"), "pub fn two() {}\n");
+    for path in &stale {
+        assert!(!path.exists(), "{} was left", path.display());
+    }
+}
+
+#[test]
+fn every_event_of_a_publish_names_its_authorization_its_target_and_one_correlation() {
+    // R3-1: `changeset.publish.started` is caused by the `operation.authorized`
+    // the publish was given. R3-2: a publish is found from its target by its
+    // correlation.
+    use oath_store::{EventQuery, EventStore as _, SqliteEventStore};
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    std::fs::write(service.directory(&view).join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    let publisher = lab.service_for(Some(root.id)).without_git();
+    let auth = publisher
+        .authorize_publish(
+            &lab.broker(Some(root.id)),
+            &lab.context(root.id, Some(lab.operation())),
+        )
+        .unwrap();
+    let authorized = lab.journal_authorized(&auth);
+    assert_eq!(
+        publisher.publish(auth, changeset.id, authorized).unwrap(),
+        PublishOutcome::Published
+    );
+
+    let events = SqliteEventStore::from_writer(&lab.w.writer)
+        .read(&EventQuery::for_stream(StreamRef::workspace(view.id)))
+        .unwrap();
+    let publish: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type.as_str().starts_with("changeset.publish"))
+        .collect();
+    assert_eq!(publish.len(), 2, "started and published");
+    let correlation = publish[0].correlation_id.expect("correlated");
+    for event in &publish {
+        assert_eq!(event.correlation_id, Some(correlation));
+        assert_eq!(event.workspace_id, Some(root.id), "names its target");
+    }
+    assert_eq!(publish[0].causation_id, Some(authorized));
+    let journal = changeset_repo::get_journal(
+        &lab.w.db.reader().unwrap(),
+        oath_core::ids::PublishJournalId::from_uuid(correlation.as_uuid()),
+    )
+    .unwrap()
+    .expect("the correlation is the journal's identity");
+    assert_eq!(journal.changeset_id, changeset.id);
+}
+
+#[test]
+fn recovery_marks_a_view_corrupt_only_for_a_manifest_that_is_gone_and_never_deletes_its_files() {
+    // R2-8: an unreadable artifact store says nothing about a view's manifest,
+    // so the view is left for the next start with its edits intact. A manifest
+    // that is gone makes the view CORRUPT, and its files stay.
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("src/lib.rs"), "pub fn unfinalized() {}\n").unwrap();
+    let artifacts = lab.w.dir.path().join("artifacts");
+
+    if !rustix::process::geteuid().is_root() {
+        let before = mode(&artifacts);
+        chmod(&artifacts, 0o000);
+        let report = lab.service().recover();
+        chmod(&artifacts, before);
+        let report = report.unwrap();
+        assert_eq!(report.unverified, vec![view.id]);
+        assert!(report.corrupt.is_empty());
+        assert_eq!(service.get(view.id).unwrap().status, WorkspaceStatus::Ready);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "pub fn unfinalized() {}\n"
+        );
+    }
+
+    remove_files_under(&artifacts);
+    let report = lab.service().recover().unwrap();
+    assert_eq!(report.corrupt, vec![view.id]);
+    assert_eq!(
+        service.get(view.id).unwrap().status,
+        WorkspaceStatus::Corrupt
+    );
+    // Kept now, and at the next start.
+    lab.service().recover().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn unfinalized() {}\n"
+    );
+}
+
+fn remove_files_under(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            remove_files_under(&entry.path());
+        } else {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
 }

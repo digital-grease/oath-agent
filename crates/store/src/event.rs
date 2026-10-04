@@ -355,6 +355,14 @@ pub enum StateMutation {
         /// Which turn.
         turn_id: oath_core::ids::TurnId,
     },
+    /// Stop a running turn to wait. Commits with `turn.waiting`.
+    ///
+    /// Refused unless the turn is `RUNNING`. Not an ending: the turn keeps no
+    /// completion time, and `CompleteTurn` refuses `WAITING`.
+    WaitTurn {
+        /// Which turn.
+        turn_id: oath_core::ids::TurnId,
+    },
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -832,6 +840,7 @@ fn apply_mutation(
             changeset::close_journal(
                 tx,
                 *journal_id,
+                *changeset_id,
                 oath_core::workspace::PublishJournalStatus::Completed,
                 now,
             )?;
@@ -854,6 +863,7 @@ fn apply_mutation(
                 changeset::close_journal(
                     tx,
                     *journal_id,
+                    *changeset_id,
                     oath_core::workspace::PublishJournalStatus::RolledBack,
                     now,
                 )?;
@@ -871,6 +881,7 @@ fn apply_mutation(
         }
         StateMutation::RevokePolicyRule { rule_id } => policy::revoke(tx, *rule_id, now)?,
         StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
+        StateMutation::WaitTurn { turn_id } => session::wait_turn(tx, *turn_id)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

@@ -35,14 +35,16 @@ use oath_core::capability::{
 };
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
-    AgentId, AgentProfileId, EventId, IdSource, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, AgentProfileId, EventId, IdSource, OperationId, PrincipalId, SessionId, TaskId,
+    WorkspaceId,
 };
 use oath_core::inference::{
     CapabilityClaimSource, DeploymentDescriptor, InferenceRequirements, ModelDescriptor,
 };
+use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
-use oath_core::session::{Session, SessionLifecycle, SessionStatus};
-use oath_core::task::{Task, TaskState};
+use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
+use oath_core::task::{Task, TaskState, TaskStatus};
 use oath_core::time::Clock;
 use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
@@ -253,6 +255,32 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`RuntimeError::SessionNotFound`] if there is no such session.
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords>;
+
+    /// End the session's waiting turn `CANCELLED`, withdrawing every question
+    /// it waits for and recording the calls they held as cancelled. `None` when
+    /// no turn of the session is waiting: a running turn is cancelled through
+    /// its [`Cancellation`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session.
+    async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>>;
+
+    /// Expire every approval past its time, returning which. A host runs it
+    /// when it starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store fails.
+    fn expire_lapsed_approvals(&self) -> RuntimeResult<Vec<oath_core::ids::ApprovalRequestId>>;
+
+    /// The sessions whose latest turn is waiting with none of its questions
+    /// still pending: what a host resumes when it starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store fails.
+    fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>>;
 }
 
 /// A session runtime hosted in this process.
@@ -272,6 +300,7 @@ pub struct InProcessSessionRuntime {
     workspace_root: WorkspaceRoot,
     supervisor: Arc<ProcessSupervisor>,
     config: RuntimeConfig,
+    policy_warnings: Vec<String>,
 }
 
 impl InProcessSessionRuntime {
@@ -320,6 +349,7 @@ impl InProcessSessionRuntime {
         // Policy files are read before any session runs, so the first request
         // is already decided under them. A broken one refuses to build the
         // runtime, and so the host refuses to start.
+        let mut policy_warnings = Vec::new();
         if config.policy_directories != crate::policy_files::PolicyDirectories::none() {
             let root = oath_execution::isolation::open_root(
                 &db,
@@ -328,13 +358,14 @@ impl InProcessSessionRuntime {
                 workspace_root.path(),
                 None,
             )?;
-            crate::policy_files::load(
+            policy_warnings = crate::policy_files::load(
                 &db,
                 &writer,
                 clock.as_ref(),
                 &root,
                 &config.policy_directories,
-            )?;
+            )?
+            .warnings;
         }
         let router = Router::new(build_registry(
             &config.model,
@@ -361,7 +392,16 @@ impl InProcessSessionRuntime {
             workspace_root,
             supervisor,
             config,
+            policy_warnings,
         })
+    }
+
+    /// What reading the policy files warned about: unknown keys, each naming
+    /// its file and line. A host shows them to the person running it; they are
+    /// also in the host's log.
+    #[must_use]
+    pub fn policy_warnings(&self) -> &[String] {
+        &self.policy_warnings
     }
 
     /// This runtime, launching processes through `backend` instead.
@@ -547,9 +587,21 @@ impl SessionRuntime for InProcessSessionRuntime {
         // One continuation at a time, and a waiting turn is one: its question
         // is answered, or withdrawn, before anything new starts.
         if self.waiting_turn(session_id)?.is_some() {
-            return Err(RuntimeError::Refused(
-                "the session is waiting on an approval; answer it first".to_owned(),
-            ));
+            let pending: Vec<String> = oath_store::repository::approval::list_pending_for_session(
+                &self.db.reader()?,
+                session_id,
+            )?
+            .iter()
+            .map(|request| request.id.to_string())
+            .collect();
+            return Err(RuntimeError::Refused(if pending.is_empty() {
+                "the session's turn is waiting to resume; resume it first".to_owned()
+            } else {
+                format!(
+                    "the session is waiting on approval {}; answer it first",
+                    pending.join(", ")
+                )
+            }));
         }
         let snapshot = self.snapshot(session_id).await?;
         let task = snapshot
@@ -615,9 +667,18 @@ impl SessionRuntime for InProcessSessionRuntime {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
         let identity = self.identity(session_id)?;
+        // A question past its time is expired before the turn is judged
+        // resumable: an expiry is an end, and resumes the turn.
+        self.expire_lapsed_approvals()?;
         let turn = self.waiting_turn(session_id)?.ok_or_else(|| {
             RuntimeError::Refused("no turn of this session is waiting".to_owned())
         })?;
+        // A withdrawn question ends the turn, never resumes it. Reached when a
+        // cancellation stopped part way, after withdrawing a question and
+        // before ending the turn: finishing it is what was asked.
+        if self.withdrew_a_question(&turn)? {
+            return self.end_waiting_turn(&identity, &turn);
+        }
         let snapshot = self.snapshot(session_id).await?;
         let task = snapshot
             .task
@@ -650,6 +711,42 @@ impl SessionRuntime for InProcessSessionRuntime {
         runner.resume(&handle, resumption).await
     }
 
+    async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
+        let identity = self.identity(session_id)?;
+        let Some(turn) = self.waiting_turn(session_id)? else {
+            return Ok(None);
+        };
+        self.end_waiting_turn(&identity, &turn).map(Some)
+    }
+
+    fn expire_lapsed_approvals(&self) -> RuntimeResult<Vec<oath_core::ids::ApprovalRequestId>> {
+        self.approval_desk()
+            .expire_lapsed()
+            .map_err(|error| match error {
+                oath_execution::ApprovalError::Store(error) => RuntimeError::Store(error),
+                other => RuntimeError::Refused(other.to_string()),
+            })
+    }
+
+    fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {
+        let reader = self.db.reader()?;
+        let mut out = Vec::new();
+        for turn in session_repo::list_turns_with_status(&reader, TurnStatus::Waiting)? {
+            let latest = session_repo::list_turns(&reader, turn.session_id)?
+                .into_iter()
+                .last()
+                .is_some_and(|last| last.id == turn.id);
+            let waiting = oath_store::repository::approval::list_pending_for_session(
+                &reader,
+                turn.session_id,
+            )?;
+            if latest && waiting.is_empty() && !out.contains(&turn.session_id) {
+                out.push(turn.session_id);
+            }
+        }
+        Ok(out)
+    }
+
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords> {
         let reader = self.db.reader()?;
         let session = session_repo::get(&reader, session_id)?
@@ -670,6 +767,172 @@ impl SessionRuntime for InProcessSessionRuntime {
 }
 
 impl InProcessSessionRuntime {
+    /// Withdraw a waiting turn's questions, cancel the calls they held, and
+    /// end it `CANCELLED`, each in its own commit and in that order: a crash
+    /// part way leaves a waiting turn with fewer questions, which a second
+    /// cancellation finishes, and never an ended turn with a question still
+    /// open.
+    fn end_waiting_turn(
+        &self,
+        identity: &SessionIdentity,
+        turn: &oath_core::session::Turn,
+    ) -> RuntimeResult<TurnOutcome> {
+        use oath_core::event::DomainEvent as E;
+        use oath_store::EventStore as _;
+
+        let events: Vec<_> = self
+            .events
+            .read(&oath_store::EventQuery::for_session(identity.session_id))?
+            .into_iter()
+            .filter(|event| event.turn_id == Some(turn.id))
+            .collect();
+        let mut last = events
+            .last()
+            .map(|event| event.id)
+            .ok_or_else(|| RuntimeError::Refused("the waiting turn has no events".to_owned()))?;
+        let task_id = turn.task_id;
+        let requested: Vec<OperationId> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                E::ToolCallRequested(requested) => Some(requested.operation_id),
+                _ => None,
+            })
+            .collect();
+        let model_calls = events
+            .iter()
+            .filter(|event| matches!(event.payload, E::InferenceInvocationStarted(_)))
+            .count() as u64;
+
+        let desk = self.approval_desk();
+        let reader = self.db.reader()?;
+        let pending: Vec<_> = match task_id {
+            Some(task_id) => oath_store::repository::approval::list_for_task(&reader, task_id)?
+                .into_iter()
+                .filter(|a| {
+                    // Pending ones are withdrawn now; ones a cancellation that
+                    // stopped part way withdrew already still need their call
+                    // recorded cancelled.
+                    matches!(
+                        a.status,
+                        oath_core::capability::ApprovalStatus::Pending
+                            | oath_core::capability::ApprovalStatus::Cancelled
+                    ) && a.operation_id.is_some_and(|op| requested.contains(&op))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        drop(reader);
+        let why = "the session was cancelled while the call waited for its approval";
+        for request in pending {
+            match desk.cancel(request.id) {
+                Ok(()) | Err(oath_execution::ApprovalError::NotPending { .. }) => {}
+                Err(oath_execution::ApprovalError::Store(error)) => return Err(error.into()),
+                Err(other) => return Err(RuntimeError::Refused(other.to_string())),
+            }
+            let Some(operation_id) = request.operation_id else {
+                continue;
+            };
+            let still_requested =
+                oath_store::repository::operation::get(&self.db.reader()?, operation_id)?
+                    .is_some_and(|op| op.status == OperationStatus::Requested);
+            if !still_requested {
+                continue;
+            }
+            let mut event = NewEvent::builder(
+                StreamRef::operation(operation_id),
+                self.clock.now(),
+                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                    operation_id,
+                    status: OperationStatus::Cancelled,
+                    error: why.to_owned(),
+                }),
+            )
+            .principal(identity.principal_id)
+            .session(identity.session_id)
+            .turn(turn.id)
+            .agent(identity.agent_id)
+            .workspace(identity.workspace_id)
+            .caused_by(last);
+            if let Some(task_id) = task_id {
+                event = event.task(task_id);
+            }
+            last = self
+                .writer
+                .commit(
+                    event.build(),
+                    vec![StateMutation::SetOperationStatus {
+                        operation_id,
+                        status: OperationStatus::Cancelled,
+                        error: Some(why.to_owned()),
+                    }],
+                )?
+                .id;
+        }
+
+        let mut event = NewEvent::builder(
+            StreamRef::turn(turn.id),
+            self.clock.now(),
+            DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
+                turn_id: turn.id,
+                status: TurnStatus::Cancelled,
+                outcome: LoopOutcome::Cancelled,
+            }),
+        )
+        .principal(identity.principal_id)
+        .session(identity.session_id)
+        .agent(identity.agent_id)
+        .caused_by(last);
+        if let Some(task_id) = task_id {
+            event = event.task(task_id);
+        }
+        self.writer.commit(
+            event.build(),
+            vec![StateMutation::CompleteTurn {
+                turn_id: turn.id,
+                status: TurnStatus::Cancelled,
+            }],
+        )?;
+        let task_status = match task_id {
+            Some(task_id) => task_repo::get_state(&self.db.reader()?, task_id)?
+                .map_or(TaskStatus::Created, |state| state.status),
+            None => TaskStatus::Created,
+        };
+        Ok(TurnOutcome {
+            turn_id: turn.id,
+            outcome: LoopOutcome::Cancelled,
+            status: TurnStatus::Cancelled,
+            assistant_message: None,
+            failure: None,
+            model_calls,
+            tool_calls: requested.len() as u64,
+            task_status,
+            waiting_on: Vec::new(),
+        })
+    }
+
+    /// Whether a call `turn` still holds waited on a question that was
+    /// withdrawn: a cancellation reached it, and the turn is to end.
+    fn withdrew_a_question(&self, turn: &oath_core::session::Turn) -> RuntimeResult<bool> {
+        let Some(task_id) = turn.task_id else {
+            return Ok(false);
+        };
+        let reader = self.db.reader()?;
+        for request in oath_store::repository::approval::list_for_task(&reader, task_id)? {
+            let Some(operation_id) = request.operation_id else {
+                continue;
+            };
+            if request.status != oath_core::capability::ApprovalStatus::Cancelled {
+                continue;
+            }
+            let held = oath_store::repository::operation::get(&reader, operation_id)?
+                .is_some_and(|op| op.status == OperationStatus::Requested);
+            if held {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn approval_desk(&self) -> oath_execution::ApprovalDesk {
         oath_execution::ApprovalDesk::new(
             Arc::clone(&self.db),
@@ -699,7 +962,7 @@ impl InProcessSessionRuntime {
         task: Task,
         state: TaskState,
     ) -> RuntimeResult<crate::turn::Resumption> {
-        use oath_core::capability::ApprovalStatus;
+        use oath_core::capability::{ApprovalResolution, ApprovalStatus};
         use oath_core::event::DomainEvent as E;
         use oath_store::EventStore as _;
 
@@ -745,12 +1008,19 @@ impl InProcessSessionRuntime {
                     answers.push(approval.id);
                     held.push(crate::turn::HeldCall {
                         operation_id: requested.operation_id,
+                        approval_id: approval.id,
                         call: oath_inference::contract::ToolCall {
                             call_id: requested.operation_id.to_string(),
                             name: requested.tool_name.clone(),
                             arguments: self.content_text(&requested.arguments)?,
                         },
-                        answered: approval.status == ApprovalStatus::Resolved,
+                        answer: match (approval.status, approval.resolution) {
+                            (ApprovalStatus::Resolved, Some(ApprovalResolution::Denied)) => {
+                                crate::turn::HeldAnswer::Denied
+                            }
+                            (ApprovalStatus::Resolved, Some(_)) => crate::turn::HeldAnswer::Granted,
+                            _ => crate::turn::HeldAnswer::Unanswered,
+                        },
                     });
                 }
                 E::OperationCompleted(completed) => {
@@ -1026,7 +1296,6 @@ impl InProcessSessionRuntime {
 /// A session's durable identities, resolved from its records.
 #[derive(Debug, Clone, Copy)]
 struct SessionIdentity {
-    #[allow(dead_code, reason = "carried for symmetry with SessionHandle")]
     session_id: SessionId,
     principal_id: PrincipalId,
     agent_id: AgentId,

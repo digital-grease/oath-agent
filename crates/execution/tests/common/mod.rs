@@ -317,6 +317,7 @@ impl World {
             risk: ApprovalRisk::Medium,
             status: ApprovalStatus::Pending,
             created_at: self.now(),
+            expires_at: None,
             resolved_at: None,
             resolution: None,
             resolved_by: None,

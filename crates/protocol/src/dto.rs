@@ -10,8 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use oath_core::capability::{ApprovalResolution, PolicyEffect, PolicyLayer};
-use oath_core::ids::{AgentId, ArtifactId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId};
+use oath_core::capability::{
+    ApprovalRequest, ApprovalResolution, ApprovalRisk, PolicyEffect, PolicyLayer, ResourceScope,
+};
+use oath_core::ids::{
+    AgentId, ApprovalRequestId, ArtifactId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
+};
 use oath_core::session::Session;
 use oath_core::task::{Task, TaskState as DomainTaskState};
 use oath_core::time::Timestamp;
@@ -327,11 +331,84 @@ pub struct SessionSnapshot {
     pub current_turn_id: Option<TurnId>,
     /// Token and cost totals.
     pub usage: UsageSummary,
+    /// The session's questions still waiting for an answer, oldest first: what
+    /// a client answers with `approval.resolve`.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
     /// fresh simply starts here.
     pub cursor: EventCursor,
+}
+
+/// A question waiting for a person's answer, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PendingApproval {
+    /// What `approval.resolve` names.
+    pub approval_id: ApprovalRequestId,
+    /// The capability asked for, in its textual form.
+    pub capability: String,
+    /// What it would apply to, described.
+    pub resource: String,
+    /// Why it is asked for: the concrete action.
+    pub reason: String,
+    /// How much is at stake, as far as anything has rated it.
+    pub risk: ApprovalRiskLevel,
+    /// When it was raised.
+    pub created_at: Timestamp,
+    /// When it stops being answerable, if it does.
+    pub expires_at: Option<Timestamp>,
+}
+
+impl PendingApproval {
+    /// The client's view of a pending request.
+    #[must_use]
+    pub fn from_domain(request: &ApprovalRequest) -> Self {
+        Self {
+            approval_id: request.id,
+            capability: request.capability.to_string(),
+            resource: match &request.resource_scope {
+                ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
+                ResourceScope::Task { task_id } => format!("task {task_id}"),
+                ResourceScope::Nothing => "nothing".to_owned(),
+                _ => "another resource".to_owned(),
+            },
+            reason: request.reason.clone(),
+            risk: request.risk.into(),
+            created_at: request.created_at,
+            expires_at: request.expires_at,
+        }
+    }
+}
+
+/// How much a question puts at stake (risk, in the protocol's own spelling).
+/// Explanatory only; it authorizes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalRiskLevel {
+    /// Little.
+    Low,
+    /// Some.
+    Medium,
+    /// Much.
+    High,
+    /// The most.
+    Critical,
+    /// Nothing has rated it.
+    Unknown,
+}
+
+impl From<ApprovalRisk> for ApprovalRiskLevel {
+    fn from(risk: ApprovalRisk) -> Self {
+        match risk {
+            ApprovalRisk::Low => Self::Low,
+            ApprovalRisk::Medium => Self::Medium,
+            ApprovalRisk::High => Self::High,
+            ApprovalRisk::Critical => Self::Critical,
+            ApprovalRisk::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// A reference to bulk content, for clients that want to fetch it.
@@ -475,6 +552,7 @@ mod tests {
             agents: Vec::new(),
             current_turn_id: None,
             usage: UsageSummary::default(),
+            pending_approvals: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -965,4 +1043,6 @@ pub struct Vocabularies {
     pub rule_effect: RuleEffect,
     /// See [`RuleStanding`].
     pub rule_standing: RuleStanding,
+    /// See [`ApprovalRiskLevel`].
+    pub approval_risk: ApprovalRiskLevel,
 }

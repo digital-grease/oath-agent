@@ -619,6 +619,10 @@ pub struct ApprovalRequested {
     pub reason: String,
     /// How much is at stake.
     pub risk: ApprovalRisk,
+    /// When it stops being answerable. Absent on a request raised before the
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
 }
 
 impl From<&ApprovalRequest> for ApprovalRequested {
@@ -633,6 +637,7 @@ impl From<&ApprovalRequest> for ApprovalRequested {
             resource_scope: request.resource_scope.clone(),
             reason: request.reason.clone(),
             risk: request.risk,
+            expires_at: request.expires_at,
         }
     }
 }
@@ -1057,6 +1062,19 @@ pub struct PolicyRuleRevoked {
     pub reason: String,
 }
 
+/// A turn stopped to wait.
+///
+/// Moves it to `WAITING`. Not an ending: `turn.completed` is written once, when
+/// the turn ends, and never carries `WAITING`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnWaiting {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// The approvals it waits for. It resumes once none is still pending.
+    pub approval_ids: Vec<ApprovalRequestId>,
+}
+
 /// A waiting turn returned to `RUNNING`.
 ///
 /// Caused by the event that answered what it waited for, such as an
@@ -1206,6 +1224,9 @@ pub enum DomainEvent {
     /// See [`TurnResumed`].
     #[serde(rename = "turn.resumed")]
     TurnResumed(TurnResumed),
+    /// See [`TurnWaiting`].
+    #[serde(rename = "turn.waiting")]
+    TurnWaiting(TurnWaiting),
 }
 
 impl DomainEvent {
@@ -1269,6 +1290,7 @@ impl DomainEvent {
             Self::ChangeSetRejected(_) => "changeset.rejected",
             Self::PolicyRuleRevoked(_) => "policy.rule.revoked",
             Self::TurnResumed(_) => "turn.resumed",
+            Self::TurnWaiting(_) => "turn.waiting",
         }
     }
 
@@ -1460,6 +1482,7 @@ mod tests {
                 },
                 reason: "cargo fetch wants crates.io".into(),
                 risk: ApprovalRisk::Medium,
+                expires_at: Some(Timestamp::UNIX_EPOCH),
             }),
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id: ApprovalRequestId::generate(),
@@ -1601,6 +1624,10 @@ mod tests {
             DomainEvent::TurnResumed(TurnResumed {
                 turn_id: TurnId::generate(),
             }),
+            DomainEvent::TurnWaiting(TurnWaiting {
+                turn_id: TurnId::generate(),
+                approval_ids: vec![ApprovalRequestId::generate()],
+            }),
         ]
     }
 
@@ -1678,11 +1705,12 @@ mod tests {
                 DomainEvent::ChangeSetRejected(_) => 41,
                 DomainEvent::PolicyRuleRevoked(_) => 42,
                 DomainEvent::TurnResumed(_) => 43,
+                DomainEvent::TurnWaiting(_) => 44,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 44);
+        assert_eq!(listed.len(), 45);
     }
 
     #[test]
@@ -1705,9 +1733,9 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // Event model: the sixteen events, and the seventeen authority, trust,
         // broker-decision, operation-authorization, process, sandbox and
-        // structured-output rows now writes, and the nine workspace,
-        // change-set, rule-withdrawal and turn-resumption rows.
-        assert_eq!(all_variants().len(), 44);
+        // structured-output rows now writes, and the ten workspace, change-set,
+        // rule-withdrawal, turn-waiting and turn-resumption rows.
+        assert_eq!(all_variants().len(), 45);
     }
 
     #[test]
@@ -1779,6 +1807,7 @@ mod tests {
                 "turn.completed",
                 "turn.resumed",
                 "turn.started",
+                "turn.waiting",
                 "workspace.created",
                 "workspace.ended",
                 "workspace.trust.granted",

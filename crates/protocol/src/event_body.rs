@@ -122,6 +122,10 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "status": crate::dto::TurnState::from(completed.status),
             "outcome": crate::dto::TurnOutcome::from(completed.outcome),
         })),
+        DomainEvent::TurnWaiting(waiting) => Some(json!({
+            "turn_id": waiting.turn_id,
+            "approval_ids": waiting.approval_ids,
+        })),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.
         _ => None,

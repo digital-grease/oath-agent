@@ -123,6 +123,23 @@
       ]
     },
     {
+      "description": "See [`SessionResumeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.resume"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionResumeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -468,6 +485,19 @@
             "string",
             "null"
           ]
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionResumeParams": {
+      "description": "Parameters for [`Method::SessionResume`].\n\nResumes the session's turn that waited for approvals, once none of them is\nstill pending. Refused, naming them, while any is.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
         }
       },
       "required": [

@@ -11,8 +11,8 @@
 //! A durable event is written because the host must be able to reconstruct
 //! itself. That is a different question from whether something outside the host
 //! should be told, and answering the first does not answer the second.
-//! The design says the same from the ledger's side: public protocol events
-//! "need not expose every internal event".
+//! The design says the same from the ledger's side: public protocol events "need
+//! not expose every internal event".
 //!
 //! # What `EXPOSED` means here
 //!
@@ -22,9 +22,9 @@
 //! this protocol has a reason to receive it, which is not the same as the shell
 //! happening to render it today.
 //!
-//! The set below is that review, not the catalog copied. Five catalogued events
-//! are withheld, each for a reason recorded beside it in [`WITHHELD`]. The
-//! shell rendered all five before this review, which is how they came to be
+//! The set below is that review, not the catalog copied. Catalogued events are
+//! withheld each for a reason recorded beside it in [`WITHHELD`]. The first five
+//! were rendered by the shell before the review, which is how they came to be
 //! exposed in the first place: they were on the wire because they existed, and
 //! that is the reasoning exists to reject.
 //!
@@ -32,8 +32,8 @@
 //!
 //! Moving a row from [`WITHHELD`] to [`public_name`] is additive and ordinary.
 //! Moving one the other way takes back a value a client may depend on, and
-//! after v1 that is a protocol major. The asymmetry is the reason the default
-//! is silence.
+//! after v1 that is a protocol major. The asymmetry is the reason the default is
+//! silence.
 //!
 //! `scripts/check_specification_conformance.py` compares both halves against
 //! the catalog: an identifier in neither fails the build, and so does one in
@@ -77,6 +77,8 @@ pub enum PublicEvent {
     TurnStarted,
     /// A turn ended.
     TurnCompleted,
+    /// A turn stopped to wait for approvals. Not an ending.
+    TurnWaiting,
     /// The model asked for a tool.
     ToolCallRequested,
     /// An operation began.
@@ -128,6 +130,7 @@ impl PublicEvent {
             Self::AssistantMessageCompleted => "session.assistant_message.completed",
             Self::TurnStarted => "turn.started",
             Self::TurnCompleted => "turn.completed",
+            Self::TurnWaiting => "turn.waiting",
             Self::ToolCallRequested => "tool.call.requested",
             Self::OperationStarted => "operation.started",
             Self::OperationCompleted => "operation.completed",
@@ -156,6 +159,7 @@ impl PublicEvent {
         Self::AssistantMessageCompleted,
         Self::TurnStarted,
         Self::TurnCompleted,
+        Self::TurnWaiting,
         Self::ToolCallRequested,
         Self::OperationStarted,
         Self::OperationCompleted,
@@ -361,6 +365,10 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // ── Turn lifecycle ──────────────────────────────────────────────────
         DomainEvent::TurnStarted(_) => Some(PublicEvent::TurnStarted),
         DomainEvent::TurnCompleted(_) => Some(PublicEvent::TurnCompleted),
+        // Exposed: a client must know a turn stopped and which questions it
+        // stopped on. It names approvals by identifier only; what each asks is
+        // in the snapshot.
+        DomainEvent::TurnWaiting(_) => Some(PublicEvent::TurnWaiting),
         // ── What the agent is doing, and what came of it ────────────────────
         DomainEvent::ToolCallRequested(_) => Some(PublicEvent::ToolCallRequested),
         DomainEvent::OperationStarted(_) => Some(PublicEvent::OperationStarted),

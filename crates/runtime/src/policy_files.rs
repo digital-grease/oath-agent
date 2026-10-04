@@ -22,20 +22,25 @@
 //! Decisions cite rules by identity, so a file's rules are stored when it is
 //! loaded. A rule already stored with the same layer, scope, provenance, content and trust is
 //! the same rule and is not recorded again; a stored rule its file no longer holds, or holds
-//! with a different trust, is withdrawn by `policy.rule.revoked`. Only rules from the
-//! directories this load read are candidates for withdrawal: another root's project rules are
-//! not this load's to judge.
+//! with a different trust, is withdrawn by `policy.rule.revoked`. Only rules of the layers
+//! and scopes this load read are candidates for withdrawal: another root's project rules are
+//! not this load's to judge. Which layer and scope a rule speaks with is what decides, not
+//! where its file's path begins, because a path reached through a link names its file
+//! differently from the directory configured.
 //!
 //! # A broken file refuses to start
 //!
-//! An unknown key warns. Anything else wrong, a file that does not parse, an unknown
+//! An unknown key warns, except inside a rule's constraints, where an ignored key would widen
+//! what an allow mints. Anything else wrong, a file that does not parse, an unknown
 //! `schema_version`, an effect, capability or setting that does not exist, or constraints on
 //! a rule that cannot mint, is an error, and the host refuses to start: a policy file that
 //! half-loaded could drop a `DENY` without anyone noticing. An error names the file and the
-//! line, and never quotes its content, which for a project file is a repository's.
+//! line, and never quotes a value from it, which for a project file is a repository's text; a
+//! key or a path it names is escaped and shortened.
 //!
-//! Files are read once, when a host builds its runtime. Reloading a file a
-//! running host has already read waits for.
+//! Files are read when a host builds its runtime, and again when a person
+//! trusts or untrusts the root it is built for ([`crate::host_commands`]).
+//! Any other reload of a file a running host has already read waits for.
 
 use std::path::{Path, PathBuf};
 
@@ -120,7 +125,8 @@ pub struct PolicyLoadReport {
     pub kept: usize,
     /// Rules withdrawn because their file no longer holds them.
     pub withdrawn: Vec<PolicyRuleId>,
-    /// Unknown keys, each naming its file and line.
+    /// Unknown keys, each naming its file and line. A host shows them to the
+    /// person running it, not only to its log.
     pub warnings: Vec<String>,
 }
 
@@ -133,6 +139,14 @@ struct Source {
     /// Whether every entry must be a regular file. A project's directory is a
     /// repository's, and a link there could point anywhere on the host.
     regular_only: bool,
+}
+
+impl Source {
+    /// Whether `rule` speaks with this source's authority, in its scope: the
+    /// rules this source's files are the whole truth about.
+    fn covers(&self, rule: &PolicyRule) -> bool {
+        rule.source == self.layer && rule.scope == self.scope
+    }
 }
 
 /// Read the policy files `directories` names for `root`, and bring the stored
@@ -229,28 +243,15 @@ pub fn load(
         report.recorded.push(rule.id);
     }
 
-    let covered: Vec<String> = sources
-        .iter()
-        .map(|s| format!("{}/", s.dir.display()))
-        .collect();
     for (rule, used) in stored.iter().zip(used) {
-        let Some(provenance) = &rule.provenance else {
-            continue;
-        };
-        if used || !covered.iter().any(|dir| provenance.starts_with(dir)) {
+        if used || !sources.iter().any(|source| source.covers(rule)) {
             continue;
         }
-        writer.commit(
-            NewEvent::builder(
-                StreamRef::system(),
-                clock.now(),
-                DomainEvent::PolicyRuleRevoked(PolicyRuleRevoked {
-                    rule_id: rule.id,
-                    reason: format!("{provenance} no longer holds it, or its trust changed"),
-                }),
-            )
-            .build(),
-            vec![StateMutation::RevokePolicyRule { rule_id: rule.id }],
+        withdraw(
+            writer,
+            clock,
+            rule,
+            "its file no longer holds it, or its trust changed",
         )?;
         report.withdrawn.push(rule.id);
     }
@@ -260,15 +261,83 @@ pub fn load(
     Ok(report)
 }
 
+/// Withdraw `rule`, recording why.
+fn withdraw(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    rule: &PolicyRule,
+    reason: &str,
+) -> RuntimeResult<()> {
+    writer.commit(
+        NewEvent::builder(
+            StreamRef::system(),
+            clock.now(),
+            DomainEvent::PolicyRuleRevoked(PolicyRuleRevoked {
+                rule_id: rule.id,
+                reason: reason.to_owned(),
+            }),
+        )
+        .build(),
+        vec![StateMutation::RevokePolicyRule { rule_id: rule.id }],
+    )?;
+    Ok(())
+}
+
+/// Withdraw every trusted rule read from `root`'s project files.
+///
+/// Called before trust in the root is withdrawn, so that a reload failing
+/// afterwards leaves nothing trusted standing. In that order a crash between
+/// the two leaves trust in force with its rules withdrawn, and the next load
+/// records them again; the other order could leave rules trusted with no trust
+/// behind them. Returns the rules withdrawn.
+///
+/// # Errors
+///
+/// Returns the store's error if the rules cannot be read or withdrawn.
+pub fn withdraw_trusted_project_rules(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    root: &Workspace,
+) -> RuntimeResult<Vec<PolicyRuleId>> {
+    let scope = PolicyScope::Workspace {
+        workspace_id: root.id,
+    };
+    let mut withdrawn = Vec::new();
+    for rule in policy::list_file_rules_in_force(&db.reader()?)? {
+        if rule.source == PolicyLayer::Workspace && rule.scope == scope && rule.trusted {
+            withdraw(writer, clock, &rule, "trust in its workspace was withdrawn")?;
+            withdrawn.push(rule.id);
+        }
+    }
+    Ok(withdrawn)
+}
+
 /// The `.toml` files of a source, in name order. A directory that does not
 /// exist holds none.
 fn policy_files(source: &Source) -> RuntimeResult<Vec<PathBuf>> {
     let fail = |reason: &str| {
         RuntimeError::Configuration(format!(
             "policy directory {}: {reason}",
-            source.dir.display()
+            shown(&source.dir.display().to_string())
         ))
     };
+    // A project's `.oath` is the repository's too: a link there would have
+    // the files under it read from anywhere on the host.
+    if source.regular_only
+        && let Some(config_dir) = source.dir.parent()
+    {
+        match std::fs::symlink_metadata(config_dir) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(fail(
+                    "a project's .oath must be a directory, not a link or a file",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(fail(&error.to_string())),
+        }
+    }
     let metadata = match std::fs::symlink_metadata(&source.dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -306,7 +375,7 @@ fn parse_file(
     clock: &dyn Clock,
     warnings: &mut Vec<String>,
 ) -> RuntimeResult<Vec<PolicyRule>> {
-    let shown = path.display().to_string();
+    let shown = shown(&path.display().to_string());
     let fail = |line: Option<usize>, reason: &str| {
         RuntimeError::Configuration(match line {
             Some(line) => format!("policy file {shown}, line {line}: {reason}"),
@@ -336,7 +405,10 @@ fn parse_file(
 
     for key in table.keys() {
         if key != "schema_version" && key != "rule" {
-            warnings.push(format!("policy file {shown}: unknown key `{key}` ignored"));
+            warnings.push(format!(
+                "policy file {shown}: unknown key `{}` ignored",
+                self::shown(key)
+            ));
         }
     }
     match table.get("schema_version") {
@@ -362,7 +434,8 @@ fn parse_file(
                 "effect" | "capability" | "setting" | "priority" | "constraints"
             ) {
                 warnings.push(format!(
-                    "policy file {shown}: rule {number}: unknown key `{key}` ignored"
+                    "policy file {shown}: rule {number}: unknown key `{}` ignored",
+                    self::shown(key)
                 ));
             }
         }
@@ -380,7 +453,7 @@ fn parse_file(
                     .ok_or_else(|| fail("capability must be a string"))?;
                 let capability: Capability = name
                     .parse()
-                    .map_err(|_| fail(&format!("`{name}` is not a capability")))?;
+                    .map_err(|_| fail("the capability does not exist"))?;
                 PolicyMatcher::Capability {
                     capability,
                     resource: ResourceMatch::Any,
@@ -392,7 +465,7 @@ fn parse_file(
                     .ok_or_else(|| fail("setting must be a string"))?;
                 PolicyMatcher::Setting {
                     setting: PolicySetting::from_name(name)
-                        .ok_or_else(|| fail(&format!("`{name}` is not a policy setting")))?,
+                        .ok_or_else(|| fail("the policy setting does not exist"))?,
                 }
             }
             (Some(_), Some(_)) => {
@@ -418,7 +491,7 @@ fn parse_file(
                 let table = value
                     .as_table()
                     .ok_or_else(|| fail("constraints must be a table"))?;
-                constraints(table, &fail, warnings, &shown, number)?
+                constraints(table, &fail)?
             }
         };
         out.push(PolicyRule {
@@ -439,12 +512,11 @@ fn parse_file(
     Ok(out)
 }
 
+/// A rule's constraints. Every key must be known: a constraint only narrows,
+/// so one ignored would widen what the allow mints.
 fn constraints(
     table: &toml::Table,
     fail: &dyn Fn(&str) -> RuntimeError,
-    warnings: &mut Vec<String>,
-    shown: &str,
-    number: usize,
 ) -> RuntimeResult<GrantConstraints> {
     let count = |key: &str| -> RuntimeResult<Option<u64>> {
         table
@@ -462,9 +534,10 @@ fn constraints(
             key.as_str(),
             "max_bytes" | "max_operations" | "read_only" | "rate_limit_per_minute"
         ) {
-            warnings.push(format!(
-                "policy file {shown}: rule {number}: unknown constraint `{key}` ignored"
-            ));
+            return Err(fail(&format!(
+                "unknown constraint `{}`; a constraint not understood would widen the allow",
+                shown(key)
+            )));
         }
     }
     Ok(GrantConstraints {
@@ -480,4 +553,23 @@ fn constraints(
             .map(|v| u32::try_from(v).map_err(|_| fail("rate_limit_per_minute is too large")))
             .transpose()?,
     })
+}
+
+/// The longest key or path an error or warning names.
+///
+/// **Provisional.** Long enough to recognise a misspelled key or a file name,
+/// short enough that a repository cannot fill a terminal with one.
+const MAX_SHOWN_CHARS: usize = 80;
+
+/// `text` as an error or a warning may show it: escaped, so that a control
+/// character or a line break from a repository's file cannot reach a terminal
+/// or forge a log line, and shortened.
+fn shown(text: &str) -> String {
+    let escaped: String = text.escape_debug().collect();
+    if escaped.chars().count() <= MAX_SHOWN_CHARS {
+        return escaped;
+    }
+    let mut short: String = escaped.chars().take(MAX_SHOWN_CHARS).collect();
+    short.push('…');
+    short
 }

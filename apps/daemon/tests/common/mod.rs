@@ -74,7 +74,22 @@ impl Harness {
     }
 
     async fn build(script: &str, live_buffer: usize) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        Self::build_in(tempfile::tempdir().expect("temp dir"), script, live_buffer).await
+    }
+
+    /// Stop this daemon and start another over the same data directory and
+    /// workspace, as a host restart does, driven by `script`.
+    pub async fn restart_with(self, script: &str) -> Self {
+        self.shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(20), self.server)
+            .await
+            .expect("the daemon wound down when it was asked to")
+            .expect("the server task did not panic");
+        drop(self.daemon);
+        Self::build_in(self.dir, script, 256).await
+    }
+
+    async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&data_dir).unwrap();

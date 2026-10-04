@@ -30,7 +30,7 @@ pub use payload::{
     MAX_INLINE_CONTENT_BYTES, OperationAuthorized, OperationCompleted, OperationFailed,
     OperationStarted, PolicyRuleCreated, PolicyRuleRevoked, ProcessEnded, ProcessStarted,
     RouteSelected, SandboxDenied, SessionCreated, TaskDeliverableProduced, TaskStateUpdated,
-    ToolCallRequested, TurnCompleted, TurnResumed, TurnStarted, UserMessageReceived,
+    ToolCallRequested, TurnCompleted, TurnResumed, TurnStarted, TurnWaiting, UserMessageReceived,
     WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};

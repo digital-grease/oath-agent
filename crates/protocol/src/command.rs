@@ -215,6 +215,7 @@ impl Method {
                 | Self::SessionDetach
                 | Self::SessionPrompt
                 | Self::SessionCancel
+                | Self::SessionResume
                 | Self::TaskInspect
                 | Self::ArtifactGet
                 | Self::ApprovalResolve
@@ -325,6 +326,16 @@ pub struct SessionCancelParams {
     pub session_id: SessionId,
     /// Why, for the audit record.
     pub reason: Option<String>,
+}
+
+/// Parameters for [`Method::SessionResume`].
+///
+/// Resumes the session's turn that waited for approvals, once none of them is
+/// still pending. Refused, naming them, while any is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionResumeParams {
+    /// Which session.
+    pub session_id: SessionId,
 }
 
 /// Parameters for [`Method::TaskInspect`].
@@ -463,6 +474,9 @@ pub enum Request {
     /// See [`SessionCancelParams`].
     #[serde(rename = "session.cancel")]
     SessionCancel(SessionCancelParams),
+    /// See [`SessionResumeParams`].
+    #[serde(rename = "session.resume")]
+    SessionResume(SessionResumeParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -498,6 +512,7 @@ impl Request {
             Self::SessionDetach(_) => Method::SessionDetach,
             Self::SessionPrompt(_) => Method::SessionPrompt,
             Self::SessionCancel(_) => Method::SessionCancel,
+            Self::SessionResume(_) => Method::SessionResume,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
@@ -550,6 +565,9 @@ pub enum Response {
     /// Cancelling returns nothing; the outcome arrives as events.
     #[serde(rename = "session.cancel")]
     SessionCancel,
+    /// Resuming returns nothing; the resumed turn's events say what happened.
+    #[serde(rename = "session.resume")]
+    SessionResume,
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -585,6 +603,7 @@ impl Response {
             Self::SessionDetach => Method::SessionDetach,
             Self::SessionPrompt(_) => Method::SessionPrompt,
             Self::SessionCancel => Method::SessionCancel,
+            Self::SessionResume => Method::SessionResume,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
@@ -675,6 +694,9 @@ mod tests {
             Request::SessionCancel(SessionCancelParams {
                 session_id: SessionId::generate(),
                 reason: None,
+            }),
+            Request::SessionResume(SessionResumeParams {
+                session_id: SessionId::generate(),
             }),
             Request::TaskInspect(TaskInspectParams {
                 task_id: TaskId::generate(),

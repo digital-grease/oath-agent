@@ -12,9 +12,23 @@
 //! - overrides that configuration on the command line, which takes precedence
 //!   over every file, for the settings that run programs: hooks go to
 //!   `/dev/null` and the fsmonitor is off;
-//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree`,
-//!   `cat-file --batch` and `worktree prune`, none of which applies a filter,
-//!   runs a hook once hooks are pointed nowhere, or starts a pager.
+//! - never fetches: lazy fetching is off and every transport protocol is
+//!   disallowed by the environment, which overrides any `protocol.*` key a
+//!   repository sets. A partial clone would otherwise fetch a missing object
+//!   from a remote whose URL or upload program the repository names, and that
+//!   runs a program;
+//! - never looks above the root for a repository. A root whose `.git` is empty
+//!   or missing is not its parent's repository, and a root whose repository's
+//!   top level is anywhere else is not given a worktree at all;
+//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree` and
+//!   `cat-file --batch`, none of which applies a filter, runs a hook once hooks
+//!   are pointed nowhere, or starts a pager.
+//!
+//! A view's worktree registration is removed by this module, exactly: the
+//! registration the view's own `.git` pointer names, and only when that
+//! registration points back at the view. `git worktree prune` is never run,
+//! because it also forgets the person's own worktrees whose directories happen
+//! to be missing.
 //!
 //! The files of a worktree view are then written by this module from raw blob
 //! content, never by a Git checkout, so no `.gitattributes` filter, smudge or
@@ -28,12 +42,16 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use oath_core::workspace::check_workspace_path;
+use oath_core::workspace::{check_workspace_path, is_oath_name};
 
 /// Where Git is looked for. A fixed list rather than the daemon's `PATH`, so
 /// the program run is the system's, not whatever a session's environment
 /// happened to put first.
 const CANDIDATES: &[&str] = &["/usr/bin/git", "/bin/git", "/usr/local/bin/git"];
+
+/// The only transport protocol host Git may use: one that does not exist, so
+/// that `GIT_ALLOW_PROTOCOL` allows none.
+const NO_PROTOCOL: &str = "oath-no-protocol";
 
 /// Host Git, found once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +113,18 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_PAGER", "cat")
+            // A missing object is an error, never a fetch, and no transport
+            // is allowed even if one were attempted: the environment beats a
+            // repository's `protocol.<name>.allow`, which the command-line
+            // `protocol.allow` below does not.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", NO_PROTOCOL);
+        // Discovery stops at the root: a root with an empty or missing `.git`
+        // inside someone's repository is not that repository.
+        if let Some(parent) = repo.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        command
             .arg("-C")
             .arg(repo)
             .args([
@@ -131,11 +161,23 @@ impl Git {
 
     /// The commit `HEAD` names in the repository at `repo`, if it names one.
     ///
-    /// `None` for a directory that is not a repository and for one with no
-    /// commit yet: neither can be the base of a worktree.
+    /// `None` for a directory that is not a repository, for one with no commit
+    /// yet, and for one whose repository's top level is not `repo` itself:
+    /// none of them can be the base of a worktree of `repo`.
     #[must_use]
     pub fn head(&self, repo: &Path) -> Option<String> {
         if std::fs::symlink_metadata(repo.join(".git")).is_err() {
+            return None;
+        }
+        // The repository Git found must be this directory's own. A
+        // `core.worktree` setting, or anything else that moves the top level,
+        // makes it some other directory's.
+        let toplevel = self
+            .output(repo, "rev-parse", &["rev-parse", "--show-toplevel"])
+            .ok()?;
+        let toplevel = PathBuf::from(String::from_utf8(toplevel).ok()?.trim_end_matches('\n'));
+        let ours = std::fs::canonicalize(repo).ok()?;
+        if std::fs::canonicalize(&toplevel).ok()? != ours {
             return None;
         }
         let out = self
@@ -157,7 +199,7 @@ impl Git {
     ///
     /// Returns [`GitError::Refused`] for a tree naming a path a view cannot
     /// hold, and otherwise the step that failed. On failure the caller removes
-    /// `dir` and prunes the registration.
+    /// the registration ([`Git::forget_worktree`]) and `dir`.
     pub fn materialize(&self, repo: &Path, dir: &Path, commit: &str) -> Result<(), GitError> {
         let dir_text = dir.to_str().ok_or_else(|| GitError::Refused {
             reason: "the view's directory is not UTF-8".to_owned(),
@@ -198,6 +240,12 @@ impl Git {
             else {
                 return Err(GitError::Failed { step: "ls-tree" });
             };
+            // A root's committed `.oath` is its policy, which a view does not
+            // carry: left out, as a copy leaves it out, rather than refusing
+            // the view.
+            if path.split('/').any(is_oath_name) {
+                continue;
+            }
             // A crafted tree can name `..` or `.git` where `fsck` would have
             // refused it; nothing is written until every path has passed.
             check_workspace_path(path).map_err(|_| GitError::Refused {
@@ -305,14 +353,110 @@ impl Git {
         Ok(contents)
     }
 
-    /// Forget worktrees of `repo` whose directories are gone.
+    /// Remove the registration of the worktree view at `view` from `repo`,
+    /// and no other (module documentation).
+    ///
+    /// Found from the view's own `.git` pointer while its directory is there,
+    /// and otherwise by looking through `repo`'s registrations for the one
+    /// that points at `view`, as for a view whose directory was lost.
     ///
     /// # Errors
     ///
-    /// Returns [`GitError::Failed`] if Git did not succeed.
-    pub fn prune(&self, repo: &Path) -> Result<(), GitError> {
-        self.output(repo, "worktree prune", &["worktree", "prune"])
-            .map(|_| ())
+    /// Returns [`GitError::Failed`] if the repository's registrations cannot
+    /// be found, and the I/O error that stopped a removal.
+    pub fn forget_worktree(&self, repo: &Path, view: &Path) -> Result<(), GitError> {
+        if forget_by_pointer(view)? {
+            return Ok(());
+        }
+        let common = self.output(
+            repo,
+            "rev-parse",
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let common = PathBuf::from(
+            String::from_utf8(common)
+                .map_err(|_| GitError::Failed { step: "rev-parse" })?
+                .trim_end_matches('\n'),
+        );
+        let registrations = match std::fs::read_dir(common.join("worktrees")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in registrations {
+            let admin = entry?.path();
+            if points_back(&admin, view) {
+                std::fs::remove_dir_all(&admin)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Remove the worktree registration that the `.git` pointer in `view` names,
+/// if it is one and points back at `view`. Whether one was removed.
+///
+/// Needs no repository and no Git, so recovery can use it for a directory
+/// under the views directory that no record owns: a worktree view made at its
+/// final path by a host that crashed before recording it.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the removal.
+pub fn forget_by_pointer(view: &Path) -> std::io::Result<bool> {
+    let pointer = view.join(".git");
+    match std::fs::symlink_metadata(&pointer) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        _ => return Ok(false),
+    }
+    let Ok(text) = std::fs::read_to_string(&pointer) else {
+        return Ok(false);
+    };
+    let Some(admin) = text.lines().next().and_then(|l| l.strip_prefix("gitdir: ")) else {
+        return Ok(false);
+    };
+    let admin = view.join(admin.trim());
+    if !points_back(&admin, view) {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&admin)?;
+    Ok(true)
+}
+
+/// Whether `admin` is a worktree registration, `worktrees/<name>` in some
+/// repository's Git directory, whose `gitdir` names `view`'s `.git`. Only Git
+/// writes such a back pointer, so a directory that is not a registration of
+/// this view is never removed on the word of a file inside the view.
+fn points_back(admin: &Path, view: &Path) -> bool {
+    let in_worktrees = admin
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees");
+    let is_dir = std::fs::symlink_metadata(admin).is_ok_and(|m| m.file_type().is_dir());
+    if !in_worktrees || !is_dir {
+        return false;
+    }
+    let Ok(back) = std::fs::read_to_string(admin.join("gitdir")) else {
+        return false;
+    };
+    let back = PathBuf::from(back.trim_end_matches('\n'));
+    let back = if back.is_absolute() {
+        back
+    } else {
+        admin.join(back)
+    };
+    normalized(&back) == normalized(&view.join(".git"))
+}
+
+/// `path` made canonical as far as it exists: a view that was lost has no
+/// directory to resolve, but the directory holding it does.
+fn normalized(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => normalized(parent).join(name),
+        _ => path.to_path_buf(),
     }
 }
 

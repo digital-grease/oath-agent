@@ -262,13 +262,23 @@ pub(crate) fn insert_journal(tx: &Transaction<'_>, journal: &PublishJournal) -> 
     .map_err(|e| classify_insert_error(JOURNAL_ENTITY, id.clone(), e))?;
     for backup in &journal.backups {
         oath_core::workspace::check_workspace_path(&backup.path)?;
+        // A mode describes a saved file; with nothing saved there is no file
+        // whose permissions a rollback could restore.
+        if backup.mode.is_some() && backup.backup_artifact_id.is_none() {
+            return Err(oath_core::error::DomainError::Malformed {
+                field: "publish_backup.mode",
+                reason: "a mode without a backup",
+            }
+            .into());
+        }
         tx.execute(
-            "INSERT INTO publish_journal_backups (journal_id, path, backup_artifact_id)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO publish_journal_backups (journal_id, path, backup_artifact_id, mode)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 &id,
                 backup.path,
-                backup.backup_artifact_id.map(|a| a.to_string())
+                backup.backup_artifact_id.map(|a| a.to_string()),
+                backup.mode
             ],
         )
         .map_err(|e| classify_insert_error(JOURNAL_ENTITY, id.clone(), e))?;
@@ -286,6 +296,7 @@ pub(crate) fn insert_journal(tx: &Transaction<'_>, journal: &PublishJournal) -> 
 pub(crate) fn close_journal(
     tx: &Transaction<'_>,
     journal_id: PublishJournalId,
+    changeset_id: ChangeSetId,
     status: PublishJournalStatus,
     now: Timestamp,
 ) -> StoreResult<()> {
@@ -298,9 +309,17 @@ pub(crate) fn close_journal(
             target: "COMPLETED or ROLLED_BACK",
         });
     }
+    // Only the change set's own journal: the mutation that closes it names
+    // both, and a pair that does not belong together closes nothing.
     let changed = tx.execute(
-        "UPDATE publish_journals SET status = ?1, ended_at = ?2 WHERE id = ?3 AND status = 'OPEN'",
-        params![enum_to_sql(&status)?, now.to_rfc3339(), &id],
+        "UPDATE publish_journals SET status = ?1, ended_at = ?2
+         WHERE id = ?3 AND changeset_id = ?4 AND status = 'OPEN'",
+        params![
+            enum_to_sql(&status)?,
+            now.to_rfc3339(),
+            &id,
+            changeset_id.to_string()
+        ],
     )?;
     if changed == 1 {
         return Ok(());
@@ -393,7 +412,7 @@ fn with_backups(
 ) -> StoreResult<PublishJournal> {
     const BACKUPS: &str = "publish_journal_backups";
     let mut statement = connection.prepare(
-        "SELECT path, backup_artifact_id FROM publish_journal_backups
+        "SELECT path, backup_artifact_id, mode FROM publish_journal_backups
          WHERE journal_id = ?1 ORDER BY path",
     )?;
     let mut rows = statement.query([journal.id.to_string()])?;
@@ -405,6 +424,7 @@ fn with_backups(
                 "backup_artifact_id",
                 opt_text(row, 1)?,
             )?,
+            mode: column::<Option<u32>>(row, 2)?,
         });
     }
     Ok(journal)

@@ -346,21 +346,63 @@ pub(crate) fn complete_turn(
     status: TurnStatus,
     now: Timestamp,
 ) -> StoreResult<()> {
-    let changed = tx.execute(
-        "UPDATE turns SET status = ?1, completed_at = ?2 WHERE id = ?3",
-        params![enum_to_sql(&status)?, now.to_rfc3339(), turn_id.to_string()],
-    )?;
-    if changed == 0 {
-        return Err(StoreError::NotFound {
+    // `WAITING` is not an ending: a turn stops to wait by [`wait_turn`], and
+    // `turn.completed` never carries it.
+    if status == TurnStatus::Waiting || status == TurnStatus::Running {
+        return Err(StoreError::InvalidTransition {
             entity: TURN_ENTITY,
             id: turn_id.to_string(),
+            actual: format!("asked to complete as {status:?}"),
+            target: "COMPLETED, FAILED or CANCELLED",
         });
     }
-    Ok(())
+    let changed = tx.execute(
+        "UPDATE turns SET status = ?1, completed_at = ?2 WHERE id = ?3 AND status IN (?4, ?5)",
+        params![
+            enum_to_sql(&status)?,
+            now.to_rfc3339(),
+            turn_id.to_string(),
+            enum_to_sql(&TurnStatus::Running)?,
+            enum_to_sql(&TurnStatus::Waiting)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(turn_refused(
+        tx,
+        turn_id,
+        "an ending, which only a live turn may reach",
+    )?)
 }
 
-/// Return a waiting turn to `RUNNING`, clearing the time it stopped
-/// (`WAITING` is not terminal).
+/// Stop a running turn to wait (`turn.waiting`). It keeps no `completed_at`: it
+/// has not ended.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown turn and
+/// [`StoreError::InvalidTransition`] unless it is `RUNNING`.
+pub(crate) fn wait_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE turns SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![
+            enum_to_sql(&TurnStatus::Waiting)?,
+            turn_id.to_string(),
+            enum_to_sql(&TurnStatus::Running)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(turn_refused(
+        tx,
+        turn_id,
+        "WAITING, which only a RUNNING turn may reach",
+    )?)
+}
+
+/// Return a waiting turn to `RUNNING` (`WAITING` is not terminal).
 ///
 /// # Errors
 ///
@@ -378,6 +420,20 @@ pub(crate) fn resume_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<
     if changed == 1 {
         return Ok(());
     }
+    Err(turn_refused(
+        tx,
+        turn_id,
+        "RUNNING, which only a WAITING turn may return to",
+    )?)
+}
+
+/// The error for a turn transition that changed no row: absent, or not in a
+/// state it may move from.
+fn turn_refused(
+    tx: &Transaction<'_>,
+    turn_id: TurnId,
+    target: &'static str,
+) -> StoreResult<StoreError> {
     let actual: Option<String> = tx
         .query_row(
             "SELECT status FROM turns WHERE id = ?1",
@@ -389,18 +445,39 @@ pub(crate) fn resume_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
         })?;
-    match actual {
-        None => Err(StoreError::NotFound {
+    Ok(match actual {
+        None => StoreError::NotFound {
             entity: TURN_ENTITY,
             id: turn_id.to_string(),
-        }),
-        Some(actual) => Err(StoreError::InvalidTransition {
+        },
+        Some(actual) => StoreError::InvalidTransition {
             entity: TURN_ENTITY,
             id: turn_id.to_string(),
             actual,
-            target: "RUNNING, which only a WAITING turn may return to",
-        }),
+            target,
+        },
+    })
+}
+
+/// Every turn in `status`, oldest first. A host reads the `WAITING` ones
+/// when it starts, to resume those it can.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_turns_with_status(
+    connection: &Connection,
+    status: TurnStatus,
+) -> StoreResult<Vec<Turn>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {TURN_COLUMNS} FROM turns WHERE status = ?1 ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([enum_to_sql(&status)?])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(turn_from_row(row)?);
     }
+    Ok(out)
 }
 
 /// Read one turn.

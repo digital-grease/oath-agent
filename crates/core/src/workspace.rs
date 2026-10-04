@@ -202,11 +202,49 @@ impl Workspace {
     }
 }
 
+/// Whether `name`, one path component, is Git's metadata directory.
+///
+/// Matched without regard to ASCII case, and with its 8.3 short form
+/// (`GIT~1`), because a root on a filesystem that folds case resolves `.GIT`
+/// to the real `.git`.
+#[must_use]
+pub fn is_git_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git") || is_short_form(name, "git~")
+}
+
+/// Whether `name`, one path component, is the project configuration directory
+/// that holds a root's policy files.
+///
+/// Matched as [`is_git_name`] matches `.git`. `.oath` is protected as `.git`
+/// is: a view never carries it into a change set, because a policy file an
+/// agent could publish would be repository text granting authority.
+#[must_use]
+pub fn is_oath_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".oath") || is_short_form(name, "oath~")
+}
+
+/// Whether `name` is a protected directory's name: [`is_git_name`] or
+/// [`is_oath_name`].
+#[must_use]
+pub fn is_protected_name(name: &str) -> bool {
+    is_git_name(name) || is_oath_name(name)
+}
+
+/// `stem` followed by one or more digits, ignoring ASCII case: an 8.3 short
+/// name such as `GIT~1`.
+fn is_short_form(name: &str, stem: &str) -> bool {
+    name.len() > stem.len()
+        && name.is_char_boundary(stem.len())
+        && name[..stem.len()].eq_ignore_ascii_case(stem)
+        && name[stem.len()..].bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Check that `path` can name a file in a change set or a manifest.
 ///
 /// Relative to the workspace root, written with `/`, with no empty, `.` or
-/// `..` component, no NUL, and nothing under `.git` at any depth: changes to
-/// Git metadata are never part of a change set.
+/// `..` component, no NUL, and nothing under `.git` or `.oath` at any depth,
+/// in any case: changes to Git metadata are never part of a change set, and
+/// neither are a root's policy files ([`is_oath_name`]).
 ///
 /// # Errors
 ///
@@ -230,7 +268,8 @@ pub fn check_workspace_path(path: &str) -> Result<(), DomainError> {
     for component in path.split('/') {
         match component {
             "" | "." | ".." => return fail("an empty, `.` or `..` component"),
-            ".git" => return fail("under .git"),
+            name if is_git_name(name) => return fail("under .git"),
+            name if is_oath_name(name) => return fail("under .oath"),
             _ => {}
         }
     }
@@ -447,6 +486,10 @@ pub struct PublishBackup {
     pub path: String,
     /// What was there. Absent for a file the change set adds.
     pub backup_artifact_id: Option<ArtifactId>,
+    /// The permission bits of what was there, so that a rollback restores the
+    /// file as it was and not only its content. Absent with
+    /// `backup_artifact_id`.
+    pub mode: Option<u32>,
 }
 
 /// Where a publish got. Closed.
@@ -788,6 +831,37 @@ mod tests {
             assert!(check_workspace_path(path).is_err(), "{path:?}");
         }
         assert!(check_workspace_path("a/b/c.rs").is_ok());
+    }
+
+    #[test]
+    fn git_and_oath_are_protected_in_any_case_and_in_their_short_forms() {
+        // On a root that folds case, `.GIT` is the real `.git`, and `GIT~1` is
+        // its 8.3 name; `.oath` holds the root's policy files and is protected
+        // alike.
+        for path in [
+            ".git/config",
+            ".GIT/hooks/post-checkout",
+            "a/.Git/config",
+            "git~1/config",
+            "GIT~12/HEAD",
+            ".oath/policies/allow.toml",
+            "nested/.OATH/policies/x.toml",
+            "OATH~1/policies/x.toml",
+        ] {
+            assert!(check_workspace_path(path).is_err(), "{path:?}");
+        }
+        for path in [
+            "git/main.rs",
+            "a/.gitignore",
+            "git~/x",
+            "git~1a/x",
+            "oath/x",
+            ".oathrc",
+        ] {
+            assert!(check_workspace_path(path).is_ok(), "{path:?}");
+        }
+        assert!(is_git_name(".GiT") && !is_git_name(".gitx"));
+        assert!(is_oath_name("Oath~3") && !is_oath_name("oath~"));
     }
 
     #[test]
