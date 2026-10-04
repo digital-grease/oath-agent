@@ -22,3 +22,24 @@ pub use local_cas::{
     ArtifactStore, DEDUP_SENSITIVITY_CEILING, LocalCasArtifactStore, PutRequest, SearchHit,
     content_digest,
 };
+
+/// Whether any event of `session_id` references `artifact_id`: the artifacts a
+/// session may read through `artifact.read` and `artifact.search`.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::Sqlite`] if the ledger cannot be read.
+pub fn referenced_in_session(
+    connection: &rusqlite::Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+    session_id: oath_core::ids::SessionId,
+) -> crate::StoreResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
+             WHERE r.artifact_id = ?1 AND e.session_id = ?2
+         )",
+        rusqlite::params![artifact_id.to_string(), session_id.to_string()],
+        |row| row.get(0),
+    )?)
+}

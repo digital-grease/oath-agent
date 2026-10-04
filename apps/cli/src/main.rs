@@ -643,8 +643,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 println!("granted: {}", names.join(", "));
             }
 
-            let outcome = block_on(runtime.prompt(*session, instruction, Cancellation::new()))?;
-            report_turn(&outcome, *session)
+            let outcome = block_on(runtime.prompt(*session, instruction, Cancellation::new()));
+            // This host ends with the command: what it started ends with it.
+            shut_down(&runtime);
+            report_turn(&outcome?, *session)
         }
 
         Command::Session(SessionCommand::Resume { session, .. }) if remote.is_some() => {
@@ -694,8 +696,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            let outcome = block_on(runtime.resume(*session, Cancellation::new()))?;
-            report_turn(&outcome, *session)
+            let outcome = block_on(runtime.resume(*session, Cancellation::new()));
+            shut_down(&runtime);
+            report_turn(&outcome?, *session)
         }
 
         Command::Session(SessionCommand::Show { session }) if remote.is_some() => {
@@ -1192,6 +1195,9 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         &data_dir,
     )
     .map_err(CliError::Runtime)?;
+    // A process a previous in-process host left running is LOST.
+    oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())
+        .map_err(CliError::Runtime)?;
     let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
         .map_err(CliError::Runtime)?;
     // The person running the command is who can fix a misspelled key; the log
@@ -1205,6 +1211,15 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         .expire_lapsed_approvals()
         .map_err(CliError::Runtime)?;
     Ok(runtime)
+}
+
+/// End what an in-process host holds, recording each end, before the
+/// command exits.
+fn shut_down(runtime: &InProcessSessionRuntime) {
+    let _ = block_on(async {
+        runtime.shutdown().await;
+        Ok::<(), oath_runtime::RuntimeError>(())
+    });
 }
 
 /// Wait for whichever stop signal arrives first.

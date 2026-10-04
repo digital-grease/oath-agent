@@ -1,0 +1,203 @@
+//! Reading artifacts.
+//!
+//! An `ArtifactRef` is useless without a way to look inside it, puts
+//! `artifact.read` and `artifact.search` in the first batch. Both are
+//! authorized by `artifact.read` and reach only an artifact this session's
+//! events reference: a session reads what its own work produced, not whatever
+//! identity it can name.
+//!
+//! Content comes back in bounded line ranges, never whole.
+
+use std::sync::Arc;
+
+use oath_core::capability::Capability;
+use oath_core::ids::ArtifactId;
+use oath_store::Database;
+use oath_store::artifact::ArtifactStore;
+use serde::{Deserialize, Serialize};
+
+use super::{Authorization, CapabilityContext};
+use crate::broker::CapabilityBroker;
+use crate::error::{CapabilityError, CapabilityResult};
+
+/// The most lines one read returns.
+///
+/// **Provisional.** A screen of a log; a caller wanting more reads on.
+pub const MAX_ARTIFACT_LINES: u64 = 200;
+
+/// The most hits one search returns. **Provisional**, as above.
+pub const MAX_ARTIFACT_HITS: usize = 100;
+
+fn read_capability() -> Capability {
+    "artifact.read"
+        .parse()
+        .expect("artifact.read is a valid capability")
+}
+
+/// A line range of an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactReadRequest {
+    /// Which artifact.
+    pub artifact_id: ArtifactId,
+    /// The first line, one-based. Defaults to 1.
+    pub first_line: Option<u64>,
+    /// The last line, inclusive.
+    pub last_line: Option<u64>,
+}
+
+/// Lines of an artifact that contain a literal string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSearchRequest {
+    /// Which artifact.
+    pub artifact_id: ArtifactId,
+    /// What to look for.
+    pub query: String,
+    /// The most hits to return.
+    pub limit: Option<usize>,
+}
+
+/// One line of an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactLine {
+    /// One-based.
+    pub number: u64,
+    /// Its text.
+    pub text: String,
+}
+
+/// Reading artifacts, behind the broker.
+pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
+    /// Authorize reading artifacts (`artifact.read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses.
+    fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// A line range of an artifact this session's events reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does
+    /// not cover it, and [`CapabilityError::InvalidArguments`] for an artifact
+    /// this session cannot read or a range that is not one.
+    fn read_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ArtifactReadRequest,
+    ) -> CapabilityResult<Vec<ArtifactLine>>;
+
+    /// Lines of an artifact this session's events reference that contain the
+    /// query.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArtifactCapability::read_authorized`].
+    fn search_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ArtifactSearchRequest,
+    ) -> CapabilityResult<Vec<ArtifactLine>>;
+}
+
+/// The local implementation.
+#[derive(Debug)]
+pub struct LocalArtifacts {
+    db: Arc<Database>,
+    artifacts: Arc<dyn ArtifactStore>,
+    broker: Arc<dyn CapabilityBroker>,
+}
+
+impl LocalArtifacts {
+    /// Over `artifacts`, finding what a session may read in `db`.
+    #[must_use]
+    pub fn new(
+        db: Arc<Database>,
+        artifacts: Arc<dyn ArtifactStore>,
+        broker: Arc<dyn CapabilityBroker>,
+    ) -> Self {
+        Self {
+            db,
+            artifacts,
+            broker,
+        }
+    }
+
+    /// Refuse an artifact this session's events do not reference. Not found
+    /// rather than refused, so another session's artifact is not disclosed.
+    fn readable(
+        &self,
+        context: &CapabilityContext,
+        artifact_id: ArtifactId,
+    ) -> CapabilityResult<()> {
+        let reader = self.db.reader()?;
+        let referenced =
+            oath_store::artifact::referenced_in_session(&reader, artifact_id, context.session_id)?;
+        if referenced {
+            Ok(())
+        } else {
+            Err(CapabilityError::InvalidArguments {
+                detail: format!("no artifact {artifact_id} in this session"),
+            })
+        }
+    }
+}
+
+impl ArtifactCapability for LocalArtifacts {
+    fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[read_capability()])
+    }
+
+    fn read_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ArtifactReadRequest,
+    ) -> CapabilityResult<Vec<ArtifactLine>> {
+        authorization.require(&[read_capability()])?;
+        self.readable(authorization.context(), request.artifact_id)?;
+        let first = request.first_line.unwrap_or(1).max(1);
+        let last = request.last_line.unwrap_or(first + MAX_ARTIFACT_LINES - 1);
+        if last < first {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "last_line comes before first_line".to_owned(),
+            });
+        }
+        let last = last.min(first.saturating_add(MAX_ARTIFACT_LINES - 1));
+        let hits = self.artifacts.lines(request.artifact_id, first, last)?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| ArtifactLine {
+                number: hit.line_number,
+                text: hit.text,
+            })
+            .collect())
+    }
+
+    fn search_authorized(
+        &self,
+        authorization: Authorization,
+        request: &ArtifactSearchRequest,
+    ) -> CapabilityResult<Vec<ArtifactLine>> {
+        authorization.require(&[read_capability()])?;
+        self.readable(authorization.context(), request.artifact_id)?;
+        if request.query.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "the query is empty".to_owned(),
+            });
+        }
+        let limit = request
+            .limit
+            .unwrap_or(MAX_ARTIFACT_HITS)
+            .clamp(1, MAX_ARTIFACT_HITS);
+        let hits = self
+            .artifacts
+            .search(request.artifact_id, &request.query, limit)?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| ArtifactLine {
+                number: hit.line_number,
+                text: hit.text,
+            })
+            .collect())
+    }
+}

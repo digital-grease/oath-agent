@@ -23,9 +23,16 @@
 //! * String-shell form is absent. It is "semantically distinct", and the
 //!   distinction is that a shell re-parses its argument, which is a different
 //!   security question, taken deliberately or not at all;
-//! * long-running and interactive processes are absent: a one-shot child that is
-//!   waited for has no lifecycle beyond the one `process.started` and
-//!   `process.ended` record.
+//! * `SUPERVISED_DURABLE` processes are absent: a long-running process here is
+//!   `ATTACHED`, and ends with its host.
+//!
+//! # Long-running processes
+//!
+//! `process.start` launches one the supervisor keeps, authorized by
+//! `process.spawn_background` and confined exactly as an `exec` is. Reading one,
+//! writing to it and asking about it need `process.spawn_background` too;
+//! signalling and stopping one need `process.signal`. Only the agent that
+//! started a process may act on it.
 
 use std::sync::Arc;
 
@@ -132,6 +139,48 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ExecOutcome>;
 
+    /// Authorize starting a long-running process (`process.spawn_background`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses.
+    fn authorize_start(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Start a long-running process under an authorization.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessCapability::exec_authorized`], less the timeout.
+    async fn start_authorized(
+        &self,
+        authorization: Authorization,
+        request: &StartRequest,
+    ) -> CapabilityResult<StartOutcome>;
+
+    /// Authorize `control`, with the capability it needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses.
+    fn authorize_control(
+        &self,
+        context: &CapabilityContext,
+        control: &ProcessControl,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Act on a started process under an authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does
+    /// not cover it, and [`CapabilityError::InvalidArguments`] for a process
+    /// this agent did not start, or one that cannot take the request.
+    async fn control_authorized(
+        &self,
+        authorization: Authorization,
+        control: &ProcessControl,
+    ) -> CapabilityResult<ControlOutcome>;
+
     /// Run one process to completion.
     ///
     /// # Errors
@@ -152,6 +201,132 @@ fn exec_capability() -> Capability {
     "process.exec"
         .parse()
         .expect("process.exec is a valid capability")
+}
+
+fn spawn_background_capability() -> Capability {
+    "process.spawn_background"
+        .parse()
+        .expect("process.spawn_background is a valid capability")
+}
+
+fn signal_capability() -> Capability {
+    "process.signal"
+        .parse()
+        .expect("process.signal is a valid capability")
+}
+
+/// How long a stop waits for a process to end on its own after being asked,
+/// when the caller names no grace.
+///
+/// **Provisional.** Long enough for a server to close its connections, short
+/// enough that a stop is not a wait.
+pub const DEFAULT_STOP_GRACE_MS: u64 = 5_000;
+
+/// The longest grace a caller may ask for. **Provisional**, a bound on a
+/// bound, as [`MAX_TIMEOUT_MS`] is.
+pub const MAX_STOP_GRACE_MS: u64 = 60_000;
+
+/// The most standard input one write carries. **Provisional**: a write is a
+/// tool argument, which an event bounds.
+pub const MAX_STDIN_BYTES: usize = 64 * 1024;
+
+/// A request to start a long-running process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRequest {
+    /// The program and its arguments, as for `exec`.
+    pub argv: Vec<String>,
+    /// The workspace-relative directory to run in. Defaults to the root.
+    pub cwd: Option<String>,
+}
+
+/// What `process.start` returns: the handle's identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOutcome {
+    /// The registered process.
+    pub process_id: oath_core::ids::ProcessId,
+    /// The program it runs.
+    pub program: String,
+}
+
+/// What may be asked of a started process, and the capability each needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessControl {
+    /// Read its output from cursors. `process.spawn_background`.
+    Read {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+        /// Where to read standard output from; the start when absent.
+        #[serde(default)]
+        stdout_from: u64,
+        /// Where to read standard error from.
+        #[serde(default)]
+        stderr_from: u64,
+        /// The most of each stream to return.
+        max_bytes: Option<usize>,
+    },
+    /// Write to its standard input. `process.spawn_background`.
+    Stdin {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+        /// What to write.
+        data: String,
+        /// Close standard input after.
+        #[serde(default)]
+        close: bool,
+    },
+    /// Where it is. `process.spawn_background`.
+    Status {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+    },
+    /// Signal it. `process.signal`.
+    Signal {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+        /// Which signal.
+        signal: crate::sandbox::ProcessSignal,
+    },
+    /// Ask it to end, and end it after a grace. `process.signal`.
+    Stop {
+        /// Which process.
+        process_id: oath_core::ids::ProcessId,
+        /// How long to wait before ending it.
+        grace_ms: Option<u64>,
+    },
+}
+
+impl ProcessControl {
+    /// The capability this control needs.
+    #[must_use]
+    pub fn capability(&self) -> Capability {
+        match self {
+            Self::Read { .. } | Self::Stdin { .. } | Self::Status { .. } => {
+                spawn_background_capability()
+            }
+            Self::Signal { .. } | Self::Stop { .. } => signal_capability(),
+        }
+    }
+}
+
+/// What a control returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlOutcome {
+    /// Output read, and where the process is.
+    Read {
+        /// Standard output from its cursor.
+        stdout: crate::background::StreamRead,
+        /// Standard error from its cursor.
+        stderr: crate::background::StreamRead,
+        /// Where it is.
+        report: crate::background::Report,
+    },
+    /// Written.
+    Written,
+    /// Signalled.
+    Signalled,
+    /// Where it is, after a status or a stop.
+    Report(crate::background::Report),
 }
 
 /// The local implementation: authority from the broker, confinement from the
@@ -178,13 +353,13 @@ impl LocalProcess {
         }
     }
 
-    /// The directory inside the sandbox that `request.cwd` names.
+    /// The directory inside the sandbox that `cwd` names.
     fn sandbox_cwd(
         &self,
-        request: &ExecRequest,
+        cwd: Option<&String>,
         access: WorkspaceAccess,
     ) -> CapabilityResult<String> {
-        let Some(relative) = &request.cwd else {
+        let Some(relative) = cwd else {
             return Ok(match access {
                 WorkspaceAccess::Hidden => HOME_TARGET.to_owned(),
                 _ => WORKSPACE_TARGET.to_owned(),
@@ -226,6 +401,135 @@ impl ProcessCapability for LocalProcess {
         context.authorize_all(self.broker.as_ref(), &[exec_capability()])
     }
 
+    fn authorize_start(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[spawn_background_capability()])
+    }
+
+    async fn start_authorized(
+        &self,
+        authorization: Authorization,
+        request: &StartRequest,
+    ) -> CapabilityResult<StartOutcome> {
+        authorization.require(&[spawn_background_capability()])?;
+        let (program, arguments) = command_of(&request.argv)?;
+        let context = *authorization.context();
+        let access = WorkspaceAccess::derive(self.broker.as_ref(), &context);
+        let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
+        let process_id = self
+            .supervisor
+            .start(Launch {
+                context: &context,
+                access,
+                workspace_root: self.root.path(),
+                cwd,
+                command: CommandLine {
+                    program: program.clone(),
+                    args: arguments.to_vec(),
+                },
+                // Not waited for: it runs until it exits or is stopped.
+                timeout: std::time::Duration::MAX,
+                cancel: None,
+            })
+            .await?;
+        Ok(StartOutcome {
+            process_id,
+            program: program.clone(),
+        })
+    }
+
+    fn authorize_control(
+        &self,
+        context: &CapabilityContext,
+        control: &ProcessControl,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[control.capability()])
+    }
+
+    async fn control_authorized(
+        &self,
+        authorization: Authorization,
+        control: &ProcessControl,
+    ) -> CapabilityResult<ControlOutcome> {
+        authorization.require(&[control.capability()])?;
+        let owner = authorization.context().agent_id;
+        let held = self.supervisor.held();
+        let held_error = |error: crate::background::HeldError| CapabilityError::InvalidArguments {
+            detail: error.to_string(),
+        };
+        match control {
+            ProcessControl::Read {
+                process_id,
+                stdout_from,
+                stderr_from,
+                max_bytes,
+            } => {
+                let (stdout, stderr, report) = held
+                    .read(
+                        *process_id,
+                        owner,
+                        *stdout_from,
+                        *stderr_from,
+                        max_bytes.unwrap_or(crate::background::MAX_READ_BYTES / 4),
+                    )
+                    .map_err(held_error)?;
+                Ok(ControlOutcome::Read {
+                    stdout,
+                    stderr,
+                    report,
+                })
+            }
+            ProcessControl::Stdin {
+                process_id,
+                data,
+                close,
+            } => {
+                if data.len() > MAX_STDIN_BYTES {
+                    return Err(CapabilityError::InvalidArguments {
+                        detail: format!(
+                            "one write carries at most {MAX_STDIN_BYTES} bytes; this is {}",
+                            data.len()
+                        ),
+                    });
+                }
+                held.write(*process_id, owner, data.as_bytes(), *close)
+                    .await
+                    .map_err(held_error)?;
+                Ok(ControlOutcome::Written)
+            }
+            ProcessControl::Status { process_id } => Ok(ControlOutcome::Report(
+                held.report(*process_id, owner).map_err(held_error)?,
+            )),
+            ProcessControl::Signal { process_id, signal } => {
+                held.signal(*process_id, owner, *signal)
+                    .map_err(held_error)?;
+                Ok(ControlOutcome::Signalled)
+            }
+            ProcessControl::Stop {
+                process_id,
+                grace_ms,
+            } => {
+                let grace = grace_ms.unwrap_or(DEFAULT_STOP_GRACE_MS);
+                if grace > MAX_STOP_GRACE_MS {
+                    return Err(CapabilityError::InvalidArguments {
+                        detail: format!("grace may be at most {MAX_STOP_GRACE_MS} milliseconds"),
+                    });
+                }
+                if !held.holds(*process_id, owner) {
+                    // Ended on a predecessor host, or let go: its record says
+                    // how, and there is nothing left to stop.
+                    return Ok(ControlOutcome::Report(
+                        held.report(*process_id, owner).map_err(held_error)?,
+                    ));
+                }
+                Ok(ControlOutcome::Report(
+                    held.stop(*process_id, owner, std::time::Duration::from_millis(grace))
+                        .await
+                        .map_err(held_error)?,
+                ))
+            }
+        }
+    }
+
     async fn exec_authorized(
         &self,
         authorization: Authorization,
@@ -233,25 +537,7 @@ impl ProcessCapability for LocalProcess {
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ExecOutcome> {
         authorization.require(&[exec_capability()])?;
-
-        let Some((program, arguments)) = request.argv.split_first() else {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "argv is empty; the first element is the program".to_owned(),
-            });
-        };
-        if program.is_empty() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "the program name is empty".to_owned(),
-            });
-        }
-        let command_bytes: usize = request.argv.iter().map(String::len).sum();
-        if command_bytes > MAX_COMMAND_BYTES {
-            return Err(CapabilityError::InvalidArguments {
-                detail: format!(
-                    "the command is {command_bytes} bytes; the limit is {MAX_COMMAND_BYTES}"
-                ),
-            });
-        }
+        let (program, arguments) = command_of(&request.argv)?;
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
             return Err(CapabilityError::InvalidArguments {
@@ -261,7 +547,7 @@ impl ProcessCapability for LocalProcess {
 
         let context = *authorization.context();
         let access = WorkspaceAccess::derive(self.broker.as_ref(), &context);
-        let cwd = self.sandbox_cwd(request, access)?;
+        let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
 
         let supervised = self
             .supervisor
@@ -314,6 +600,29 @@ impl ProcessCapability for LocalProcess {
             stderr: supervised.stderr,
         })
     }
+}
+
+/// The program and its arguments from an argument vector, checked.
+fn command_of(argv: &[String]) -> CapabilityResult<(&String, &[String])> {
+    let Some((program, arguments)) = argv.split_first() else {
+        return Err(CapabilityError::InvalidArguments {
+            detail: "argv is empty; the first element is the program".to_owned(),
+        });
+    };
+    if program.is_empty() {
+        return Err(CapabilityError::InvalidArguments {
+            detail: "the program name is empty".to_owned(),
+        });
+    }
+    let command_bytes: usize = argv.iter().map(String::len).sum();
+    if command_bytes > MAX_COMMAND_BYTES {
+        return Err(CapabilityError::InvalidArguments {
+            detail: format!(
+                "the command is {command_bytes} bytes; the limit is {MAX_COMMAND_BYTES}"
+            ),
+        });
+    }
+    Ok((program, arguments))
 }
 
 /// A bounded description of how a command went.

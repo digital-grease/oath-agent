@@ -237,6 +237,9 @@ impl Daemon {
             Arc::clone(&clock),
             &config.data_dir,
         )?;
+        // And a process a predecessor left running is LOST: nothing supervised
+        // it once its host stopped.
+        oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())?;
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -452,6 +455,9 @@ impl Daemon {
         for worker in self.registry.live() {
             worker.cancel();
         }
+        // Long-running processes end with their host, each recorded
+        // CANCELLED.
+        self.runtime.shutdown().await;
         tracing::info!("stopped");
     }
 

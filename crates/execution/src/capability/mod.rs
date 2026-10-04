@@ -21,6 +21,7 @@
 //! the rule it enforces: authority comes from a grant, never from text describing
 //! a tool.
 
+pub mod artifact;
 pub mod diff;
 pub mod filesystem;
 pub mod glob;

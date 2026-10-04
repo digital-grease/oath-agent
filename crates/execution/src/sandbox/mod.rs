@@ -312,6 +312,22 @@ pub struct HostBindings {
     pub python_runtime: Option<PathBuf>,
 }
 
+/// A signal a person or an agent may send a long-running process. Closed: these
+/// four, and nothing that would stop a process without ending it, which the
+/// supervisor could not then account for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessSignal {
+    /// `SIGINT`: interrupt, as a terminal's Ctrl-C would.
+    Interrupt,
+    /// `SIGTERM`: ask it to end.
+    Terminate,
+    /// `SIGHUP`: often, reload.
+    Hangup,
+    /// `SIGKILL`: end it now.
+    Kill,
+}
+
 /// Why a backend would not launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxRefusal {
@@ -379,7 +395,9 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     /// Launch `command` inside `prepared`, in `cwd` inside the sandbox.
     ///
     /// The returned child is the backend's own process. Ending it ends the
-    /// whole sandbox, every descendant included.
+    /// whole sandbox, every descendant included. Its standard output and error
+    /// are piped; its standard input is piped when `stdin` is set, for a
+    /// long-running process that is written to, and empty otherwise.
     ///
     /// # Errors
     ///
@@ -389,7 +407,20 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
         prepared: &PreparedSandbox,
         cwd: &str,
         command: &CommandLine,
+        stdin: bool,
     ) -> std::io::Result<tokio::process::Child>;
+
+    /// Deliver `signal` to the command a sandbox runs, whose launcher is the
+    /// supervisor's child `launcher_pid`.
+    ///
+    /// The command, not the launcher: a sandbox's launcher may not pass a
+    /// signal on, and the person asking to interrupt a server means the
+    /// server. A command that has already exited is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure to deliver it.
+    fn signal(&self, launcher_pid: u32, signal: ProcessSignal) -> std::io::Result<()>;
 
     /// End a sandbox the supervisor is stopping, and return only once nothing
     /// in it is still running.

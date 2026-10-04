@@ -31,7 +31,8 @@ const COLUMNS: &str = "id, owner_agent_id, task_id, workspace_id, sandbox_id, op
 /// How a process ended, as `process.ended` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessEnd {
-    /// `EXITED`, `FAILED` or `CANCELLED`.
+    /// `EXITED`, `FAILED` or `CANCELLED`, or `LOST` for one a host found its
+    /// predecessor left.
     pub status: ProcessStatus,
     /// The exit code, when it exited on its own.
     pub exit_code: Option<i32>,
@@ -182,6 +183,24 @@ pub fn list_for_operation(
 /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
 pub fn list_for_task(connection: &Connection, task_id: TaskId) -> StoreResult<Vec<Process>> {
     list_where(connection, "task_id", &task_id.to_string())
+}
+
+/// Every process recorded as not yet ended, oldest first: what a host that
+/// starts finds its predecessor left, to be recorded `LOST`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_unended(connection: &Connection) -> StoreResult<Vec<Process>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM processes WHERE ended_at IS NULL ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
 }
 
 fn list_where(connection: &Connection, key: &str, value: &str) -> StoreResult<Vec<Process>> {

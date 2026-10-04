@@ -1,0 +1,613 @@
+//! Long-running processes.
+//!
+//! `process.start` launches a command the supervisor keeps rather than waits
+//! for. It is registered exactly as an `exec` is, `ATTACHED`, with its sandbox,
+//! before it runs; then the supervisor holds it here: its output in bounded
+//! buffers a caller reads from a cursor, its standard input, and the means to
+//! signal and stop it. It ends when it exits, when it is stopped, or when its
+//! host stops, and `process.ended` records which.
+//!
+//! A host that stopped without ending its processes left them `RUNNING` in the
+//! store with nobody supervising them; the next host records them `LOST`
+//! ([`recover_processes`]).
+//!
+//! Only the agent that started a process may act on it. Another agent's is
+//! not found, rather than refused, so its existence is not disclosed.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use oath_core::artifact::ArtifactKind;
+use oath_core::event::{DomainEvent, NewEvent, ProcessEnded, StreamRef};
+use oath_core::ids::{AgentId, ArtifactId, ProcessId, SessionId};
+use oath_core::process::ProcessStatus;
+use oath_core::time::Clock;
+use oath_store::artifact::{ArtifactStore, PutRequest};
+use oath_store::repository::process::{self as process_repo, ProcessEnd};
+use oath_store::{Database, EventWriter, StateMutation, StoreResult};
+use tokio::io::AsyncWriteExt as _;
+
+use crate::capability::CapabilityContext;
+use crate::sandbox::{ProcessSignal, SandboxBackend};
+
+/// How many processes one session may have running at once.
+///
+/// **Provisional**. A dev server and a watcher fit with room to spare, and a
+/// loop that starts processes stops early rather than filling the host.
+pub const MAX_RUNNING_PER_SESSION: usize = 8;
+
+/// The most of each stream kept, the latest bytes.
+///
+/// **Provisional.** A long-running process is read for what it is saying now,
+/// so the buffer keeps the end rather than the beginning, and its whole
+/// stream's artifact is these bytes. A mebibyte per stream bounds eight
+/// processes to sixteen.
+pub const RETAINED_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// The most one read returns of each stream.
+///
+/// **Provisional.** Enough for a screen of a server's log; a caller that wants
+/// more reads again from where it got to.
+pub const MAX_READ_BYTES: usize = 64 * 1024;
+
+/// How many ended processes a host keeps the output of, for a read after the
+/// end. **Provisional**; an older one's output is in its artifacts.
+const KEPT_ENDED: usize = 64;
+
+/// One stream's retained bytes, and where they sit in the whole stream.
+#[derive(Debug, Default)]
+struct Stream {
+    retained: VecDeque<u8>,
+    /// The offset in the whole stream of `retained[0]`.
+    start: u64,
+    /// Every byte the stream has produced.
+    total: u64,
+}
+
+impl Stream {
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        self.retained.extend(bytes);
+        let excess = self.retained.len().saturating_sub(RETAINED_OUTPUT_BYTES);
+        if excess > 0 {
+            self.retained.drain(..excess);
+            self.start += excess as u64;
+        }
+    }
+
+    fn read(&self, from: u64, limit: usize) -> StreamRead {
+        let skipped = self.start.saturating_sub(from);
+        let from = from.clamp(self.start, self.total);
+        let offset = usize::try_from(from - self.start).unwrap_or(usize::MAX);
+        let bytes: Vec<u8> = self
+            .retained
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .copied()
+            .collect();
+        StreamRead {
+            from,
+            to: from + bytes.len() as u64,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            skipped,
+            total: self.total,
+        }
+    }
+}
+
+/// What a read of one stream returned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamRead {
+    /// Where the bytes returned start, in the whole stream.
+    pub from: u64,
+    /// Where they end: the cursor to read from next.
+    pub to: u64,
+    /// The bytes, as text.
+    pub text: String,
+    /// Bytes before `from` the caller asked for that are no longer kept.
+    pub skipped: u64,
+    /// Every byte the stream has produced so far.
+    pub total: u64,
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ending {
+    /// Its terminal status.
+    pub status: ProcessStatus,
+    /// Its exit code, when it exited on its own.
+    pub exit_code: Option<i32>,
+    /// Its retained standard output, stored.
+    pub stdout_artifact_id: Option<ArtifactId>,
+    /// Its retained standard error, stored.
+    pub stderr_artifact_id: Option<ArtifactId>,
+}
+
+/// Where a held process is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The process.
+    pub process_id: ProcessId,
+    /// What it runs.
+    pub program: String,
+    /// Its status.
+    pub status: ProcessStatus,
+    /// Its exit code, when it exited on its own.
+    pub exit_code: Option<i32>,
+    /// Bytes of standard output produced so far.
+    pub stdout_total: u64,
+    /// Bytes of standard error produced so far.
+    pub stderr_total: u64,
+    /// Its output's artifacts, once it has ended.
+    pub artifacts: Vec<ArtifactId>,
+}
+
+/// One held process.
+#[derive(Debug)]
+struct Held {
+    owner: AgentId,
+    session: SessionId,
+    program: String,
+    launcher_pid: Option<u32>,
+    stdout: Arc<Mutex<Stream>>,
+    stderr: Arc<Mutex<Stream>>,
+    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    ended: tokio::sync::watch::Receiver<Option<Ending>>,
+}
+
+impl Held {
+    fn ending(&self) -> Option<Ending> {
+        *self.ended.borrow()
+    }
+
+    fn report(&self, process_id: ProcessId) -> Report {
+        let ending = self.ending();
+        Report {
+            process_id,
+            program: self.program.clone(),
+            status: ending.map_or(ProcessStatus::Running, |e| e.status),
+            exit_code: ending.and_then(|e| e.exit_code),
+            stdout_total: lock(&self.stdout).total,
+            stderr_total: lock(&self.stderr).total,
+            artifacts: ending
+                .map(|e| {
+                    e.stdout_artifact_id
+                        .into_iter()
+                        .chain(e.stderr_artifact_id)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Why a request about a held process could not be answered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HeldError {
+    /// No process of this agent's by that identity.
+    #[error("no process {0} started by this agent")]
+    NotFound(ProcessId),
+    /// It has ended, so it cannot be written to or signalled.
+    #[error("process {0} has ended")]
+    Ended(ProcessId),
+    /// The session already has as many running as it may.
+    #[error("this session already has {MAX_RUNNING_PER_SESSION} processes running; stop one first")]
+    TooMany,
+    /// Writing to its standard input failed, or it has none any more.
+    #[error("process {process_id}'s standard input is closed")]
+    StdinClosed {
+        /// Which process.
+        process_id: ProcessId,
+    },
+    /// A signal could not be delivered.
+    #[error("the signal could not be delivered: {0}")]
+    Signal(String),
+}
+
+/// The processes a supervisor holds.
+#[derive(Debug, Default)]
+pub(crate) struct HeldProcesses {
+    held: Mutex<HashMap<ProcessId, Arc<Held>>>,
+    /// Ended processes, oldest first, so the oldest can be let go.
+    ended_order: Mutex<VecDeque<ProcessId>>,
+}
+
+/// What [`HeldProcesses::adopt`] needs to keep and record a process.
+pub(crate) struct Adoption {
+    pub process_id: ProcessId,
+    pub context: CapabilityContext,
+    pub program: String,
+    pub child: tokio::process::Child,
+    pub backend: Arc<dyn SandboxBackend>,
+    pub writer: Arc<EventWriter>,
+    pub clock: Arc<dyn Clock>,
+    pub artifacts: Arc<dyn ArtifactStore>,
+}
+
+impl HeldProcesses {
+    /// How many of `session`'s processes are running.
+    pub(crate) fn running_in(&self, session: SessionId) -> usize {
+        lock(&self.held)
+            .values()
+            .filter(|h| h.session == session && h.ending().is_none())
+            .count()
+    }
+
+    /// Keep a launched process, and record its end when it comes.
+    pub(crate) fn adopt(self: &Arc<Self>, adoption: Adoption) {
+        let Adoption {
+            process_id,
+            context,
+            program,
+            mut child,
+            backend,
+            writer,
+            clock,
+            artifacts,
+        } = adoption;
+        let stdout = Arc::new(Mutex::new(Stream::default()));
+        let stderr = Arc::new(Mutex::new(Stream::default()));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
+        let held = Arc::new(Held {
+            owner: context.agent_id,
+            session: context.session_id,
+            program,
+            launcher_pid: child.id(),
+            stdout: Arc::clone(&stdout),
+            stderr: Arc::clone(&stderr),
+            stdin: tokio::sync::Mutex::new(child.stdin.take()),
+            stop: Mutex::new(Some(stop_tx)),
+            ended: ended_rx,
+        });
+        lock(&self.held).insert(process_id, Arc::clone(&held));
+
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let registry = Arc::clone(self);
+        tokio::spawn(async move {
+            let out = tokio::spawn(drain(out_pipe, stdout));
+            let err = tokio::spawn(drain(err_pipe, stderr));
+            let (status, exit_code) = tokio::select! {
+                waited = child.wait() => match waited {
+                    Ok(exit) => match exit.code() {
+                        Some(code) => (ProcessStatus::Exited, Some(code)),
+                        None => (ProcessStatus::Failed, None),
+                    },
+                    Err(_) => (ProcessStatus::Failed, None),
+                },
+                // A stop, or the registry let go of it: the supervisor ends it,
+                // the whole sandbox, and records that it did.
+                _ = stop_rx => {
+                    backend.stop(&mut child).await;
+                    (ProcessStatus::Cancelled, None)
+                }
+            };
+            let _ = out.await;
+            let _ = err.await;
+            let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
+            let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
+            let end = ProcessEnd {
+                status,
+                exit_code,
+                stdout_artifact_id,
+                stderr_artifact_id,
+            };
+            record_end(&writer, clock.as_ref(), &context, process_id, end);
+            let _ = ended_tx.send(Some(Ending {
+                status,
+                exit_code,
+                stdout_artifact_id,
+                stderr_artifact_id,
+            }));
+            registry.forget_oldest_ended(process_id);
+        });
+    }
+
+    fn get(&self, process_id: ProcessId, owner: AgentId) -> Result<Arc<Held>, HeldError> {
+        lock(&self.held)
+            .get(&process_id)
+            .filter(|h| h.owner == owner)
+            .cloned()
+            .ok_or(HeldError::NotFound(process_id))
+    }
+
+    /// Whether this host holds `process_id` for `owner`.
+    pub(crate) fn holds(&self, process_id: ProcessId, owner: AgentId) -> bool {
+        self.get(process_id, owner).is_ok()
+    }
+
+    /// Read both streams from the caller's cursors.
+    pub(crate) fn read(
+        &self,
+        process_id: ProcessId,
+        owner: AgentId,
+        stdout_from: u64,
+        stderr_from: u64,
+        limit: usize,
+    ) -> Result<(StreamRead, StreamRead, Report), HeldError> {
+        let held = self.get(process_id, owner)?;
+        let limit = limit.clamp(1, MAX_READ_BYTES);
+        let out = lock(&held.stdout).read(stdout_from, limit);
+        let err = lock(&held.stderr).read(stderr_from, limit);
+        Ok((out, err, held.report(process_id)))
+    }
+
+    /// Write to standard input, closing it after if asked.
+    pub(crate) async fn write(
+        &self,
+        process_id: ProcessId,
+        owner: AgentId,
+        data: &[u8],
+        close: bool,
+    ) -> Result<(), HeldError> {
+        let held = self.get(process_id, owner)?;
+        if held.ending().is_some() {
+            return Err(HeldError::Ended(process_id));
+        }
+        let mut stdin = held.stdin.lock().await;
+        let pipe = stdin
+            .as_mut()
+            .ok_or(HeldError::StdinClosed { process_id })?;
+        if !data.is_empty() {
+            pipe.write_all(data)
+                .await
+                .map_err(|_| HeldError::StdinClosed { process_id })?;
+            let _ = pipe.flush().await;
+        }
+        if close {
+            *stdin = None;
+        }
+        Ok(())
+    }
+
+    /// Deliver `signal` to the command.
+    pub(crate) fn signal(
+        &self,
+        backend: &dyn SandboxBackend,
+        process_id: ProcessId,
+        owner: AgentId,
+        signal: ProcessSignal,
+    ) -> Result<(), HeldError> {
+        let held = self.get(process_id, owner)?;
+        if held.ending().is_some() {
+            return Err(HeldError::Ended(process_id));
+        }
+        let Some(pid) = held.launcher_pid else {
+            return Err(HeldError::Ended(process_id));
+        };
+        backend
+            .signal(pid, signal)
+            .map_err(|e| HeldError::Signal(e.to_string()))
+    }
+
+    /// Ask the command to end, then end the sandbox if it has not within
+    /// `grace`, and report once it has ended.
+    pub(crate) async fn stop(
+        &self,
+        backend: &dyn SandboxBackend,
+        process_id: ProcessId,
+        owner: AgentId,
+        grace: Duration,
+    ) -> Result<Report, HeldError> {
+        let held = self.get(process_id, owner)?;
+        if held.ending().is_none() {
+            if let Some(pid) = held.launcher_pid {
+                let _ = backend.signal(pid, ProcessSignal::Terminate);
+            }
+            let mut ended = held.ended.clone();
+            let gone = tokio::time::timeout(grace, ended.wait_for(Option::is_some))
+                .await
+                .is_ok();
+            if !gone {
+                held.request_stop();
+            }
+            let mut ended = held.ended.clone();
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+        Ok(held.report(process_id))
+    }
+
+    /// Where a held process is.
+    pub(crate) fn report(
+        &self,
+        process_id: ProcessId,
+        owner: AgentId,
+    ) -> Result<Report, HeldError> {
+        Ok(self.get(process_id, owner)?.report(process_id))
+    }
+
+    /// End every process still running, and return once each end is
+    /// recorded: its host is stopping.
+    pub(crate) async fn shutdown(&self) {
+        let held: Vec<Arc<Held>> = lock(&self.held).values().cloned().collect();
+        for process in &held {
+            process.request_stop();
+        }
+        for process in held {
+            let mut ended = process.ended.clone();
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+    }
+
+    /// Let go of the oldest ended processes beyond [`KEPT_ENDED`].
+    fn forget_oldest_ended(&self, just_ended: ProcessId) {
+        let mut order = lock(&self.ended_order);
+        order.push_back(just_ended);
+        while order.len() > KEPT_ENDED {
+            if let Some(oldest) = order.pop_front() {
+                lock(&self.held).remove(&oldest);
+            }
+        }
+    }
+}
+
+impl Held {
+    fn request_stop(&self) {
+        if let Some(stop) = lock(&self.stop).take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// Record that every process a predecessor left running is `LOST`: no
+/// supervisor survived to confirm it. Run when a host starts, before it
+/// launches anything. Returns the processes recorded.
+///
+/// # Errors
+///
+/// Returns the store's error if the processes cannot be read.
+pub fn recover_processes(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+) -> StoreResult<Vec<ProcessId>> {
+    let mut lost = Vec::new();
+    for process in process_repo::list_unended(&db.reader()?)? {
+        let end = ProcessEnd {
+            status: ProcessStatus::Lost,
+            exit_code: None,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+        };
+        let event = NewEvent::builder(
+            StreamRef::task(process.task_id),
+            clock.now(),
+            DomainEvent::ProcessEnded(ProcessEnded {
+                process_id: process.id,
+                status: end.status,
+                exit_code: None,
+                stdout_artifact_id: None,
+                stderr_artifact_id: None,
+            }),
+        )
+        .task(process.task_id)
+        .agent(process.owner_agent_id)
+        .workspace(process.workspace_id)
+        .build();
+        match writer.commit(
+            event,
+            vec![StateMutation::EndProcess {
+                process_id: process.id,
+                end,
+            }],
+        ) {
+            Ok(_) => lost.push(process.id),
+            // Ended meanwhile by someone else: not this recovery's to record.
+            Err(oath_store::StoreError::InvalidTransition { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(lost)
+}
+
+/// Record a process's end, and its sandbox's.
+///
+/// A record that fails to commit leaves the process `RUNNING` in the store
+/// after it has ended, which is what [`recover_processes`] finds; it is logged
+/// rather than raised, because the process has already done what it did.
+pub(crate) fn record_end(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    context: &CapabilityContext,
+    process_id: ProcessId,
+    end: ProcessEnd,
+) {
+    let stream = match context.operation {
+        Some(operation) => StreamRef::operation(operation.operation_id),
+        None => StreamRef::task(context.task_id),
+    };
+    let builder = NewEvent::builder(
+        stream,
+        clock.now(),
+        DomainEvent::ProcessEnded(ProcessEnded {
+            process_id,
+            status: end.status,
+            exit_code: end.exit_code,
+            stdout_artifact_id: end.stdout_artifact_id,
+            stderr_artifact_id: end.stderr_artifact_id,
+        }),
+    )
+    .principal(context.principal_id)
+    .session(context.session_id)
+    .task(context.task_id)
+    .agent(context.agent_id)
+    .workspace(context.workspace_id);
+    let event = match context.operation {
+        Some(operation) => builder.caused_by(operation.requested_by),
+        None => builder,
+    }
+    .build();
+    if let Err(error) = writer.commit(event, vec![StateMutation::EndProcess { process_id, end }]) {
+        tracing::warn!(%error, %process_id, "could not record process.ended");
+    }
+}
+
+/// Read a pipe to its end into `stream`.
+async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>, stream: Arc<Mutex<Stream>>) {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => lock(&stream).push(&buffer[..read]),
+        }
+    }
+}
+
+/// Store a stream's retained bytes, if there are any. A failure to store is
+/// logged, not raised: the process has ended either way.
+fn store(
+    stream: &Mutex<Stream>,
+    kind: ArtifactKind,
+    artifacts: &Arc<dyn ArtifactStore>,
+) -> Option<ArtifactId> {
+    let bytes: Vec<u8> = lock(stream).retained.iter().copied().collect();
+    if bytes.is_empty() {
+        return None;
+    }
+    match artifacts.put(&bytes, PutRequest::new(kind, "text/plain")) {
+        Ok(artifact) => Some(artifact.id),
+        Err(error) => {
+            tracing::warn!(%error, "a long-running process's output could not be stored");
+            None
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_keeps_its_latest_bytes_and_says_what_it_let_go() {
+        let mut stream = Stream::default();
+        stream.push(&vec![b'a'; RETAINED_OUTPUT_BYTES]);
+        stream.push(b"tail");
+        assert_eq!(stream.total, RETAINED_OUTPUT_BYTES as u64 + 4);
+        assert_eq!(stream.start, 4);
+        let from_start = stream.read(0, 8);
+        assert_eq!(from_start.skipped, 4, "the first four bytes are gone");
+        assert_eq!(from_start.from, 4);
+        let end = stream.read(stream.total - 4, 100);
+        assert_eq!(end.text, "tail");
+        assert_eq!(end.to, stream.total);
+        assert_eq!(
+            stream.read(stream.total + 10, 5).text,
+            "",
+            "past the end reads nothing"
+        );
+    }
+}

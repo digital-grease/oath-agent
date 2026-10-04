@@ -164,7 +164,7 @@ impl RuntimeConfig {
     }
 }
 
-/// The capabilities tools can use.
+/// The capabilities the direct tools can use.
 ///
 /// Offered as a named set so a host granting "what the tools need" does not have
 /// to reverse-engineer it from the tool implementations, and so that a reader
@@ -180,6 +180,9 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         "filesystem.delete",
         "filesystem.rename",
         "process.exec",
+        "process.spawn_background",
+        "process.signal",
+        "artifact.read",
     ]
 }
 
@@ -235,14 +238,15 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 6);
-        // Every namespace tools reach, and nothing else: no network, no
+        assert_eq!(config.granted_capabilities.len(), 9);
+        // Every namespace the tools reach, and nothing else: no network, no
         // secrets, no agents, no memory.
         for capability in &config.granted_capabilities {
             assert!(matches!(
                 capability.namespace(),
                 oath_core::capability::CapabilityNamespace::Filesystem
                     | oath_core::capability::CapabilityNamespace::Process
+                    | oath_core::capability::CapabilityNamespace::Artifact
             ));
         }
     }

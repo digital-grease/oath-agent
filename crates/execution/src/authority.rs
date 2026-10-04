@@ -87,7 +87,10 @@ impl SupportedCapabilities {
             "filesystem.delete",
             "filesystem.rename",
             "process.exec",
+            "process.spawn_background",
+            "process.signal",
             "workspace.publish",
+            "artifact.read",
         ])
     }
 

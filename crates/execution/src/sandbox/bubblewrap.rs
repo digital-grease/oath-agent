@@ -51,7 +51,9 @@ use oath_core::sandbox::{
     MountAccess, MountSource, SandboxBackendKind, SandboxDenialReason, SandboxSpec,
 };
 
-use super::{ENVIRONMENT, HostBindings, PreparedSandbox, SandboxBackend, SandboxRefusal};
+use super::{
+    ENVIRONMENT, HostBindings, PreparedSandbox, ProcessSignal, SandboxBackend, SandboxRefusal,
+};
 
 /// Where bubblewrap is looked for.
 ///
@@ -382,11 +384,52 @@ impl SandboxBackend for BubblewrapBackend {
         prepared: &PreparedSandbox,
         cwd: &str,
         command: &CommandLine,
+        stdin: bool,
     ) -> std::io::Result<tokio::process::Child> {
-        self.command(prepared, cwd, &command.program, &command.args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let mut launch = self.command(prepared, cwd, &command.program, &command.args);
+        if stdin {
+            launch.stdin(Stdio::piped());
+        }
+        launch.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+    }
+
+    /// The command is the namespace init's child: bubblewrap's init runs it
+    /// and does not pass signals on, so the signal goes to the command
+    /// itself, opened by pidfd and checked to still be that child.
+    #[cfg(target_os = "linux")]
+    fn signal(&self, launcher_pid: u32, signal: ProcessSignal) -> std::io::Result<()> {
+        let signal = match signal {
+            ProcessSignal::Interrupt => rustix::process::Signal::INT,
+            ProcessSignal::Terminate => rustix::process::Signal::TERM,
+            ProcessSignal::Hangup => rustix::process::Signal::HUP,
+            ProcessSignal::Kill => rustix::process::Signal::KILL,
+        };
+        let Some(init) = child_of(launcher_pid) else {
+            // Between the launch and the namespace, or after the end: there is
+            // nothing to signal yet, or any more.
+            return Ok(());
+        };
+        let Some(command) = child_of(init) else {
+            return Ok(());
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(command).unwrap_or(-1)) else {
+            return Ok(());
+        };
+        let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        else {
+            return Ok(());
+        };
+        // Still the init's child once it is held open: a pid reused in
+        // between would be someone else.
+        if parent_of(command) != Some(init) {
+            return Ok(());
+        }
+        rustix::process::pidfd_send_signal(&pidfd, signal).map_err(std::io::Error::from)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn signal(&self, _launcher_pid: u32, _signal: ProcessSignal) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
     #[cfg(target_os = "linux")]
@@ -463,14 +506,21 @@ async fn stop_namespace(child: &mut tokio::process::Child) {
 /// cannot reach a process that merely inherited the init's old number.
 #[cfg(target_os = "linux")]
 fn namespace_init(parent: u32) -> Option<std::os::fd::OwnedFd> {
-    let child = std::fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .find(|&pid| parent_of(pid) == Some(parent))?;
+    let child = child_of(parent)?;
     let pid = rustix::process::Pid::from_raw(i32::try_from(child).ok()?)?;
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
     (parent_of(child) == Some(parent)).then_some(pidfd)
+}
+
+/// A child of `parent`, read from `/proc`. A sandbox's launcher has one, the
+/// namespace's init, and the init has one, the command.
+#[cfg(target_os = "linux")]
+fn child_of(parent: u32) -> Option<u32> {
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| parent_of(pid) == Some(parent))
 }
 
 /// The parent of `pid`, from `/proc/<pid>/stat`.

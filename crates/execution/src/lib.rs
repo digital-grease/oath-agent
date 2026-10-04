@@ -58,6 +58,7 @@
 
 pub mod approval;
 pub mod authority;
+pub mod background;
 pub mod broker;
 pub mod capability;
 pub mod delegation;

@@ -256,6 +256,11 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// Returns [`RuntimeError::SessionNotFound`] if there is no such session.
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords>;
 
+    /// End what this host holds for its sessions, recording each end: its
+    /// host is stopping. Long-running processes end `CANCELLED`. Returns once
+    /// every end is recorded. A host calls it once, last.
+    async fn shutdown(&self) {}
+
     /// End the session's waiting turn `CANCELLED`, withdrawing every question
     /// it waits for and recording the calls they held as cancelled. `None` when
     /// no turn of the session is waiting: a running turn is cancelled through
@@ -514,8 +519,13 @@ impl InProcessSessionRuntime {
             )),
             Arc::new(LocalProcess::new(
                 self.workspace_root.clone(),
-                broker,
+                broker.clone(),
                 Arc::clone(&self.supervisor),
+            )),
+            Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.artifacts),
+                broker,
             )),
         )
     }
@@ -745,6 +755,10 @@ impl SessionRuntime for InProcessSessionRuntime {
             }
         }
         Ok(out)
+    }
+
+    async fn shutdown(&self) {
+        self.supervisor.shutdown().await;
     }
 
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords> {

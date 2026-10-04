@@ -26,9 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oath_core::artifact::ArtifactKind;
-use oath_core::event::{
-    DomainEvent, NewEvent, ProcessEnded, ProcessStarted, SandboxDenied, StreamRef,
-};
+use oath_core::event::{DomainEvent, NewEvent, ProcessStarted, SandboxDenied, StreamRef};
 use oath_core::ids::{ProcessId, SandboxId};
 use oath_core::process::{
     CommandLine, Process, ProcessLifecycleClass, ProcessStatus, SupervisorBackend,
@@ -39,10 +37,14 @@ use oath_store::artifact::ArtifactStore;
 use oath_store::repository::process::ProcessEnd;
 use oath_store::{EventWriter, StateMutation};
 
+use crate::background::{
+    Adoption, HeldError, HeldProcesses, MAX_RUNNING_PER_SESSION, Report, StreamRead, record_end,
+};
 use crate::capability::{CapabilityContext, ResultPayload, classify};
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::sandbox::{
-    HostBindings, SandboxBackend, SandboxRefusal, SystemLayout, WorkspaceAccess, derive_spec,
+    HostBindings, ProcessSignal, SandboxBackend, SandboxRefusal, SystemLayout, WorkspaceAccess,
+    derive_spec,
 };
 
 /// The most of each stream held in memory.
@@ -125,6 +127,7 @@ pub struct ProcessSupervisor {
     clock: Arc<dyn Clock>,
     artifacts: Arc<dyn ArtifactStore>,
     layout: SystemLayout,
+    held: Arc<HeldProcesses>,
 }
 
 impl ProcessSupervisor {
@@ -142,6 +145,7 @@ impl ProcessSupervisor {
             clock,
             artifacts,
             layout: SystemLayout::discover(),
+            held: Arc::new(HeldProcesses::default()),
         }
     }
 
@@ -163,11 +167,110 @@ impl ProcessSupervisor {
     /// reports.
     pub async fn run(&self, launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
-        let git_metadata = std::fs::symlink_metadata(launch.workspace_root.join(".git")).is_ok();
-        let spec = derive_spec(launch.access, git_metadata, &self.layout);
+        let (prepared, process_id, sandbox_id) = self
+            .register(
+                context,
+                launch.access,
+                launch.workspace_root,
+                &launch.command,
+            )
+            .await?;
+
+        let began = Instant::now();
+        let mut child = match self
+            .backend
+            .spawn(&prepared, &launch.cwd, &launch.command, false)
+        {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%error, "a registered process could not be launched");
+                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be launched", launch.command.program),
+                });
+            }
+        };
+        self.supervise(launch, context, process_id, sandbox_id, began, &mut child)
+            .await
+    }
+
+    /// Launch a process the supervisor keeps rather than waits for: registered
+    /// as `run` registers one, then held, with its standard input open.
+    /// `launch.timeout` and `launch.cancel` do not apply: it runs until it
+    /// exits, is stopped, or its host stops.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessSupervisor::run`], and
+    /// [`CapabilityError::InvalidArguments`] when the session already has
+    /// [`crate::background::MAX_RUNNING_PER_SESSION`] running.
+    pub async fn start(&self, launch: Launch<'_>) -> CapabilityResult<ProcessId> {
+        let context = launch.context;
+        if self.held.running_in(context.session_id) >= MAX_RUNNING_PER_SESSION {
+            return Err(CapabilityError::InvalidArguments {
+                detail: HeldError::TooMany.to_string(),
+            });
+        }
+        let (prepared, process_id, _sandbox_id) = self
+            .register(
+                context,
+                launch.access,
+                launch.workspace_root,
+                &launch.command,
+            )
+            .await?;
+        let child = match self
+            .backend
+            .spawn(&prepared, &launch.cwd, &launch.command, true)
+        {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%error, "a registered process could not be launched");
+                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be launched", launch.command.program),
+                });
+            }
+        };
+        self.held.adopt(Adoption {
+            process_id,
+            context: *context,
+            program: launch.command.program.clone(),
+            child,
+            backend: Arc::clone(&self.backend),
+            writer: Arc::clone(&self.writer),
+            clock: Arc::clone(&self.clock),
+            artifacts: Arc::clone(&self.artifacts),
+        });
+        Ok(process_id)
+    }
+
+    /// The processes this supervisor holds.
+    #[must_use]
+    pub fn held(&self) -> HeldHandle<'_> {
+        HeldHandle { supervisor: self }
+    }
+
+    /// End every process this supervisor holds, recording each: its host is
+    /// stopping. Returns once every end is recorded.
+    pub async fn shutdown(&self) {
+        self.held.shutdown().await;
+    }
+
+    /// Derive, prepare and register a process and its sandbox, before
+    /// anything runs (the module documentation's steps 1 to 3).
+    async fn register(
+        &self,
+        context: &CapabilityContext,
+        access: WorkspaceAccess,
+        workspace_root: &Path,
+        command: &CommandLine,
+    ) -> CapabilityResult<(crate::sandbox::PreparedSandbox, ProcessId, SandboxId)> {
+        let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
+        let spec = derive_spec(access, git_metadata, &self.layout);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
-            workspace_root: PathBuf::from(launch.workspace_root),
+            workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: None,
         };
@@ -201,7 +304,7 @@ impl ProcessSupervisor {
             workspace_id: context.workspace_id,
             sandbox_id: sandbox.id,
             operation_id: context.operation.map(|o| o.operation_id),
-            command: launch.command.clone(),
+            command: command.clone(),
             lifecycle_class: ProcessLifecycleClass::Attached,
             // One supervisor per host runtime, which the daemon owns: global
             // daemon service. An in-process worker delegates to it.
@@ -240,18 +343,20 @@ impl ProcessSupervisor {
                 StateMutation::InsertProcess(Box::new(process)),
             ],
         )?;
+        Ok((prepared, process_id, sandbox_id))
+    }
 
-        let began = Instant::now();
-        let mut child = match self.backend.spawn(&prepared, &launch.cwd, &launch.command) {
-            Ok(child) => child,
-            Err(error) => {
-                tracing::warn!(%error, "a registered process could not be launched");
-                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
-                return Err(CapabilityError::ProcessFailed {
-                    detail: format!("{} could not be launched", launch.command.program),
-                });
-            }
-        };
+    /// Wait for a launched one-shot process, under its timeout and
+    /// cancellation, and record how it ended.
+    async fn supervise(
+        &self,
+        launch: Launch<'_>,
+        context: &CapabilityContext,
+        process_id: ProcessId,
+        sandbox_id: SandboxId,
+        began: Instant,
+        child: &mut tokio::process::Child,
+    ) -> CapabilityResult<Supervised> {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
@@ -302,7 +407,7 @@ impl ProcessSupervisor {
                 // cancellation end it the same way, and both are the
                 // supervisor's doing, so both are `CANCELLED`.
                 stopped = Some(why);
-                self.backend.stop(&mut child).await;
+                self.backend.stop(child).await;
                 (
                     ProcessStatus::Cancelled,
                     None,
@@ -403,33 +508,151 @@ impl ProcessSupervisor {
         }
     }
 
-    /// Record a process's end, and its sandbox's.
-    ///
-    /// A record that fails to commit leaves the process `RUNNING` in the store
-    /// after it has ended. That is the state supervisor recovery exists to
-    /// find, and it is logged rather than turned into an error, because the
-    /// process has already done whatever it did.
+    /// Record a process's end, and its sandbox's
+    /// ([`crate::background::record_end`]).
     fn ended(&self, context: &CapabilityContext, process_id: ProcessId, end: ProcessEnd) {
-        let event = self.attribute(
-            NewEvent::builder(
-                self.stream(context),
-                self.clock.now(),
-                DomainEvent::ProcessEnded(ProcessEnded {
-                    process_id,
-                    status: end.status,
-                    exit_code: end.exit_code,
-                    stdout_artifact_id: end.stdout_artifact_id,
-                    stderr_artifact_id: end.stderr_artifact_id,
-                }),
-            ),
-            context,
-        );
-        if let Err(error) = self
-            .writer
-            .commit(event, vec![StateMutation::EndProcess { process_id, end }])
-        {
-            tracing::warn!(%error, %process_id, "could not record process.ended");
+        record_end(&self.writer, self.clock.as_ref(), context, process_id, end);
+    }
+}
+
+/// What a caller may ask of the processes a supervisor holds. Each answers
+/// only the agent that started the process.
+#[derive(Debug)]
+pub struct HeldHandle<'a> {
+    supervisor: &'a ProcessSupervisor,
+}
+
+impl HeldHandle<'_> {
+    /// Whether this host holds `process_id` for `owner`.
+    #[must_use]
+    pub fn holds(&self, process_id: ProcessId, owner: oath_core::ids::AgentId) -> bool {
+        self.supervisor.held.holds(process_id, owner)
+    }
+
+    /// Read both streams from the caller's cursors, at most `limit` bytes of
+    /// each.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeldError::NotFound`] for a process this agent did not start
+    /// on this host.
+    pub fn read(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+        stdout_from: u64,
+        stderr_from: u64,
+        limit: usize,
+    ) -> Result<(StreamRead, StreamRead, Report), HeldError> {
+        self.supervisor
+            .held
+            .read(process_id, owner, stdout_from, stderr_from, limit)
+    }
+
+    /// Write to standard input, then close it if `close`.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldHandle::read`], and [`HeldError::Ended`] or
+    /// [`HeldError::StdinClosed`] when it cannot be written to.
+    pub async fn write(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+        data: &[u8],
+        close: bool,
+    ) -> Result<(), HeldError> {
+        self.supervisor
+            .held
+            .write(process_id, owner, data, close)
+            .await
+    }
+
+    /// Deliver `signal` to the command.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldHandle::read`], and [`HeldError::Ended`] or
+    /// [`HeldError::Signal`].
+    pub fn signal(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+        signal: ProcessSignal,
+    ) -> Result<(), HeldError> {
+        self.supervisor
+            .held
+            .signal(self.supervisor.backend.as_ref(), process_id, owner, signal)
+    }
+
+    /// Ask it to end, end it after `grace` if it has not, and report.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldHandle::read`].
+    pub async fn stop(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+        grace: Duration,
+    ) -> Result<Report, HeldError> {
+        self.supervisor
+            .held
+            .stop(self.supervisor.backend.as_ref(), process_id, owner, grace)
+            .await
+    }
+
+    /// Where it is.
+    ///
+    /// A process this host does not hold, one a predecessor started or that
+    /// ended long enough ago to be let go, is answered from its record, for
+    /// the agent that started it.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldHandle::read`].
+    pub fn report(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+    ) -> Result<Report, HeldError> {
+        match self.supervisor.held.report(process_id, owner) {
+            Err(HeldError::NotFound(_)) => self.recorded(process_id, owner),
+            other => other,
         }
+    }
+
+    fn recorded(
+        &self,
+        process_id: ProcessId,
+        owner: oath_core::ids::AgentId,
+    ) -> Result<Report, HeldError> {
+        let process = self
+            .supervisor
+            .writer
+            .database()
+            .reader()
+            .ok()
+            .and_then(|reader| {
+                oath_store::repository::process::get(&reader, process_id)
+                    .ok()
+                    .flatten()
+            })
+            .filter(|p| p.owner_agent_id == owner)
+            .ok_or(HeldError::NotFound(process_id))?;
+        Ok(Report {
+            process_id,
+            program: process.command.program,
+            status: process.status,
+            exit_code: process.exit_code,
+            stdout_total: 0,
+            stderr_total: 0,
+            artifacts: process
+                .stdout_artifact_id
+                .into_iter()
+                .chain(process.stderr_artifact_id)
+                .collect(),
+        })
     }
 }
 

@@ -19,6 +19,28 @@ use oath_store::{Database, EventWriter};
 
 use crate::error::RuntimeResult;
 
+/// Record every process a previous host left running as `LOST`: nothing
+/// supervised it once its host stopped. Run when a host starts, before it
+/// launches anything. Returns how many it recorded.
+///
+/// # Errors
+///
+/// Returns the store's error if the processes cannot be read.
+pub fn recover_processes(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+) -> RuntimeResult<usize> {
+    let lost = oath_execution::background::recover_processes(db, writer, clock)?;
+    if !lost.is_empty() {
+        tracing::info!(
+            count = lost.len(),
+            "recorded processes a previous host left as lost"
+        );
+    }
+    Ok(lost.len())
+}
+
 /// Reconcile interrupted publishes, mark views whose directories are gone,
 /// and remove directories no live view owns, under `state_dir`.
 ///

@@ -20,7 +20,8 @@
 //!
 //! The design names four tools the same first batch. `task.update` is offered
 //! alongside them because makes it the only way a model can propose a
-//! task-state change, and a model that cannot see the tool cannot use it.
+//! task-state change, and a model that cannot see the tool cannot use it. The
+//! design adds the long-running process tools and the artifact tools.
 //!
 //! `python.execute`, `agents.delegate`, and `memory.propose` are deliberately
 //! **not** offered. Their subsystems do not exist, and advertising a tool whose
@@ -34,10 +35,15 @@ use std::sync::Arc;
 use oath_core::event::ContentRef;
 use oath_core::ids::{ArtifactId, OperationId};
 use oath_core::operation::{OperationStatus, RecoveryStrategy};
+use oath_execution::capability::artifact::{
+    ArtifactCapability, ArtifactLine, ArtifactReadRequest, ArtifactSearchRequest,
+};
 use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
 };
-use oath_execution::capability::process::{ExecRequest, ProcessCapability};
+use oath_execution::capability::process::{
+    ControlOutcome, ExecRequest, ProcessCapability, ProcessControl, StartRequest,
+};
 use oath_execution::{Authorization, CapabilityContext, CapabilityError, ResultPayload};
 use oath_inference::contract::{ToolCall, ToolDescriptor};
 
@@ -105,18 +111,21 @@ impl ToolOutcome {
 pub struct ToolCatalog {
     filesystem: Arc<dyn FilesystemCapability>,
     process: Arc<dyn ProcessCapability>,
+    artifacts: Arc<dyn ArtifactCapability>,
 }
 
 impl ToolCatalog {
-    /// A catalogue over `filesystem` and `process`.
+    /// A catalogue over `filesystem`, `process` and `artifacts`.
     #[must_use]
     pub fn new(
         filesystem: Arc<dyn FilesystemCapability>,
         process: Arc<dyn ProcessCapability>,
+        artifacts: Arc<dyn ArtifactCapability>,
     ) -> Self {
         Self {
             filesystem,
             process,
+            artifacts,
         }
     }
 
@@ -215,6 +224,125 @@ impl ToolCatalog {
                         },
                         "cwd": { "type": "string" },
                         "timeout_ms": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.start".into(),
+                description: "Start a long-running command, such as a server or a watcher, and \
+                              keep it running. Returns its process id, for the other process \
+                              tools. Argument vector form; there is no shell."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["argv"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "argv": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                        "cwd": { "type": "string" }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.read".into(),
+                description: "Read a started process's output from where you last read it. \
+                              Pass back the cursors it returns."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "process_id": { "type": "string" },
+                        "stdout_from": { "type": "integer", "minimum": 0 },
+                        "stderr_from": { "type": "integer", "minimum": 0 },
+                        "max_bytes": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.stdin".into(),
+                description: "Write to a started process's standard input.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_id", "data"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "process_id": { "type": "string" },
+                        "data": { "type": "string" },
+                        "close": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.signal".into(),
+                description: "Send a started process a signal.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_id", "signal"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "process_id": { "type": "string" },
+                        "signal": {
+                            "type": "string",
+                            "enum": ["INTERRUPT", "TERMINATE", "HANGUP", "KILL"]
+                        }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.stop".into(),
+                description: "Ask a started process to end, and end it after a grace period if \
+                              it has not."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "process_id": { "type": "string" },
+                        "grace_ms": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "process.status".into(),
+                description: "Whether a started process is running, and how it ended if not."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_id"],
+                    "additionalProperties": false,
+                    "properties": { "process_id": { "type": "string" } }
+                }),
+            },
+            ToolDescriptor {
+                name: "artifact.read".into(),
+                description: "Read lines of an artifact a result named, such as a command's full \
+                              output."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["artifact_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "first_line": { "type": "integer", "minimum": 1 },
+                        "last_line": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "artifact.search".into(),
+                description: "Find lines of an artifact containing a literal substring.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["artifact_id", "query"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1 }
                     }
                 }),
             },
@@ -318,6 +446,31 @@ impl ToolCatalog {
                     Ok((
                         self.process.authorize_exec(context)?,
                         PreparedRequest::Exec(request),
+                    ))
+                }),
+                "process.start" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.process.authorize_start(context)?,
+                        PreparedRequest::Start(request),
+                    ))
+                }),
+                "process.read" | "process.stdin" | "process.signal" | "process.stop"
+                | "process.status" => control(&call.name, &call.arguments).and_then(|control| {
+                    Ok((
+                        self.process.authorize_control(context, &control)?,
+                        PreparedRequest::Control(control),
+                    ))
+                }),
+                "artifact.read" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.artifacts.authorize_read(context)?,
+                        PreparedRequest::ArtifactRead(request),
+                    ))
+                }),
+                "artifact.search" => parse(&call.arguments).and_then(|request| {
+                    Ok((
+                        self.artifacts.authorize_read(context)?,
+                        PreparedRequest::ArtifactSearch(request),
                     ))
                 }),
                 other => Err(CapabilityError::UnsupportedOperation {
@@ -449,8 +602,112 @@ impl ToolCatalog {
                     artifacts,
                 })
             }
+            PreparedRequest::Start(request) => {
+                let started = self
+                    .process
+                    .start_authorized(authorization, &request)
+                    .await?;
+                Ok(Success::text(format!(
+                    "started {} as {}; read its output with process.read",
+                    started.program, started.process_id
+                )))
+            }
+            PreparedRequest::Control(control) => {
+                let outcome = self
+                    .process
+                    .control_authorized(authorization, &control)
+                    .await?;
+                Ok(render_control(outcome))
+            }
+            PreparedRequest::ArtifactRead(request) => {
+                let lines = self.artifacts.read_authorized(authorization, &request)?;
+                Ok(Success::text(render_lines(request.artifact_id, &lines)))
+            }
+            PreparedRequest::ArtifactSearch(request) => {
+                let lines = self.artifacts.search_authorized(authorization, &request)?;
+                Ok(Success::text(render_lines(request.artifact_id, &lines)))
+            }
         }
     }
+}
+
+/// Parse a process control call: its arguments, under its tool's name.
+fn control(tool: &str, arguments: &str) -> Result<ProcessControl, CapabilityError> {
+    let op = match tool {
+        "process.read" => "READ",
+        "process.stdin" => "STDIN",
+        "process.signal" => "SIGNAL",
+        "process.stop" => "STOP",
+        _ => "STATUS",
+    };
+    let mut value: serde_json::Value = parse(arguments)?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(CapabilityError::InvalidArguments {
+            detail: "the arguments are an object".to_owned(),
+        });
+    };
+    object.insert("op".to_owned(), serde_json::Value::String(op.to_owned()));
+    serde_json::from_value(value).map_err(|e| CapabilityError::InvalidArguments {
+        detail: e.to_string(),
+    })
+}
+
+/// A process control's outcome, for the model.
+fn render_control(outcome: ControlOutcome) -> Success {
+    let describe = |report: &oath_execution::background::Report| {
+        let status = match report.exit_code {
+            Some(code) => format!("{:?} with exit code {code}", report.status),
+            None => format!("{:?}", report.status),
+        };
+        format!(
+            "{} ({}) is {status}; {} bytes stdout and {} bytes stderr so far",
+            report.process_id, report.program, report.stdout_total, report.stderr_total
+        )
+    };
+    match outcome {
+        ControlOutcome::Read {
+            stdout,
+            stderr,
+            report,
+        } => {
+            let mut rendered = describe(&report);
+            for (name, stream) in [("stdout", &stdout), ("stderr", &stderr)] {
+                rendered.push_str(&format!(
+                    "\n--- {name} from {} to {} (next: {}_from={}) ---",
+                    stream.from, stream.to, name, stream.to
+                ));
+                if stream.skipped > 0 {
+                    rendered.push_str(&format!(
+                        "\n({} earlier bytes are no longer kept)",
+                        stream.skipped
+                    ));
+                }
+                if !stream.text.is_empty() {
+                    rendered.push('\n');
+                    rendered.push_str(&stream.text);
+                }
+            }
+            Success {
+                observation: rendered,
+                artifacts: report.artifacts,
+            }
+        }
+        ControlOutcome::Written => Success::text("written"),
+        ControlOutcome::Signalled => Success::text("signalled"),
+        ControlOutcome::Report(report) => Success {
+            observation: describe(&report),
+            artifacts: report.artifacts,
+        },
+    }
+}
+
+/// Artifact lines, numbered, for the model.
+fn render_lines(artifact_id: ArtifactId, lines: &[ArtifactLine]) -> String {
+    let mut rendered = format!("{artifact_id}: {} line(s)\n", lines.len());
+    for line in lines {
+        rendered.push_str(&format!("{:>5}  {}\n", line.number, line.text));
+    }
+    rendered
 }
 
 /// A tool call whose authority is decided and not yet exercised.
@@ -480,6 +737,10 @@ enum PreparedRequest {
     Search(SearchRequest),
     Patch(PatchRequest),
     Exec(ExecRequest),
+    Start(StartRequest),
+    Control(ProcessControl),
+    ArtifactRead(ArtifactReadRequest),
+    ArtifactSearch(ArtifactSearchRequest),
 }
 
 /// The outcome of a call that could not complete.
@@ -549,7 +810,8 @@ const fn outcome_status(error: &CapabilityError) -> OperationStatus {
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A read has no side effect at all.
-        "inspect.file" | "inspect.search" => RecoveryStrategy::SafeRetry,
+        "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search"
+        | "process.read" | "process.status" => RecoveryStrategy::SafeRetry,
         // A staged local mutation with content hashes to reconcile against,
         // which is precisely what this strategy names.
         "patch" => RecoveryStrategy::JournalReconcile,
@@ -593,9 +855,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_catalogue_offers_exactly_the_milestone_one_tools() {
+    fn the_catalogue_offers_exactly_the_tools_that_exist() {
         // Roadmap four; `task.update` joins them because 20 makes it the only
-        // route to a task-state proposal.
+        // route to a task-state proposal; adds process tools artifact tools.
         let names: Vec<String> = ToolCatalog::descriptors()
             .into_iter()
             .map(|tool| tool.name)
@@ -607,6 +869,14 @@ mod tests {
                 "inspect.search",
                 "patch",
                 "exec",
+                "process.start",
+                "process.read",
+                "process.stdin",
+                "process.signal",
+                "process.stop",
+                "process.status",
+                "artifact.read",
+                "artifact.search",
                 "task.update"
             ]
         );
@@ -665,6 +935,44 @@ mod tests {
             recovery_for("patch").action_for(OperationStatus::Unknown),
             oath_core::operation::RecoveryAction::Reconcile
         );
+    }
+
+    #[test]
+    fn a_process_tools_arguments_name_its_control_by_the_tool_called() {
+        // The tool's name says which control it is; the model never chooses
+        // it in the arguments, so `process.read` cannot be made a stop.
+        let id = oath_core::ids::ProcessId::generate();
+        let read = control(
+            "process.read",
+            &format!(r#"{{"process_id":"{id}","stdout_from":5}}"#),
+        )
+        .unwrap();
+        assert!(matches!(
+            read,
+            ProcessControl::Read {
+                stdout_from: 5,
+                stderr_from: 0,
+                ..
+            }
+        ));
+        let smuggled = control(
+            "process.read",
+            &format!(r#"{{"process_id":"{id}","op":"STOP"}}"#),
+        )
+        .unwrap();
+        assert!(matches!(smuggled, ProcessControl::Read { .. }));
+        assert!(control("process.signal", &format!(r#"{{"process_id":"{id}"}}"#)).is_err());
+    }
+
+    #[test]
+    fn starting_a_process_is_never_blindly_retried_and_reading_one_is() {
+        // As for exec.
+        assert_eq!(
+            recovery_for("process.start"),
+            RecoveryStrategy::NonIdempotentAmbiguous
+        );
+        assert_eq!(recovery_for("process.read"), RecoveryStrategy::SafeRetry);
+        assert_eq!(recovery_for("artifact.read"), RecoveryStrategy::SafeRetry);
     }
 
     #[test]
