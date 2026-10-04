@@ -37,11 +37,12 @@ pub enum KernelStatus {
 pub enum KernelEndReason {
     /// Its host or session stopped it.
     Shutdown,
-    /// It was replaced on request.
+    /// It was replaced: the workspace view its session's grants give changed.
     Restarted,
-    /// An interrupt was not honoured in time.
+    /// An interrupt, a save or a restore was not answered in time.
     Unresponsive,
-    /// Its process ended without being asked to.
+    /// Its process ended without being asked to, or the host ended it for
+    /// breaking the protocol, which a save larger than asked for does.
     Crashed,
     /// A host started and found it recorded running by a predecessor.
     HostLost,

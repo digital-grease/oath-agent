@@ -1062,9 +1062,18 @@ mod tests {
     fn no_tool_is_offered_for_a_subsystem_that_does_not_exist() {
         // Advertising `memory.propose` would teach a model to make a request
         // that can only ever fail.
-        for absent in ["python.execute", "agents.delegate", "memory.propose"] {
+        for absent in ["agents.delegate", "memory.propose"] {
             assert!(!ToolCatalog::offers(absent), "{absent} must not be offered");
         }
+    }
+
+    #[test]
+    fn python_execute_is_offered_by_a_host_that_runs_python_not_by_the_catalogue() {
+        // The catalogue's tools are every host's; `python.execute` is added by
+        // the loop where the host runs Python, and a host without it neither
+        // offers nor runs it (`python_execution.rs`).
+        assert!(!ToolCatalog::offers("python.execute"));
+        assert_eq!(ToolCatalog::python_descriptor().name, "python.execute");
     }
 
     #[test]

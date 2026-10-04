@@ -2,8 +2,8 @@
 //!
 //! The core CLI is Rust and MUST NOT require Node or Python merely to start. The
 //! harness binary starts and performs non-Python work with no Node, npm, Python,
-//! or pip present; Python is provisioned lazily for the programmable
-//! environment, which does not exist.
+//! or pip present; Python is provisioned for the programmable environment by
+//! `oath python install`, or at first use where policy allows.
 //!
 //! One installed executable with subcommands. `daemon`, `worker`, and the
 //! interactive client become subcommands here rather than separate programs.

@@ -1122,8 +1122,9 @@ impl From<&PythonKernel> for KernelStarted {
 
 /// A Python kernel ended.
 ///
-/// Sets its `ENDED` status, reason and time; its process's `process.ended`
-/// follows.
+/// Sets its `ENDED` status, reason and time. It follows its process's
+/// `process.ended` whenever the process ended first, which is every path a
+/// running host takes; only recovery at a host's start writes it first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct KernelEnded {
@@ -1162,6 +1163,13 @@ impl KernelSnapshotCreated {
     /// **Provisional**, for the reason [`ChangeSetConflicted::LISTED_PATHS`]
     /// gives: a namespace can hold more names than an event may be large.
     pub const LISTED: usize = 64;
+
+    /// The most characters of a variable's name or type a listing keeps.
+    ///
+    /// **Provisional.** A name is the user's code's to choose, and nothing
+    /// bounds it; 200 characters is longer than any name a person reads, and
+    /// [`Self::LISTED`] of them stay inside an event's payload bound.
+    pub const NAME_CHARS: usize = 200;
 }
 
 impl From<&KernelSnapshot> for KernelSnapshotCreated {
@@ -1174,14 +1182,14 @@ impl From<&KernelSnapshot> for KernelSnapshotCreated {
                 .variables
                 .iter()
                 .take(Self::LISTED)
-                .cloned()
+                .map(|name| listed_name(name))
                 .collect(),
             variable_count: u32::try_from(snapshot.variables.len()).unwrap_or(u32::MAX),
             skipped: snapshot
                 .skipped
                 .iter()
                 .take(Self::LISTED)
-                .cloned()
+                .map(listed_skip)
                 .collect(),
             skipped_count: u32::try_from(snapshot.skipped.len()).unwrap_or(u32::MAX),
         }
@@ -1224,16 +1232,33 @@ impl KernelRestored {
             restored: restored
                 .iter()
                 .take(KernelSnapshotCreated::LISTED)
-                .cloned()
+                .map(|name| listed_name(name))
                 .collect(),
             restored_count: u32::try_from(restored.len()).unwrap_or(u32::MAX),
             dropped: dropped
                 .iter()
                 .take(KernelSnapshotCreated::LISTED)
-                .cloned()
+                .map(listed_skip)
                 .collect(),
             dropped_count: u32::try_from(dropped.len()).unwrap_or(u32::MAX),
         }
+    }
+}
+
+/// A name as a kernel listing keeps it: at most
+/// [`KernelSnapshotCreated::NAME_CHARS`] characters.
+fn listed_name(name: &str) -> String {
+    match name.char_indices().nth(KernelSnapshotCreated::NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
+}
+
+fn listed_skip(skipped: &SkippedVariable) -> SkippedVariable {
+    SkippedVariable {
+        name: listed_name(&skipped.name),
+        type_name: listed_name(&skipped.type_name),
+        reason: skipped.reason,
     }
 }
 

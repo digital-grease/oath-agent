@@ -59,13 +59,15 @@ pub enum ToKernel {
         /// The next piece.
         data: String,
     },
-    /// Restore the document sent in chunks, dropping variables that hold a
-    /// handle the host did not validate.
+    /// Restore the document sent in chunks, dropping every variable that
+    /// holds a handle the host did not validate.
     Restore {
         /// Matches the chunks and the result.
         request_id: String,
-        /// Handles to drop, as `[kind, id]`.
-        invalid_handles: Vec<(String, String)>,
+        /// The handles the host validated, as `[kind, id]`: an allowlist, so
+        /// a handle the host could not read, or did not find, is dropped
+        /// rather than restored unexamined.
+        valid_handles: Vec<(String, String)>,
     },
     /// End.
     Shutdown,
@@ -168,8 +170,9 @@ pub enum FromKernel {
         variables: Vec<String>,
         /// The names skipped, with why.
         skipped: Vec<WireSkipped>,
-        /// The handles the document names, as `[kind, id]`.
-        handles: Vec<(String, String)>,
+        /// How many more names were skipped than are listed.
+        #[serde(default)]
+        unlisted: u64,
     },
     /// A restore finished.
     RestoreResult {
@@ -275,27 +278,33 @@ impl FrameReader {
     /// Returns [`ChannelError::Closed`] at the end of the stream,
     /// [`ChannelError::TooLarge`] for a frame past the bound, and
     /// [`ChannelError::Malformed`] for one that is not a known message.
+    ///
+    /// Cancel-safe: a frame part read when the caller stops waiting (a
+    /// timeout racing it in a `select!`) is kept, and the next call finishes
+    /// it rather than starting mid-frame.
     pub async fn read(&mut self) -> Result<FromKernel, ChannelError> {
         loop {
-            self.line.clear();
+            let room = (MAX_FRAME_BYTES + 1).saturating_sub(self.line.len()) as u64;
             let read = (&mut self.inner)
-                .take(MAX_FRAME_BYTES as u64 + 1)
+                .take(room)
                 .read_until(b'\n', &mut self.line)
                 .await?;
-            if read == 0 {
-                return Err(ChannelError::Closed);
-            }
-            if self.line.last() != Some(&b'\n') {
-                if self.line.len() > MAX_FRAME_BYTES {
-                    return Err(ChannelError::TooLarge);
+            if self.line.last() == Some(&b'\n') {
+                let frame = std::mem::take(&mut self.line);
+                if frame.iter().all(u8::is_ascii_whitespace) {
+                    continue;
                 }
+                return serde_json::from_slice(&frame)
+                    .map_err(|e| ChannelError::Malformed(e.to_string()));
+            }
+            if self.line.len() > MAX_FRAME_BYTES {
+                self.line.clear();
+                return Err(ChannelError::TooLarge);
+            }
+            if read == 0 {
+                self.line.clear();
                 return Err(ChannelError::Closed);
             }
-            if self.line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            return serde_json::from_slice(&self.line)
-                .map_err(|e| ChannelError::Malformed(e.to_string()));
         }
     }
 }
@@ -346,10 +355,10 @@ mod tests {
         assert_eq!(execute["type"], "execute");
         let restore = serde_json::to_value(ToKernel::Restore {
             request_id: "r".into(),
-            invalid_handles: vec![("process".into(), "process_1".into())],
+            valid_handles: vec![("process".into(), "process_1".into())],
         })
         .unwrap();
-        assert_eq!(restore["invalid_handles"][0][0], "process");
+        assert_eq!(restore["valid_handles"][0][0], "process");
         let hello: FromKernel = serde_json::from_str(
             r#"{"type":"hello","protocol":"1.0","runtime_version":"3.13.15","package_fingerprint":"x"}"#,
         )
@@ -368,5 +377,38 @@ mod tests {
             serde_json::from_str::<FromKernel>(r#"{"type":"something_else"}"#).is_err(),
             "an unknown message is an error, not ignored"
         );
+    }
+
+    #[test]
+    fn a_frame_part_read_when_a_wait_is_abandoned_is_finished_by_the_next_read() {
+        // Sweep finding C2: an execution races its read against a deadline;
+        // a frame half read when the deadline wins must not be lost, or the
+        // next read starts mid-frame and the kernel is taken for broken.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut child = tokio::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        r#"printf '{"type":"protocol_error",'; sleep 0.5; printf '"detail":"whole"}\n'"#,
+                    ])
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut reader = FrameReader::new(child.stdout.take().unwrap());
+                let abandoned =
+                    tokio::time::timeout(std::time::Duration::from_millis(150), reader.read()).await;
+                assert!(abandoned.is_err(), "the deadline won");
+                let frame = reader.read().await.unwrap();
+                assert_eq!(
+                    frame,
+                    FromKernel::ProtocolError {
+                        detail: "whole".into()
+                    }
+                );
+                let _ = child.wait().await;
+            });
     }
 }

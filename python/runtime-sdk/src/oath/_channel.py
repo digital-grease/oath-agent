@@ -36,15 +36,20 @@ def resolve(call_id, ok, result, error):
     """Deliver a `host_call_result`. Called from the kernel's reader thread."""
     with _lock:
         future = _pending.pop(call_id, None)
-    if future is None:
+    # Gone, or no longer waited for: the code that made the call cancelled it
+    # (`asyncio.wait_for`, a task group), and its answer has nowhere to go.
+    if future is None or future.done():
         return
-    if ok:
-        future.set_result(result)
-    else:
-        from .errors import from_host
+    try:
+        if ok:
+            future.set_result(result)
+        else:
+            from .errors import from_host
 
-        error = error or {}
-        future.set_exception(from_host(error.get("kind"), error.get("message", "")))
+            error = error or {}
+            future.set_exception(from_host(error.get("kind"), error.get("message", "")))
+    except concurrent.futures.InvalidStateError:
+        pass  # cancelled between the check and now
 
 
 def fail_all(reason):
@@ -56,7 +61,10 @@ def fail_all(reason):
         _pending.clear()
     for future in pending:
         if not future.done():
-            future.set_exception(HostError(reason))
+            try:
+                future.set_exception(HostError(reason))
+            except concurrent.futures.InvalidStateError:
+                pass  # cancelled meanwhile
 
 
 async def call(service, method, arguments):
@@ -69,14 +77,21 @@ async def call(service, method, arguments):
     future = concurrent.futures.Future()
     with _lock:
         _pending[call_id] = future
-    _send(
-        {
-            "type": "host_call",
-            "call_id": call_id,
-            "execution_id": _execution["id"],
-            "service": service,
-            "method": method,
-            "arguments": arguments,
-        }
-    )
+    try:
+        _send(
+            {
+                "type": "host_call",
+                "call_id": call_id,
+                "execution_id": _execution["id"],
+                "service": service,
+                "method": method,
+                "arguments": arguments,
+            }
+        )
+    except ValueError as refused:  # larger than one frame carries
+        with _lock:
+            _pending.pop(call_id, None)
+        from .errors import InvalidArguments
+
+        raise InvalidArguments(str(refused)) from None
     return await asyncio.wrap_future(future)

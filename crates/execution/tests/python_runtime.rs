@@ -179,6 +179,7 @@ mod kernel_client {
             service: &str,
             method: &str,
             arguments: serde_json::Value,
+            _stop: tokio::sync::watch::Receiver<bool>,
         ) -> Result<serde_json::Value, HostCallError> {
             self.calls.push((service.to_owned(), method.to_owned()));
             if method == "read" && service == "fs" {
@@ -390,12 +391,19 @@ mod kernel_client {
             assert!(saved.variables.contains(&"data".to_owned()));
             let skipped: Vec<_> = saved.skipped.iter().map(|s| s.name.as_str()).collect();
             assert!(skipped.contains(&"sock") && skipped.contains(&"fn"), "{skipped:?}");
-            assert!(saved.handles.contains(&("process".into(), "process_gone".into())));
             first.shutdown(Duration::from_secs(5)).await;
 
             let second = lab.kernel(&runtime).await;
             let restored = second
-                .restore(&saved.document, vec![("process".into(), "process_gone".into())])
+                // An allowlist: what the host validated comes back, and
+                // nothing else does.
+                .restore(
+                    &saved.document,
+                    vec![
+                        ("process".into(), "process_valid".into()),
+                        ("artifact".into(), "artifact_1".into()),
+                    ],
+                )
                 .await
                 .unwrap();
             assert!(restored.restored.contains(&"server".to_owned()));
@@ -417,6 +425,386 @@ mod kernel_client {
                 "{check:?}"
             );
             second.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    /// Answers each call as the test says: slowly, hugely, or only once told
+    /// to stop.
+    struct Scripted {
+        delay: Duration,
+        stopped: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl HostCallHandler for Scripted {
+        async fn call(
+            &mut self,
+            _service: &str,
+            method: &str,
+            _arguments: serde_json::Value,
+            mut stop: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<serde_json::Value, HostCallError> {
+            match method {
+                "big" => Ok(serde_json::Value::String("x".repeat(2 * 1024 * 1024))),
+                "until_stopped" => {
+                    let stopped = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        stop.wait_for(|raised| *raised),
+                    )
+                    .await;
+                    self.stopped = matches!(stopped, Ok(Ok(_)));
+                    Err(HostCallError {
+                        kind: "failed".into(),
+                        message: "cancelled before it finished".into(),
+                    })
+                }
+                _ => {
+                    tokio::time::sleep(self.delay).await;
+                    Ok(serde_json::json!({ "late": true }))
+                }
+            }
+        }
+    }
+
+    fn scripted() -> Scripted {
+        Scripted {
+            delay: Duration::from_millis(300),
+            stopped: false,
+        }
+    }
+
+    async fn run(
+        kernel: &Kernel,
+        id: &str,
+        code: &str,
+        handler: &mut dyn HostCallHandler,
+    ) -> oath_execution::python::kernel::Execution {
+        kernel
+            .execute(id, code, Duration::from_secs(20), None, handler)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn a_host_call_its_own_code_gives_up_on_leaves_the_kernel_serving() {
+        // Sweep finding C1: the answer to a call the code cancelled
+        // (`asyncio.wait_for`) arrives later and has nowhere to go. It is
+        // dropped, and the kernel's reader lives on.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut slow = scripted();
+            let first = run(
+                &kernel,
+                "e1",
+                "import asyncio, oath\n\
+                 try:\n    await asyncio.wait_for(oath.fs.search('x'), 0.05)\n\
+                 except asyncio.TimeoutError:\n    pass\n\
+                 await asyncio.sleep(0.6)\n\
+                 'gave up'",
+                &mut slow,
+            )
+            .await;
+            assert_eq!(first.result.as_deref(), Some("'gave up'"), "{first:?}");
+            let second = run(&kernel, "e2", "1 + 1", &mut slow).await;
+            assert_eq!(
+                second.result.as_deref(),
+                Some("2"),
+                "the kernel still serves"
+            );
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_result_or_argument_too_large_for_a_frame_fails_the_call_not_the_kernel() {
+        // Sweep finding C3: the channel's frame bound is the call's to meet,
+        // in both directions, and the kernel survives either.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            let ran = run(
+                &kernel,
+                "e1",
+                "import oath\n\
+                 said = []\n\
+                 for arguments in ({}, {'a': 'y' * 2_000_000}):\n    \
+                     try:\n        \
+                         await oath._channel.call('fs', 'big', arguments)\n        \
+                         said.append('got')\n    \
+                     except oath.OathError as e:\n        \
+                         said.append(e.kind)\n\
+                 said",
+                &mut handler,
+            )
+            .await;
+            assert_eq!(
+                ran.result.as_deref(),
+                Some("['failed', 'invalid_arguments']"),
+                "{ran:?}"
+            );
+            let next = run(&kernel, "e2", "1 + 1", &mut handler).await;
+            assert_eq!(next.result.as_deref(), Some("2"));
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn an_interrupt_wakes_a_blocking_call() {
+        // An interrupt is a real SIGINT, so code blocked in a sleep is
+        // interrupted at its timeout, not given up on after the grace.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            let started = std::time::Instant::now();
+            let ran = kernel
+                .execute(
+                    "e1",
+                    "import time\ntime.sleep(120)",
+                    Duration::from_millis(300),
+                    None,
+                    &mut handler,
+                )
+                .await
+                .expect("interrupted, not unresponsive");
+            assert_eq!(ran.status, "interrupted");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                started.elapsed()
+            );
+            let next = run(&kernel, "e2", "1 + 1", &mut handler).await;
+            assert_eq!(next.result.as_deref(), Some("2"));
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn an_interrupt_that_arrives_before_its_execution_begins_still_interrupts_it() {
+        // Sweep finding C6. Driven over the kernel's channel directly, with
+        // the interrupt sent before the execution it names, which a host can
+        // do whenever a cancellation is already raised: the kernel keeps it,
+        // and the execution is interrupted as it begins rather than run.
+        use std::io::{BufRead as _, Write as _};
+        let runtime = runtime();
+        let site = runtime.dir.join("site");
+        let mut kernel = std::process::Command::new(runtime.dir.join(&runtime.interpreter))
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                &format!(
+                    "import sys, runpy; sys.path.insert(0, {:?}); \
+                     runpy.run_module('oath_kernel', run_name='__main__')",
+                    site.display().to_string()
+                ),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut to = kernel.stdin.take().unwrap();
+        let mut from = std::io::BufReader::new(kernel.stdout.take().unwrap());
+        let mut next = || {
+            let mut line = String::new();
+            from.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        assert_eq!(next()["type"], "hello");
+        let started = std::time::Instant::now();
+        writeln!(to, r#"{{"type":"interrupt","execution_id":"early"}}"#).unwrap();
+        writeln!(
+            to,
+            r#"{{"type":"execute","execution_id":"early","code":"import time\ntime.sleep(5)"}}"#
+        )
+        .unwrap();
+        let completed = loop {
+            let frame = next();
+            if frame["type"] == "execution_completed" {
+                break frame;
+            }
+        };
+        assert_eq!(completed["status"], "interrupted");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let _ = kernel.kill();
+        let _ = kernel.wait();
+    }
+
+    #[test]
+    fn output_written_to_a_descriptor_belongs_to_the_execution_that_wrote_it() {
+        // Sweep finding C7: what a cell writes to descriptor 1 directly, or a
+        // subprocess does, at its very end, is that execution's output.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            for round in 0..10 {
+                let ran = run(
+                    &kernel,
+                    &format!("raw{round}"),
+                    &format!(
+                        "import os, subprocess\n\
+                         subprocess.run(['/bin/sh', '-c', 'echo sub{round}'])\n\
+                         os.write(1, b'END{round}\\n')"
+                    ),
+                    &mut handler,
+                )
+                .await;
+                assert!(
+                    ran.stdout.contains(&format!("sub{round}"))
+                        && ran.stdout.contains(&format!("END{round}")),
+                    "round {round}: {:?}",
+                    ran.stdout
+                );
+            }
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_host_call_is_held_to_its_executions_time() {
+        // Sweep finding C8: a call still running at the execution's timeout
+        // is told to stop, answered, and the code interrupted.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            let started = std::time::Instant::now();
+            let ran = kernel
+                .execute(
+                    "e1",
+                    "import oath\nawait oath._channel.call('proc', 'until_stopped', {})",
+                    Duration::from_millis(500),
+                    None,
+                    &mut handler,
+                )
+                .await
+                .unwrap();
+            assert!(handler.stopped, "the call was told to stop");
+            assert_eq!(ran.interrupted, Some(Interrupted::Timeout));
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_read_restores_nothing() {
+        // Sweep finding D5: never a partial namespace presented as empty.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            let document = serde_json::json!({
+                "format": "oath.kernel.snapshot/1",
+                "variables": { "first": 1, "broken": { "$bytes": "!!not base64" } }
+            })
+            .to_string();
+            let restored = kernel.restore(&document, Vec::new()).await.unwrap();
+            assert!(restored.failure.is_some(), "{restored:?}");
+            assert!(restored.restored.is_empty());
+            let check = run(&kernel, "e1", "'first' in globals()", &mut handler).await;
+            assert_eq!(check.result.as_deref(), Some("False"));
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_save_keeps_exact_types_only_and_counts_bytes() {
+        // Sweep finding D9: a subclass restored as its base would change
+        // silently, and the bound is on bytes, not characters.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            run(
+                &kernel,
+                "e1",
+                "from collections import defaultdict, OrderedDict, Counter\n\
+                 tally = defaultdict(int)\n\
+                 ordered = OrderedDict(a=1)\n\
+                 counted = Counter('abc')\n\
+                 plain = {'a': 1}\n\
+                 euros = '\u{20ac}' * 400_000",
+                &mut handler,
+            )
+            .await;
+            let saved = kernel.snapshot(1024 * 1024).await.unwrap();
+            let reason = |name: &str| {
+                saved
+                    .skipped
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.reason)
+            };
+            use oath_core::kernel::SkipReason;
+            assert_eq!(reason("tally"), Some(SkipReason::NotDurable));
+            assert_eq!(reason("ordered"), Some(SkipReason::NotDurable));
+            assert_eq!(reason("counted"), Some(SkipReason::NotDurable));
+            // 400,000 characters, 1.2 MB: past a 1 MiB bound.
+            assert_eq!(reason("euros"), Some(SkipReason::TooLarge));
+            assert_eq!(saved.variables, vec!["plain".to_owned()]);
+            assert!(saved.document.len() < 1024 * 1024);
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_kernel_whose_save_is_replaced_by_its_code_is_bounded() {
+        // Sweep finding S3: the kernel runs the user's code, which can
+        // replace the code that saves. A save that never ends, or sends more
+        // than was asked for, ends in an error the caller acts on.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut handler = scripted();
+            run(
+                &kernel,
+                "e1",
+                "import oath_kernel.snapshot as s\n\
+                 s.save = lambda *a: ('x' * 3_000_000, [], [], 0)",
+                &mut handler,
+            )
+            .await;
+            let oversized = kernel.snapshot(64 * 1024).await;
+            assert!(
+                matches!(oversized, Err(KernelError::Protocol(_))),
+                "{oversized:?}"
+            );
+            kernel.stop().await;
+
+            let kernel = lab.kernel(&runtime).await;
+            run(
+                &kernel,
+                "e1",
+                "import oath_kernel.snapshot as s, time\n\
+                 s.save = lambda *a: time.sleep(600)",
+                &mut handler,
+            )
+            .await;
+            let hung = kernel
+                .snapshot_within(64 * 1024, Duration::from_secs(1))
+                .await;
+            assert!(matches!(hung, Err(KernelError::Unresponsive)), "{hung:?}");
+            kernel.stop().await;
         });
     }
 }

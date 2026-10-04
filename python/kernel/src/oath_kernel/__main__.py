@@ -5,29 +5,52 @@ it was started with to private descriptors, which are the channel to the host,
 and points its own standard streams elsewhere: Python's `print` goes through
 stream objects that send frames, and whatever writes to descriptor 1 or 2
 directly, a raw subprocess included, goes to pipes the kernel reads and
-forwards. Nothing user code does can write a frame.
+forwards. Printed text therefore never becomes a frame.
 
-One thread reads the channel. Host-call results are delivered from it at once,
-so an execution waiting on one never blocks the reader; an interrupt is raised
-in the executing code from it; everything else is queued for the main thread,
-which runs executions one at a time.
+That keeps output from being mistaken for the protocol; it does not make the
+kernel trusted. User code runs in this process and can reach anything here,
+the channel included, so the host decides every host call as the kernel's own
+session and agent, bounds everything it reads, and gives up on a kernel that
+stops answering (Security Implications).
+
+Threads:
+
+- the reader takes frames off the channel. Host-call results are delivered from
+  it at once, so an execution waiting on one never blocks it; an interrupt is
+  raised in the executing code from it; everything else is queued for the main
+  thread, which runs executions one at a time.
+- the writer puts frames on the channel, whole, in the order they were sent,
+  whichever thread sent them. No other thread writes to it, so a signal can
+  never leave half a frame behind.
+- two forwarders read what is written to descriptors 1 and 2.
 """
 
-import io
+import codecs
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import traceback
+import io
 
 from . import PROTOCOL_VERSION
 from .catalog import catalog
 from . import snapshot as snapshots
 
-# The most text one output frame carries. Well inside the channel's frame
-# bound; the host stores what a result does not show.
+# The most characters one output or snapshot frame carries. **Provisional**:
+# escaped, a character is at most six bytes, so a frame stays well inside the
+# channel's 1 MiB bound; the host stores what a result does not show.
 _CHUNK = 64 * 1024
+
+# The channel's bound on one frame, as the host's.
+_MAX_FRAME_BYTES = 1024 * 1024
+
+# How long an execution's end waits for raw output already written to be
+# forwarded. **Provisional**: a forwarder drains a pipe in milliseconds; a
+# descriptor someone else keeps busy must not hold the result back for long.
+_DRAIN_SECONDS = 2.0
 
 # Where the runtime is mounted, and what it says about itself.
 _RUNTIME = "/opt/oath/python"
@@ -38,13 +61,41 @@ class Channel:
 
     def __init__(self, reading, writing):
         self._reader = os.fdopen(reading, "rb", buffering=0)
-        self._writer = os.fdopen(writing, "wb", buffering=0)
-        self._lock = threading.Lock()
+        self._writing = writing
+        self._outbox = queue.Queue()
+        self._writer = threading.Thread(target=self._write, daemon=True)
+        self._writer.start()
 
     def send(self, frame):
+        """Queue one frame for the writer.
+
+        Raises `ValueError` for a frame larger than the channel carries, before
+        anything is written: the caller learns, and the channel stays whole.
+        """
         data = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-        with self._lock:
-            self._writer.write(data)
+        if len(data) > _MAX_FRAME_BYTES:
+            raise ValueError(
+                "a message of %d bytes is larger than the channel carries (%d)"
+                % (len(data), _MAX_FRAME_BYTES)
+            )
+        self._outbox.put(data)
+
+    def _write(self):
+        while True:
+            data = self._outbox.get()
+            if data is None:
+                return
+            view = memoryview(data)
+            try:
+                while view:
+                    view = view[os.write(self._writing, view):]
+            except OSError:
+                return  # the host is gone
+
+    def close(self):
+        """Write everything queued, then stop writing."""
+        self._outbox.put(None)
+        self._writer.join(timeout=5)
 
     def frames(self):
         buffered = b""
@@ -56,7 +107,7 @@ class Channel:
             while b"\n" in buffered:
                 line, buffered = buffered.split(b"\n", 1)
                 if line.strip():
-                    yield json.loads(line)
+                    yield line
 
 
 class FrameStream(io.TextIOBase):
@@ -79,11 +130,23 @@ class FrameStream(io.TextIOBase):
 
 
 class Kernel:
-    def __init__(self, channel):
+    def __init__(self, channel, pipes):
         self.channel = channel
         self.execution = None
         self.inbox = queue.Queue()
-        self._descriptor_buffers = {"stdout": b"", "stderr": b""}
+        self._lock = threading.Lock()
+        # Interrupts for executions not yet begun: an interrupt can arrive
+        # before the main thread takes up the execution it names.
+        self._early_interrupts = set()
+        self._main = threading.main_thread().ident
+        # What the main thread writes to a raw descriptor to learn that the
+        # forwarder has read everything before it. Random, so no output
+        # matches it by accident.
+        self._marker = b"\x00oath-drained-" + os.urandom(8).hex().encode() + b"\x00"
+        self._pipes = pipes
+        self._drained = {name: threading.Event() for name in pipes}
+        # Whether user code is running, which is when SIGINT raises.
+        self.in_user_code = False
 
     # ── Output ────────────────────────────────────────────────────────────
 
@@ -94,12 +157,53 @@ class Kernel:
             )
 
     def forward(self, descriptor, stream):
-        """Forward what is written to a raw descriptor, until it closes."""
+        """Forward what is written to a raw descriptor, until it closes.
+
+        Decoded incrementally, so a character split across two reads arrives
+        whole; the drain marker is taken out wherever it falls.
+        """
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        marker = self._marker
+        pending = b""
         while True:
             data = os.read(descriptor, 65536)
             if not data:
+                tail = decoder.decode(pending, final=True)
+                if tail:
+                    self.output(stream, tail)
                 return
-            self.output(stream, data.decode("utf-8", "replace"))
+            pending += data
+            while True:
+                at = pending.find(marker)
+                if at < 0:
+                    break
+                text = decoder.decode(pending[:at])
+                if text:
+                    self.output(stream, text)
+                pending = pending[at + len(marker):]
+                self._drained[stream].set()
+            # Hold back what could be the start of a marker split across reads.
+            keep = 0
+            for size in range(min(len(marker) - 1, len(pending)), 0, -1):
+                if marker.startswith(pending[-size:]):
+                    keep = size
+                    break
+            text = decoder.decode(pending[: len(pending) - keep])
+            if text:
+                self.output(stream, text)
+            pending = pending[len(pending) - keep :]
+
+    def drain(self):
+        """Wait until what was written to descriptors 1 and 2 so far has been
+        forwarded, so an execution's output precedes its end."""
+        for name, descriptor in (("stdout", 1), ("stderr", 2)):
+            event = self._drained[name]
+            event.clear()
+            try:
+                os.write(descriptor, self._marker)
+            except OSError:
+                continue  # user code closed it
+            event.wait(_DRAIN_SECONDS)
 
     # ── The reader thread ─────────────────────────────────────────────────
 
@@ -107,20 +211,42 @@ class Kernel:
         import oath._channel as host
 
         try:
-            for frame in self.channel.frames():
-                kind = frame.get("type")
-                if kind == "host_call_result":
-                    host.resolve(frame["call_id"], frame.get("ok"), frame.get("result"), frame.get("error"))
-                elif kind == "interrupt":
-                    if self.execution is not None and frame.get("execution_id") == self.execution:
-                        import _thread
-
-                        _thread.interrupt_main()
-                else:
-                    self.inbox.put(frame)
+            for line in self.channel.frames():
+                # One bad frame never ends the reader: the kernel would then
+                # be unreachable while it still looked alive.
+                try:
+                    frame = json.loads(line)
+                    kind = frame.get("type")
+                    if kind == "host_call_result":
+                        host.resolve(frame["call_id"], frame.get("ok"), frame.get("result"), frame.get("error"))
+                    elif kind == "interrupt":
+                        self.interrupt(frame.get("execution_id"))
+                    else:
+                        self.inbox.put(frame)
+                except Exception as failure:
+                    try:
+                        self.channel.send(
+                            {"type": "protocol_error", "detail": "%s: %s" % (type(failure).__name__, failure)}
+                        )
+                    except Exception:
+                        pass
         finally:
             host.fail_all("the host closed the channel")
             self.inbox.put({"type": "shutdown"})
+
+    def interrupt(self, execution_id):
+        """Raise KeyboardInterrupt in the named execution, now or when it begins.
+
+        A real SIGINT, sent to the main thread, so a blocking call (a sleep, a
+        read) is woken rather than waited out. Its handler raises only while
+        user code runs (`_on_interrupt`), so it never lands in the kernel's own
+        work, and one that arrives after the execution ended is dropped.
+        """
+        with self._lock:
+            if self.execution is not None and execution_id == self.execution:
+                signal.pthread_kill(self._main, signal.SIGINT)
+            elif execution_id is not None:
+                self._early_interrupts.add(execution_id)
 
     # ── The main thread ───────────────────────────────────────────────────
 
@@ -131,48 +257,69 @@ class Kernel:
             kind = frame.get("type")
             if kind == "shutdown":
                 return
-            if kind == "execute":
-                self.execute(shell, frame)
-            elif kind == "snapshot":
-                self.snapshot(shell, frame)
-            elif kind == "restore_chunk":
-                restore_buffer.append(frame.get("data", ""))
-            elif kind == "restore":
-                self.restore(shell, frame, "".join(restore_buffer))
-                restore_buffer = []
-            elif kind == "catalog":
+            # What fails here is the kernel's own work, or code that replaced
+            # it: said to the host, which decides, never the end of the loop.
+            try:
+                if kind == "execute":
+                    self.execute(shell, frame)
+                elif kind == "snapshot":
+                    self.snapshot(shell, frame)
+                elif kind == "restore_chunk":
+                    restore_buffer.append(frame.get("data", ""))
+                elif kind == "restore":
+                    self.restore(shell, frame, "".join(restore_buffer))
+                    restore_buffer = []
+                else:
+                    self.channel.send({"type": "protocol_error", "detail": "unknown message %r" % kind})
+            except Exception as failure:
                 self.channel.send(
-                    {
-                        "type": "catalog_result",
-                        "request_id": frame.get("request_id"),
-                        "catalog": catalog(shell.user_ns, shell.user_ns_hidden),
-                    }
+                    {"type": "protocol_error", "detail": "%s: %s" % (type(failure).__name__, failure)}
                 )
-            else:
-                self.channel.send({"type": "protocol_error", "detail": "unknown message %r" % kind})
 
     def execute(self, shell, frame):
         import oath._channel as host
 
         execution_id = frame["execution_id"]
-        self.execution = execution_id
+        with self._lock:
+            self.execution = execution_id
+            interrupted_early = execution_id in self._early_interrupts
+            self._early_interrupts.discard(execution_id)
         host.set_execution(execution_id)
         self.channel.send({"type": "execution_started", "execution_id": execution_id})
-        status = "ok"
+        status = "interrupted" if interrupted_early else "ok"
+        if not interrupted_early:
+            try:
+                status = self._run(shell, execution_id, frame.get("code", ""))
+            except KeyboardInterrupt:
+                # Raised between the cell's end and the flag's reset.
+                status = "interrupted"
+        self.drain()
+        with self._lock:
+            self.execution = None
+        host.set_execution(None)
+        self.channel.send(
+            {
+                "type": "execution_completed",
+                "execution_id": execution_id,
+                "status": status,
+                "catalog": catalog(shell.user_ns, shell.user_ns_hidden),
+            }
+        )
+
+    def _run(self, shell, execution_id, code):
+        """Run the cell, interruptible, and report what it did."""
+        self.in_user_code = True
         try:
-            result = shell.run_cell(frame.get("code", ""), store_history=False, silent=False)
-        except KeyboardInterrupt:
-            # Arrived between IPython's own handlers.
-            result = None
-            status = "interrupted"
-        sys.stdout.flush()
-        sys.stderr.flush()
-        if result is not None:
+            result = shell.run_cell(code, store_history=False, silent=False)
+        finally:
+            self.in_user_code = False
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
             error = result.error_before_exec or result.error_in_exec
             if isinstance(error, KeyboardInterrupt):
-                status = "interrupted"
-            elif error is not None:
-                status = "error"
+                return "interrupted"
+            if error is not None:
                 self.channel.send(
                     {
                         "type": "execution_error",
@@ -184,7 +331,8 @@ class Kernel:
                         )[-8000:],
                     }
                 )
-            elif result.result is not None:
+                return "error"
+            if result.result is not None:
                 try:
                     shown = repr(result.result)
                 except Exception as failure:  # the value's own repr may fail
@@ -192,25 +340,18 @@ class Kernel:
                 self.channel.send(
                     {"type": "execution_result", "execution_id": execution_id, "repr": shown[:_CHUNK]}
                 )
-        self.execution = None
-        host.set_execution(None)
-        self.channel.send(
-            {
-                "type": "execution_completed",
-                "execution_id": execution_id,
-                "status": status,
-                "catalog": catalog(shell.user_ns, shell.user_ns_hidden),
-            }
-        )
+            return "ok"
+        except KeyboardInterrupt:
+            return "interrupted"
 
     def snapshot(self, shell, frame):
         request_id = frame.get("request_id")
-        document, saved, skipped = snapshots.save(
+        document, saved, skipped, unlisted = snapshots.save(
             shell.user_ns, shell.user_ns_hidden, int(frame.get("max_bytes", 4 * 1024 * 1024))
         )
-        for start in range(0, len(document), _CHUNK * 4):
+        for start in range(0, len(document), _CHUNK):
             self.channel.send(
-                {"type": "snapshot_chunk", "request_id": request_id, "data": document[start : start + _CHUNK * 4]}
+                {"type": "snapshot_chunk", "request_id": request_id, "data": document[start : start + _CHUNK]}
             )
         self.channel.send(
             {
@@ -218,21 +359,21 @@ class Kernel:
                 "request_id": request_id,
                 "variables": saved,
                 "skipped": skipped,
-                "handles": [list(h) for h in snapshots.handles_in(document)],
+                "unlisted": unlisted,
             }
         )
 
     def restore(self, shell, frame, document):
         from oath.handles import ArtifactRef, ProcessHandle
 
-        def make_handle(handle):
-            if handle.get("kind") == "process":
-                return ProcessHandle(handle.get("id"))
-            return ArtifactRef(handle.get("id"))
+        def make_handle(kind, identity):
+            if kind == "process":
+                return ProcessHandle(identity)
+            return ArtifactRef(identity)
 
         try:
             restored, dropped = snapshots.restore(
-                document, shell.user_ns, frame.get("invalid_handles", []), make_handle
+                document, shell.user_ns, frame.get("valid_handles", []), make_handle
             )
             self.channel.send(
                 {"type": "restore_result", "request_id": frame.get("request_id"), "restored": restored, "dropped": dropped}
@@ -276,7 +417,17 @@ def _fingerprint():
 
 def main():
     reading, writing, pipes = _take_channel()
-    kernel = Kernel(Channel(reading, writing))
+    kernel = Kernel(Channel(reading, writing), pipes)
+
+    # SIGINT is how an interrupt arrives (`Kernel.interrupt`). Python runs a
+    # signal's handler in the main thread, between bytecodes; this one raises
+    # only while user code runs, and otherwise lets the signal pass, so a late
+    # one never lands in the kernel's own work or in the next execution.
+    def _on_interrupt(signum, frame):
+        if kernel.in_user_code:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _on_interrupt)
     sys.stdout = FrameStream(kernel, "stdout")
     sys.stderr = FrameStream(kernel, "stderr")
     for name, descriptor in pipes.items():
@@ -304,7 +455,10 @@ def main():
         }
     )
     threading.Thread(target=kernel.read, daemon=True).start()
-    kernel.serve(shell)
+    try:
+        kernel.serve(shell)
+    finally:
+        kernel.channel.close()
 
 
 if __name__ == "__main__":

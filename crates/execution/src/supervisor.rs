@@ -600,9 +600,27 @@ impl HeldHandle<'_> {
         stderr_from: u64,
         limit: usize,
     ) -> Result<(StreamRead, StreamRead, Report), HeldError> {
-        self.supervisor
+        match self
+            .supervisor
             .held
             .read(process_id, owner, stdout_from, stderr_from, limit)
+        {
+            // Not held here: a predecessor host started it, or it ended long
+            // enough ago to be let go. Its output is in its artifacts, which
+            // the report names; there are no new bytes to read.
+            Err(HeldError::NotFound(_)) => {
+                let report = self.recorded(process_id, owner)?;
+                let nothing = |from: u64| StreamRead {
+                    from,
+                    to: from,
+                    text: String::new(),
+                    skipped: 0,
+                    total: 0,
+                };
+                Ok((nothing(stdout_from), nothing(stderr_from), report))
+            }
+            other => other,
+        }
     }
 
     /// Write to standard input, then close it if `close`.

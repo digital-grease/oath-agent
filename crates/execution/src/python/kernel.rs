@@ -43,7 +43,23 @@ pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 pub const MAX_EXECUTION_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The size of each piece a document is sent to a kernel in.
+///
+/// **Provisional.** A quarter of the channel's frame bound
+/// ([`super::protocol::MAX_FRAME_BYTES`]): JSON escaping at most doubles the
+/// characters a saved document holds, so a piece and its envelope fit a frame.
 const RESTORE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// How long a kernel has to save or restore a namespace.
+///
+/// **Provisional.** A namespace at its bound encodes in well under a second;
+/// a kernel still busy after this is running code it should not be (code that
+/// claimed to finish and did not), and is given up on as unresponsive.
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much a saved document may exceed the bound it was asked for: its
+/// envelope and names. A kernel that sends more is not keeping to the bound,
+/// and the host stops reading rather than hold what it sends.
+const DOCUMENT_SLACK_BYTES: u64 = 64 * 1024;
 
 /// Why a kernel could not do what it was asked.
 #[derive(Debug, thiserror::Error)]
@@ -117,8 +133,8 @@ pub struct Saved {
     pub variables: Vec<String>,
     /// The names skipped, with why.
     pub skipped: Vec<WireSkipped>,
-    /// The handles the document names, as `(kind, id)`.
-    pub handles: Vec<(String, String)>,
+    /// Names neither saved nor listed: past the kernel's listing bound.
+    pub unlisted: u64,
 }
 
 /// A restore's outcome.
@@ -128,6 +144,9 @@ pub struct Restored {
     pub restored: Vec<String>,
     /// The names dropped, with why.
     pub dropped: Vec<WireSkipped>,
+    /// Why nothing was restored, when the kernel could not read the document.
+    /// Its namespace is as it was, and its channel whole.
+    pub failure: Option<String>,
 }
 
 /// What answers the host calls an execution makes.
@@ -136,12 +155,15 @@ pub struct Restored {
 /// a frame says about a session or an agent reaches it.
 #[async_trait::async_trait]
 pub trait HostCallHandler: Send {
-    /// Answer one call.
+    /// Answer one call. `stop` becomes `true` when the execution's time runs
+    /// out or it is cancelled: the handler ends what it started, as a direct
+    /// tool's call does, and still answers, so what it did is recorded.
     async fn call(
         &mut self,
         service: &str,
         method: &str,
         arguments: serde_json::Value,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<serde_json::Value, HostCallError>;
 }
 
@@ -307,21 +329,35 @@ impl Kernel {
                     continue;
                 }
             };
+            let ours = |id: &Option<String>| id.as_deref() == Some(execution_id);
             match frame {
                 FromKernel::ExecutionStarted { .. } => {}
-                FromKernel::Stdout { text, .. } => {
+                // Output is this execution's only when the kernel says so:
+                // what a background thread or subprocess wrote between
+                // executions belongs to none of them.
+                FromKernel::Stdout {
+                    execution_id: id,
+                    text,
+                } if ours(&id) => {
                     keep(&mut execution.stdout, &mut execution.stdout_total, &text);
                 }
-                FromKernel::Stderr { text, .. } => {
+                FromKernel::Stderr {
+                    execution_id: id,
+                    text,
+                } if ours(&id) => {
                     keep(&mut execution.stderr, &mut execution.stderr_total, &text);
                 }
-                FromKernel::ExecutionResult { repr, .. } => execution.result = Some(repr),
+                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {}
+                FromKernel::ExecutionResult {
+                    execution_id: id,
+                    repr,
+                } if id == execution_id => execution.result = Some(repr),
                 FromKernel::ExecutionError {
+                    execution_id: id,
                     name,
                     message,
                     traceback,
-                    ..
-                } => execution.error = Some((name, message, traceback)),
+                } if id == execution_id => execution.error = Some((name, message, traceback)),
                 FromKernel::ExecutionCompleted {
                     execution_id: done,
                     status,
@@ -331,38 +367,73 @@ impl Kernel {
                     execution.catalog = catalog;
                     return Ok(execution);
                 }
+                // An earlier execution's, late.
+                FromKernel::ExecutionResult { .. }
+                | FromKernel::ExecutionError { .. }
+                | FromKernel::ExecutionCompleted { .. } => {}
                 FromKernel::HostCall {
                     call_id,
+                    execution_id: made_in,
                     service,
                     method,
                     arguments,
-                    ..
                 } => {
-                    execution.host_calls += 1;
-                    let answer = if grace_until.is_some() {
+                    let answer = if !ours(&made_in) {
+                        // Made outside this execution (a thread an earlier
+                        // one left running): not attributed to this one, and
+                        // not done.
+                        Err(HostCallError {
+                            kind: "failed".to_owned(),
+                            message: "a host call is answered only while the execution that makes it runs".to_owned(),
+                        })
+                    } else if grace_until.is_some() {
                         // Interrupted: nothing more is done on its behalf.
                         Err(HostCallError {
                             kind: "failed".to_owned(),
                             message: "the execution was interrupted".to_owned(),
                         })
                     } else {
-                        handler.call(&service, &method, arguments).await
+                        execution.host_calls += 1;
+                        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                        let call = handler.call(&service, &method, arguments, stop_rx);
+                        tokio::pin!(call);
+                        // The call runs inside the execution's time: past it,
+                        // or on a cancellation, it is told to stop, and still
+                        // awaited, so its operation is recorded whole.
+                        loop {
+                            let cancelled = async {
+                                match cancel.as_mut() {
+                                    Some(cancel) if !*stop_tx.borrow() => {
+                                        if cancel.wait_for(|raised| *raised).await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                    _ => std::future::pending::<()>().await,
+                                }
+                            };
+                            let stopping = *stop_tx.borrow();
+                            tokio::select! {
+                                answer = &mut call => break answer,
+                                () = tokio::time::sleep_until(deadline), if !stopping => {
+                                    execution.interrupted = Some(Interrupted::Timeout);
+                                    let _ = stop_tx.send(true);
+                                }
+                                () = cancelled, if !stopping => {
+                                    execution.interrupted = Some(Interrupted::Cancelled);
+                                    let _ = stop_tx.send(true);
+                                }
+                            }
+                        }
                     };
-                    let reply = match answer {
-                        Ok(result) => ToKernel::HostCallResult {
-                            call_id,
-                            ok: true,
-                            result: Some(result),
-                            error: None,
-                        },
-                        Err(error) => ToKernel::HostCallResult {
-                            call_id,
-                            ok: false,
-                            result: None,
-                            error: Some(error),
-                        },
-                    };
-                    self.send(&reply).await?;
+                    self.reply(call_id, answer).await?;
+                    // Time ran out while the call ran: interrupt the code.
+                    if execution.interrupted.is_some() && grace_until.is_none() {
+                        grace_until = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                        self.send(&ToKernel::Interrupt {
+                            execution_id: execution_id.to_owned(),
+                        })
+                        .await?;
+                    }
                 }
                 FromKernel::ProtocolError { detail } => {
                     return Err(KernelError::Protocol(detail));
@@ -376,12 +447,78 @@ impl Kernel {
         }
     }
 
+    /// Answer a host call. A result too large for one frame is not sent: the
+    /// call fails instead, saying why, and the channel stays whole.
+    async fn reply(
+        &self,
+        call_id: String,
+        answer: Result<serde_json::Value, HostCallError>,
+    ) -> Result<(), KernelError> {
+        let reply = match answer {
+            Ok(result) => ToKernel::HostCallResult {
+                call_id: call_id.clone(),
+                ok: true,
+                result: Some(result),
+                error: None,
+            },
+            Err(error) => ToKernel::HostCallResult {
+                call_id: call_id.clone(),
+                ok: false,
+                result: None,
+                error: Some(error),
+            },
+        };
+        match self.send(&reply).await {
+            Err(KernelError::Channel(ChannelError::TooLarge)) => {
+                self.send(&ToKernel::HostCallResult {
+                    call_id,
+                    ok: false,
+                    result: None,
+                    error: Some(HostCallError {
+                        kind: "failed".to_owned(),
+                        message: "the result is larger than the channel carries; ask for less \
+                                  (a line range, a narrower search)"
+                            .to_owned(),
+                    }),
+                })
+                .await
+            }
+            other => other,
+        }
+    }
+
     /// Save the durable namespace, at most `max_bytes` of it.
+    ///
+    /// Bounded in time ([`SAVE_TIMEOUT`]) and in what it reads: the kernel
+    /// runs the user's code, which can replace the code that saves.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Channel`] or [`KernelError::Protocol`].
+    /// Returns [`KernelError::Unresponsive`] for a kernel that does not finish
+    /// in time, [`KernelError::Protocol`] for one that sends more than it was
+    /// asked for or something else, and [`KernelError::Channel`]. After any of
+    /// them the channel cannot be trusted to be at a frame's start: the
+    /// caller ends the kernel.
     pub async fn snapshot(&self, max_bytes: u64) -> Result<Saved, KernelError> {
+        self.snapshot_within(max_bytes, SAVE_TIMEOUT).await
+    }
+
+    /// As [`Self::snapshot`], within `limit` rather than [`SAVE_TIMEOUT`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot`].
+    pub async fn snapshot_within(
+        &self,
+        max_bytes: u64,
+        limit: Duration,
+    ) -> Result<Saved, KernelError> {
+        tokio::time::timeout(limit, self.snapshot_unbounded(max_bytes))
+            .await
+            .map_err(|_| KernelError::Unresponsive)?
+    }
+
+    async fn snapshot_unbounded(&self, max_bytes: u64) -> Result<Saved, KernelError> {
         let request_id = format!("snapshot_{}", uuid_like());
         self.send(&ToKernel::Snapshot {
             request_id: request_id.clone(),
@@ -396,23 +533,46 @@ impl Kernel {
                     request_id: r,
                     data,
                 } if r == request_id => {
+                    if (document.len() + data.len()) as u64 > max_bytes + DOCUMENT_SLACK_BYTES {
+                        return Err(KernelError::Protocol(format!(
+                            "the saved namespace exceeds the {max_bytes} bytes asked for"
+                        )));
+                    }
                     document.push_str(&data);
                 }
                 FromKernel::SnapshotResult {
                     request_id: r,
                     variables,
                     skipped,
-                    handles,
+                    unlisted,
                 } if r == request_id => {
                     return Ok(Saved {
                         document,
                         variables,
                         skipped,
-                        handles,
+                        unlisted,
                     });
                 }
-                // Output a background subprocess wrote between executions.
-                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {}
+                // Output a background subprocess wrote between executions,
+                // and what an execution sent late.
+                FromKernel::Stdout { .. }
+                | FromKernel::Stderr { .. }
+                | FromKernel::ExecutionStarted { .. }
+                | FromKernel::ExecutionResult { .. }
+                | FromKernel::ExecutionError { .. }
+                | FromKernel::ExecutionCompleted { .. } => {}
+                // A thread an execution left running: no execution is
+                // running, so nothing is done for it.
+                FromKernel::HostCall { call_id, .. } => {
+                    self.reply(
+                        call_id,
+                        Err(HostCallError {
+                            kind: "failed".to_owned(),
+                            message: "a host call is answered only while the execution that makes it runs".to_owned(),
+                        }),
+                    )
+                    .await?;
+                }
                 other => {
                     return Err(KernelError::Protocol(format!(
                         "unexpected during a snapshot: {other:?}"
@@ -422,17 +582,33 @@ impl Kernel {
         }
     }
 
-    /// Restore `document`, dropping every variable that holds one of
-    /// `invalid_handles`.
+    /// Restore `document`, dropping every variable that holds a handle not
+    /// among `valid_handles`. Bounded in time, as [`Self::snapshot`] is.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Protocol`] when the kernel could not read the
-    /// document, and [`KernelError::Channel`].
+    /// A document the kernel cannot read is not an error: it is
+    /// [`Restored::failure`], and the kernel's namespace is as it was. Returns
+    /// [`KernelError::Unresponsive`] when it does not answer in time,
+    /// [`KernelError::Protocol`] when it answers with something else, and
+    /// [`KernelError::Channel`]; after any of them the caller ends the kernel.
     pub async fn restore(
         &self,
         document: &str,
-        invalid_handles: Vec<(String, String)>,
+        valid_handles: Vec<(String, String)>,
+    ) -> Result<Restored, KernelError> {
+        tokio::time::timeout(
+            SAVE_TIMEOUT,
+            self.restore_unbounded(document, valid_handles),
+        )
+        .await
+        .map_err(|_| KernelError::Unresponsive)?
+    }
+
+    async fn restore_unbounded(
+        &self,
+        document: &str,
+        valid_handles: Vec<(String, String)>,
     ) -> Result<Restored, KernelError> {
         let request_id = format!("restore_{}", uuid_like());
         let mut start = 0;
@@ -450,7 +626,7 @@ impl Kernel {
         }
         self.send(&ToKernel::Restore {
             request_id: request_id.clone(),
-            invalid_handles,
+            valid_handles,
         })
         .await?;
         let mut reader = self.reader.lock().await;
@@ -462,12 +638,11 @@ impl Kernel {
                     dropped,
                     error,
                 } if r == request_id => {
-                    if let Some(error) = error {
-                        return Err(KernelError::Protocol(format!(
-                            "the snapshot could not be restored: {error}"
-                        )));
-                    }
-                    return Ok(Restored { restored, dropped });
+                    return Ok(Restored {
+                        restored,
+                        dropped,
+                        failure: error,
+                    });
                 }
                 FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {}
                 other => {

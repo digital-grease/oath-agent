@@ -188,7 +188,8 @@ fn a_variable_one_execution_sets_is_there_for_the_next() {
         1,
         "one kernel, kept"
     );
-    assert_eq!(lab.count(session_id, "kernel.snapshot.created"), 2);
+    // After each execution, and at shutdown.
+    assert_eq!(lab.count(session_id, "kernel.snapshot.created"), 3);
 
     let reader = lab.db.reader().unwrap();
     assert!(
@@ -477,4 +478,357 @@ fn an_sdk_call_that_needs_approval_fails_typed_and_holds_nothing() {
     );
     assert_eq!(lab.count(session_id, "approval.requested"), 0);
     block_on(runtime.shutdown());
+}
+
+/// Commit a global policy rule with `effect` on `capability`.
+fn rule(lab: &Lab, capability: &str, effect: oath_core::capability::PolicyEffect) {
+    use oath_core::capability::{
+        GrantConstraints, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+    };
+    use oath_core::event::{NewEvent, PolicyRuleCreated, StreamRef};
+    use oath_core::time::Clock;
+    let rule = PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect,
+        matcher: PolicyMatcher::Capability {
+            capability: capability.parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+}
+
+/// Run `scenario` and the host's shutdown on one async runtime.
+fn hosted<T>(
+    runtime: &InProcessSessionRuntime,
+    scenario: impl std::future::Future<Output = T>,
+) -> T {
+    block_on(async {
+        let out = scenario.await;
+        runtime.shutdown().await;
+        out
+    })
+}
+
+fn last_execution(lab: &Lab, session_id: SessionId) -> String {
+    lab.observations(session_id)
+        .into_iter()
+        .rev()
+        .find(|o| o.contains("kernel kernel_"))
+        .expect("an execution completed")
+}
+
+#[test]
+fn what_could_not_be_saved_is_said_in_the_result() {
+    // Sweep finding R1: a value that could not be saved is always reported, and
+    // the catalog does not call it saved.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python("1", "big = 'x' * (5 * 1024 * 1024)\nsmall = 1"),
+        text("set"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("save").await.unwrap();
+        runtime
+            .prompt(session_id, "set", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let said = last_execution(&lab, session_id);
+    assert!(said.contains("not saved: big (too large)"), "{said}");
+    assert!(
+        said.contains("big: str = ") && said.contains("[not saved]"),
+        "{said}"
+    );
+    assert!(said.contains("small: int = 1\\n"), "{said}");
+}
+
+#[test]
+fn a_name_longer_than_any_listing_does_not_cost_the_save() {
+    // Sweep finding R2: a name is the code's to choose; an unbounded one must
+    // not push the save's record past the payload bound.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python("1", "globals()['n' * 200_000] = 1\nkept = 2"),
+        text("set"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("names").await.unwrap();
+        runtime
+            .prompt(session_id, "set", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let saved = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::KernelSnapshotCreated(saved) => Some(saved),
+            _ => None,
+        })
+        .expect("the save was recorded");
+    assert!(saved.variables.contains(&"kept".to_owned()));
+    assert!(saved.skipped.iter().all(|s| s.name.chars().count() <= 201));
+}
+
+#[test]
+fn kernel_started_is_caused_by_the_execution_that_needed_it() {
+    // Sweep finding D6.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[python("1", "1"), text("one")]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("cause").await.unwrap();
+        runtime
+            .prompt(session_id, "one", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let events = lab.events(session_id);
+    let started = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::OperationStarted(s) if s.kind == "python.execute"))
+        .unwrap();
+    let kernel = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "kernel.started")
+        .unwrap();
+    assert_eq!(kernel.causation_id, Some(started.id));
+}
+
+#[test]
+fn a_kernel_whose_workspace_view_no_longer_holds_is_replaced() {
+    // Sweep finding S1: authority is decided where it is used. A kernel started
+    // with a writable workspace does not keep writing once the session may no
+    // longer write: it is saved, ended `RESTARTED`, and replaced with one under
+    // the view the session now has, its namespace restored.
+    let lab = Lab::new();
+    let write = "try:\n    open('/workspace/out.txt', 'w').write(label)\n    said = 'wrote'\n\
+                 except OSError as e:\n    said = type(e).__name__\nsaid";
+    let runtime = lab.runtime(&[
+        python("1", &format!("label = 'first'\n{write}")),
+        text("wrote"),
+        python("2", &format!("label = 'second'\n{write}")),
+        text("refused"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("write").await.unwrap();
+        runtime
+            .prompt(session_id, "write", Cancellation::new())
+            .await
+            .unwrap();
+        // The session may no longer write.
+        rule(
+            &lab,
+            "filesystem.write",
+            oath_core::capability::PolicyEffect::Deny,
+        );
+        runtime
+            .prompt(session_id, "write again", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let observations = lab.observations(session_id);
+    assert!(
+        observations.iter().any(|o| o.contains("result: 'wrote'")),
+        "{observations:?}"
+    );
+    let last = last_execution(&lab, session_id);
+    assert!(last.contains("result: 'OSError'"), "{last}");
+    assert!(last.contains("restored"), "{last}");
+    assert_eq!(
+        std::fs::read_to_string(lab.dir.path().join("workspace/out.txt")).unwrap(),
+        "first"
+    );
+    let ends: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::KernelEnded(ended) => Some(ended.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.first(), Some(&KernelEndReason::Restarted), "{ends:?}");
+    assert_eq!(lab.count(session_id, "kernel.started"), 2);
+}
+
+#[test]
+fn a_restored_process_handle_answers_from_its_record_on_a_later_host() {
+    // Sweep finding D3: a handle is restored whatever its process's status, so
+    // that it can still be asked after. On a host that does not hold the
+    // process, it is answered from the record; a handle to nothing raises
+    // `NotFound`, typed (finding D4).
+    let lab = Lab::new();
+    let first = lab.runtime(&[
+        python(
+            "1",
+            "import oath\nserver = await oath.proc.start(['/bin/sh', '-c', 'echo up; exec sleep 60'])",
+        ),
+        text("started"),
+    ]);
+    let session_id = hosted(&first, async {
+        let session_id = first.create_session("serve").await.unwrap();
+        first
+            .prompt(session_id, "start", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    drop(first);
+
+    let second = lab.runtime(&[
+        python(
+            "2",
+            "import oath\n\
+             read = await server.read()\n\
+             try:\n    await oath.ProcessHandle('process_00000000-0000-7000-8000-00000000beef').status()\n    \
+                 missing = 'found'\n\
+             except oath.NotFound:\n    missing = 'not_found'\n\
+             [read['status']['status'], len(read['status']['artifacts']) > 0, missing]",
+        ),
+        text("answered"),
+    ]);
+    hosted(&second, async {
+        second
+            .prompt(session_id, "ask after it", Cancellation::new())
+            .await
+            .unwrap();
+    });
+    let said = last_execution(&lab, session_id);
+    assert!(
+        said.contains("result: ['CANCELLED', True, 'not_found']"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_save_the_kernel_fails_ends_it_says_so_and_the_last_save_stands() {
+    // Sweep findings C4, S3, and the documentation reading's second: the
+    // kernel runs the user's code, which can replace the code that saves. A
+    // save it fails ends it, recorded with the reason, the result says so,
+    // and the next execution gets the last good save back.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python("1", "kept = 5"),
+        python(
+            "2",
+            "import oath_kernel.snapshot as s\ns.save = lambda *a: ('x' * 6_000_000, [], [], 0)",
+        ),
+        python("3", "kept"),
+        text("done"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("save").await.unwrap();
+        runtime
+            .prompt(session_id, "save", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let observations = lab.observations(session_id);
+    assert!(
+        observations
+            .iter()
+            .any(|o| o.contains("could not be saved") && o.contains("the kernel was ended")),
+        "{observations:?}"
+    );
+    let last = last_execution(&lab, session_id);
+    assert!(last.contains("result: 5"), "{last}");
+    let ends: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::KernelEnded(ended) => Some(ended.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.first(), Some(&KernelEndReason::Crashed), "{ends:?}");
+    assert_eq!(lab.count(session_id, "kernel.started"), 2);
+}
+
+#[test]
+fn a_last_save_that_cannot_be_read_is_said_and_the_kernel_serves_on() {
+    // A restore failure is surfaced. A document the kernel cannot read leaves
+    // an empty namespace, said with the result; the kernel's channel is whole,
+    // so it serves.
+    use oath_core::event::{KernelSnapshotCreated, NewEvent, StreamRef};
+    use oath_core::time::Clock;
+    let lab = Lab::new();
+    let first = lab.runtime(&[python("1", "kept = 5"), text("set")]);
+    let session_id = hosted(&first, async {
+        let session_id = first.create_session("unreadable").await.unwrap();
+        first
+            .prompt(session_id, "set", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    drop(first);
+
+    // The latest save, replaced by one whose document is not a document.
+    let reader = lab.db.reader().unwrap();
+    let mut latest = kernel::latest_snapshot_for_session(&reader, session_id)
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    latest.id = lab.writer.ids().next();
+    latest.artifact_id = lab
+        .artifacts
+        .put(
+            b"{\"format\": \"oath.kernel.snapshot/1\", \"variables\": {\"kept\": {\"$bytes\": \"!!not base64\"}}}",
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "application/json",
+            ),
+        )
+        .unwrap()
+        .id;
+    latest.created_at = lab.clock.now();
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                lab.clock.now(),
+                DomainEvent::KernelSnapshotCreated(KernelSnapshotCreated::from(&latest)),
+            )
+            .session(session_id)
+            .build(),
+            vec![oath_store::StateMutation::InsertKernelSnapshot(Box::new(
+                latest,
+            ))],
+        )
+        .unwrap();
+
+    let second = lab.runtime(&[python("2", "'kept' in globals()"), text("checked")]);
+    hosted(&second, async {
+        second
+            .prompt(session_id, "check", Cancellation::new())
+            .await
+            .unwrap();
+    });
+    let said = last_execution(&lab, session_id);
+    assert!(said.contains("the last save could not be read"), "{said}");
+    assert!(said.contains("result: False"), "{said}");
 }

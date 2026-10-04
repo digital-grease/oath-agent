@@ -473,8 +473,13 @@ impl ProcessCapability for LocalProcess {
         authorization.require(&[control.capability()])?;
         let owner = authorization.context().agent_id;
         let held = self.supervisor.held();
-        let held_error = |error: crate::background::HeldError| CapabilityError::InvalidArguments {
-            detail: error.to_string(),
+        let held_error = |error: crate::background::HeldError| match error {
+            crate::background::HeldError::NotFound(_) => CapabilityError::NotFound {
+                detail: error.to_string(),
+            },
+            other => CapabilityError::InvalidArguments {
+                detail: other.to_string(),
+            },
         };
         match control {
             ProcessControl::Read {

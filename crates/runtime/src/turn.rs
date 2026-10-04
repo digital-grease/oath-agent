@@ -1595,7 +1595,7 @@ impl TurnRunner<'_> {
             task_id: progress.task.id,
             workspace_id: handle.workspace_id,
         };
-        let session = match python.kernel_for(owner, access).await {
+        let session = match python.kernel_for(owner, access, progress.last_event).await {
             Ok(session) => session,
             // No code ran: a definite failure, said plainly.
             Err(error) => {
@@ -1635,19 +1635,57 @@ impl TurnRunner<'_> {
         }
         match ran {
             Ok(execution) => {
-                python.save(&owner, &session).await;
-                let note = session
+                let saved = python.save(&session).await;
+                let mut notes: Vec<String> = session
                     .restore_note
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
+                    .take()
+                    .into_iter()
+                    .collect();
+                // What could not be saved is said, every time.
+                if let Some(why) = &saved.failure {
+                    notes.push(if saved.ended.is_some() {
+                        format!(
+                            "the namespace could not be saved ({why}); the kernel was ended, \
+                             and the next python.execute starts one restored from the last save"
+                        )
+                    } else {
+                        format!("the namespace could not be saved ({why}); the last save stands")
+                    });
+                } else {
+                    // A module or a function is never saved, and the catalog
+                    // marks it; what is said here is what the code might
+                    // have expected to keep.
+                    let unexpected: Vec<_> = saved
+                        .skipped
+                        .iter()
+                        .filter(|s| s.reason != oath_core::kernel::SkipReason::NotDurable)
+                        .cloned()
+                        .collect();
+                    if !unexpected.is_empty() {
+                        notes.push(format!(
+                            "not saved: {}",
+                            crate::kernels::listed(&unexpected)
+                        ));
+                    }
+                    if saved.unlisted > 0 {
+                        notes.push(format!(
+                            "{} more name(s) not saved, past what one save lists",
+                            saved.unlisted
+                        ));
+                    }
+                }
+                let unsaved: std::collections::BTreeSet<&str> =
+                    saved.skipped.iter().map(|s| s.name.as_str()).collect();
                 python_outcome(
                     self.artifacts,
                     operation_id,
                     call,
                     session.record.id,
                     &execution,
-                    note.as_deref(),
+                    &notes,
+                    &unsaved,
                 )
                 .map_err(StopReason::Host)
             }
@@ -1665,11 +1703,17 @@ impl TurnRunner<'_> {
                     },
                 );
                 lost.status = OperationStatus::Unknown;
+                let restored = session
+                    .restore_note
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .map_or_else(String::new, |note| format!("\n{note}"));
                 lost.observation = bounded(
                     &format!(
                         "the kernel was lost while running this ({error}); what the code did \
                          before then is not known. The next python.execute starts a new \
-                         kernel, restored from the last save"
+                         kernel, restored from the last save{restored}"
                     ),
                     crate::tools::MAX_OBSERVATION_BYTES,
                 );
@@ -1693,6 +1737,7 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         execution_started: EventId,
         call: &oath_inference::contract::ToolCall,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ToolOutcome, StopReason> {
         let operation_id =
             self.request_operation(handle, turn_id, progress, call, execution_started)?;
@@ -1711,9 +1756,7 @@ impl TurnRunner<'_> {
         let outcome = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => {
                 self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
-                self.catalog
-                    .execute_until(prepared, Some(self.cancellation.watch()))
-                    .await
+                self.catalog.execute_until(prepared, Some(stop)).await
             }
             Err(refused) => *refused,
         };
@@ -2443,6 +2486,7 @@ impl HostCallHandler for SdkCalls<'_, '_> {
         service: &str,
         method: &str,
         arguments: serde_json::Value,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<serde_json::Value, HostCallError> {
         if self.failure.is_some() {
             return Err(HostCallError {
@@ -2469,6 +2513,7 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 self.progress,
                 self.execution_started,
                 &call,
+                stop,
             )
             .await;
         match ran {
@@ -2539,7 +2584,8 @@ fn python_outcome(
     call: &oath_inference::contract::ToolCall,
     kernel_id: oath_core::ids::KernelId,
     execution: &Execution,
-    note: Option<&str>,
+    notes: &[String],
+    unsaved: &std::collections::BTreeSet<&str>,
 ) -> RuntimeResult<ToolOutcome> {
     use oath_core::artifact::ArtifactKind;
     use std::fmt::Write as _;
@@ -2565,7 +2611,7 @@ fn python_outcome(
         interrupted.map_or_else(String::new, |why| format!(" ({why})")),
         execution.host_calls
     );
-    if let Some(note) = note {
+    for note in notes {
         let _ = writeln!(said, "{}", bounded(note, 300));
     }
     if let Some((name, message, traceback)) = &execution.error {
@@ -2602,17 +2648,19 @@ fn python_outcome(
         if text.trim().is_empty() {
             continue;
         }
-        if text.len() > limit {
+        if total > text.len() as u64 {
+            // Past what the kernel keeps: what follows is the end of the kept
+            // part, from the middle of the output, not its end.
             let id = store(text, kind)?;
-            let kept = if total > text.len() as u64 {
-                format!("; the first {} of {total} bytes kept", text.len())
-            } else {
-                String::new()
-            };
             let _ = writeln!(
                 said,
-                "--- {name}, last part ({total} bytes in {id}{kept}) ---"
+                "--- {name}: {total} bytes, the first {} kept in {id}; the end of the kept \
+                 part, and nothing after it ---",
+                text.len()
             );
+        } else if text.len() > limit {
+            let id = store(text, kind)?;
+            let _ = writeln!(said, "--- {name}, last part ({total} bytes in {id}) ---");
         } else {
             let _ = writeln!(said, "--- {name} ---");
         }
@@ -2624,15 +2672,18 @@ fn python_outcome(
     let budget = crate::tools::MAX_OBSERVATION_BYTES;
     let mut shown = 0_u64;
     for entry in &catalog.entries {
-        let line = bounded(
-            &format!(
-                "{}: {} = {}{}",
-                entry.name,
-                entry.type_name,
-                entry.repr,
-                if entry.durable { "" } else { " [not saved]" }
+        // The tag after the bound, so a long repr cannot cut it off.
+        let line = format!(
+            "{}{}",
+            bounded(
+                &format!("{}: {} = {}", entry.name, entry.type_name, entry.repr),
+                PYTHON_CATALOG_ENTRY_BYTES,
             ),
-            PYTHON_CATALOG_ENTRY_BYTES,
+            if entry.durable && !unsaved.contains(entry.name.as_str()) {
+                ""
+            } else {
+                " [not saved]"
+            }
         );
         // Room for this line and the count of what is left.
         if said.len() + line.len() + 40 > budget {
@@ -2981,6 +3032,79 @@ mod tests {
         assert!(ContentRef::artifact(oath_core::ids::ArtifactId::generate(), &digest).is_ok());
         assert!(digest.contains("4000 characters"));
         assert!(digest.is_char_boundary(digest.len()));
+    }
+
+    #[test]
+    fn a_python_result_is_bounded_whatever_the_execution_produced() {
+        // Sweep finding R7: a flood, a huge traceback, a long value and a full
+        // catalog together still make an observation inside the bound, with the
+        // overflow stored.
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                dir.path().join("state.db"),
+            ))
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(dir.path().join("a"), db, clock)
+                .unwrap(),
+        );
+        let flood = "line of output\n".repeat(400_000);
+        let execution = Execution {
+            status: "interrupted".into(),
+            interrupted: Some(Interrupted::Timeout),
+            stdout: flood[..4 * 1024 * 1024].to_owned(),
+            stdout_total: flood.len() as u64,
+            stderr: "warning\n".repeat(10_000),
+            stderr_total: 80_000,
+            result: Some("r".repeat(100_000)),
+            error: Some(("Boom".into(), "m".repeat(10_000), "t\n".repeat(50_000))),
+            catalog: oath_execution::python::protocol::Catalog {
+                entries: (0..50)
+                    .map(|i| oath_execution::python::protocol::CatalogEntry {
+                        name: format!("variable_{i}"),
+                        type_name: "str".into(),
+                        repr: "v".repeat(80),
+                        durable: true,
+                    })
+                    .collect(),
+                total: 500,
+            },
+            host_calls: 3,
+        };
+        let call = oath_inference::contract::ToolCall {
+            call_id: "c".into(),
+            name: "python.execute".into(),
+            arguments: "{}".into(),
+        };
+        let outcome = python_outcome(
+            &artifacts,
+            OperationId::generate(),
+            &call,
+            oath_core::ids::KernelId::generate(),
+            &execution,
+            &["a note".to_owned()],
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(
+            outcome.observation.len() <= crate::tools::MAX_OBSERVATION_BYTES + 3,
+            "{}",
+            outcome.observation.len()
+        );
+        assert_eq!(outcome.status, OperationStatus::Unknown);
+        assert_eq!(
+            outcome.artifacts.len(),
+            3,
+            "traceback, stdout and stderr kept"
+        );
+        assert!(outcome.observation.contains("Boom"));
+        assert!(outcome.observation.contains("nothing after it"));
     }
 
     #[test]

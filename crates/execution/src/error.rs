@@ -159,6 +159,15 @@ pub enum CapabilityError {
     #[error("cancelled before it finished")]
     Cancelled,
 
+    /// What the call named does not exist, or is not the caller's to reach,
+    /// which are told apart to no one (another agent's process is not found,
+    /// rather than refused).
+    #[error("not found: {detail}")]
+    NotFound {
+        /// What was looked for.
+        detail: String,
+    },
+
     /// The arguments do not describe a runnable operation.
     #[error("invalid arguments: {detail}")]
     InvalidArguments {
@@ -226,7 +235,7 @@ impl CapabilityError {
             | Self::ProtectedPath { .. }
             | Self::SandboxDenied { .. } => "denied",
             Self::ApprovalRequired { .. } => "approval_required",
-            Self::PathNotFound { .. } => "not_found",
+            Self::PathNotFound { .. } | Self::NotFound { .. } => "not_found",
             Self::InvalidArguments { .. }
             | Self::StaleRevision { .. }
             | Self::PatchConflict { .. } => "invalid_arguments",

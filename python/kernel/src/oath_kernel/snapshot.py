@@ -17,6 +17,17 @@ UNSERIALIZABLE = "UNSERIALIZABLE"
 HANDLE_INVALID = "HANDLE_INVALID"
 
 
+# Bounds on what one save lists, so the result fits one frame and every name
+# fits an event. **Provisional**: a namespace past them is unusual, and what
+# does not fit is reported skipped, never dropped silently.
+MAX_NAME_CHARS = 200
+MAX_LISTED = 1000
+
+# The exact types a save keeps. A subclass (a `defaultdict`, an `IntEnum`, a
+# namedtuple) is not kept: restored as its base, it would change silently.
+_SCALARS = (type(None), bool, int, float, str)
+
+
 class _NotDurable(Exception):
     pass
 
@@ -26,39 +37,36 @@ class _Cycle(Exception):
 
 
 def _encode(value, seen):
-    if value is None or isinstance(value, (bool, str)):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):
+    kind = type(value)
+    if kind in _SCALARS:
+        if kind is float and (value != value or value in (float("inf"), float("-inf"))):
             return {"$float": repr(value)}
         return value
-    handle = getattr(type(value), "__oath_handle__", None)
+    handle = getattr(kind, "__oath_handle__", None)
     if handle is not None:
         return {"$handle": value.__oath_handle__}
-    if isinstance(value, bytes):
+    if kind is bytes:
         return {"$bytes": base64.b64encode(value).decode("ascii")}
-    if isinstance(value, datetime.datetime):
+    if kind is datetime.datetime:
         return {"$datetime": value.isoformat()}
-    if isinstance(value, datetime.date):
+    if kind is datetime.date:
         return {"$date": value.isoformat()}
-    if isinstance(value, datetime.time):
+    if kind is datetime.time:
         return {"$time": value.isoformat()}
-    if isinstance(value, (list, tuple, set, frozenset, dict)):
+    if kind in (list, tuple, set, frozenset, dict):
         if id(value) in seen:
             raise _Cycle()
         seen.add(id(value))
         try:
-            if isinstance(value, list):
+            if kind is list:
                 return [_encode(v, seen) for v in value]
-            if isinstance(value, tuple):
+            if kind is tuple:
                 return {"$tuple": [_encode(v, seen) for v in value]}
-            if isinstance(value, frozenset):
+            if kind is frozenset:
                 return {"$frozenset": [_encode(v, seen) for v in value]}
-            if isinstance(value, set):
+            if kind is set:
                 return {"$set": [_encode(v, seen) for v in value]}
-            if all(isinstance(k, str) and not k.startswith("$") for k in value):
+            if all(type(k) is str and not k.startswith("$") for k in value):
                 return {k: _encode(v, seen) for k, v in value.items()}
             return {"$dict": [[_encode(k, seen), _encode(v, seen)] for k, v in value.items()]}
         finally:
@@ -75,76 +83,82 @@ def durable_names(namespace, hidden):
     ]
 
 
+def _short(text, limit):
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def save(namespace, hidden, max_bytes):
-    """The document's text, the names saved and the names skipped with why."""
+    """The document's text, the names saved, the names skipped with why, and
+    how many more were skipped than are listed.
+
+    `max_bytes` bounds the document's UTF-8 encoding, not its characters.
+    """
     variables = {}
     saved = []
     skipped = []
+    unlisted = 0
     used = 0
     for name in durable_names(namespace, hidden):
         value = namespace[name]
-        type_name = type(value).__name__
+        type_name = _short(type(value).__name__, MAX_NAME_CHARS)
+        if len(name) > MAX_NAME_CHARS or len(saved) >= MAX_LISTED:
+            if len(skipped) < MAX_LISTED:
+                skipped.append(
+                    {"name": _short(name, MAX_NAME_CHARS), "type_name": type_name, "reason": TOO_LARGE}
+                )
+            else:
+                unlisted += 1
+            continue
         try:
             encoded = _encode(value, set())
-            size = len(json.dumps(encoded, ensure_ascii=False))
+            size = len(json.dumps(encoded, ensure_ascii=False).encode("utf-8")) + len(name.encode("utf-8")) + 4
         except _NotDurable:
-            skipped.append({"name": name, "type_name": type_name, "reason": NOT_DURABLE})
-            continue
+            reason = NOT_DURABLE
         except (_Cycle, RecursionError, ValueError, TypeError):
-            skipped.append({"name": name, "type_name": type_name, "reason": UNSERIALIZABLE})
-            continue
-        if used + size > max_bytes:
-            skipped.append({"name": name, "type_name": type_name, "reason": TOO_LARGE})
-            continue
-        used += size
-        variables[name] = encoded
-        saved.append(name)
+            reason = UNSERIALIZABLE
+        else:
+            if used + size <= max_bytes:
+                used += size
+                variables[name] = encoded
+                saved.append(name)
+                continue
+            reason = TOO_LARGE
+        if len(skipped) < MAX_LISTED:
+            skipped.append({"name": name, "type_name": type_name, "reason": reason})
+        else:
+            unlisted += 1
     document = json.dumps({"format": FORMAT, "variables": variables}, ensure_ascii=False)
-    return document, saved, skipped
-
-
-def handles_in(document):
-    """Every handle a document names, as (kind, id), for the host to validate."""
-    found = []
-
-    def walk(value):
-        if isinstance(value, dict):
-            if "$handle" in value and len(value) == 1:
-                handle = value["$handle"]
-                found.append((handle.get("kind"), handle.get("id")))
-                return
-            for v in value.values():
-                walk(v)
-        elif isinstance(value, list):
-            for v in value:
-                walk(v)
-
-    walk(json.loads(document).get("variables", {}))
-    return found
+    return document, saved, skipped, unlisted
 
 
 class _Invalid(Exception):
     pass
 
 
-def _decode(value, invalid, make_handle):
+def _decode(value, valid, make_handle):
     if isinstance(value, list):
-        return [_decode(v, invalid, make_handle) for v in value]
+        return [_decode(v, valid, make_handle) for v in value]
     if not isinstance(value, dict):
         return value
     if len(value) == 1:
         (tag, inner), = value.items()
         if tag == "$handle":
-            key = (inner.get("kind"), inner.get("id"))
-            if key in invalid:
+            # Only a handle the host validated comes back; a malformed one is
+            # not validated, so it is not among them.
+            if not isinstance(inner, dict):
                 raise _Invalid()
-            return make_handle(inner)
+            kind, identity = inner.get("kind"), inner.get("id")
+            if not isinstance(kind, str) or not isinstance(identity, str):
+                raise _Invalid()
+            if (kind, identity) not in valid:
+                raise _Invalid()
+            return make_handle(kind, identity)
         if tag == "$tuple":
-            return tuple(_decode(v, invalid, make_handle) for v in inner)
+            return tuple(_decode(v, valid, make_handle) for v in inner)
         if tag == "$set":
-            return {_decode(v, invalid, make_handle) for v in inner}
+            return {_decode(v, valid, make_handle) for v in inner}
         if tag == "$frozenset":
-            return frozenset(_decode(v, invalid, make_handle) for v in inner)
+            return frozenset(_decode(v, valid, make_handle) for v in inner)
         if tag == "$bytes":
             return base64.b64decode(inner)
         if tag == "$datetime":
@@ -157,28 +171,61 @@ def _decode(value, invalid, make_handle):
             return float(inner)
         if tag == "$dict":
             return {
-                _decode(k, invalid, make_handle): _decode(v, invalid, make_handle)
+                _decode(k, valid, make_handle): _decode(v, valid, make_handle)
                 for k, v in inner
             }
-    return {k: _decode(v, invalid, make_handle) for k, v in value.items()}
+    return {k: _decode(v, valid, make_handle) for k, v in value.items()}
 
 
-def restore(document, namespace, invalid, make_handle):
+_TAGGED = {
+    "$tuple": "tuple",
+    "$set": "set",
+    "$frozenset": "frozenset",
+    "$bytes": "bytes",
+    "$datetime": "datetime",
+    "$date": "date",
+    "$time": "time",
+    "$float": "float",
+    "$dict": "dict",
+}
+
+
+def _type_of(encoded):
+    """The type a saved value had, read from its encoding."""
+    if isinstance(encoded, list):
+        return "list"
+    if isinstance(encoded, dict):
+        if len(encoded) == 1:
+            (tag, inner), = encoded.items()
+            if tag == "$handle":
+                kind = inner.get("kind") if isinstance(inner, dict) else None
+                return "ProcessHandle" if kind == "process" else "ArtifactRef"
+            if tag in _TAGGED:
+                return _TAGGED[tag]
+        return "dict"
+    return type(encoded).__name__
+
+
+def restore(document, namespace, valid, make_handle):
     """Bind the document's variables into `namespace`; return (restored, dropped).
 
     A variable holding a handle the host did not validate is dropped whole,
-    with HANDLE_INVALID, never restored with a hole in it.
+    with HANDLE_INVALID, never restored with a hole in it. Nothing is bound
+    until every variable has been decoded, so a document that cannot be read
+    leaves the namespace as it was, never partly restored.
     """
     parsed = json.loads(document)
     if parsed.get("format") != FORMAT:
         raise ValueError("not an %s document" % FORMAT)
-    invalid = {tuple(h) for h in invalid}
-    restored = []
+    valid = {tuple(h) for h in valid}
+    decoded = {}
     dropped = []
     for name, encoded in parsed.get("variables", {}).items():
         try:
-            namespace[name] = _decode(encoded, invalid, make_handle)
-            restored.append(name)
+            decoded[name] = _decode(encoded, valid, make_handle)
         except _Invalid:
-            dropped.append({"name": name, "type_name": "handle", "reason": HANDLE_INVALID})
-    return restored, dropped
+            dropped.append({"name": name, "type_name": _type_of(encoded), "reason": HANDLE_INVALID})
+        except RecursionError:
+            dropped.append({"name": name, "type_name": _type_of(encoded), "reason": UNSERIALIZABLE})
+    namespace.update(decoded)
+    return list(decoded), dropped

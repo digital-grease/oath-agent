@@ -322,7 +322,7 @@ fn a_process_handle_is_rebound_where_valid_and_dropped_where_not() {
                  if 'ready' in got['stdout']['text']:\n        \
                      break\n    \
                  await asyncio.sleep(0.05)\n\
-             [got['stdout']['text'].strip(), 'stranger' in globals()]",
+             [got['stdout']['text'].strip(), got['status']['status'], 'stranger' in globals()]",
         ),
         text("rebound"),
     ]);
@@ -340,7 +340,12 @@ fn a_process_handle_is_rebound_where_valid_and_dropped_where_not() {
     });
 
     let last = lab.last_execution(session_id);
-    assert!(last.contains("result: ['ready', False]"), "{last}");
+    // Read, and still running: a kernel's crash ends the kernel, not the
+    // processes the host holds for its session.
+    assert!(
+        last.contains("result: ['ready', 'RUNNING', False]"),
+        "{last}"
+    );
     assert!(last.contains("dropped: stranger"), "{last}");
     let restored = lab
         .events(session_id)
@@ -482,6 +487,7 @@ fn python_cannot_reach_the_network() {
                  'import socket; socket.create_connection((\"1.1.1.1\", 53), timeout=2); print(\"connected\")'],\n    \
                  capture_output=True, text=True, timeout=10)\n\
              said.append('connected' if 'connected' in probe.stdout else 'unreachable')\n\
+             said.append([name for _, name in socket.if_nameindex()])\n\
              said",
         ),
         text("offline"),
@@ -496,7 +502,10 @@ fn python_cannot_reach_the_network() {
     });
     let last = lab.last_execution(session_id);
     assert!(
-        last.contains("result: ['unreachable', 'unresolved', 'unreachable']"),
+        // The interfaces are the sandbox's to show, whatever the host's own
+        // network: only loopback, so the probes above cannot pass by the host
+        // being offline alone.
+        last.contains("result: ['unreachable', 'unresolved', 'unreachable', ['lo']]"),
         "{last}"
     );
 }
@@ -551,7 +560,7 @@ fn a_frame_forged_on_the_channel_gains_no_authority() {
         &[
             python(
                 "import asyncio\nfrom oath import _channel\n\
-                 _channel._send({'type': 'host_call', 'call_id': 'forged', 'execution_id': None,\n    \
+                 _channel._send({'type': 'host_call', 'call_id': 'forged', 'execution_id': _channel._execution['id'],\n    \
                      'service': 'fs', 'method': 'read', 'arguments': {'path': 'src/lib.rs'},\n    \
                      'session_id': 'session_00000000-0000-7000-8000-000000000001',\n    \
                      'agent_id': 'agent_00000000-0000-7000-8000-000000000001',\n    \
@@ -685,9 +694,10 @@ fn endless_output_is_bounded_and_kept_as_an_artifact() {
         bytes.len() <= oath_execution::python::kernel::MAX_EXECUTION_OUTPUT_BYTES,
         "and no more than the kernel's bound"
     );
+    // The kernel lived on. (That the flood's own observation is bounded is
+    // `python_outcome`'s unit test: the ledger keeps only its error.)
     let last = lab.last_execution(session_id);
     assert!(last.contains("result: 2"), "{last}");
-    assert!(last.len() < 3 * 1024, "the observation is bounded");
 }
 
 #[test]
@@ -721,4 +731,87 @@ fn a_kernel_that_ignores_interrupts_is_replaced_and_restored() {
     assert_eq!(lab.count(session_id, "kernel.started"), 2);
     let last = lab.last_execution(session_id);
     assert!(last.contains("result: 10"), "{last}");
+}
+
+#[test]
+fn another_agents_process_and_another_sessions_artifact_are_not_restored() {
+    // Sweep finding S6: a handle is restored only if this agent started the
+    // process, or this session's events reference the artifact. Session A
+    // starts a process and produces an artifact; session B holds handles to
+    // both, and to an artifact of its own, across a crash.
+    let lab = Lab::new();
+    let start = "import oath\n\
+                 server = await oath.proc.start(['/bin/sh', '-c', 'exec sleep 60'])\n\
+                 out = (await oath.proc.run(['/bin/sh', '-c', 'head -c 300000 /dev/zero | tr \"\\\\0\" a'])).stdout\n\
+                 [server.id, out.id]";
+    let first = lab.runtime(&[python(start), text("started")]);
+    let other_ids = on_one_runtime(&first, async {
+        let session_id = first.create_session("owner").await.unwrap();
+        first
+            .prompt(session_id, "start", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let said = lab.last_execution(other_ids);
+    let mut ids: Vec<String> = Vec::new();
+    for part in said
+        .split('\'')
+        .filter(|part| part.starts_with("process_") || part.starts_with("artifact_"))
+    {
+        if !ids.iter().any(|id| id == part) {
+            ids.push(part.to_owned());
+        }
+    }
+    assert_eq!(ids.len(), 2, "{said}");
+    let (process, artifact) = (&ids[0], &ids[1]);
+
+    let second = lab.runtime(&[
+        python(&format!(
+            "import oath\n\
+             theirs = oath.ProcessHandle({process:?})\n\
+             their_output = oath.ArtifactRef({artifact:?})\n\
+             mine = (await oath.proc.run(['/bin/sh', '-c', 'head -c 300000 /dev/zero | tr \"\\\\0\" b'])).stdout\n\
+             mine"
+        )),
+        text("held"),
+        python(CRASH),
+        python("sorted(n for n in ('theirs', 'their_output', 'mine') if n in globals())"),
+        text("checked"),
+    ]);
+    let session_id = on_one_runtime(&second, async {
+        let session_id = second.create_session("stranger").await.unwrap();
+        second
+            .prompt(session_id, "hold them", Cancellation::new())
+            .await
+            .unwrap();
+        second
+            .prompt(session_id, "crash and look", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let last = lab.last_execution(session_id);
+    assert!(last.contains("result: ['mine']"), "{last}");
+    let restored = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::KernelRestored(restored) => Some(restored),
+            _ => None,
+        })
+        .expect("restored");
+    let mut dropped: Vec<_> = restored
+        .dropped
+        .iter()
+        .map(|d| (d.name.as_str(), d.reason))
+        .collect();
+    dropped.sort_unstable_by_key(|(name, _)| *name);
+    assert_eq!(
+        dropped,
+        vec![
+            ("their_output", SkipReason::HandleInvalid),
+            ("theirs", SkipReason::HandleInvalid)
+        ]
+    );
 }

@@ -20,12 +20,21 @@
 //! tool-name-to-action interpretation table, direct tools, task-state proposals,
 //! budgets, and durable events for every step.
 //!
+//! # Persistent Python
+//!
+//! [`kernels`] holds each session's kernel: started at its first
+//! `python.execute`, restored from the session's latest save, saved after every
+//! execution and at shutdown, replaced when the workspace view its session's
+//! grants give changes, and recorded at each step. [`turn`] runs an execution in
+//! it, and journals each host call the code makes as an operation of its own,
+//! decided by the same capability a direct tool uses. [`python`] provisions the
+//! managed runtime.
+//!
 //! # What is deliberately absent
 //!
 //! * **Child agents.** Admission control delegation contract arrive.
 //!   [`action::HarnessAction`] interprets `agents.delegate` and refuses it,
 //!   which is different from not understanding it.
-//! * **Persistent Python.** Must not arrive early as an unsandboxed shortcut.
 //! * **Memory.**. Shadow pipeline has nothing to append to yet.
 //! * **A scheduler.** The design owns admission, concurrency, and durable
 //!   budgets. [`budget`] bounds one turn in memory, which is what and no more.

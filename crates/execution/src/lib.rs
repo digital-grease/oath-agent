@@ -29,9 +29,9 @@
 //!   checks a derived grant's whole chain at use;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else
 //!   is `UNSUPPORTED` (invariant 8);
-//! * [`capability`] — the SDK: filesystem and process families that authorize
-//!   *inside* the shared implementation, which is what means by a direct action
-//!   and a Python action converging;
+//! * [`capability`] — the SDK: filesystem, process and artifact families that
+//!   authorize *inside* the shared implementation, which is what means by a
+//!   direct action and a Python action converging;
 //! * [`workspace::WorkspaceRoot`] — path containment for one
 //!   [`oath_core::workspace::WorkspaceMode::LiveRw`] view;
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
@@ -40,6 +40,12 @@
 //!   under the same merge and trust rule as capability rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
 //!   and its sandbox before launching it and records how it ended;
+//! * [`background`] — the long-running processes the supervisor holds for the
+//!   agent that started them, read from cursors and ended with their host;
+//! * [`python`] — the managed Python runtime, provisioned by `uv`, and the
+//!   host's end of a kernel: the protocol, framing and client. It knows nothing
+//!   of sessions or events: what a kernel's host call may do is the caller's to
+//!   decide and record;
 //! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
 //!   publish journal and the recovery a host runs before it serves.
 //!
