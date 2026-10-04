@@ -396,20 +396,99 @@ fn a_session_runs_a_bounded_number_and_a_stopping_host_ends_them_all() {
     });
 }
 
+/// A copy of `like`'s record as a host that crashed while it ran would have
+/// left it: started, and never ended.
+fn left_running_by_a_crashed_host(lab: &Lab, like: ProcessId) -> ProcessId {
+    use oath_core::event::{DomainEvent, NewEvent, ProcessStarted, StreamRef};
+    let reader = lab.world.db.reader().unwrap();
+    let mut left = process_repo::get(&reader, like).unwrap().unwrap();
+    let mut sandbox = oath_store::repository::sandbox::get(&reader, left.sandbox_id)
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    sandbox.id = lab.world.ids.next_id();
+    sandbox.status = oath_core::sandbox::SandboxStatus::Active;
+    sandbox.ended_at = None;
+    left.id = lab.world.ids.next_id();
+    left.sandbox_id = sandbox.id;
+    left.status = ProcessStatus::Running;
+    left.ended_at = None;
+    left.exit_code = None;
+    left.stdout_artifact_id = None;
+    left.stderr_artifact_id = None;
+    lab.world
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::task(left.task_id),
+                left.started_at,
+                DomainEvent::ProcessStarted(ProcessStarted {
+                    process_id: left.id,
+                    sandbox_id: left.sandbox_id,
+                    backend: sandbox.backend,
+                    spec_digest: sandbox.spec_digest.clone(),
+                    command: left.command.clone(),
+                    lifecycle_class: left.lifecycle_class,
+                    operation_id: left.operation_id,
+                }),
+            )
+            .agent(left.owner_agent_id)
+            .task(left.task_id)
+            .build(),
+            vec![
+                oath_store::StateMutation::InsertSandbox(Box::new(sandbox)),
+                oath_store::StateMutation::InsertProcess(Box::new(left.clone())),
+            ],
+        )
+        .unwrap();
+    left.id
+}
+
+#[test]
+fn a_supervisor_that_is_dropped_records_its_processes_ended() {
+    // A process's end is recorded even when the async runtime supervising it
+    // stops before asking it to end: the child is killed as the task is
+    // dropped, and leaving it recorded RUNNING would be false.
+    let lab = Lab::with(EVERYTHING);
+    let rt = runtime();
+    let id = rt
+        .block_on(async {
+            let id = lab
+                .start("echo kept; while true; do sleep 0.05; done")
+                .await?;
+            lab.wait_for_output(id, "kept").await;
+            Ok::<_, CapabilityError>(id)
+        })
+        .unwrap();
+    drop(rt);
+    let recorded = lab.recorded(id);
+    assert_eq!(recorded.status, ProcessStatus::Cancelled);
+    assert!(recorded.ended_at.is_some());
+    assert!(
+        recorded.stdout_artifact_id.is_some(),
+        "what it wrote is kept"
+    );
+}
+
 #[test]
 fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
     // Nothing supervised it once its host stopped.
     let lab = Lab::with(EVERYTHING);
-    let id = {
+    let started = {
         let rt = runtime();
         let id = rt
             .block_on(lab.start("while true; do sleep 0.05; done"))
             .unwrap();
-        // The host goes away without ending it: its runtime is dropped, and
-        // the sandbox dies with its parent.
         drop(rt);
         id
     };
+    // A dropped async runtime is not a crash: the supervising task is
+    // dropped, the sandbox is killed with it, and its end is recorded.
+    assert_eq!(lab.recorded(started).status, ProcessStatus::Cancelled);
+
+    // A host that crashed runs no destructors, and leaves its process
+    // recorded running: as this record, written as a predecessor wrote it.
+    let id = left_running_by_a_crashed_host(&lab, started);
     assert_eq!(
         lab.recorded(id).status,
         ProcessStatus::Running,

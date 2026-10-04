@@ -181,6 +181,25 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         control: &ProcessControl,
     ) -> CapabilityResult<ControlOutcome>;
 
+    /// The workspace access a Python kernel runs with, under an
+    /// authorization to run a process (running Python is `process.exec`).
+    ///
+    /// The kernel is a process like any other, so its sandbox is derived the
+    /// way `exec`'s is. The default refuses: an implementation that has not
+    /// said how its processes are confined runs no kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does
+    /// not cover `process.exec`, and [`CapabilityError::UnsupportedOperation`]
+    /// from the default.
+    fn python_access(&self, authorization: &Authorization) -> CapabilityResult<WorkspaceAccess> {
+        let _ = authorization;
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this process capability runs no Python kernel".to_owned(),
+        })
+    }
+
     /// Run one process to completion.
     ///
     /// # Errors
@@ -529,6 +548,14 @@ impl ProcessCapability for LocalProcess {
                 ))
             }
         }
+    }
+
+    fn python_access(&self, authorization: &Authorization) -> CapabilityResult<WorkspaceAccess> {
+        authorization.require(&[exec_capability()])?;
+        Ok(WorkspaceAccess::derive(
+            self.broker.as_ref(),
+            authorization.context(),
+        ))
     }
 
     async fn exec_authorized(

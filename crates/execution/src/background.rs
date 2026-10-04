@@ -268,7 +268,19 @@ impl HeldProcesses {
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
         let registry = Arc::clone(self);
+        let abandoned = Abandoned::new(
+            &writer,
+            &clock,
+            &artifacts,
+            context,
+            process_id,
+            vec![
+                (Arc::clone(&held.stdout), ArtifactKind::ProcessStdout),
+                (Arc::clone(&held.stderr), ArtifactKind::ProcessStderr),
+            ],
+        );
         tokio::spawn(async move {
+            let abandoned = abandoned;
             let out = tokio::spawn(drain(out_pipe, stdout));
             let err = tokio::spawn(drain(err_pipe, stderr));
             let (status, exit_code) = tokio::select! {
@@ -296,6 +308,7 @@ impl HeldProcesses {
                 stdout_artifact_id,
                 stderr_artifact_id,
             };
+            abandoned.disarm();
             record_end(&writer, clock.as_ref(), &context, process_id, end);
             let _ = ended_tx.send(Some(Ending {
                 status,
@@ -453,6 +466,138 @@ impl Held {
     }
 }
 
+/// A process whose standard input and output are a channel rather than
+/// output: a kernel. Registered and ended like any other process, and never
+/// among those the process tools can reach.
+#[derive(Debug)]
+pub struct Channelled {
+    /// The registered process.
+    pub process_id: ProcessId,
+    /// Its standard input, the host's end of the channel to it.
+    pub stdin: tokio::process::ChildStdin,
+    /// Its standard output, the channel from it.
+    pub stdout: tokio::process::ChildStdout,
+    /// Stopping it, and learning how it ended.
+    pub control: Arc<ChannelControl>,
+}
+
+/// Stopping a channelled process, and learning how it ended.
+#[derive(Debug)]
+pub struct ChannelControl {
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    ended: tokio::sync::watch::Receiver<Option<Ending>>,
+    stderr: Arc<Mutex<Stream>>,
+}
+
+impl ChannelControl {
+    /// End it, the whole sandbox, now. Its end is recorded `CANCELLED`.
+    pub fn stop(&self) {
+        if let Some(stop) = lock(&self.stop).take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// How it ended, if it has.
+    #[must_use]
+    pub fn ending(&self) -> Option<Ending> {
+        *self.ended.borrow()
+    }
+
+    /// Wait for it to end, and say how.
+    pub async fn ended(&self) -> Option<Ending> {
+        let mut ended = self.ended.clone();
+        let _ = ended.wait_for(Option::is_some).await;
+        self.ending()
+    }
+
+    /// The end of what it wrote to standard error, for a failure's report.
+    #[must_use]
+    pub fn stderr_tail(&self, limit: usize) -> String {
+        let stream = lock(&self.stderr);
+        let from = stream.total.saturating_sub(limit as u64);
+        stream.read(from, limit).text
+    }
+}
+
+/// Supervise a launched channelled process: drain its standard error, end it
+/// when asked, and record its end when it comes.
+pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
+    let Adoption {
+        process_id,
+        context,
+        program: _,
+        mut child,
+        backend,
+        writer,
+        clock,
+        artifacts,
+    } = adoption;
+    let stdin = child
+        .stdin
+        .take()
+        .expect("a channelled process is spawned with stdin");
+    let stdout = child
+        .stdout
+        .take()
+        .expect("a channelled process is spawned with stdout");
+    let stderr = Arc::new(Mutex::new(Stream::default()));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
+    let control = Arc::new(ChannelControl {
+        stop: Mutex::new(Some(stop_tx)),
+        ended: ended_rx,
+        stderr: Arc::clone(&stderr),
+    });
+    let err_pipe = child.stderr.take();
+    let abandoned = Abandoned::new(
+        &writer,
+        &clock,
+        &artifacts,
+        context,
+        process_id,
+        vec![(Arc::clone(&stderr), ArtifactKind::ProcessStderr)],
+    );
+    tokio::spawn(async move {
+        let abandoned = abandoned;
+        let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr)));
+        let (status, exit_code) = tokio::select! {
+            waited = child.wait() => match waited {
+                Ok(exit) => match exit.code() {
+                    Some(code) => (ProcessStatus::Exited, Some(code)),
+                    None => (ProcessStatus::Failed, None),
+                },
+                Err(_) => (ProcessStatus::Failed, None),
+            },
+            _ = stop_rx => {
+                backend.stop(&mut child).await;
+                (ProcessStatus::Cancelled, None)
+            }
+        };
+        let _ = err.await;
+        let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
+        let end = ProcessEnd {
+            status,
+            exit_code,
+            stdout_artifact_id: None,
+            stderr_artifact_id,
+        };
+        abandoned.disarm();
+        record_end(&writer, clock.as_ref(), &context, process_id, end);
+        let _ = ended_tx.send(Some(Ending {
+            status,
+            exit_code,
+            stdout_artifact_id: None,
+            stderr_artifact_id,
+        }));
+    });
+    Channelled {
+        process_id,
+        stdin,
+        stdout,
+        control,
+    }
+}
+
 /// Record that every process a predecessor left running is `LOST`: no
 /// supervisor survived to confirm it. Run when a host starts, before it
 /// launches anything. Returns the processes recorded.
@@ -563,6 +708,85 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>, stream: Arc<Mute
 
 /// Store a stream's retained bytes, if there are any. A failure to store is
 /// logged, not raised: the process has ended either way.
+/// Records a process's end if the task supervising it is dropped before it
+/// does: the async runtime it ran on stopped. The child is killed as it is
+/// dropped (the backend spawns it so), so the process is ended `CANCELLED`, as
+/// a host that stops ends its processes, with what its streams kept. Without
+/// this a process whose supervisor vanished stays `RUNNING` until the next host
+/// start calls it `LOST`, which is later and less true.
+struct Abandoned {
+    armed: Option<AbandonedEnd>,
+}
+
+struct AbandonedEnd {
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+    artifacts: Arc<dyn ArtifactStore>,
+    context: CapabilityContext,
+    process_id: ProcessId,
+    streams: Vec<(Arc<Mutex<Stream>>, ArtifactKind)>,
+}
+
+impl Abandoned {
+    fn new(
+        writer: &Arc<EventWriter>,
+        clock: &Arc<dyn Clock>,
+        artifacts: &Arc<dyn ArtifactStore>,
+        context: CapabilityContext,
+        process_id: ProcessId,
+        streams: Vec<(Arc<Mutex<Stream>>, ArtifactKind)>,
+    ) -> Self {
+        Self {
+            armed: Some(AbandonedEnd {
+                writer: Arc::clone(writer),
+                clock: Arc::clone(clock),
+                artifacts: Arc::clone(artifacts),
+                context,
+                process_id,
+                streams,
+            }),
+        }
+    }
+
+    /// The task is recording the end itself.
+    fn disarm(mut self) {
+        self.armed = None;
+    }
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        let Some(end) = self.armed.take() else {
+            return;
+        };
+        let (mut stdout_artifact_id, mut stderr_artifact_id) = (None, None);
+        for (stream, kind) in &end.streams {
+            let stored = store(stream, kind.clone(), &end.artifacts);
+            if matches!(kind, ArtifactKind::ProcessStdout) {
+                stdout_artifact_id = stored;
+            } else {
+                stderr_artifact_id = stored;
+            }
+        }
+        tracing::warn!(
+            process_id = %end.process_id,
+            "a process's supervisor was dropped; recording it ended"
+        );
+        record_end(
+            &end.writer,
+            end.clock.as_ref(),
+            &end.context,
+            end.process_id,
+            ProcessEnd {
+                status: ProcessStatus::Cancelled,
+                exit_code: None,
+                stdout_artifact_id,
+                stderr_artifact_id,
+            },
+        );
+    }
+}
+
 fn store(
     stream: &Mutex<Stream>,
     kind: ArtifactKind,

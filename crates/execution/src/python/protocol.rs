@@ -1,0 +1,372 @@
+//! The kernel protocol's messages and framing.
+//!
+//! Newline-delimited JSON, one typed envelope per line, under the client
+//! protocol's bound on a frame. Implemented here rather than shared with the
+//! client protocol because this layer does not depend on it; the rules are the same. A
+//! frame this build does not know is a protocol error, not something ignored: the host
+//! and the kernel ship together.
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+/// The protocol version this host speaks. A kernel announcing another major
+/// version is refused.
+pub const PROTOCOL_VERSION: &str = "1.0";
+
+/// The largest frame either side sends, as the client protocol's.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// What the host sends a kernel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToKernel {
+    /// Run code.
+    Execute {
+        /// The execution, by the operation it is.
+        execution_id: String,
+        /// What to run.
+        code: String,
+    },
+    /// Raise `KeyboardInterrupt` in an execution.
+    Interrupt {
+        /// Which.
+        execution_id: String,
+    },
+    /// The result of a host call.
+    HostCallResult {
+        /// Which call.
+        call_id: String,
+        /// Whether it succeeded.
+        ok: bool,
+        /// Its result, when it did.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        /// Why not, when it did not.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<HostCallError>,
+    },
+    /// Save the durable namespace.
+    Snapshot {
+        /// Matches the result.
+        request_id: String,
+        /// The most the document may hold.
+        max_bytes: u64,
+    },
+    /// Part of a document to restore, in order.
+    RestoreChunk {
+        /// Matches the restore.
+        request_id: String,
+        /// The next piece.
+        data: String,
+    },
+    /// Restore the document sent in chunks, dropping variables that hold a
+    /// handle the host did not validate.
+    Restore {
+        /// Matches the chunks and the result.
+        request_id: String,
+        /// Handles to drop, as `[kind, id]`.
+        invalid_handles: Vec<(String, String)>,
+    },
+    /// End.
+    Shutdown,
+}
+
+/// A host call's failure, typed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCallError {
+    /// `denied`, `approval_required`, `not_found`, `invalid_arguments`,
+    /// `unsupported` or `failed`.
+    pub kind: String,
+    /// What happened, bounded.
+    pub message: String,
+}
+
+/// What a kernel sends the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromKernel {
+    /// It started, and says what it is.
+    Hello {
+        /// Its protocol version.
+        protocol: String,
+        /// Its CPython version.
+        runtime_version: String,
+        /// Its package fingerprint.
+        package_fingerprint: String,
+    },
+    /// An execution began.
+    ExecutionStarted {
+        /// Which.
+        execution_id: String,
+    },
+    /// Standard output.
+    Stdout {
+        /// Which execution, if any was running.
+        execution_id: Option<String>,
+        /// The text.
+        text: String,
+    },
+    /// Standard error.
+    Stderr {
+        /// Which execution, if any was running.
+        execution_id: Option<String>,
+        /// The text.
+        text: String,
+    },
+    /// The value of the final expression.
+    ExecutionResult {
+        /// Which execution.
+        execution_id: String,
+        /// Its repr, bounded.
+        repr: String,
+    },
+    /// The execution raised.
+    ExecutionError {
+        /// Which execution.
+        execution_id: String,
+        /// The exception's type.
+        name: String,
+        /// Its message, bounded.
+        message: String,
+        /// Its traceback, bounded.
+        traceback: String,
+    },
+    /// The execution ended.
+    ExecutionCompleted {
+        /// Which execution.
+        execution_id: String,
+        /// `ok`, `error` or `interrupted`.
+        status: String,
+        /// The namespace's bounded catalog.
+        catalog: Catalog,
+    },
+    /// A call to the host.
+    HostCall {
+        /// Matches the result.
+        call_id: String,
+        /// The execution it was made in.
+        execution_id: Option<String>,
+        /// `fs`, `proc` or `artifacts`.
+        service: String,
+        /// The method.
+        method: String,
+        /// Its arguments.
+        arguments: serde_json::Value,
+    },
+    /// Part of a saved document, in order.
+    SnapshotChunk {
+        /// Matches the request.
+        request_id: String,
+        /// The next piece.
+        data: String,
+    },
+    /// A save finished.
+    SnapshotResult {
+        /// Matches the request.
+        request_id: String,
+        /// The names saved.
+        variables: Vec<String>,
+        /// The names skipped, with why.
+        skipped: Vec<WireSkipped>,
+        /// The handles the document names, as `[kind, id]`.
+        handles: Vec<(String, String)>,
+    },
+    /// A restore finished.
+    RestoreResult {
+        /// Matches the request.
+        request_id: String,
+        /// The names restored.
+        restored: Vec<String>,
+        /// The names dropped, with why.
+        dropped: Vec<WireSkipped>,
+        /// Why the document could not be restored at all, if it could not.
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The kernel did not understand a message.
+    ProtocolError {
+        /// What it said.
+        detail: String,
+    },
+}
+
+/// A skipped or dropped variable, as the kernel reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSkipped {
+    /// Its name.
+    pub name: String,
+    /// Its type's name.
+    pub type_name: String,
+    /// `NOT_DURABLE`, `TOO_LARGE`, `UNSERIALIZABLE` or `HANDLE_INVALID`.
+    pub reason: oath_core::kernel::SkipReason,
+}
+
+impl From<WireSkipped> for oath_core::kernel::SkippedVariable {
+    fn from(wire: WireSkipped) -> Self {
+        Self {
+            name: wire.name,
+            type_name: wire.type_name,
+            reason: wire.reason,
+        }
+    }
+}
+
+/// The namespace's bounded catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// At most fifty entries.
+    pub entries: Vec<CatalogEntry>,
+    /// How many names there are in all.
+    pub total: u64,
+}
+
+/// One name in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    /// Its name.
+    pub name: String,
+    /// Its type's name.
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// A short repr.
+    pub repr: String,
+    /// Whether a snapshot keeps it.
+    pub durable: bool,
+}
+
+/// Why the channel failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelError {
+    /// The kernel closed its end.
+    #[error("the kernel closed the channel")]
+    Closed,
+    /// A frame was larger than [`MAX_FRAME_BYTES`].
+    #[error("a frame exceeded {MAX_FRAME_BYTES} bytes")]
+    TooLarge,
+    /// A frame was not a message this host knows.
+    #[error("a frame could not be read: {0}")]
+    Malformed(String),
+    /// Reading or writing failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Reads frames from a kernel.
+#[derive(Debug)]
+pub struct FrameReader {
+    inner: tokio::io::BufReader<tokio::process::ChildStdout>,
+    line: Vec<u8>,
+}
+
+impl FrameReader {
+    /// Over a kernel's standard output.
+    #[must_use]
+    pub fn new(stdout: tokio::process::ChildStdout) -> Self {
+        Self {
+            inner: tokio::io::BufReader::new(stdout),
+            line: Vec::new(),
+        }
+    }
+
+    /// The next frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelError::Closed`] at the end of the stream,
+    /// [`ChannelError::TooLarge`] for a frame past the bound, and
+    /// [`ChannelError::Malformed`] for one that is not a known message.
+    pub async fn read(&mut self) -> Result<FromKernel, ChannelError> {
+        loop {
+            self.line.clear();
+            let read = (&mut self.inner)
+                .take(MAX_FRAME_BYTES as u64 + 1)
+                .read_until(b'\n', &mut self.line)
+                .await?;
+            if read == 0 {
+                return Err(ChannelError::Closed);
+            }
+            if self.line.last() != Some(&b'\n') {
+                if self.line.len() > MAX_FRAME_BYTES {
+                    return Err(ChannelError::TooLarge);
+                }
+                return Err(ChannelError::Closed);
+            }
+            if self.line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            return serde_json::from_slice(&self.line)
+                .map_err(|e| ChannelError::Malformed(e.to_string()));
+        }
+    }
+}
+
+/// Writes frames to a kernel.
+#[derive(Debug)]
+pub struct FrameWriter {
+    inner: tokio::process::ChildStdin,
+}
+
+impl FrameWriter {
+    /// Over a kernel's standard input.
+    #[must_use]
+    pub const fn new(stdin: tokio::process::ChildStdin) -> Self {
+        Self { inner: stdin }
+    }
+
+    /// Send one frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelError::TooLarge`] for a frame past the bound and
+    /// [`ChannelError::Io`] when the kernel cannot be written to.
+    pub async fn write(&mut self, frame: &ToKernel) -> Result<(), ChannelError> {
+        let mut bytes =
+            serde_json::to_vec(frame).map_err(|e| ChannelError::Malformed(e.to_string()))?;
+        if bytes.len() >= MAX_FRAME_BYTES {
+            return Err(ChannelError::TooLarge);
+        }
+        bytes.push(b'\n');
+        self.inner.write_all(&bytes).await?;
+        self.inner.flush().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_have_the_wire_names_the_kernel_uses() {
+        let execute = serde_json::to_value(ToKernel::Execute {
+            execution_id: "operation_1".into(),
+            code: "1+1".into(),
+        })
+        .unwrap();
+        assert_eq!(execute["type"], "execute");
+        let restore = serde_json::to_value(ToKernel::Restore {
+            request_id: "r".into(),
+            invalid_handles: vec![("process".into(), "process_1".into())],
+        })
+        .unwrap();
+        assert_eq!(restore["invalid_handles"][0][0], "process");
+        let hello: FromKernel = serde_json::from_str(
+            r#"{"type":"hello","protocol":"1.0","runtime_version":"3.13.15","package_fingerprint":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(hello, FromKernel::Hello { .. }));
+        let completed: FromKernel = serde_json::from_str(
+            r#"{"type":"execution_completed","execution_id":"e","status":"ok",
+                "catalog":{"entries":[{"name":"x","type":"int","repr":"1","durable":true}],"total":1}}"#,
+        )
+        .unwrap();
+        let FromKernel::ExecutionCompleted { catalog, .. } = completed else {
+            panic!()
+        };
+        assert_eq!(catalog.entries[0].type_name, "int");
+        assert!(
+            serde_json::from_str::<FromKernel>(r#"{"type":"something_else"}"#).is_err(),
+            "an unknown message is an error, not ignored"
+        );
+    }
+}

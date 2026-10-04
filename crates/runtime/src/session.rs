@@ -304,6 +304,8 @@ pub struct InProcessSessionRuntime {
     router: Router,
     workspace_root: WorkspaceRoot,
     supervisor: Arc<ProcessSupervisor>,
+    /// Each session's Python kernel, when the host runs Python.
+    python: Option<crate::kernels::PythonHost>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
 }
@@ -387,7 +389,7 @@ impl InProcessSessionRuntime {
             Arc::clone(&clock),
             Arc::clone(&artifacts),
         ));
-        Ok(Self {
+        let mut built = Self {
             db,
             writer,
             events,
@@ -396,8 +398,27 @@ impl InProcessSessionRuntime {
             router,
             workspace_root,
             supervisor,
+            python: None,
             config,
             policy_warnings,
+        };
+        built.python = built.python_host();
+        Ok(built)
+    }
+
+    /// A kernel host over this runtime's supervisor, when the configuration
+    /// gives Python a data directory.
+    fn python_host(&self) -> Option<crate::kernels::PythonHost> {
+        self.config.python_data_dir.as_ref().map(|data_dir| {
+            crate::kernels::PythonHost::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.writer),
+                Arc::clone(&self.artifacts),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.supervisor),
+                self.workspace_root.path().to_path_buf(),
+                Some(data_dir.clone()),
+            )
         })
     }
 
@@ -421,6 +442,8 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.clock),
             Arc::clone(&self.artifacts),
         ));
+        // Built before any session ran, so no kernel is lost by this.
+        self.python = self.python_host();
         self
     }
 
@@ -665,6 +688,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             limits: self.config.limits,
             cancellation,
             approvals: &approvals,
+            python: self.python.as_ref(),
         };
         runner
             .run(&handle, task, state, instruction, trigger.id)
@@ -717,6 +741,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             limits: self.config.limits,
             cancellation,
             approvals: &approvals,
+            python: self.python.as_ref(),
         };
         runner.resume(&handle, resumption).await
     }
@@ -758,6 +783,11 @@ impl SessionRuntime for InProcessSessionRuntime {
     }
 
     async fn shutdown(&self) {
+        // Kernels first: each is a process the supervisor holds, and each is
+        // asked to end, and recorded `SHUTDOWN`, before processes are stopped.
+        if let Some(python) = &self.python {
+            python.shutdown().await;
+        }
         self.supervisor.shutdown().await;
     }
 

@@ -686,9 +686,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 println!("granted: {}", names.join(", "));
             }
 
-            let outcome = block_on(runtime.prompt(*session, instruction, Cancellation::new()));
             // This host ends with the command: what it started ends with it.
-            shut_down(&runtime);
+            let outcome = run_then_shut_down(
+                &runtime,
+                runtime.prompt(*session, instruction, Cancellation::new()),
+            );
             report_turn(&outcome?, *session)
         }
 
@@ -739,8 +741,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            let outcome = block_on(runtime.resume(*session, Cancellation::new()));
-            shut_down(&runtime);
+            let outcome =
+                run_then_shut_down(&runtime, runtime.resume(*session, Cancellation::new()));
             report_turn(&outcome?, *session)
         }
 
@@ -885,11 +887,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 Some(endpoint) => endpoint,
                 None => default_endpoint(cli)?,
             };
-            let config = oath_daemon::DaemonConfig::new(
-                endpoint.clone(),
-                data_dir,
-                runtime_config(&run.workspace, required_model(run)?, &run.allow)?,
-            );
+            // Python's runtime lives beside the host's other state.
+            let runtime = runtime_config(&run.workspace, required_model(run)?, &run.allow)?
+                .with_python(&data_dir);
+            let config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
                 let daemon = oath_daemon::Daemon::open(&config)?;
@@ -1227,7 +1228,7 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     let model = model_source(run)?.unwrap_or(ModelSource::Scripted {
         script: "{\"turns\":[]}".to_owned(),
     });
-    let config = runtime_config(&run.workspace, model, &run.allow)?;
+    let config = runtime_config(&run.workspace, model, &run.allow)?.with_python(&data_dir);
 
     // Before any session runs, as the daemon does.
     oath_runtime::workspaces::recover_workspaces(
@@ -1256,13 +1257,22 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     Ok(runtime)
 }
 
-/// End what an in-process host holds, recording each end, before the
-/// command exits.
-fn shut_down(runtime: &InProcessSessionRuntime) {
-    let _ = block_on(async {
+/// Run a turn, then end what the in-process host holds, recording each end,
+/// before the command exits.
+///
+/// One async runtime for both: what the turn started (a kernel, a
+/// long-running process) is supervised by tasks on the runtime it started on,
+/// and a shutdown on another would find them gone rather than ask them to end.
+fn run_then_shut_down<T>(
+    runtime: &InProcessSessionRuntime,
+    turn: impl std::future::Future<Output = oath_runtime::RuntimeResult<T>>,
+) -> Result<T, CliError> {
+    block_on(async {
+        let outcome = turn.await;
         runtime.shutdown().await;
-        Ok::<(), oath_runtime::RuntimeError>(())
-    });
+        Ok(outcome)
+    })?
+    .map_err(CliError::Runtime)
 }
 
 fn print_python(runtime: &oath_runtime::python::Runtime) {

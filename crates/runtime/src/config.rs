@@ -89,6 +89,10 @@ pub struct RuntimeConfig {
     /// nothing from the machine it runs on; the hosts that serve a person ask
     /// for [`crate::policy_files::PolicyDirectories::host`].
     pub policy_directories: crate::policy_files::PolicyDirectories,
+    /// Where the managed Python runtime is provisioned, the host's data
+    /// directory. `None` for a runtime that runs no Python: a `python.execute`
+    /// then fails, saying so.
+    pub python_data_dir: Option<PathBuf>,
 }
 
 impl RuntimeConfig {
@@ -106,7 +110,15 @@ impl RuntimeConfig {
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
+            python_data_dir: None,
         }
+    }
+
+    /// Run Python, with the managed runtime provisioned under `data_dir`.
+    #[must_use]
+    pub fn with_python(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.python_data_dir = Some(data_dir.into());
+        self
     }
 
     /// Read policy rules from `directories` when the runtime is built.

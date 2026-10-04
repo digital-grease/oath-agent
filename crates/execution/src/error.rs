@@ -211,6 +211,33 @@ impl CapabilityError {
     pub const fn is_denial(&self) -> bool {
         matches!(self, Self::Denied { .. })
     }
+
+    /// The kind a Python host call reports this, so code in the kernel can catch
+    /// what it means.
+    ///
+    /// Anything that kept the call out of bounds it may not cross is `denied`,
+    /// whether a grant or the sandbox drew the bound.
+    #[must_use]
+    pub const fn sdk_kind(&self) -> &'static str {
+        match self {
+            Self::Denied { .. }
+            | Self::NotAuthorized { .. }
+            | Self::PathOutsideWorkspace { .. }
+            | Self::ProtectedPath { .. }
+            | Self::SandboxDenied { .. } => "denied",
+            Self::ApprovalRequired { .. } => "approval_required",
+            Self::PathNotFound { .. } => "not_found",
+            Self::InvalidArguments { .. }
+            | Self::StaleRevision { .. }
+            | Self::PatchConflict { .. } => "invalid_arguments",
+            Self::Unsupported { .. } | Self::UnsupportedOperation { .. } => "unsupported",
+            Self::ProcessFailed { .. }
+            | Self::Timeout { .. }
+            | Self::Cancelled
+            | Self::Storage(_)
+            | Self::Io { .. } => "failed",
+        }
+    }
 }
 
 /// The result of a capability call.

@@ -21,16 +21,27 @@ use crate::error::RuntimeResult;
 
 /// Record every process a previous host left running as `LOST`: nothing
 /// supervised it once its host stopped. Run when a host starts, before it
-/// launches anything. Returns how many it recorded.
+/// launches anything. Returns how many processes it recorded.
+///
+/// Kernels first: a kernel the previous host ran is ended `HOST_LOST`
+/// before its process is recorded `LOST`, so the kernel's end is never later in
+/// the ledger than its process's.
 ///
 /// # Errors
 ///
-/// Returns the store's error if the processes cannot be read.
+/// Returns the store's error if the kernels or processes cannot be read.
 pub fn recover_processes(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
 ) -> RuntimeResult<usize> {
+    let kernels = crate::kernels::recover_kernels(db, writer, clock)?;
+    if kernels > 0 {
+        tracing::info!(
+            count = kernels,
+            "recorded kernels a previous host left as lost"
+        );
+    }
     let lost = oath_execution::background::recover_processes(db, writer, clock)?;
     if !lost.is_empty() {
         tracing::info!(

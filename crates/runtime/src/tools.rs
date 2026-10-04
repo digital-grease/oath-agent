@@ -23,12 +23,17 @@
 //! task-state change, and a model that cannot see the tool cannot use it. The
 //! design adds the long-running process tools and the artifact tools.
 //!
-//! `python.execute`, `agents.delegate`, and `memory.propose` are deliberately
-//! **not** offered. Their subsystems do not exist, and advertising a tool whose
-//! call cannot be honoured would teach a model to make requests that always
-//! fail. The loop still interprets them if a model calls one anyway
-//! ([`crate::action`]), which is the difference between "not offered" and "not
-//! understood".
+//! `python.execute` is offered by a host that runs Python
+//! ([`ToolCatalog::python_descriptor`]); the loop runs it against the session's
+//! kernel rather than through [`ToolCatalog::execute`], because a kernel is the
+//! runtime's and its host calls are journaled as operations of their own. Its
+//! authority is decided here like any other call's.
+//!
+//! `agents.delegate` and `memory.propose` are deliberately **not** offered.
+//! Their subsystems do not exist, and advertising a tool whose call cannot be
+//! honoured would teach a model to make requests that always fail. The loop
+//! still interprets them if a model calls one anyway ([`crate::action`]), which
+//! is the difference between "not offered" and "not understood".
 
 use std::sync::Arc;
 
@@ -84,6 +89,12 @@ pub struct ToolOutcome {
     /// Not a refusal: "ask" apart from "no". A runtime that can wait holds the
     /// call and raises an approval for it rather than recording this outcome.
     pub approval_required: Option<oath_core::capability::Capability>,
+    /// The result as a structured value, for a Python host call: what the SDK
+    /// returns to the code that called it. Never sent to the model.
+    pub value: Option<serde_json::Value>,
+    /// What kind of failure this was, as a Python host call reports it, when it
+    /// failed.
+    pub error_kind: Option<&'static str>,
 }
 
 impl ToolOutcome {
@@ -378,6 +389,35 @@ impl ToolCatalog {
         ]
     }
 
+    /// `python.execute`, offered by a host that runs Python.
+    #[must_use]
+    pub fn python_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "python.execute".into(),
+            description: "Run Python in this session's persistent kernel. Variables persist \
+                          between runs, and durable ones survive a restart. The `oath` \
+                          package reaches the workspace and processes under the same \
+                          authority as the direct tools: `await oath.fs.read(path)`, \
+                          `await oath.proc.run([...])`, `await oath.proc.start([...])`. \
+                          Top-level `await` works. Each result ends with a catalog of the \
+                          namespace."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["code"],
+                "additionalProperties": false,
+                "properties": {
+                    "code": { "type": "string" },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PYTHON_TIMEOUT_MS
+                    }
+                }
+            }),
+        }
+    }
+
     /// Whether `name` is a tool this catalogue offers.
     #[must_use]
     pub fn offers(name: &str) -> bool {
@@ -473,6 +513,15 @@ impl ToolCatalog {
                         PreparedRequest::ArtifactSearch(request),
                     ))
                 }),
+                // Running Python is running a process.
+                "python.execute" => parse::<PythonRequest>(&call.arguments)
+                    .and_then(PythonRequest::checked)
+                    .and_then(|request| {
+                        Ok((
+                            self.process.authorize_exec(context)?,
+                            PreparedRequest::Python(request),
+                        ))
+                    }),
                 other => Err(CapabilityError::UnsupportedOperation {
                     detail: format!("`{other}` is not a tool this build offers"),
                 }),
@@ -517,9 +566,40 @@ impl ToolCatalog {
                 artifacts: success.artifacts,
                 denied: false,
                 approval_required: None,
+                value: success.value,
+                error_kind: None,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
+    }
+
+    /// The workspace access the session's kernel runs with, under a prepared
+    /// `python.execute`'s authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns the capability's error when the authorization does not cover
+    /// running a process, or the call is not `python.execute`.
+    pub fn python_access(
+        &self,
+        prepared: &PreparedCall,
+    ) -> Result<oath_execution::WorkspaceAccess, CapabilityError> {
+        if prepared.python().is_none() {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!("`{}` is not a Python execution", prepared.call.name),
+            });
+        }
+        self.process.python_access(&prepared.authorization)
+    }
+
+    /// A refused or failed call's outcome, for a call the loop runs itself.
+    #[must_use]
+    pub fn failed(
+        operation_id: OperationId,
+        call: &ToolCall,
+        error: &CapabilityError,
+    ) -> ToolOutcome {
+        failure(operation_id, call, error)
     }
 
     async fn run(
@@ -544,7 +624,7 @@ impl ToolCatalog {
                 if content.truncated {
                     rendered.push_str("… truncated; ask for a line range\n");
                 }
-                Ok(Success::text(rendered))
+                Ok(Success::text(rendered).with_value(&content))
             }
             PreparedRequest::Search(request) => {
                 let results = self
@@ -560,7 +640,7 @@ impl ToolCatalog {
                 for hit in &results.hits {
                     rendered.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
                 }
-                Ok(Success::text(rendered))
+                Ok(Success::text(rendered).with_value(&results))
             }
             PreparedRequest::Patch(request) => {
                 let outcome = self
@@ -578,7 +658,9 @@ impl ToolCatalog {
                 Ok(Success {
                     observation: rendered,
                     artifacts: outcome.diff_artifact_id.into_iter().collect(),
-                })
+                    value: None,
+                }
+                .with_value(&outcome))
             }
             PreparedRequest::Exec(request) => {
                 let outcome = self
@@ -600,7 +682,9 @@ impl ToolCatalog {
                 Ok(Success {
                     observation: rendered,
                     artifacts,
-                })
+                    value: None,
+                }
+                .with_value(&outcome))
             }
             PreparedRequest::Start(request) => {
                 let started = self
@@ -610,7 +694,8 @@ impl ToolCatalog {
                 Ok(Success::text(format!(
                     "started {} as {}; read its output with process.read",
                     started.program, started.process_id
-                )))
+                ))
+                .with_value(&started))
             }
             PreparedRequest::Control(control) => {
                 let outcome = self
@@ -619,13 +704,19 @@ impl ToolCatalog {
                     .await?;
                 Ok(render_control(outcome))
             }
+            PreparedRequest::Python(_) => Err(CapabilityError::UnsupportedOperation {
+                detail: "`python.execute` runs in the session's kernel, which the loop holds"
+                    .to_owned(),
+            }),
             PreparedRequest::ArtifactRead(request) => {
                 let lines = self.artifacts.read_authorized(authorization, &request)?;
-                Ok(Success::text(render_lines(request.artifact_id, &lines)))
+                Ok(Success::text(render_lines(request.artifact_id, &lines))
+                    .with_value(&lines_value(request.artifact_id, &lines)))
             }
             PreparedRequest::ArtifactSearch(request) => {
                 let lines = self.artifacts.search_authorized(authorization, &request)?;
-                Ok(Success::text(render_lines(request.artifact_id, &lines)))
+                Ok(Success::text(render_lines(request.artifact_id, &lines))
+                    .with_value(&lines_value(request.artifact_id, &lines)))
             }
         }
     }
@@ -687,18 +778,43 @@ fn render_control(outcome: ControlOutcome) -> Success {
                     rendered.push_str(&stream.text);
                 }
             }
+            let value = serde_json::json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                "status": report_value(&report),
+            });
             Success {
                 observation: rendered,
                 artifacts: report.artifacts,
+                value: Some(value),
             }
         }
         ControlOutcome::Written => Success::text("written"),
         ControlOutcome::Signalled => Success::text("signalled"),
         ControlOutcome::Report(report) => Success {
             observation: describe(&report),
+            value: Some(report_value(&report)),
             artifacts: report.artifacts,
         },
     }
+}
+
+/// A held process's report, as a host call returns it.
+fn report_value(report: &oath_execution::background::Report) -> serde_json::Value {
+    serde_json::json!({
+        "process_id": report.process_id,
+        "program": report.program,
+        "status": report.status,
+        "exit_code": report.exit_code,
+        "stdout_total": report.stdout_total,
+        "stderr_total": report.stderr_total,
+        "artifacts": report.artifacts,
+    })
+}
+
+/// Artifact lines, as a host call returns them.
+fn lines_value(artifact_id: ArtifactId, lines: &[ArtifactLine]) -> serde_json::Value {
+    serde_json::json!({ "artifact_id": artifact_id, "lines": lines })
 }
 
 /// Artifact lines, numbered, for the model.
@@ -728,6 +844,56 @@ impl PreparedCall {
     pub const fn authorization(&self) -> &Authorization {
         &self.authorization
     }
+
+    /// The code to run, when the call is `python.execute`.
+    #[must_use]
+    pub const fn python(&self) -> Option<&PythonRequest> {
+        match &self.request {
+            PreparedRequest::Python(request) => Some(request),
+            _ => None,
+        }
+    }
+}
+
+/// The longest a Python execution may run: as long as `exec` may.
+pub const MAX_PYTHON_TIMEOUT_MS: u64 = oath_execution::capability::process::MAX_TIMEOUT_MS;
+
+/// How long a Python execution may run when the call does not say: ten
+/// minutes.
+///
+/// **Provisional**: long enough for a test suite, short enough that a runaway
+/// loop ends inside a turn. A timeout interrupts the code; it does not end the
+/// kernel.
+pub const DEFAULT_PYTHON_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
+/// A `python.execute` call's arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PythonRequest {
+    /// The code.
+    pub code: String,
+    /// How long it may run, in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+impl PythonRequest {
+    fn checked(self) -> Result<Self, CapabilityError> {
+        match self.timeout_ms {
+            Some(0) => Err(CapabilityError::InvalidArguments {
+                detail: "timeout_ms must be at least 1".to_owned(),
+            }),
+            Some(ms) if ms > MAX_PYTHON_TIMEOUT_MS => Err(CapabilityError::InvalidArguments {
+                detail: format!("timeout_ms must be at most {MAX_PYTHON_TIMEOUT_MS}"),
+            }),
+            _ => Ok(self),
+        }
+    }
+
+    /// How long it may run.
+    #[must_use]
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(DEFAULT_PYTHON_TIMEOUT_MS))
+    }
 }
 
 /// A parsed call, by tool.
@@ -741,6 +907,7 @@ enum PreparedRequest {
     Control(ProcessControl),
     ArtifactRead(ArtifactReadRequest),
     ArtifactSearch(ArtifactSearchRequest),
+    Python(PythonRequest),
 }
 
 /// The outcome of a call that could not complete.
@@ -758,12 +925,15 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
             CapabilityError::ApprovalRequired { capability } => Some(capability.clone()),
             _ => None,
         },
+        value: None,
+        error_kind: Some(error.sdk_kind()),
     }
 }
 
 struct Success {
     observation: String,
     artifacts: Vec<ArtifactId>,
+    value: Option<serde_json::Value>,
 }
 
 impl Success {
@@ -771,7 +941,13 @@ impl Success {
         Self {
             observation: observation.into(),
             artifacts: Vec::new(),
+            value: None,
         }
+    }
+
+    fn with_value(mut self, value: &impl serde::Serialize) -> Self {
+        self.value = serde_json::to_value(value).ok();
+        self
     }
 }
 

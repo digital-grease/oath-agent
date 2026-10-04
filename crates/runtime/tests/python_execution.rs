@@ -1,0 +1,480 @@
+//! `python.execute` through the agent loop, in a real kernel in a real sandbox.
+//!
+//! The managed runtime is provisioned once into the shared test target
+//! directory, where the execution layer's tests provision it too. Like those,
+//! these fail rather than skip when it cannot be provisioned.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use oath_core::event::{DomainEvent, EventEnvelope};
+use oath_core::ids::SessionId;
+use oath_core::kernel::{KernelEndReason, KernelStatus};
+use oath_core::operation::OperationStatus;
+use oath_core::session::LoopOutcome;
+use oath_core::time::{FixedClock, Timestamp};
+use oath_runtime::{
+    Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
+    tool_capabilities,
+};
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::{kernel, operation};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
+
+/// Where the managed runtime lives for every test in the workspace.
+fn python_data() -> PathBuf {
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&data)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    data
+}
+
+struct Lab {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<FixedClock>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("src/lib.rs"),
+            "pub fn answer() -> u8 { 42 }\n",
+        )
+        .unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        Self {
+            dir,
+            db,
+            writer,
+            artifacts,
+            clock,
+        }
+    }
+
+    fn config(&self, turns: &[serde_json::Value], grants: Vec<&str>) -> RuntimeConfig {
+        RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(grants)
+        .unwrap()
+    }
+
+    /// A runtime that runs Python, driven by `turns`.
+    fn runtime(&self, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+        self.build(
+            self.config(turns, tool_capabilities())
+                .with_python(python_data()),
+        )
+    }
+
+    fn build(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::for_session(session_id))
+            .unwrap()
+    }
+
+    fn count(&self, session_id: SessionId, event_type: &str) -> usize {
+        self.events(session_id)
+            .iter()
+            .filter(|e| e.event_type.as_str() == event_type)
+            .count()
+    }
+
+    /// Every completed operation's observation, in order.
+    fn observations(&self, session_id: SessionId) -> Vec<String> {
+        self.events(session_id)
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::OperationCompleted(completed) => {
+                    Some(format!("{:?}", completed.observation))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn python(call_id: &str, code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": call_id, "name": "python.execute",
+                    "arguments": serde_json::json!({ "code": code }).to_string() }]
+    })
+}
+
+fn text(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
+    })
+}
+
+#[test]
+fn a_variable_one_execution_sets_is_there_for_the_next() {
+    // One kernel per session, kept between executions, its namespace saved
+    // after each.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python("1", "x = 41"),
+        python("2", "x + 1"),
+        text("x + 1 is 42"),
+    ]);
+    let session_id = block_on(runtime.create_session("count")).unwrap();
+    // The turn and the shutdown on one async runtime, as a host runs them.
+    let outcome = block_on(async {
+        let outcome = runtime
+            .prompt(session_id, "add one", Cancellation::new())
+            .await;
+        runtime.shutdown().await;
+        outcome
+    })
+    .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+
+    let observations = lab.observations(session_id);
+    assert_eq!(observations.len(), 2, "{observations:?}");
+    assert!(
+        observations[1].contains("result: 42"),
+        "{}",
+        observations[1]
+    );
+    assert!(
+        observations[0].contains("x: int = 41"),
+        "the catalog ends each result: {}",
+        observations[0]
+    );
+    assert_eq!(
+        lab.count(session_id, "kernel.started"),
+        1,
+        "one kernel, kept"
+    );
+    assert_eq!(lab.count(session_id, "kernel.snapshot.created"), 2);
+
+    let reader = lab.db.reader().unwrap();
+    assert!(
+        kernel::running_for_session(&reader, session_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lab.count(session_id, "kernel.ended"), 1);
+    let ended = kernel::latest_snapshot_for_session(&reader, session_id)
+        .unwrap()
+        .expect("saved");
+    let record = kernel::get(&reader, ended.kernel_id).unwrap().unwrap();
+    assert_eq!(record.end_reason, Some(KernelEndReason::Shutdown));
+    let process = oath_store::repository::process::get(&reader, record.process_id)
+        .unwrap()
+        .unwrap();
+    // Asked to end, it ended on its own.
+    assert_eq!(process.status, oath_core::process::ProcessStatus::Exited);
+    assert_eq!(process.exit_code, Some(0));
+}
+
+#[test]
+fn a_restarted_host_restores_the_namespace_into_a_new_kernel() {
+    // The latest save is restored when a later kernel starts, and a kernel does
+    // not outlive its host.
+    let lab = Lab::new();
+    let first = lab.runtime(&[python("1", "x = 41"), text("set")]);
+    let session_id = block_on(first.create_session("count")).unwrap();
+    block_on(first.prompt(session_id, "set x", Cancellation::new())).unwrap();
+    // Dropped without a shutdown, as a host that crashed is.
+    drop(first);
+
+    oath_runtime::workspaces::recover_processes(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap();
+    let ended: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::KernelEnded(ended) => Some(ended.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, vec![KernelEndReason::HostLost]);
+    // Its process ended with the async runtime that supervised it, and was
+    // recorded so, not left running for recovery to guess at.
+    let reader = lab.db.reader().unwrap();
+    let lost = kernel::latest_snapshot_for_session(&reader, session_id)
+        .unwrap()
+        .unwrap();
+    let lost = kernel::get(&reader, lost.kernel_id).unwrap().unwrap();
+    let process = oath_store::repository::process::get(&reader, lost.process_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(process.status, oath_core::process::ProcessStatus::Cancelled);
+    drop(reader);
+
+    let second = lab.runtime(&[python("2", "x + 1"), text("42")]);
+    block_on(second.prompt(session_id, "add one", Cancellation::new())).unwrap();
+    let observations = lab.observations(session_id);
+    let last = observations.last().unwrap();
+    assert!(last.contains("result: 42"), "{last}");
+    assert!(last.contains("1 variable(s) restored"), "{last}");
+    assert_eq!(lab.count(session_id, "kernel.restored"), 1);
+    assert_eq!(lab.count(session_id, "kernel.started"), 2);
+
+    let reader = lab.db.reader().unwrap();
+    let running = kernel::running_for_session(&reader, session_id)
+        .unwrap()
+        .expect("the second host's kernel runs");
+    assert_eq!(running.status, KernelStatus::Running);
+    assert!(running.restored_from_snapshot_id.is_some());
+    block_on(second.shutdown());
+}
+
+#[test]
+fn an_sdk_call_is_an_operation_caused_by_the_execution() {
+    // Each SDK call is its own operation, authorized by the capability the
+    // direct tool uses, caused by the execution.
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python(
+            "1",
+            "import oath\nr = await oath.fs.read('src/lib.rs')\nr['lines'][0]['text']",
+        ),
+        text("read"),
+    ]);
+    let session_id = block_on(runtime.create_session("read")).unwrap();
+    block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
+
+    let observations = lab.observations(session_id);
+    let execution = observations
+        .iter()
+        .find(|o| o.contains("kernel "))
+        .expect("the execution completed");
+    assert!(execution.contains("answer() -> u8 { 42 }"), "{execution}");
+    assert!(execution.contains("1 host call(s)"), "{execution}");
+
+    let events = lab.events(session_id);
+    let started = |kind: &str| {
+        events
+            .iter()
+            .find(|e| matches!(&e.payload, DomainEvent::OperationStarted(s) if s.kind == kind))
+            .unwrap_or_else(|| panic!("{kind} started"))
+            .clone()
+    };
+    let execution_started = started("python.execute");
+    let read_requested = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload, DomainEvent::ToolCallRequested(r) if r.tool_name == "inspect.file")
+        })
+        .expect("the SDK call was requested");
+    assert_eq!(read_requested.causation_id, Some(execution_started.id));
+    let DomainEvent::ToolCallRequested(requested) = &read_requested.payload else {
+        unreachable!()
+    };
+    let read = operation::get(&lab.db.reader().unwrap(), requested.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.status, OperationStatus::Completed);
+    // Both are in the ledger, the read completing inside the execution.
+    assert_eq!(observations.len(), 2, "{observations:?}");
+    assert!(
+        observations[0].contains("src/lib.rs (1 lines"),
+        "{observations:?}"
+    );
+    block_on(runtime.shutdown());
+}
+
+#[test]
+fn an_sdk_call_authority_refuses_raises_capability_denied_in_python() {
+    // Python has no privilege a direct tool lacks. Without `filesystem.read`,
+    // the SDK's read is refused, typed.
+    let lab = Lab::new();
+    let runtime = lab.build(
+        lab.config(
+            &[
+                python(
+                    "1",
+                    "import oath\ntry:\n    await oath.fs.read('src/lib.rs')\n    said = 'read'\n\
+                     except oath.CapabilityDenied:\n    said = 'denied'\nsaid",
+                ),
+                text("refused"),
+            ],
+            vec!["process.exec"],
+        )
+        .with_python(python_data()),
+    );
+    let session_id = block_on(runtime.create_session("read")).unwrap();
+    block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
+
+    let observations = lab.observations(session_id);
+    assert!(
+        observations.iter().any(|o| o.contains("result: 'denied'")),
+        "{observations:?}"
+    );
+    assert!(
+        lab.count(session_id, "capability.denied") >= 1,
+        "the refusal is recorded by the broker, as a direct tool's is"
+    );
+    block_on(runtime.shutdown());
+}
+
+#[test]
+fn python_is_refused_without_process_exec() {
+    // Running Python is `process.exec`. No grant, no kernel.
+    let lab = Lab::new();
+    let runtime = lab.build(
+        lab.config(&[python("1", "1 + 1"), text("no")], vec!["filesystem.read"])
+            .with_python(python_data()),
+    );
+    let session_id = block_on(runtime.create_session("run")).unwrap();
+    block_on(runtime.prompt(session_id, "run", Cancellation::new())).unwrap();
+    assert_eq!(lab.count(session_id, "kernel.started"), 0);
+    assert!(lab.count(session_id, "capability.denied") >= 1);
+}
+
+#[test]
+fn a_host_without_python_neither_offers_nor_runs_it() {
+    // An unconfigured host says so rather than failing as if Python broke.
+    let lab = Lab::new();
+    let runtime = lab.build(lab.config(&[python("1", "1 + 1"), text("no")], tool_capabilities()));
+    let session_id = block_on(runtime.create_session("run")).unwrap();
+    let outcome = block_on(runtime.prompt(session_id, "run", Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(lab.count(session_id, "kernel.started"), 0);
+    assert_eq!(lab.count(session_id, "operation.started"), 0);
+}
+
+#[test]
+fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
+    // Code stopped part way did an unknown part of its work. The interrupt
+    // reaches the code, not the kernel.
+    let lab = Lab::new();
+    let slow = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
+                    "arguments": serde_json::json!({
+                        "code": "kept = 7\nwhile True:\n    pass",
+                        "timeout_ms": 300
+                    }).to_string() }]
+    });
+    let runtime = lab.runtime(&[slow, python("2", "kept * 6"), text("done")]);
+    let session_id = block_on(runtime.create_session("spin")).unwrap();
+    block_on(runtime.prompt(session_id, "spin", Cancellation::new())).unwrap();
+
+    let failed: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationFailed(failed) => Some(failed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].status, OperationStatus::Unknown);
+    assert!(failed[0].error.contains("timeout"), "{:?}", failed[0]);
+    let observations = lab.observations(session_id);
+    assert!(
+        observations.last().unwrap().contains("result: 42"),
+        "the same kernel ran on: {observations:?}"
+    );
+    assert_eq!(lab.count(session_id, "kernel.started"), 1);
+    block_on(runtime.shutdown());
+}
+
+#[test]
+fn an_sdk_call_that_needs_approval_fails_typed_and_holds_nothing() {
+    // An execution cannot wait for a person, so a call that needs an approval
+    // is not held; it raises `ApprovalRequired` in the code, and no question is
+    // raised behind the model's back.
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+        ResourceMatch,
+    };
+    use oath_core::event::{NewEvent, PolicyRuleCreated, StreamRef};
+    use oath_core::time::Clock;
+    use oath_store::StateMutation;
+
+    let lab = Lab::new();
+    let rule = PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::RequireApproval,
+        matcher: PolicyMatcher::Capability {
+            capability: "filesystem.read".parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+
+    let runtime = lab.runtime(&[
+        python(
+            "1",
+            "import oath\ntry:\n    await oath.fs.read('src/lib.rs')\n    said = 'read'\n\
+             except oath.ApprovalRequired:\n    said = 'ask first'\nsaid",
+        ),
+        text("needs approval"),
+    ]);
+    let session_id = block_on(runtime.create_session("read")).unwrap();
+    let outcome = block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "nothing waits");
+    let observations = lab.observations(session_id);
+    assert!(
+        observations
+            .iter()
+            .any(|o| o.contains("result: 'ask first'")),
+        "{observations:?}"
+    );
+    assert_eq!(lab.count(session_id, "approval.requested"), 0);
+    block_on(runtime.shutdown());
+}

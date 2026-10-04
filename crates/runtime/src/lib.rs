@@ -43,6 +43,7 @@ pub mod config;
 pub mod error;
 pub mod eval;
 pub mod host_commands;
+pub mod kernels;
 pub mod policy_files;
 pub mod python;
 pub mod session;

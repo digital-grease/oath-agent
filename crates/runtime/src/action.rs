@@ -85,22 +85,29 @@ impl HarnessAction {
 
     /// Whether this build can carry the action out.
     ///
-    /// Three of the five belong to subsystems later milestones deliver. They are
+    /// Two of the five belong to subsystems later milestones deliver. They are
     /// still *interpreted* here, because the interpretation layer is what
     /// owns and a model that calls `memory.propose` should be told the tool is
     /// unavailable rather than have its call silently treated as an ordinary
     /// one.
+    ///
+    /// A Python execution is available in this build; whether a given host
+    /// runs Python is the host's to say, and the loop says it.
     #[must_use]
     pub const fn is_available(&self) -> bool {
-        matches!(self, Self::DirectToolCall(_) | Self::TaskStateProposal(_))
+        matches!(
+            self,
+            Self::DirectToolCall(_) | Self::PythonExecutionRequest(_) | Self::TaskStateProposal(_)
+        )
     }
 
     /// Which milestone delivers the subsystem this action needs.
     #[must_use]
     pub const fn awaited_milestone(&self) -> Option<&'static str> {
         match self {
-            Self::DirectToolCall(_) | Self::TaskStateProposal(_) => None,
-            Self::PythonExecutionRequest(_) => Some("a later version, persistent Python"),
+            Self::DirectToolCall(_)
+            | Self::PythonExecutionRequest(_)
+            | Self::TaskStateProposal(_) => None,
             Self::AgentDelegationRequest(_) => Some("a later version, child agents"),
             Self::MemoryProposal(_) => Some("a later version, native memory"),
         }
@@ -351,9 +358,16 @@ mod tests {
         // The interpretation layer is; the subsystems are not. A model calling
         // `memory.propose` gets told the tool is unavailable, which is a
         // different thing from having its call misread.
+        let memory = interpret_call(&call("memory.propose"));
+        assert!(!memory.is_available());
+        assert!(memory.awaited_milestone().unwrap().contains("memory"));
+
+        // Delivered persistent Python: interpreted as its own action, and
+        // available.
         let python = interpret_call(&call("python.execute"));
-        assert!(!python.is_available());
-        assert!(python.awaited_milestone().unwrap().contains("Python"));
+        assert!(matches!(python, HarnessAction::PythonExecutionRequest(_)));
+        assert!(python.is_available());
+        assert_eq!(python.awaited_milestone(), None);
 
         let update = interpret_call(&call("task.update"));
         assert!(update.is_available());

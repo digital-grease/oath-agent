@@ -45,6 +45,8 @@ use oath_core::operation::{Operation, OperationStatus};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
 use oath_core::task::{Task, TaskConstraint, TaskConstraintStatus, TaskState, TaskStatus};
 use oath_core::time::Clock;
+use oath_execution::python::kernel::{Execution, HostCallHandler, Interrupted};
+use oath_execution::python::protocol::HostCallError;
 use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
 use oath_inference::contract::InferenceRequest;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
@@ -209,6 +211,9 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) cancellation: Cancellation,
     /// Where a call that needs a principal's answer raises its question.
     pub(crate) approvals: &'a oath_execution::ApprovalDesk,
+    /// The host's Python kernels, when it runs Python. Without one,
+    /// `python.execute` is neither offered nor run.
+    pub(crate) python: Option<&'a crate::kernels::PythonHost>,
 }
 
 /// State carried between iterations of one turn.
@@ -657,6 +662,8 @@ impl TurnRunner<'_> {
                     artifacts: Vec::new(),
                     denied: true,
                     approval_required: None,
+                    value: None,
+                    error_kind: Some("denied"),
                 };
                 if let Err(reason) =
                     self.record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -973,7 +980,7 @@ impl TurnRunner<'_> {
                 compiled.context.clone(),
                 route.reasoning_effort,
             )
-            .with_tools(ToolCatalog::descriptors());
+            .with_tools(self.offered_tools());
             if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
                 (&progress.output_contract, mechanism)
             {
@@ -1267,7 +1274,15 @@ impl TurnRunner<'_> {
                     summary.every_action_refused = false;
                     summary.made_progress |= !refused;
                 }
-                HarnessAction::DirectToolCall(call) => {
+                HarnessAction::DirectToolCall(call)
+                | HarnessAction::PythonExecutionRequest(call)
+                    if matches!(action, HarnessAction::DirectToolCall(_))
+                        || self.python.is_some() =>
+                {
+                    // A Python execution is one tool call against the budget,
+                    // whatever host calls it makes. **Provisional**: its host
+                    // calls are journaled as operations each, and a budget on
+                    // them waits for the budgets later milestones.
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     let Some(outcome) = self.run_tool(handle, turn_id, progress, call).await?
                     else {
@@ -1304,19 +1319,22 @@ impl TurnRunner<'_> {
                     // which rolled the transaction back and killed the turn
                     // before `turn.completed` was written. One ordinary model
                     // output left the turn `RUNNING` forever.
-                    let detail = unavailable
-                        .awaited_milestone()
-                        .unwrap_or("a later milestone");
                     let call = unavailable.call();
                     summary.every_action_refused = false;
-                    progress.observations.push(situation::observation_fragment(
-                        format!("tool:{}", call.name),
-                        &format!(
+                    let said = match unavailable.awaited_milestone() {
+                        Some(detail) => format!(
                             "`{}` is a {} action and is not available in this build; \
                              it arrives with {detail}",
                             call.name,
                             unavailable.name()
                         ),
+                        None => {
+                            format!("`{}` is not available: this host runs no Python", call.name)
+                        }
+                    };
+                    progress.observations.push(situation::observation_fragment(
+                        format!("tool:{}", call.name),
+                        &said,
                     ));
                 }
             }
@@ -1336,6 +1354,22 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
     ) -> Result<Option<ToolOutcome>, StopReason> {
+        let caused_by = progress.last_event;
+        let operation_id = self.request_operation(handle, turn_id, progress, call, caused_by)?;
+        self.authorize_and_run(handle, turn_id, progress, operation_id, call)
+            .await
+    }
+
+    /// Journal a call as requested, an operation in `REQUESTED`, caused by
+    /// `caused_by`.
+    fn request_operation(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        caused_by: EventId,
+    ) -> Result<OperationId, StopReason> {
         let operation_id: OperationId = self.writer.ids().next();
         let arguments = externalize(
             self.artifacts,
@@ -1361,7 +1395,7 @@ impl TurnRunner<'_> {
                 .task(progress.task.id)
                 .agent(handle.agent_id)
                 .workspace(handle.workspace_id)
-                .caused_by(progress.last_event),
+                .caused_by(caused_by),
                 vec![StateMutation::InsertOperation(Box::new(Operation {
                     id: operation_id,
                     kind: call.name.clone(),
@@ -1380,9 +1414,7 @@ impl TurnRunner<'_> {
                 }))],
             )?
             .id;
-
-        self.authorize_and_run(handle, turn_id, progress, operation_id, call)
-            .await
+        Ok(operation_id)
     }
 
     /// Authorize a requested call, journal the authorization, run it, and
@@ -1432,6 +1464,33 @@ impl TurnRunner<'_> {
             }
         };
 
+        self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
+
+        let outcome = if prepared.python().is_some() {
+            self.run_python(handle, turn_id, progress, operation_id, call, prepared)
+                .await?
+        } else {
+            self.catalog
+                .execute_until(prepared, Some(self.cancellation.watch()))
+                .await
+        };
+        self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
+        // A policy denial during the call may have recorded a constraint.
+        self.activate_recorded_constraints(handle, turn_id, progress)?;
+        Ok(Some(outcome))
+    }
+
+    /// Journal an authorized call's authorization, then its start:
+    /// `operation.authorized`, with its grants, before `operation.started`.
+    fn begin_operation(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        prepared: &crate::tools::PreparedCall,
+    ) -> Result<(), StopReason> {
         progress.last_event = self
             .commit(
                 NewEvent::builder(
@@ -1483,15 +1542,184 @@ impl TurnRunner<'_> {
                 }],
             )?
             .id;
+        Ok(())
+    }
 
-        let outcome = self
-            .catalog
-            .execute_until(prepared, Some(self.cancellation.watch()))
+    /// The tools offered to the model: the catalogue's, and `python.execute`
+    /// where the host runs Python.
+    fn offered_tools(&self) -> Vec<oath_inference::contract::ToolDescriptor> {
+        let mut tools = ToolCatalog::descriptors();
+        if self.python.is_some() {
+            tools.push(ToolCatalog::python_descriptor());
+        }
+        tools
+    }
+
+    /// Run a `python.execute` in the session's kernel, starting and
+    /// restoring one if it has none.
+    ///
+    /// The SDK calls the code makes are operations of their own, each caused
+    /// by this one's start, authorized and run by the same capabilities the
+    /// direct tools use. The namespace is saved afterwards.
+    async fn run_python(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        prepared: crate::tools::PreparedCall,
+    ) -> Result<ToolOutcome, StopReason> {
+        let unsupported = |detail: String| {
+            ToolCatalog::failed(
+                operation_id,
+                call,
+                &oath_execution::CapabilityError::UnsupportedOperation { detail },
+            )
+        };
+        let Some(python) = self.python else {
+            return Ok(unsupported("this host runs no Python".to_owned()));
+        };
+        let access = match self.catalog.python_access(&prepared) {
+            Ok(access) => access,
+            Err(error) => return Ok(ToolCatalog::failed(operation_id, call, &error)),
+        };
+        let request = prepared
+            .python()
+            .cloned()
+            .expect("run_python is reached only for a Python execution");
+        let owner = crate::kernels::KernelOwner {
+            principal_id: handle.principal_id,
+            session_id: handle.session_id,
+            agent_id: handle.agent_id,
+            task_id: progress.task.id,
+            workspace_id: handle.workspace_id,
+        };
+        let session = match python.kernel_for(owner, access).await {
+            Ok(session) => session,
+            // No code ran: a definite failure, said plainly.
+            Err(error) => {
+                return Ok(ToolCatalog::failed(
+                    operation_id,
+                    call,
+                    &oath_execution::CapabilityError::ProcessFailed {
+                        detail: format!("no kernel could be started: {error}"),
+                    },
+                ));
+            }
+        };
+
+        let started = progress.last_event;
+        let mut calls = SdkCalls {
+            runner: self,
+            handle,
+            turn_id,
+            progress,
+            execution_started: started,
+            failure: None,
+        };
+        let ran = session
+            .kernel
+            .execute(
+                &operation_id.to_string(),
+                &request.code,
+                request.timeout(),
+                Some(self.cancellation.watch()),
+                &mut calls,
+            )
             .await;
-        self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
-        // A policy denial during the call may have recorded a constraint.
+        // The ledger refused a host call's record: the turn cannot go on
+        // recording, whatever the code did next.
+        if let Some(stop) = calls.failure.take() {
+            return Err(stop);
+        }
+        match ran {
+            Ok(execution) => {
+                python.save(&owner, &session).await;
+                let note = session
+                    .restore_note
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                python_outcome(
+                    self.artifacts,
+                    operation_id,
+                    call,
+                    session.record.id,
+                    &execution,
+                    note.as_deref(),
+                )
+                .map_err(StopReason::Host)
+            }
+            Err(error) => {
+                if let Some(reason) = crate::kernels::ends_the_kernel(&error) {
+                    python.discard(&owner, reason).await;
+                }
+                // The code may have done anything before the kernel was lost:
+                // ambiguous, never collapsed into a failure.
+                let mut lost = ToolCatalog::failed(
+                    operation_id,
+                    call,
+                    &oath_execution::CapabilityError::ProcessFailed {
+                        detail: format!("the kernel was lost: {error}"),
+                    },
+                );
+                lost.status = OperationStatus::Unknown;
+                lost.observation = bounded(
+                    &format!(
+                        "the kernel was lost while running this ({error}); what the code did \
+                         before then is not known. The next python.execute starts a new \
+                         kernel, restored from the last save"
+                    ),
+                    crate::tools::MAX_OBSERVATION_BYTES,
+                );
+                Ok(lost)
+            }
+        }
+    }
+
+    /// Run one SDK host call as an operation of its own: requested, caused by
+    /// the execution's start; authorized by the same capability a direct tool
+    /// uses; run; and its outcome recorded. Nothing reaches the model: the code
+    /// that made the call receives the result.
+    ///
+    /// A call that needs approval is not held. The execution cannot wait for a
+    /// person, so the call fails with `approval_required`, and the code may ask
+    /// through a direct tool.
+    async fn run_sdk_call(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        execution_started: EventId,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<ToolOutcome, StopReason> {
+        let operation_id =
+            self.request_operation(handle, turn_id, progress, call, execution_started)?;
+        let context = CapabilityContext {
+            principal_id: handle.principal_id,
+            agent_id: handle.agent_id,
+            task_id: progress.task.id,
+            session_id: handle.session_id,
+            workspace_id: handle.workspace_id,
+            operation: None,
+        }
+        .for_operation(OperationBinding {
+            operation_id,
+            requested_by: progress.last_event,
+        });
+        let outcome = match self.catalog.prepare(operation_id, &context, call) {
+            Ok(prepared) => {
+                self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
+                self.catalog
+                    .execute_until(prepared, Some(self.cancellation.watch()))
+                    .await
+            }
+            Err(refused) => *refused,
+        };
+        self.journal_outcome(handle, turn_id, progress, &outcome)?;
         self.activate_recorded_constraints(handle, turn_id, progress)?;
-        Ok(Some(outcome))
+        Ok(outcome)
     }
 
     /// Raise an approval for a held call.
@@ -1619,6 +1847,22 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
         outcome: &ToolOutcome,
     ) -> Result<(), StopReason> {
+        self.journal_outcome(handle, turn_id, progress, outcome)?;
+        progress.observations.push(situation::observation_fragment(
+            format!("operation:{} ({})", outcome.operation_id, call.name),
+            &outcome.observation,
+        ));
+        Ok(())
+    }
+
+    /// Commit a call's outcome to the ledger, and nothing else.
+    fn journal_outcome(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        outcome: &ToolOutcome,
+    ) -> Result<(), StopReason> {
         let payload = if outcome.status == OperationStatus::Completed {
             DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
                 operation_id: outcome.operation_id,
@@ -1667,11 +1911,6 @@ impl TurnRunner<'_> {
                 }],
             )?
             .id;
-
-        progress.observations.push(situation::observation_fragment(
-            format!("operation:{} ({})", outcome.operation_id, call.name),
-            &outcome.observation,
-        ));
         Ok(())
     }
 
@@ -1885,7 +2124,8 @@ impl TurnRunner<'_> {
             task,
             state,
             fragments,
-            tool_requirements: ToolCatalog::descriptors()
+            tool_requirements: self
+                .offered_tools()
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect(),
@@ -2182,6 +2422,261 @@ fn bounded(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// Answers a Python execution's host calls by running each as an operation.
+struct SdkCalls<'r, 'a> {
+    runner: &'r TurnRunner<'a>,
+    handle: &'r SessionHandle,
+    turn_id: TurnId,
+    progress: &'r mut TurnProgress,
+    /// The execution's `operation.started`, which causes every call it makes.
+    execution_started: EventId,
+    /// Why the turn must stop, if recording a call failed.
+    failure: Option<StopReason>,
+}
+
+#[async_trait::async_trait]
+impl HostCallHandler for SdkCalls<'_, '_> {
+    async fn call(
+        &mut self,
+        service: &str,
+        method: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, HostCallError> {
+        if self.failure.is_some() {
+            return Err(HostCallError {
+                kind: "failed".to_owned(),
+                message: "the host can no longer record calls".to_owned(),
+            });
+        }
+        let Some(tool) = sdk_tool(service, method) else {
+            return Err(HostCallError {
+                kind: "unsupported".to_owned(),
+                message: format!("the host offers no `{service}.{method}`"),
+            });
+        };
+        let call = oath_inference::contract::ToolCall {
+            call_id: format!("sdk:{service}.{method}"),
+            name: tool.to_owned(),
+            arguments: without_nulls(arguments).to_string(),
+        };
+        let ran = self
+            .runner
+            .run_sdk_call(
+                self.handle,
+                self.turn_id,
+                self.progress,
+                self.execution_started,
+                &call,
+            )
+            .await;
+        match ran {
+            Ok(outcome) if outcome.status == OperationStatus::Completed => {
+                Ok(outcome.value.unwrap_or(serde_json::Value::Null))
+            }
+            Ok(outcome) => Err(HostCallError {
+                kind: outcome.error_kind.unwrap_or("failed").to_owned(),
+                message: outcome.error.unwrap_or(outcome.observation),
+            }),
+            Err(stop) => {
+                self.failure = Some(stop);
+                Err(HostCallError {
+                    kind: "failed".to_owned(),
+                    message: "the host could not record the call".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+/// The direct tool an SDK method is. The two share one implementation and one
+/// authority check; the SDK is another way of reaching it, never a second one.
+fn sdk_tool(service: &str, method: &str) -> Option<&'static str> {
+    Some(match (service, method) {
+        ("fs", "read") => "inspect.file",
+        ("fs", "search") => "inspect.search",
+        ("fs", "patch") => "patch",
+        ("proc", "run") => "exec",
+        ("proc", "start") => "process.start",
+        ("proc", "read") => "process.read",
+        ("proc", "stdin") => "process.stdin",
+        ("proc", "signal") => "process.signal",
+        ("proc", "stop") => "process.stop",
+        ("proc", "status") => "process.status",
+        ("artifacts", "read") => "artifact.read",
+        ("artifacts", "search") => "artifact.search",
+        _ => return None,
+    })
+}
+
+/// An SDK call's arguments without the keywords left at `None`: the SDK
+/// sends every parameter, and a tool's arguments leave an unset one out.
+fn without_nulls(arguments: serde_json::Value) -> serde_json::Value {
+    match arguments {
+        serde_json::Value::Object(map) => {
+            serde_json::Value::Object(map.into_iter().filter(|(_, v)| !v.is_null()).collect())
+        }
+        other => other,
+    }
+}
+
+/// How much of each part of an execution's result reaches the model.
+/// **Provisional**, inside [`crate::tools::MAX_OBSERVATION_BYTES`]: the error
+/// first, because it is what the next step depends on; then the value, the
+/// output's tails, and the catalog in what is left.
+const PYTHON_TRACEBACK_BYTES: usize = 700;
+const PYTHON_RESULT_BYTES: usize = 300;
+const PYTHON_STDOUT_BYTES: usize = 500;
+const PYTHON_STDERR_BYTES: usize = 300;
+const PYTHON_CATALOG_ENTRY_BYTES: usize = 100;
+
+/// A Python execution's outcome: a bounded observation ending in the
+/// namespace's catalog, with output that does not fit stored as artifacts.
+fn python_outcome(
+    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+    operation_id: OperationId,
+    call: &oath_inference::contract::ToolCall,
+    kernel_id: oath_core::ids::KernelId,
+    execution: &Execution,
+    note: Option<&str>,
+) -> RuntimeResult<ToolOutcome> {
+    use oath_core::artifact::ArtifactKind;
+    use std::fmt::Write as _;
+
+    let mut stored = Vec::new();
+    let mut store = |text: &str, kind: ArtifactKind| -> RuntimeResult<String> {
+        let artifact = artifacts.put(
+            text.as_bytes(),
+            oath_store::artifact::PutRequest::new(kind, "text/plain"),
+        )?;
+        stored.push(artifact.id);
+        Ok(artifact.id.to_string())
+    };
+
+    let interrupted = match execution.interrupted {
+        Some(Interrupted::Timeout) => Some("it ran past its timeout"),
+        Some(Interrupted::Cancelled) => Some("the turn was cancelled"),
+        None => None,
+    };
+    let mut said = format!(
+        "kernel {kernel_id}: {}{}; {} host call(s)\n",
+        execution.status,
+        interrupted.map_or_else(String::new, |why| format!(" ({why})")),
+        execution.host_calls
+    );
+    if let Some(note) = note {
+        let _ = writeln!(said, "{}", bounded(note, 300));
+    }
+    if let Some((name, message, traceback)) = &execution.error {
+        let _ = writeln!(said, "{name}: {}", bounded(message, 200));
+        if traceback.len() > PYTHON_TRACEBACK_BYTES {
+            let id = store(traceback, ArtifactKind::Report)?;
+            let _ = writeln!(said, "--- traceback, last part (whole in {id}) ---");
+        } else if !traceback.is_empty() {
+            let _ = writeln!(said, "--- traceback ---");
+        }
+        if !traceback.is_empty() {
+            let _ = writeln!(said, "{}", tail(traceback, PYTHON_TRACEBACK_BYTES));
+        }
+    }
+    if let Some(result) = &execution.result {
+        let _ = writeln!(said, "result: {}", bounded(result, PYTHON_RESULT_BYTES));
+    }
+    for (name, text, total, limit, kind) in [
+        (
+            "stdout",
+            &execution.stdout,
+            execution.stdout_total,
+            PYTHON_STDOUT_BYTES,
+            ArtifactKind::ProcessStdout,
+        ),
+        (
+            "stderr",
+            &execution.stderr,
+            execution.stderr_total,
+            PYTHON_STDERR_BYTES,
+            ArtifactKind::ProcessStderr,
+        ),
+    ] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if text.len() > limit {
+            let id = store(text, kind)?;
+            let kept = if total > text.len() as u64 {
+                format!("; the first {} of {total} bytes kept", text.len())
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                said,
+                "--- {name}, last part ({total} bytes in {id}{kept}) ---"
+            );
+        } else {
+            let _ = writeln!(said, "--- {name} ---");
+        }
+        let _ = writeln!(said, "{}", tail(text, limit));
+    }
+
+    let catalog = &execution.catalog;
+    let _ = writeln!(said, "--- namespace: {} name(s) ---", catalog.total);
+    let budget = crate::tools::MAX_OBSERVATION_BYTES;
+    let mut shown = 0_u64;
+    for entry in &catalog.entries {
+        let line = bounded(
+            &format!(
+                "{}: {} = {}{}",
+                entry.name,
+                entry.type_name,
+                entry.repr,
+                if entry.durable { "" } else { " [not saved]" }
+            ),
+            PYTHON_CATALOG_ENTRY_BYTES,
+        );
+        // Room for this line and the count of what is left.
+        if said.len() + line.len() + 40 > budget {
+            break;
+        }
+        let _ = writeln!(said, "{line}");
+        shown += 1;
+    }
+    if shown < catalog.total {
+        let _ = writeln!(said, "… and {} more", catalog.total - shown);
+    }
+
+    let completed = execution.interrupted.is_none();
+    Ok(ToolOutcome {
+        operation_id,
+        kind: call.name.clone(),
+        recovery_strategy: crate::tools::recovery_for(&call.name),
+        // Code stopped part way did an unknown part of its work. Code that
+        // raised still ran, and its error is the result.
+        status: if completed {
+            OperationStatus::Completed
+        } else {
+            OperationStatus::Unknown
+        },
+        observation: bounded(&said, budget),
+        error: interrupted.map(|why| format!("interrupted: {why}")),
+        artifacts: stored,
+        denied: false,
+        approval_required: None,
+        value: None,
+        error_kind: None,
+    })
+}
+
+/// The last `limit` bytes of `text`, on a character boundary.
+fn tail(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 /// What an answer produced against a requested schema.

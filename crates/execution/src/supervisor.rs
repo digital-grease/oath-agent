@@ -250,6 +250,53 @@ impl ProcessSupervisor {
         Ok(process_id)
     }
 
+    /// Launch a process whose standard streams are a channel: a kernel.
+    /// Registered as [`ProcessSupervisor::start`] registers one, with no
+    /// operation of its own, and never held among the processes the process
+    /// tools reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessSupervisor::run`].
+    pub async fn start_channelled(
+        &self,
+        launch: Launch<'_>,
+    ) -> CapabilityResult<crate::background::Channelled> {
+        let context = launch.context;
+        let (prepared, process_id, _sandbox_id) = self
+            .register(
+                context,
+                launch.access,
+                launch.workspace_root,
+                &launch.command,
+                launch.python_runtime.as_deref(),
+            )
+            .await?;
+        let child = match self
+            .backend
+            .spawn(&prepared, &launch.cwd, &launch.command, true)
+        {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%error, "a registered kernel could not be launched");
+                self.ended(context, process_id, empty_end(ProcessStatus::Failed));
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be launched", launch.command.program),
+                });
+            }
+        };
+        Ok(crate::background::supervise_channel(Adoption {
+            process_id,
+            context: *context,
+            program: launch.command.program.clone(),
+            child,
+            backend: Arc::clone(&self.backend),
+            writer: Arc::clone(&self.writer),
+            clock: Arc::clone(&self.clock),
+            artifacts: Arc::clone(&self.artifacts),
+        }))
+    }
+
     /// The processes this supervisor holds.
     #[must_use]
     pub fn held(&self) -> HeldHandle<'_> {
