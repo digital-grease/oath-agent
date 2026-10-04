@@ -54,6 +54,13 @@ What works today:
   nothing until a person trusts its directory, and a call that needs approval
   waiting, holding no model slot, until a person answers it from a client
   the socket identifies as them;
+- persistent Python: `python.execute` runs code in a session's kernel, an
+  IPython namespace in the same sandbox `exec` uses, on a CPython that `uv`
+  provisions and pins. Variables survive turns, restarts of the kernel and of
+  the host; the `oath` SDK reaches files, processes and artifacts through the
+  same capability checks the direct tools use, each call recorded as an
+  operation; long-running processes are started, read, written to and stopped
+  as direct tools or from Python;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -75,16 +82,20 @@ What works today:
   `events`, `daemon`, `approval`, `policy`, `workspace` and `grant` subcommands,
   running each session either in process or through the daemon.
 
-What deliberately does not exist yet: persistent Python, memory, subagents, MCP, and
+What deliberately does not exist yet: memory, subagents, MCP, and
 multi-provider routing..
 
 ## Building
 
 Requires the toolchain pinned in `rust-toolchain.toml`, and on Linux,
-bubblewrap (`bwrap`) and `prlimit` for the sandbox that `exec` runs in. Nothing
-else: no Node, no Python, no system SQLite. Without bubblewrap everything
-builds, every process is refused rather than run unconfined, and the sandbox's
-adversarial tests fail rather than skip.
+bubblewrap (`bwrap`) and `prlimit` for the sandbox that `exec` runs in, and
+`uv` in a system directory (`/usr/bin`, `/usr/local/bin` or `/bin`) to
+provision the managed Python runtime. Nothing else: no Node, no system Python,
+no system SQLite. Without bubblewrap everything builds, every process is
+refused rather than run unconfined, and the sandbox's adversarial tests fail
+rather than skip; without `uv` the binary runs, and Python and its tests fail
+rather than skip. `oath python install` provisions the runtime once, with
+network access; nothing installs anything at build time.
 
 ```console
 $ cargo build --workspace
@@ -96,6 +107,8 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Persistent Python: the managed runtime, a kernel per session, saves and
+  restores, the `oath` SDK, and what its sweep found.
 - Workspace isolation, policy files and the approval client path, and what its
   sweep found.
 - The capability broker, the Linux sandbox, structured output and the first
@@ -116,7 +129,7 @@ canonical; `AGENTS.md` at the repository root explains how to work here.
 crates/    core, store, cognition, inference, execution, extensions,
            runtime, protocol, telemetry
 apps/      cli (the installed `oath` binary), daemon, tui
-python/    runtime SDK, kernel, skill SDK
+python/    the oath runtime SDK and the kernel, embedded in the binary
 sdk/       generated client SDKs                 (+)
 schemas/   generated protocol JSON Schemas
 scripts/   repository checks
