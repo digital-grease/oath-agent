@@ -20,9 +20,10 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Of 14 complete; in progress.** A single agent works one task in one
-workspace, end to end and durably, and a client reaches it over a socket
-without owning any of it.
+**Of 14 complete.** A single agent works one task in one workspace, end to end
+and durably, under capabilities and a Linux sandbox; a client reaches it over a
+socket without owning any of it; and a person answers its questions, trusts its
+workspaces and writes its policy, as the user the socket says they are.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -44,7 +45,15 @@ What works today:
 - a Linux sandbox for every process `exec` runs: bubblewrap namespaces, no
   network, a rebuilt environment, resource limits, and a workspace mounted
   read-write, read-only or not at all according to the grants held, with
-  `.git` always read-only. A host that cannot build the sandbox runs nothing;
+  `.git` and the project's `.oath` always read-only. A host that cannot build
+  the sandbox runs nothing;
+- workspace isolation: one root per directory, snapshot and overlay views
+  made as Git worktrees or copies, change sets with their content stored, and
+  an all-or-nothing publish journal that a restarted host completes or undoes;
+- policy files at the system, user and project layers, a project's allowing
+  nothing until a person trusts its directory, and a call that needs approval
+  waiting, holding no model slot, until a person answers it from a client
+  the socket identifies as them;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -63,8 +72,8 @@ What works today:
 - a basic terminal shell that attaches, watches, and prompts: closing it leaves
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
-  `events`, and `daemon` subcommands, running each session either in process or
-  through the daemon.
+  `events`, `daemon`, `approval`, `policy`, `workspace` and `grant` subcommands,
+  running each session either in process or through the daemon.
 
 What deliberately does not exist yet: persistent Python, memory, subagents, MCP, and
 multi-provider routing..
@@ -87,11 +96,16 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Workspace isolation, policy files and the approval client path, and what its
+  sweep found.
+- The capability broker, the Linux sandbox, structured output and the first
+  live provider.
+- The daemon and the client boundary.
 - The vertical slice, and what a six-reviewer found in it.
 - The foundation, the twenty defects its review found, and the twenty document
   conflicts it surfaced.
 
-Open either in a browser.
+Open any of them in a browser.
 
 ## Layout
 
