@@ -64,6 +64,7 @@ pub mod kernels;
 pub mod memory;
 pub mod policy_files;
 pub mod python;
+pub mod recall;
 pub mod session;
 pub mod situation;
 pub mod tools;

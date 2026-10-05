@@ -214,6 +214,9 @@ pub(crate) struct TurnRunner<'a> {
     /// The host's Python kernels, when it runs Python. Without one,
     /// `python.execute` is neither offered nor run.
     pub(crate) python: Option<&'a crate::kernels::PythonHost>,
+    /// Native memory, when the host keeps it: what each model call is shown
+    /// of what was remembered.
+    pub(crate) memory: Option<&'a crate::memory::MemoryHost>,
 }
 
 /// State carried between iterations of one turn.
@@ -242,6 +245,13 @@ struct TurnProgress {
     /// the operation each holds: what `turn.waiting` names, and what is
     /// withdrawn if the turn ends instead.
     held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
+    /// What ambient recall showed this turn, recalled once at its start.
+    ambient: Option<Vec<FragmentSource>>,
+    /// What proactive recall showed, and the query it answered: recalled
+    /// again only when the situation's query changes, so a turn's every step
+    /// does not record the same recall.
+    recalled: Vec<FragmentSource>,
+    recall_query: Option<String>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -373,6 +383,9 @@ impl TurnRunner<'_> {
             output_contract: None,
             delivered: false,
             held: Vec::new(),
+            ambient: None,
+            recalled: Vec::new(),
+            recall_query: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
 
@@ -588,6 +601,9 @@ impl TurnRunner<'_> {
             output_contract: None,
             delivered: history.delivered,
             held: Vec::new(),
+            ambient: None,
+            recalled: Vec::new(),
+            recall_query: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for (name, operation_id, text) in &history.observations {
@@ -724,6 +740,7 @@ impl TurnRunner<'_> {
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
             }
+            observations.extend(self.recall_for(handle, progress, instruction));
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
@@ -2133,6 +2150,108 @@ impl TurnRunner<'_> {
             )?
             .id;
         Ok(())
+    }
+
+    /// What memory shows this model call: ambient recall once per turn, and
+    /// proactive recall whenever the situation's query changes. A recall that
+    /// fails does not fail the turn; the call goes ahead without it, as without
+    /// a transcript it cannot read.
+    fn recall_for(
+        &self,
+        handle: &SessionHandle,
+        progress: &mut TurnProgress,
+        instruction: &str,
+    ) -> Vec<FragmentSource> {
+        use crate::recall::{AMBIENT_LIMIT, PROACTIVE_LIMIT, PROACTIVE_TOKENS, RecallRequest};
+        use oath_core::event::RecallPath;
+        let Some(memory) = self.memory else {
+            return Vec::new();
+        };
+        let origin = crate::memory::Origin {
+            principal_id: handle.principal_id,
+            project: Some(handle.workspace_id),
+            session_id: Some(handle.session_id),
+            task_id: Some(progress.task.id),
+            agent_id: Some(handle.agent_id),
+        };
+        let estimate = |text: &str| self.estimator.estimate(text);
+        if progress.ambient.is_none() {
+            let ambient = memory
+                .recall(
+                    &origin,
+                    &RecallRequest {
+                        path: RecallPath::Ambient,
+                        query: "",
+                        query_entities: &[],
+                        limit: AMBIENT_LIMIT,
+                        token_budget: None,
+                        include_history: false,
+                    },
+                    &estimate,
+                    Some(progress.last_event),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "ambient recall failed; continuing without it");
+                    Vec::new()
+                });
+            progress.ambient = Some(
+                ambient
+                    .iter()
+                    .map(crate::recall::Recalled::fragment)
+                    .collect(),
+            );
+        }
+        // The situation's words: the person's message, the task's objective
+        // and constraints, and the files in hand.
+        let mut query = format!("{instruction}\n{}", progress.task.objective);
+        for constraint in &progress.constraints {
+            query.push('\n');
+            query.push_str(&constraint.content);
+        }
+        for file in &progress.state.active_files {
+            query.push('\n');
+            query.push_str(file);
+        }
+        if progress.recall_query.as_deref() != Some(query.as_str()) {
+            let shown: Vec<String> = progress
+                .ambient
+                .iter()
+                .flatten()
+                .map(|f| f.source_ref.clone())
+                .collect();
+            progress.recalled = memory
+                .recall(
+                    &origin,
+                    &RecallRequest {
+                        path: RecallPath::Proactive,
+                        query: &query,
+                        query_entities: &[],
+                        limit: PROACTIVE_LIMIT,
+                        token_budget: Some(PROACTIVE_TOKENS),
+                        include_history: false,
+                    },
+                    &estimate,
+                    Some(progress.last_event),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "proactive recall failed; continuing without it");
+                    Vec::new()
+                })
+                .iter()
+                .map(crate::recall::Recalled::fragment)
+                // Shown once: what ambient recall already shows is not shown
+                // again at a lower priority.
+                .filter(|f| !shown.contains(&f.source_ref))
+                .collect();
+            progress.recall_query = Some(query);
+        }
+        progress
+            .ambient
+            .iter()
+            .flatten()
+            .chain(&progress.recalled)
+            .cloned()
+            .collect()
     }
 
     fn build_situation<'s>(

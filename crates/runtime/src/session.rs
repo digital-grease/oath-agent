@@ -818,6 +818,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             approvals: &approvals,
             python: self.python.as_ref(),
+            memory: Some(&self.memory),
         };
         runner
             .run(&handle, task, state, instruction, trigger.id)
@@ -871,6 +872,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             approvals: &approvals,
             python: self.python.as_ref(),
+            memory: Some(&self.memory),
         };
         runner.resume(&handle, resumption).await
     }

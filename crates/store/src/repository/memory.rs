@@ -1753,3 +1753,24 @@ pub fn last_work(connection: &Connection) -> StoreResult<Vec<(SessionId, Timesta
     }
     Ok(out)
 }
+
+/// The tasks a proposal's evidence came from: where proactive recall may
+/// show it as a shadow item.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn proposal_tasks(
+    connection: &Connection,
+    proposal: MemoryProposalId,
+) -> StoreResult<Vec<oath_core::ids::TaskId>> {
+    let ids = strings(
+        connection,
+        "SELECT DISTINCT e.task_id FROM memory_proposal_sources s JOIN events e ON e.id = s.event_id
+         WHERE s.proposal_id = ?1 AND e.task_id IS NOT NULL",
+        &proposal.to_string(),
+    )?;
+    ids.iter()
+        .map(|raw| id_from_sql("events", "task_id", raw))
+        .collect()
+}

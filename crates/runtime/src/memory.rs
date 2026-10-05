@@ -1535,6 +1535,32 @@ impl MemoryHost {
 
     // ── Plumbing ───────────────────────────────────────────────────────────
 
+    pub(crate) fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    pub(crate) fn writer(&self) -> &Arc<EventWriter> {
+        &self.writer
+    }
+
+    pub(crate) fn artifacts(&self) -> &Arc<dyn ArtifactStore> {
+        &self.artifacts
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// An event on the origin's stream, recall's and the tools' among them.
+    pub(crate) fn memory_event(
+        &self,
+        origin: &Origin,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+    ) -> NewEvent {
+        self.event(origin, origin.stream(), payload, caused_by)
+    }
+
     fn put_body(&self, body: &Body<'_>) -> RuntimeResult<ArtifactId> {
         let bytes = serde_json::to_vec(body)
             .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
