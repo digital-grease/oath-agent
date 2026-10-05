@@ -306,6 +306,8 @@ pub struct InProcessSessionRuntime {
     supervisor: Arc<ProcessSupervisor>,
     /// Each session's Python kernel, when the host runs Python.
     python: Option<crate::kernels::PythonHost>,
+    /// Native memory's host side.
+    memory: crate::memory::MemoryHost,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
 }
@@ -389,6 +391,12 @@ impl InProcessSessionRuntime {
             Arc::clone(&clock),
             Arc::clone(&artifacts),
         ));
+        let memory = crate::memory::MemoryHost::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            Arc::clone(&artifacts),
+            Arc::clone(&clock),
+        );
         let mut built = Self {
             db,
             writer,
@@ -399,11 +407,76 @@ impl InProcessSessionRuntime {
             workspace_root,
             supervisor,
             python: None,
+            memory,
             config,
             policy_warnings,
         };
         built.python = built.python_host();
         Ok(built)
+    }
+
+    /// Native memory's host side, over this runtime's store.
+    #[must_use]
+    pub fn memory(&self) -> &crate::memory::MemoryHost {
+        &self.memory
+    }
+
+    /// Close a session as `by`: withdraw its pending scope questions, end
+    /// its kernel and its long-running processes, consolidate it, and end it
+    /// `COMPLETED`. Returns what consolidation did, if it did anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for one that is not `by`'s, not active, or
+    /// with a turn running or waiting.
+    pub async fn close_session(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's to close".to_owned(),
+            ));
+        }
+        if session.status != oath_core::session::SessionStatus::Active {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {:?}; only an active session is closed",
+                session.status
+            )));
+        }
+        if session_repo::list_turns(&reader, session_id)?
+            .iter()
+            .any(|t| matches!(t.status, TurnStatus::Running | TurnStatus::Waiting))
+        {
+            return Err(RuntimeError::Refused(
+                "a turn of the session is running or waiting; cancel it first".to_owned(),
+            ));
+        }
+        drop(reader);
+
+        self.memory.withdraw_questions(session_id)?;
+        if let Some(python) = &self.python {
+            python.close(session_id).await;
+        }
+        self.supervisor.shutdown_session(session_id).await;
+        let consolidation = self.memory.consolidate(session_id)?;
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                self.clock.now(),
+                DomainEvent::SessionClosed(oath_core::event::SessionClosed { session_id }),
+            )
+            .principal(by)
+            .session(session_id)
+            .build(),
+            vec![StateMutation::CloseSession { session_id }],
+        )?;
+        Ok(consolidation)
     }
 
     /// A kernel host over this runtime's supervisor, when the configuration
@@ -637,6 +710,14 @@ impl SessionRuntime for InProcessSessionRuntime {
             }));
         }
         let snapshot = self.snapshot(session_id).await?;
+        // A closed session, or one ended any other way, takes no further
+        // turns.
+        if snapshot.session.status != oath_core::session::SessionStatus::Active {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {:?}; only an active session takes a turn",
+                snapshot.session.status
+            )));
+        }
         let task = snapshot
             .task
             .ok_or(RuntimeError::NoCurrentTask(session_id))?;
@@ -663,6 +744,21 @@ impl SessionRuntime for InProcessSessionRuntime {
             .agent(identity.agent_id)
             .build(),
             Vec::new(),
+        )?;
+
+        // A message the person sent is read for "remember", and goes to the
+        // model as any other does. What it asks is the person's proposal, cited
+        // to the message; without a scope, they are asked.
+        self.memory.remember_in_message(
+            &crate::memory::Origin {
+                principal_id: identity.principal_id,
+                project: Some(identity.workspace_id),
+                session_id: Some(session_id),
+                task_id: Some(task.id),
+                agent_id: Some(identity.agent_id),
+            },
+            instruction,
+            trigger.id,
         )?;
 
         let handle = SessionHandle {

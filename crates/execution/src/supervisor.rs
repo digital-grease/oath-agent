@@ -309,6 +309,12 @@ impl ProcessSupervisor {
         self.held.shutdown().await;
     }
 
+    /// End every process this supervisor holds for `session`, recording
+    /// each: the session is closing. Returns once every end is recorded.
+    pub async fn shutdown_session(&self, session: oath_core::ids::SessionId) {
+        self.held.shutdown_session(session).await;
+    }
+
     /// Derive, prepare and register a process and its sandbox, before
     /// anything runs (the module documentation's steps 1 to 3).
     async fn register(

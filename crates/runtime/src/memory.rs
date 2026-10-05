@@ -1,0 +1,1698 @@
+//! Native memory's host side (`cognition/10`).
+//!
+//! [`MemoryHost`] is where a proposal becomes a record and a curation becomes
+//! memory, through the ledger: every change it makes commits with the event
+//! that records it. Its rules are `oath_cognition::memory`'s; this module gathers
+//! what they need from the store, asks, and records the answer.
+//!
+//! - **Words go to artifacts.** A proposal's content, entities and rationale
+//!   are stored in a body artifact, and its events name the artifact, never
+//!   the words. A memory a proposal became names the same artifact, so forgetting
+//!   purges one artifact per proposal and rewrites nothing in the ledger.
+//! - **A decision commits at once.** `memory.curated` carries every state
+//!   change its decision makes: the memory it created, the evidence it
+//!   merged, the supersession it applied, the curation itself. The memory's
+//!   own stream then records its part, `memory.created`, `memory.evidence.added`,
+//!   `memory.superseded`, `memory.relation.added`, each caused by the curation. A
+//!   host stopped between the two leaves state whole and a record missing;
+//!   [`MemoryHost::complete_records`] writes it at the next start.
+//! - **The person acts as themselves.** Remembering, forgetting, pinning,
+//!   correcting and answering a scope question are acts of the principal the
+//!   host identified, on that principal's own memory.
+
+use std::sync::Arc;
+
+use serde::Serialize;
+
+use oath_cognition::memory::confidence::{self, EvidenceOrigin};
+use oath_cognition::memory::curate::{self, Decision, RulesContext, Verdict};
+use oath_cognition::memory::remember::{self, StatedScope};
+use oath_cognition::memory::secret;
+use oath_core::artifact::ArtifactKind;
+use oath_core::authority::EvidenceAuthority;
+use oath_core::event::{
+    DomainEvent, EventEnvelope, MemoryConsolidationCompleted, MemoryConsolidationStarted,
+    MemoryCreated, MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten,
+    MemoryProposalCreated, MemoryProposalRefused, MemoryRelationAdded, MemoryRetentionChanged,
+    MemoryScopeQuestionAnswered, MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn,
+    MemorySuperseded, NewEvent, StreamRef,
+};
+use oath_core::ids::{
+    AgentId, ArtifactId, EventId, MemoryId, MemoryProposalId, MemoryScopeQuestionId, PrincipalId,
+    SessionId, TaskId, WorkspaceId,
+};
+use oath_core::memory::{
+    CurationAction, CuratorKind, Currency, EpisodeDetail, EvidenceRef, EvidenceRelation, Memory,
+    MemoryCuration, MemoryEvidence, MemoryProposal, MemoryRelation, MemoryRelationKind,
+    MemoryScope, MemoryScopeQuestion, MemoryType, MemoryVisibility, ProposalStatus, Proposer,
+    RetentionTier, ScopeAnswer, ScopeBinding, ScopeQuestionStatus, UnitInterval, Veracity,
+    check_content,
+};
+use oath_core::time::{Clock, Timestamp};
+use oath_store::artifact::{ArtifactStore, PutRequest};
+use oath_store::repository::memory as memory_repo;
+use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
+use oath_store::{Database, EventQuery, EventStore, EventWriter, SqliteEventStore, StateMutation};
+
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// The most entities a proposal names. **Provisional:** a claim is about a
+/// few things; more is a list, not a claim.
+pub const MAX_ENTITIES: usize = 32;
+/// The longest entity. **Provisional**, for the same reason.
+pub const MAX_ENTITY_BYTES: usize = 128;
+/// The longest rationale. **Provisional:** a reason, not an argument.
+pub const MAX_RATIONALE_BYTES: usize = 1024;
+/// The most of a task's objective an episode carries. **Provisional:** enough
+/// to recognise the work by, inside a memory's bound.
+pub const MAX_EPISODE_OBJECTIVE_CHARS: usize = 1000;
+
+/// Where a memory act happens: whose it is, in which project, and in which
+/// session, task and agent if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    /// Whose act it is.
+    pub principal_id: PrincipalId,
+    /// The project, a workspace root, if the act is in one.
+    pub project: Option<WorkspaceId>,
+    /// The session, if the act is in one.
+    pub session_id: Option<SessionId>,
+    /// The task, if the act is in one.
+    pub task_id: Option<TaskId>,
+    /// The agent, if an agent acted.
+    pub agent_id: Option<AgentId>,
+}
+
+impl Origin {
+    /// A person's act outside any session, in `project` if they are in one.
+    #[must_use]
+    pub const fn person(principal_id: PrincipalId, project: Option<WorkspaceId>) -> Self {
+        Self {
+            principal_id,
+            project,
+            session_id: None,
+            task_id: None,
+            agent_id: None,
+        }
+    }
+
+    /// The situation this origin is: the bindings a memory may carry to be
+    /// eligible here.
+    #[must_use]
+    pub fn situation(&self) -> Vec<ScopeBinding> {
+        let mut out = vec![ScopeBinding::User(self.principal_id)];
+        out.extend(self.project.map(ScopeBinding::Project));
+        out.extend(self.task_id.map(ScopeBinding::Task));
+        out.extend(self.session_id.map(ScopeBinding::Session));
+        out
+    }
+
+    /// Where proposals, curation and questions are recorded: the session's
+    /// stream, or the system's for an act in no session.
+    fn stream(&self) -> StreamRef {
+        self.session_id
+            .map_or_else(StreamRef::system, StreamRef::session)
+    }
+}
+
+/// A candidate for memory.
+#[derive(Debug, Clone)]
+pub struct ProposalRequest {
+    /// Who proposes.
+    pub proposed_by: Proposer,
+    /// The authority of the proposer's step.
+    pub authority: EvidenceAuthority,
+    /// The kind of knowledge proposed.
+    pub r#type: MemoryType,
+    /// The claim.
+    pub content: String,
+    /// What it is about.
+    pub entities: Vec<String>,
+    /// Why it is proposed.
+    pub rationale: String,
+    /// Where it would apply. Absent for the person, they are asked; absent
+    /// for anyone else, the person's in the project.
+    pub scope: Option<MemoryScope>,
+    /// The events it is proposed from. Empty for a person's command, which
+    /// cites its own event.
+    pub source_events: Vec<EventId>,
+    /// A memory the person replaces with this one (`correct`).
+    pub supersedes: Option<MemoryId>,
+    /// The event that led to the proposal, if any.
+    pub caused_by: Option<EventId>,
+}
+
+/// What became of a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proposed {
+    /// Refused before it was persisted, for the reason given.
+    Refused {
+        /// Why, quoting nothing of the candidate.
+        reason: String,
+    },
+    /// Recorded as a proposal, and curated as far as it could be.
+    Recorded {
+        /// The proposal.
+        proposal_id: MemoryProposalId,
+        /// What curation did.
+        curated: Curated,
+    },
+}
+
+/// What curation did with a proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Curated {
+    /// It became this memory.
+    Promoted(MemoryId),
+    /// It was merged into this memory as further evidence.
+    Merged(MemoryId),
+    /// It became `memory_id`, which supersedes `superseded`.
+    Superseded {
+        /// The memory it became.
+        memory_id: MemoryId,
+        /// The memory it replaced.
+        superseded: MemoryId,
+    },
+    /// It is kept as shadow.
+    Shadow,
+    /// It was rejected.
+    Rejected {
+        /// Why, quoting nothing of it.
+        reason: String,
+    },
+    /// The person is asked its scope; nothing is remembered until they answer.
+    AwaitingScope(MemoryScopeQuestionId),
+    /// A model curator decides it.
+    ForModel,
+    /// Nothing changed.
+    Unchanged,
+}
+
+/// What a person may forget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetTarget {
+    /// A memory, and every proposal that became or merged into it.
+    Memory(MemoryId),
+    /// A proposal that became no memory: a shadow item, or one rejected.
+    Proposal(MemoryProposalId),
+}
+
+/// What a consolidation did (`memory.consolidation.completed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consolidation {
+    /// The last event of the range consolidated.
+    pub last_event_id: EventId,
+    /// The episode made, if one was.
+    pub episode_id: Option<MemoryId>,
+    /// Proposals decided.
+    pub proposals_decided: u32,
+    /// Proposals merged into a memory that already said the same.
+    pub duplicates_merged: u32,
+    /// Memories expired.
+    pub memories_expired: u32,
+}
+
+/// A proposal's words, as its body artifact stores them.
+#[derive(Debug, Serialize)]
+struct Body<'a> {
+    content: &'a str,
+    entities: &'a [String],
+    rationale: &'a str,
+}
+
+/// Native memory's host side, over one store.
+#[derive(Debug, Clone)]
+pub struct MemoryHost {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<dyn Clock>,
+    model_curator: bool,
+}
+
+impl MemoryHost {
+    /// Over `db`, writing through `writer`. No model curator is configured:
+    /// inferences stay shadow.
+    #[must_use]
+    pub fn new(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            db,
+            writer,
+            artifacts,
+            clock,
+            model_curator: false,
+        }
+    }
+
+    /// The origin of an act in `session`: its person, the project its agent
+    /// works in, its current task and its root agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session.
+    pub fn session_origin(&self, session_id: SessionId) -> RuntimeResult<Origin> {
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let agent = match session.root_agent_id {
+            Some(agent_id) => agent_repo::get_agent(&reader, agent_id)?,
+            None => None,
+        };
+        Ok(Origin {
+            principal_id: session.principal_id,
+            project: agent.as_ref().and_then(|a| a.workspace_id),
+            session_id: Some(session_id),
+            task_id: session.current_task_id,
+            agent_id: agent.map(|a| a.id),
+        })
+    }
+
+    // ── Proposing and curating ─────────────────────────────────────────────
+
+    /// Record a candidate as a proposal, or refuse it, and curate it as far
+    /// as the rules can.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a person's candidate with no
+    /// scope outside a session, where there is no one to ask, and the store's
+    /// error otherwise.
+    pub fn propose(&self, origin: &Origin, request: ProposalRequest) -> RuntimeResult<Proposed> {
+        let entities = tidy_entities(&request.entities);
+        if let Some(reason) = refusal(&request, &entities) {
+            self.writer.commit(
+                self.event(
+                    origin,
+                    origin.stream(),
+                    DomainEvent::MemoryProposalRefused(MemoryProposalRefused {
+                        proposed_by: request.proposed_by,
+                        reason: reason.clone(),
+                    }),
+                    request.caused_by,
+                ),
+                Vec::new(),
+            )?;
+            return Ok(Proposed::Refused { reason });
+        }
+        let from_person = request.proposed_by == Proposer::Person;
+        let scope = match (&request.scope, from_person) {
+            (Some(scope), _) => Some(scope.clone()),
+            (None, true) if origin.session_id.is_none() => {
+                return Err(RuntimeError::Refused(
+                    "no scope was given, and there is no session to ask it in".to_owned(),
+                ));
+            }
+            (None, true) => None,
+            (None, false) => curate::default_scope(&origin.situation()),
+        };
+
+        let body = self.put_body(&Body {
+            content: &request.content,
+            entities: &entities,
+            rationale: &request.rationale,
+        })?;
+        let event_id: EventId = self.writer.ids().next();
+        let source_events = if request.source_events.is_empty() && from_person {
+            // A person's command is its own evidence.
+            vec![event_id]
+        } else {
+            request.source_events.clone()
+        };
+        let proposal = MemoryProposal {
+            id: self.writer.ids().next(),
+            proposed_by: request.proposed_by,
+            source_events: source_events.clone(),
+            proposed_type: request.r#type,
+            proposed_content: request.content.clone(),
+            proposed_scope: scope.clone(),
+            proposed_entities: entities,
+            authority: request.authority,
+            rationale: request.rationale.clone(),
+            status: ProposalStatus::Proposed,
+            memory_id: None,
+            created_at: self.clock.now(),
+            decided_at: None,
+            forgotten_at: None,
+        };
+        let mut event = self.event(
+            origin,
+            origin.stream(),
+            DomainEvent::MemoryProposalCreated(MemoryProposalCreated {
+                proposal_id: proposal.id,
+                proposed_by: proposal.proposed_by,
+                proposed_type: proposal.proposed_type,
+                authority: proposal.authority,
+                body_artifact_id: body,
+                source_events,
+                proposed_scope: scope.clone(),
+            }),
+            request.caused_by,
+        );
+        event.id = event_id;
+        self.writer.commit(
+            event,
+            vec![StateMutation::InsertMemoryProposal(Box::new(
+                proposal.clone(),
+            ))],
+        )?;
+
+        let curated = if scope.is_none() {
+            Curated::AwaitingScope(self.ask_scope(origin, &proposal, event_id)?)
+        } else {
+            self.curate(origin, proposal.id, request.supersedes, Some(event_id))?
+        };
+        Ok(Proposed::Recorded {
+            proposal_id: proposal.id,
+            curated,
+        })
+    }
+
+    /// Curate a proposal by the rules, and record what they decide.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::NotFound`] for an unknown proposal or memory to
+    /// supersede, and the store's error otherwise.
+    pub fn curate(
+        &self,
+        origin: &Origin,
+        proposal_id: MemoryProposalId,
+        supersedes: Option<MemoryId>,
+        caused_by: Option<EventId>,
+    ) -> RuntimeResult<Curated> {
+        let reader = self.db.reader()?;
+        let proposal = memory_repo::get_proposal(&reader, proposal_id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("memory proposal {proposal_id}")))?;
+        let situation = origin.situation();
+        let current = memory_repo::eligible(&reader, &situation, true, self.clock.now())?;
+        let old = supersedes
+            .map(|id| {
+                memory_repo::get(&reader, id)?
+                    .ok_or_else(|| RuntimeError::NotFound(format!("memory {id}")))
+            })
+            .transpose()?;
+        drop(reader);
+        let verdict = curate::rules(
+            &proposal,
+            RulesContext {
+                origin: &situation,
+                current: &current,
+                supersedes: old.as_ref(),
+                model_curator: self.model_curator,
+            },
+        );
+        match verdict {
+            Verdict::Decided(decision) => self.apply(origin, &proposal, &decision, None, caused_by),
+            Verdict::ForModel => Ok(Curated::ForModel),
+            Verdict::Unchanged => Ok(Curated::Unchanged),
+            Verdict::AwaitingScope => {
+                let Some(session_id) = origin.session_id else {
+                    return Ok(Curated::Unchanged);
+                };
+                let question = memory_repo::pending_questions(&self.db.reader()?, session_id)?
+                    .into_iter()
+                    .find(|q| q.proposal_id == proposal.id);
+                Ok(question.map_or(Curated::Unchanged, |q| Curated::AwaitingScope(q.id)))
+            }
+        }
+    }
+
+    /// Record a decision: `memory.curated` with every state change it makes,
+    /// then the memory's own records (module documentation).
+    fn apply(
+        &self,
+        origin: &Origin,
+        proposal: &MemoryProposal,
+        decision: &Decision,
+        episode: Option<EpisodeDraft>,
+        caused_by: Option<EventId>,
+    ) -> RuntimeResult<Curated> {
+        let now = self.clock.now();
+        let curated_id: EventId = self.writer.ids().next();
+        let created: Option<MemoryId> = decision
+            .promotion
+            .as_ref()
+            .map(|_| self.writer.ids().next());
+        let named = match decision.action {
+            CurationAction::Promote | CurationAction::Supersede => created,
+            CurationAction::Merge => decision.target,
+            CurationAction::Reject | CurationAction::KeepShadow => None,
+        };
+        let curation = MemoryCuration {
+            id: self.writer.ids().next(),
+            proposal_id: proposal.id,
+            action: decision.action,
+            curator: CuratorKind::Rules,
+            curator_version: curate::RULES_VERSION.to_owned(),
+            memory_id: named,
+            reason: decision.reason.clone(),
+            decided_at: now,
+        };
+
+        let mut mutations = Vec::new();
+        let mut superseded = None;
+        if let (Some(memory_id), Some(promotion)) = (created, decision.promotion.as_ref()) {
+            let evidence = self.evidence_for(proposal, memory_id, origin)?;
+            let memory = Memory {
+                id: memory_id,
+                r#type: proposal.proposed_type,
+                subtype: None,
+                content: proposal.proposed_content.clone(),
+                scope: promotion.scope.clone(),
+                importance: promotion.importance,
+                confidence: confidence::from_evidence(promotion.authority, &evidence, 0, false),
+                authority: promotion.authority,
+                veracity: promotion.veracity,
+                currency: Currency::Active,
+                retention_tier: promotion.retention_tier,
+                retrieval_priority: promotion.retrieval_priority,
+                visibility: MemoryVisibility::SharedCanonical,
+                valid_from: Some(now),
+                valid_until: None,
+                last_verified_at: (promotion.veracity == Veracity::Verified).then_some(now),
+                created_at: now,
+                updated_at: now,
+                last_accessed_at: None,
+                access_count: 0,
+                entities: proposal.proposed_entities.clone(),
+                tags: Vec::new(),
+                created_by: promotion.created_by,
+                curator_version: Some(curate::RULES_VERSION.to_owned()),
+                forgotten_at: None,
+            };
+            mutations.push(StateMutation::InsertMemory {
+                memory: Box::new(memory),
+                evidence,
+            });
+            if let Some(draft) = episode.as_ref() {
+                mutations.push(StateMutation::InsertEpisodeDetail(Box::new(
+                    draft.detail(memory_id),
+                )));
+            }
+            let replaced = match decision.action {
+                CurationAction::Supersede => decision.target,
+                _ => episode.as_ref().and_then(|d| d.supersedes),
+            };
+            if let Some(old) = replaced {
+                mutations.push(StateMutation::SupersedeMemory {
+                    memory_id: old,
+                    valid_until: now,
+                });
+                mutations.push(StateMutation::InsertMemoryRelation(Box::new(
+                    MemoryRelation {
+                        source_memory_id: memory_id,
+                        relation: MemoryRelationKind::Supersedes,
+                        target_memory_id: old,
+                        created_at: now,
+                        source_event_id: curated_id,
+                    },
+                )));
+                superseded = Some(old);
+            }
+        }
+        if decision.action == CurationAction::Merge
+            && let Some(target) = decision.target
+        {
+            let evidence = self.evidence_for(proposal, target, origin)?;
+            let reader = self.db.reader()?;
+            let memory = memory_repo::get(&reader, target)?
+                .ok_or_else(|| RuntimeError::NotFound(format!("memory {target}")))?;
+            let mut all = memory_repo::evidence(&reader, target)?;
+            all.extend(evidence.iter().cloned());
+            mutations.push(StateMutation::AddMemoryEvidence {
+                memory_id: target,
+                evidence,
+                confidence: Some(confidence::from_evidence(
+                    memory.authority,
+                    &all,
+                    0,
+                    memory.veracity == Veracity::Retracted,
+                )),
+            });
+        }
+        mutations.push(StateMutation::CurateMemoryProposal {
+            curation: Box::new(curation.clone()),
+            status: decision.status,
+        });
+
+        let mut event = self.event(
+            origin,
+            origin.stream(),
+            DomainEvent::MemoryCurated(MemoryCurated {
+                curation_id: curation.id,
+                proposal_id: proposal.id,
+                action: curation.action,
+                curator: curation.curator,
+                curator_version: curation.curator_version.clone(),
+                memory_id: curation.memory_id,
+                proposal_status: decision.status,
+                reason: curation.reason.clone(),
+            }),
+            caused_by,
+        );
+        event.id = curated_id;
+        let envelope = self.writer.commit(event, mutations)?;
+        self.write_records(&envelope)?;
+
+        Ok(match (decision.action, created, superseded) {
+            (CurationAction::Supersede, Some(memory_id), Some(old)) => Curated::Superseded {
+                memory_id,
+                superseded: old,
+            },
+            (CurationAction::Promote | CurationAction::Supersede, Some(memory_id), _) => {
+                Curated::Promoted(memory_id)
+            }
+            (CurationAction::Merge, _, _) => {
+                Curated::Merged(decision.target.unwrap_or_else(|| {
+                    unreachable!("a merge names its target, by the rules' construction")
+                }))
+            }
+            (CurationAction::KeepShadow, _, _) => Curated::Shadow,
+            _ => Curated::Rejected {
+                reason: decision.reason.clone(),
+            },
+        })
+    }
+
+    /// The evidence edges a proposal gives `memory_id`: one per event it
+    /// cites, each with the authority and family of where that event came,
+    /// `DERIVED_FROM`.
+    fn evidence_for(
+        &self,
+        proposal: &MemoryProposal,
+        memory_id: MemoryId,
+        origin: &Origin,
+    ) -> RuntimeResult<Vec<MemoryEvidence>> {
+        let reader = self.db.reader()?;
+        let sources = memory_repo::source_events(&reader, &proposal.source_events)?;
+        Ok(sources
+            .iter()
+            .map(|source| {
+                let (authority, from) = classify(source, proposal, origin);
+                MemoryEvidence {
+                    memory_id,
+                    evidence: EvidenceRef::Event(source.id),
+                    relation: EvidenceRelation::DerivedFrom,
+                    authority,
+                    independent_family_id: confidence::family(from),
+                    weight: None,
+                }
+            })
+            .collect())
+    }
+
+    // ── The memory's own records ───────────────────────────────────────────
+
+    /// Write whatever records a curation's decision implies on the memories'
+    /// own streams that are not yet written, each caused by the curation.
+    fn write_records(&self, curated: &EventEnvelope) -> RuntimeResult<usize> {
+        let DomainEvent::MemoryCurated(payload) = &curated.payload else {
+            return Ok(0);
+        };
+        let reader = self.db.reader()?;
+        let existing = memory_repo::caused_by(&reader, curated.id)?;
+        let has = |kind: &str, id: &str| existing.iter().any(|(t, s)| t == kind && s == id);
+        let mut records: Vec<(MemoryId, DomainEvent)> = Vec::new();
+
+        if let Some(memory_id) = payload.memory_id {
+            let key = memory_id.to_string();
+            match payload.action {
+                CurationAction::Promote | CurationAction::Supersede
+                    if !has("memory.created", &key) =>
+                {
+                    if let Some(record) = self.created_record(memory_id, payload.proposal_id)? {
+                        records.push((memory_id, record));
+                    }
+                }
+                CurationAction::Merge if !has("memory.evidence.added", &key) => {
+                    let proposal = memory_repo::get_proposal(&reader, payload.proposal_id)?;
+                    let memory = memory_repo::get(&reader, memory_id)?;
+                    if let (Some(proposal), Some(memory)) = (proposal, memory) {
+                        let added: Vec<MemoryEvidence> = memory_repo::evidence(&reader, memory_id)?
+                            .into_iter()
+                            .filter(|e| matches!(e.evidence, EvidenceRef::Event(id) if proposal.source_events.contains(&id)))
+                            .collect();
+                        records.push((
+                            memory_id,
+                            DomainEvent::MemoryEvidenceAdded(MemoryEvidenceAdded {
+                                memory_id,
+                                evidence: added,
+                                confidence: memory.confidence,
+                            }),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for relation in memory_repo::relations_recorded_by(&reader, curated.id)? {
+            let target = relation.target_memory_id;
+            if relation.relation == MemoryRelationKind::Supersedes
+                && !has("memory.superseded", &target.to_string())
+                && let Some(old) = memory_repo::get(&reader, target)?
+                && let Some(valid_until) = old.valid_until
+            {
+                records.push((
+                    target,
+                    DomainEvent::MemorySuperseded(MemorySuperseded {
+                        memory_id: target,
+                        superseded_by: relation.source_memory_id,
+                        valid_until,
+                    }),
+                ));
+            }
+            if !has(
+                "memory.relation.added",
+                &relation.source_memory_id.to_string(),
+            ) {
+                records.push((
+                    relation.source_memory_id,
+                    DomainEvent::MemoryRelationAdded(MemoryRelationAdded {
+                        source_memory_id: relation.source_memory_id,
+                        relation: relation.relation,
+                        target_memory_id: target,
+                    }),
+                ));
+            }
+        }
+        drop(reader);
+        let written = records.len();
+        for (memory_id, payload) in records {
+            self.writer.commit(
+                record_event(
+                    curated,
+                    StreamRef::memory(memory_id),
+                    payload,
+                    self.clock.now(),
+                ),
+                Vec::new(),
+            )?;
+        }
+        Ok(written)
+    }
+
+    fn created_record(
+        &self,
+        memory_id: MemoryId,
+        proposal_id: MemoryProposalId,
+    ) -> RuntimeResult<Option<DomainEvent>> {
+        let reader = &self.db.reader()?;
+        let Some(memory) = memory_repo::get(reader, memory_id)? else {
+            return Ok(None);
+        };
+        let Some(body) = memory_repo::proposal_body(reader, proposal_id)? else {
+            tracing::warn!(%proposal_id, "no body artifact for a promoted proposal");
+            return Ok(None);
+        };
+        Ok(Some(DomainEvent::MemoryCreated(MemoryCreated {
+            memory_id,
+            r#type: memory.r#type,
+            authority: memory.authority,
+            veracity: memory.veracity,
+            currency: memory.currency,
+            retention_tier: memory.retention_tier,
+            importance: memory.importance,
+            confidence: memory.confidence,
+            retrieval_priority: memory.retrieval_priority,
+            scope: memory.scope.clone(),
+            created_by: memory.created_by,
+            curator_version: memory.curator_version.clone(),
+            valid_from: memory.valid_from,
+            valid_until: memory.valid_until,
+            body_artifact_id: body,
+            evidence: memory_repo::evidence(reader, memory_id)?,
+            embedding_space_id: None,
+        })))
+    }
+
+    /// Write every memory record a curation implies and a stopped host left
+    /// unwritten. A host runs it when it starts. Returns how many it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn complete_records(&self) -> RuntimeResult<usize> {
+        let events = SqliteEventStore::from_writer(&self.writer);
+        let curations = events.read(&EventQuery {
+            event_type: Some(
+                oath_core::event::EventType::new("memory.curated")
+                    .map_err(|error| RuntimeError::Configuration(error.to_string()))?,
+            ),
+            ..EventQuery::default()
+        })?;
+        let mut written = 0;
+        for curated in &curations {
+            written += self.write_records(curated)?;
+        }
+        Ok(written)
+    }
+
+    // ── Scope questions ────────────────────────────────────────
+
+    fn ask_scope(
+        &self,
+        origin: &Origin,
+        proposal: &MemoryProposal,
+        caused_by: EventId,
+    ) -> RuntimeResult<MemoryScopeQuestionId> {
+        let session_id = origin
+            .session_id
+            .ok_or_else(|| RuntimeError::Refused("there is no session to ask in".to_owned()))?;
+        let question = MemoryScopeQuestion {
+            id: self.writer.ids().next(),
+            proposal_id: proposal.id,
+            session_id,
+            status: ScopeQuestionStatus::Pending,
+            answer: None,
+            asked_at: self.clock.now(),
+            answered_at: None,
+        };
+        self.writer.commit(
+            self.event(
+                origin,
+                origin.stream(),
+                DomainEvent::MemoryScopeQuestionRaised(MemoryScopeQuestionRaised {
+                    question_id: question.id,
+                    proposal_id: proposal.id,
+                    session_id,
+                }),
+                Some(caused_by),
+            ),
+            vec![StateMutation::InsertMemoryScopeQuestion(Box::new(
+                question.clone(),
+            ))],
+        )?;
+        Ok(question.id)
+    }
+
+    /// Answer a scope question as `by`, and curate its proposal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::NotFound`] for an unknown question,
+    /// [`RuntimeError::Refused`] for one asked of someone else or no longer
+    /// pending, or a project answer where the session has no project.
+    pub fn answer_scope(
+        &self,
+        by: PrincipalId,
+        question_id: MemoryScopeQuestionId,
+        answer: ScopeAnswer,
+    ) -> RuntimeResult<Curated> {
+        let question =
+            memory_repo::get_question(&self.db.reader()?, question_id)?.ok_or_else(|| {
+                RuntimeError::NotFound(format!("memory scope question {question_id}"))
+            })?;
+        let origin = self.session_origin(question.session_id)?;
+        if origin.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the question was asked of another principal".to_owned(),
+            ));
+        }
+        if question.status != ScopeQuestionStatus::Pending {
+            return Err(RuntimeError::Refused(
+                "the question is no longer pending".to_owned(),
+            ));
+        }
+        let scope = scope_for(answer, &origin)?;
+        let answered = self.writer.commit(
+            self.event(
+                &origin,
+                origin.stream(),
+                DomainEvent::MemoryScopeQuestionAnswered(MemoryScopeQuestionAnswered {
+                    question_id,
+                    answer,
+                }),
+                None,
+            ),
+            vec![StateMutation::AnswerMemoryScopeQuestion {
+                question_id,
+                answer,
+                scope,
+            }],
+        )?;
+        self.curate(&origin, question.proposal_id, None, Some(answered.id))
+    }
+
+    /// Withdraw a session's pending questions, each proposal ending rejected
+    /// for want of a scope. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn withdraw_questions(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        let origin = self.session_origin(session_id)?;
+        let pending = memory_repo::pending_questions(&self.db.reader()?, session_id)?;
+        for question in &pending {
+            let withdrawn = self.writer.commit(
+                self.event(
+                    &origin,
+                    origin.stream(),
+                    DomainEvent::MemoryScopeQuestionWithdrawn(MemoryScopeQuestionWithdrawn {
+                        question_id: question.id,
+                    }),
+                    None,
+                ),
+                vec![StateMutation::WithdrawMemoryScopeQuestion {
+                    question_id: question.id,
+                }],
+            )?;
+            if let Some(proposal) =
+                memory_repo::get_proposal(&self.db.reader()?, question.proposal_id)?
+                && proposal.status == ProposalStatus::Proposed
+            {
+                self.apply(
+                    &origin,
+                    &proposal,
+                    &Decision {
+                        action: CurationAction::Reject,
+                        status: ProposalStatus::Rejected,
+                        reason: "no scope was given before the session closed".to_owned(),
+                        target: None,
+                        promotion: None,
+                    },
+                    None,
+                    Some(withdrawn.id),
+                )?;
+            }
+        }
+        Ok(pending.len())
+    }
+
+    // ── The person's acts ───────────────────────────────
+
+    /// Read a person's message for "remember" and, if it asks, propose what
+    /// it asks as theirs, cited to the message. Only for a message recorded
+    /// from the person.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemoryHost::propose`].
+    pub fn remember_in_message(
+        &self,
+        origin: &Origin,
+        message: &str,
+        message_event: EventId,
+    ) -> RuntimeResult<Option<Proposed>> {
+        let Some(request) = remember::detect(message) else {
+            return Ok(None);
+        };
+        let scope = match request.scope {
+            Some(StatedScope::Everywhere) => Some(scope_for(ScopeAnswer::Everywhere, origin)?),
+            Some(StatedScope::Project) => Some(scope_for(ScopeAnswer::Project, origin)?),
+            None => None,
+        };
+        self.propose(
+            origin,
+            ProposalRequest {
+                proposed_by: Proposer::Person,
+                authority: EvidenceAuthority::UserExplicit,
+                r#type: MemoryType::Fact,
+                content: request.content,
+                entities: Vec::new(),
+                rationale: String::new(),
+                scope,
+                source_events: vec![message_event],
+                supersedes: None,
+                caused_by: Some(message_event),
+            },
+        )
+        .map(Some)
+    }
+
+    /// Remember `content` as the person's, where `answer` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a project answer outside any
+    /// project, and as [`MemoryHost::propose`].
+    pub fn remember(
+        &self,
+        origin: &Origin,
+        content: &str,
+        r#type: MemoryType,
+        answer: ScopeAnswer,
+    ) -> RuntimeResult<Proposed> {
+        let scope = scope_for(answer, origin)?;
+        self.propose(
+            origin,
+            ProposalRequest {
+                proposed_by: Proposer::Person,
+                authority: EvidenceAuthority::UserExplicit,
+                r#type,
+                content: content.to_owned(),
+                entities: Vec::new(),
+                rationale: String::new(),
+                scope: Some(scope),
+                source_events: Vec::new(),
+                supersedes: None,
+                caused_by: None,
+            },
+        )
+    }
+
+    /// Correct a current memory: the person's new claim, which supersedes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a memory that is not the
+    /// person's or not current, and as [`MemoryHost::propose`].
+    pub fn correct(
+        &self,
+        origin: &Origin,
+        memory_id: MemoryId,
+        content: &str,
+    ) -> RuntimeResult<Proposed> {
+        let old = self.owned_memory(origin.principal_id, memory_id)?;
+        if !old.is_current_at(self.clock.now()) {
+            return Err(RuntimeError::Refused(
+                "only a current memory is corrected; this one is history".to_owned(),
+            ));
+        }
+        self.propose(
+            origin,
+            ProposalRequest {
+                proposed_by: Proposer::Person,
+                authority: EvidenceAuthority::UserExplicit,
+                r#type: old.r#type,
+                content: content.to_owned(),
+                entities: old.entities.clone(),
+                rationale: String::new(),
+                scope: Some(old.scope.clone()),
+                source_events: Vec::new(),
+                supersedes: Some(memory_id),
+                caused_by: None,
+            },
+        )
+    }
+
+    /// Pin a memory: kept, always in view, and of full importance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a memory that is not the
+    /// person's, and the store's error for a forgotten one.
+    pub fn pin(&self, origin: &Origin, memory_id: MemoryId) -> RuntimeResult<()> {
+        self.owned_memory(origin.principal_id, memory_id)?;
+        self.writer.commit(
+            self.event(
+                origin,
+                StreamRef::memory(memory_id),
+                DomainEvent::MemoryRetentionChanged(MemoryRetentionChanged {
+                    memory_id,
+                    retention_tier: RetentionTier::Pinned,
+                    importance: UnitInterval::ONE,
+                }),
+                None,
+            ),
+            vec![StateMutation::SetMemoryRetention {
+                memory_id,
+                retention_tier: RetentionTier::Pinned,
+                importance: UnitInterval::ONE,
+            }],
+        )?;
+        Ok(())
+    }
+
+    /// Forget: clear the words of a memory, or of a proposal that became
+    /// none, from every store memory keeps, keep the identities, and purge
+    /// the artifacts that held the words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for something not the person's, or
+    /// a proposal that became a memory (forget the memory instead), and
+    /// [`RuntimeError::NotFound`] for something unknown.
+    pub fn forget(&self, origin: &Origin, target: ForgetTarget) -> RuntimeResult<()> {
+        let reader = self.db.reader()?;
+        let (memory_id, proposals, stream) = match target {
+            ForgetTarget::Memory(memory_id) => {
+                drop(reader);
+                self.owned_memory(origin.principal_id, memory_id)?;
+                let proposals = memory_repo::proposals_of(&self.db.reader()?, memory_id)?;
+                (Some(memory_id), proposals, StreamRef::memory(memory_id))
+            }
+            ForgetTarget::Proposal(proposal_id) => {
+                let proposal =
+                    memory_repo::get_proposal(&reader, proposal_id)?.ok_or_else(|| {
+                        RuntimeError::NotFound(format!("memory proposal {proposal_id}"))
+                    })?;
+                if let Some(memory_id) = proposal.memory_id {
+                    return Err(RuntimeError::Refused(format!(
+                        "the proposal became memory {memory_id}; forget that memory instead"
+                    )));
+                }
+                let session = memory_repo::proposal_session(&reader, proposal_id)?;
+                let session_principal = match session {
+                    Some(id) => session_repo::get(&reader, id)?.map(|s| s.principal_id),
+                    None => None,
+                };
+                let scope_owner = proposal.proposed_scope.as_ref().and_then(user_of);
+                let owner = scope_owner.or(session_principal);
+                if owner != Some(origin.principal_id) {
+                    return Err(RuntimeError::Refused(
+                        "the proposal is not this principal's to forget".to_owned(),
+                    ));
+                }
+                let stream = session.map_or_else(StreamRef::system, StreamRef::session);
+                (None, vec![proposal_id], stream)
+            }
+        };
+        self.writer.commit(
+            self.event(
+                origin,
+                stream,
+                DomainEvent::MemoryForgotten(MemoryForgotten {
+                    memory_id,
+                    proposal_ids: proposals.clone(),
+                }),
+                None,
+            ),
+            vec![StateMutation::ForgetMemory {
+                memory_id,
+                proposal_ids: proposals.clone(),
+            }],
+        )?;
+        self.purge(&proposals);
+        Ok(())
+    }
+
+    /// Purge the body artifacts of `proposals`. A purge that fails is left
+    /// for [`MemoryHost::finish_purges`] at the next start: the forget is
+    /// committed, and the words are cleared from every table already.
+    fn purge(&self, proposals: &[MemoryProposalId]) -> usize {
+        let Ok(reader) = self.db.reader() else {
+            return 0;
+        };
+        let mut purged = 0;
+        for proposal in proposals {
+            match memory_repo::proposal_body(&reader, *proposal) {
+                Ok(Some(artifact)) => match self.artifacts.purge_content(artifact) {
+                    Ok(_) => purged += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, %artifact, "could not purge a forgotten memory's words")
+                    }
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, %proposal, "could not find a forgotten proposal's words")
+                }
+            }
+        }
+        purged
+    }
+
+    /// Finish purging the words of everything forgotten. A host runs it when
+    /// it starts; a purge already done is done again harmlessly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn finish_purges(&self) -> RuntimeResult<usize> {
+        let proposals = memory_repo::forgotten_proposals(&self.db.reader()?)?;
+        Ok(self.purge(&proposals))
+    }
+
+    /// The memory, if it is `by`'s: bound to them, or to no person at all.
+    fn owned_memory(&self, by: PrincipalId, memory_id: MemoryId) -> RuntimeResult<Memory> {
+        let memory = memory_repo::get(&self.db.reader()?, memory_id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("memory {memory_id}")))?;
+        match user_of(&memory.scope) {
+            Some(owner) if owner != by => Err(RuntimeError::Refused(
+                "the memory is another principal's".to_owned(),
+            )),
+            _ => Ok(memory),
+        }
+    }
+
+    // ── Consolidation ─────────────────────────────────────────
+
+    /// Consolidate a session: decide its undecided proposals, expire what has
+    /// lapsed, and make an episode of its work, superseding its earlier one.
+    /// Idempotent by event range: `None` when the range was consolidated
+    /// already, or the session has done no work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// the store's error otherwise.
+    pub fn consolidate(&self, session_id: SessionId) -> RuntimeResult<Option<Consolidation>> {
+        let origin = self.session_origin(session_id)?;
+        let reader = self.db.reader()?;
+        let Some((first, last)) = memory_repo::work_range(&reader, session_id)? else {
+            return Ok(None);
+        };
+        if memory_repo::episode_for_range(&reader, session_id, first, last)?.is_some() {
+            return Ok(None);
+        }
+        drop(reader);
+
+        let started = self.writer.commit(
+            self.event(
+                &origin,
+                origin.stream(),
+                DomainEvent::MemoryConsolidationStarted(MemoryConsolidationStarted {
+                    session_id,
+                    first_event_id: first,
+                    last_event_id: last,
+                }),
+                None,
+            ),
+            Vec::new(),
+        )?;
+
+        let mut decided = 0_u32;
+        let mut merged = 0_u32;
+        let undecided: Vec<MemoryProposal> = {
+            let reader = self.db.reader()?;
+            let mut all = memory_repo::proposals_for_session(
+                &reader,
+                session_id,
+                Some(ProposalStatus::Proposed),
+            )?;
+            all.extend(memory_repo::proposals_for_session(
+                &reader,
+                session_id,
+                Some(ProposalStatus::Shadow),
+            )?);
+            all
+        };
+        for proposal in undecided {
+            match self.curate(&origin, proposal.id, None, Some(started.id))? {
+                Curated::Merged(_) => {
+                    decided += 1;
+                    merged += 1;
+                }
+                Curated::Promoted(_) | Curated::Superseded { .. } | Curated::Rejected { .. } => {
+                    decided += 1;
+                }
+                Curated::Shadow => {
+                    if proposal.status == ProposalStatus::Proposed {
+                        decided += 1;
+                    }
+                }
+                Curated::AwaitingScope(_) | Curated::ForModel | Curated::Unchanged => {}
+            }
+        }
+
+        let expired = self.expire_lapsed(&origin, started.id)?;
+        let episode_id = self.make_episode(&origin, session_id, first, last, started.id)?;
+
+        self.writer.commit(
+            self.event(
+                &origin,
+                origin.stream(),
+                DomainEvent::MemoryConsolidationCompleted(MemoryConsolidationCompleted {
+                    session_id,
+                    last_event_id: last,
+                    episode_id,
+                    proposals_decided: decided,
+                    duplicates_merged: merged,
+                    memories_expired: expired,
+                }),
+                Some(started.id),
+            ),
+            Vec::new(),
+        )?;
+        Ok(Some(Consolidation {
+            last_event_id: last,
+            episode_id,
+            proposals_decided: decided,
+            duplicates_merged: merged,
+            memories_expired: expired,
+        }))
+    }
+
+    /// Expire every active memory in the session's situation whose validity
+    /// has ended.
+    fn expire_lapsed(&self, origin: &Origin, caused_by: EventId) -> RuntimeResult<u32> {
+        let now = self.clock.now();
+        let lapsed: Vec<MemoryId> =
+            memory_repo::eligible(&self.db.reader()?, &origin.situation(), false, now)?
+                .into_iter()
+                .filter(|m| {
+                    m.currency == Currency::Active
+                        && m.forgotten_at.is_none()
+                        && m.valid_until.is_some_and(|until| until <= now)
+                })
+                .map(|m| m.id)
+                .collect();
+        for memory_id in &lapsed {
+            self.writer.commit(
+                self.event(
+                    origin,
+                    StreamRef::memory(*memory_id),
+                    DomainEvent::MemoryExpired(MemoryExpired {
+                        memory_id: *memory_id,
+                    }),
+                    Some(caused_by),
+                ),
+                vec![StateMutation::ExpireMemory {
+                    memory_id: *memory_id,
+                }],
+            )?;
+        }
+        Ok(u32::try_from(lapsed.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Assemble an episode of the session's work from the ledger and the
+    /// records, interpreting nothing, and promote it through the rules as the
+    /// host's own observation.
+    fn make_episode(
+        &self,
+        origin: &Origin,
+        session_id: SessionId,
+        first: EventId,
+        last: EventId,
+        caused_by: EventId,
+    ) -> RuntimeResult<Option<MemoryId>> {
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let task = match session.current_task_id {
+            Some(task_id) => task_repo::get(&reader, task_id)?,
+            None => None,
+        };
+        let turns = session_repo::list_turns(&reader, session_id)?;
+        let operations = memory_repo::session_operations(&reader, session_id)?;
+        let made: Vec<MemoryId> = memory_repo::proposals_for_session(
+            &reader,
+            session_id,
+            Some(ProposalStatus::Accepted),
+        )?
+        .into_iter()
+        .filter_map(|p| p.memory_id)
+        .collect();
+        let earlier = memory_repo::latest_episode(&reader, session_id)?.map(|d| d.memory_id);
+        drop(reader);
+
+        let objective: String = task
+            .as_ref()
+            .map(|t| {
+                t.objective
+                    .chars()
+                    .take(MAX_EPISODE_OBJECTIVE_CHARS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let outcome = turns
+            .last()
+            .map(|t| format!("{:?}", t.status).to_uppercase())
+            .unwrap_or_else(|| "NO TURNS".to_owned());
+        let approach = summarize_kinds(operations.iter().map(|(kind, _)| kind.as_str()));
+        let failures: Vec<String> = operations
+            .iter()
+            .filter(|(_, status)| status == "FAILED")
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        let content = format!(
+            "Session {session_id}: {objective}. {turns} turn{s}, the last {outcome}. {approach}{failed}",
+            turns = turns.len(),
+            s = if turns.len() == 1 { "" } else { "s" },
+            approach = if approach.is_empty() {
+                "No tools were used.".to_owned()
+            } else {
+                format!("Used {approach}.")
+            },
+            failed = if failures.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {} operation{} failed.",
+                    failures.len(),
+                    if failures.len() == 1 { "" } else { "s" }
+                )
+            },
+        );
+        let content = clip_to_bound(&content);
+
+        let draft = EpisodeDraft {
+            session_id,
+            task_id: task.as_ref().map(|t| t.id),
+            started_at: session.created_at,
+            ended_at: self.clock.now(),
+            objective,
+            approach,
+            outcome,
+            failures,
+            decision_memory_ids: made,
+            first,
+            last,
+            supersedes: earlier,
+        };
+        let proposed = self.propose_episode(origin, &content, draft, caused_by)?;
+        Ok(proposed)
+    }
+
+    fn propose_episode(
+        &self,
+        origin: &Origin,
+        content: &str,
+        draft: EpisodeDraft,
+        caused_by: EventId,
+    ) -> RuntimeResult<Option<MemoryId>> {
+        let request = ProposalRequest {
+            proposed_by: Proposer::Rules,
+            authority: EvidenceAuthority::ToolDirectObservation,
+            r#type: MemoryType::Episode,
+            content: content.to_owned(),
+            entities: Vec::new(),
+            rationale: String::new(),
+            scope: curate::default_scope(&origin.situation()),
+            source_events: vec![draft.first, draft.last],
+            supersedes: None,
+            caused_by: Some(caused_by),
+        };
+        let entities = tidy_entities(&request.entities);
+        if let Some(reason) = refusal(&request, &entities) {
+            self.writer.commit(
+                self.event(
+                    origin,
+                    origin.stream(),
+                    DomainEvent::MemoryProposalRefused(MemoryProposalRefused {
+                        proposed_by: Proposer::Rules,
+                        reason,
+                    }),
+                    Some(caused_by),
+                ),
+                Vec::new(),
+            )?;
+            return Ok(None);
+        }
+        let Some(scope) = request.scope.clone() else {
+            return Ok(None);
+        };
+        // Record the proposal as any other, then decide it here, with the
+        // episode's detail and its supersession in the same commit.
+        let body = self.put_body(&Body {
+            content,
+            entities: &entities,
+            rationale: "",
+        })?;
+        let proposal = MemoryProposal {
+            id: self.writer.ids().next(),
+            proposed_by: Proposer::Rules,
+            source_events: request.source_events.clone(),
+            proposed_type: MemoryType::Episode,
+            proposed_content: content.to_owned(),
+            proposed_scope: Some(scope.clone()),
+            proposed_entities: Vec::new(),
+            authority: EvidenceAuthority::ToolDirectObservation,
+            rationale: String::new(),
+            status: ProposalStatus::Proposed,
+            memory_id: None,
+            created_at: self.clock.now(),
+            decided_at: None,
+            forgotten_at: None,
+        };
+        let created = self.writer.commit(
+            self.event(
+                origin,
+                origin.stream(),
+                DomainEvent::MemoryProposalCreated(MemoryProposalCreated {
+                    proposal_id: proposal.id,
+                    proposed_by: Proposer::Rules,
+                    proposed_type: MemoryType::Episode,
+                    authority: EvidenceAuthority::ToolDirectObservation,
+                    body_artifact_id: body,
+                    source_events: request.source_events.clone(),
+                    proposed_scope: Some(scope.clone()),
+                }),
+                Some(caused_by),
+            ),
+            vec![StateMutation::InsertMemoryProposal(Box::new(
+                proposal.clone(),
+            ))],
+        )?;
+        let situation = origin.situation();
+        let verdict = curate::rules(
+            &proposal,
+            RulesContext {
+                origin: &situation,
+                // An episode is never a duplicate of another: each covers its
+                // own range, and a later one supersedes the earlier.
+                current: &[],
+                supersedes: None,
+                model_curator: false,
+            },
+        );
+        let Verdict::Decided(decision) = verdict else {
+            return Ok(None);
+        };
+        match self.apply(origin, &proposal, &decision, Some(draft), Some(created.id))? {
+            Curated::Promoted(memory_id) | Curated::Superseded { memory_id, .. } => {
+                Ok(Some(memory_id))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // ── Plumbing ───────────────────────────────────────────────────────────
+
+    fn put_body(&self, body: &Body<'_>) -> RuntimeResult<ArtifactId> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+        Ok(self
+            .artifacts
+            .put(
+                &bytes,
+                PutRequest::new(ArtifactKind::Blob, "application/json"),
+            )?
+            .id)
+    }
+
+    fn event(
+        &self,
+        origin: &Origin,
+        stream: StreamRef,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+    ) -> NewEvent {
+        let mut builder =
+            NewEvent::builder(stream, self.clock.now(), payload).principal(origin.principal_id);
+        if let Some(id) = origin.session_id {
+            builder = builder.session(id);
+        }
+        if let Some(id) = origin.task_id {
+            builder = builder.task(id);
+        }
+        if let Some(id) = origin.agent_id {
+            builder = builder.agent(id);
+        }
+        if let Some(id) = origin.project {
+            builder = builder.workspace(id);
+        }
+        if let Some(id) = caused_by {
+            builder = builder.caused_by(id);
+        }
+        builder.build()
+    }
+}
+
+/// An episode's detail before the memory it belongs to has an identity.
+#[derive(Debug, Clone)]
+struct EpisodeDraft {
+    session_id: SessionId,
+    task_id: Option<TaskId>,
+    started_at: Timestamp,
+    ended_at: Timestamp,
+    objective: String,
+    approach: String,
+    outcome: String,
+    failures: Vec<String>,
+    decision_memory_ids: Vec<MemoryId>,
+    first: EventId,
+    last: EventId,
+    /// The session's earlier episode, which this one supersedes.
+    supersedes: Option<MemoryId>,
+}
+
+impl EpisodeDraft {
+    fn detail(&self, memory_id: MemoryId) -> EpisodeDetail {
+        EpisodeDetail {
+            memory_id,
+            session_id: self.session_id,
+            task_id: self.task_id,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            objective: self.objective.clone(),
+            approach: self.approach.clone(),
+            outcome: self.outcome.clone(),
+            failures: self.failures.clone(),
+            decision_memory_ids: self.decision_memory_ids.clone(),
+            artifact_ids: Vec::new(),
+            unresolved: Vec::new(),
+            first_event_id: self.first,
+            last_event_id: self.last,
+        }
+    }
+}
+
+/// A follow-up record of a curation: on a memory's stream, caused by the
+/// curation, attributed as the curation was.
+fn record_event(
+    curated: &EventEnvelope,
+    stream: StreamRef,
+    payload: DomainEvent,
+    at: Timestamp,
+) -> NewEvent {
+    let mut builder = NewEvent::builder(stream, at, payload).caused_by(curated.id);
+    if let Some(id) = curated.principal_id {
+        builder = builder.principal(id);
+    }
+    if let Some(id) = curated.session_id {
+        builder = builder.session(id);
+    }
+    if let Some(id) = curated.task_id {
+        builder = builder.task(id);
+    }
+    if let Some(id) = curated.agent_id {
+        builder = builder.agent(id);
+    }
+    if let Some(id) = curated.workspace_id {
+        builder = builder.workspace(id);
+    }
+    builder.build()
+}
+
+/// The authority and family of an evidence edge citing `source`.
+fn classify(
+    source: &memory_repo::SourceEvent,
+    proposal: &MemoryProposal,
+    origin: &Origin,
+) -> (EvidenceAuthority, EvidenceOrigin) {
+    let person = source.principal_id.unwrap_or(origin.principal_id);
+    match source.event_type.as_str() {
+        // The person's message, or the person's own command.
+        "session.user_message.received" => {
+            return (
+                EvidenceAuthority::UserExplicit,
+                EvidenceOrigin::Person(person),
+            );
+        }
+        "memory.proposal.created" if proposal.proposed_by == Proposer::Person => {
+            return (
+                EvidenceAuthority::UserExplicit,
+                EvidenceOrigin::Person(person),
+            );
+        }
+        _ => {}
+    }
+    if source.stream_kind == oath_core::event::StreamKind::Operation.label()
+        && let Ok(operation) = source.stream_id.parse()
+    {
+        return (
+            EvidenceAuthority::ToolDirectObservation,
+            EvidenceOrigin::Operation(operation),
+        );
+    }
+    if proposal.proposed_by == Proposer::Rules
+        && let Some(session) = source.session_id
+    {
+        // What the host read out of a session's own ledger.
+        return (
+            EvidenceAuthority::ToolDirectObservation,
+            EvidenceOrigin::Ledger(session),
+        );
+    }
+    (EvidenceAuthority::AgentInference, EvidenceOrigin::Inference)
+}
+
+/// Why a candidate must not be persisted, quoting nothing of it.
+fn refusal(request: &ProposalRequest, entities: &[String]) -> Option<String> {
+    if let Err(error) = check_content(&request.content) {
+        return Some(format!("its content is unusable: {error}"));
+    }
+    if entities.len() > MAX_ENTITIES {
+        return Some(format!("it names more than {MAX_ENTITIES} entities"));
+    }
+    if entities.iter().any(|e| e.len() > MAX_ENTITY_BYTES) {
+        return Some(format!("an entity is longer than {MAX_ENTITY_BYTES} bytes"));
+    }
+    if request.rationale.len() > MAX_RATIONALE_BYTES {
+        return Some(format!(
+            "its rationale is longer than {MAX_RATIONALE_BYTES} bytes"
+        ));
+    }
+    for text in std::iter::once(request.content.as_str())
+        .chain(entities.iter().map(String::as_str))
+        .chain(std::iter::once(request.rationale.as_str()))
+    {
+        if let Err(refused) = secret::screen(text) {
+            return Some(format!("it holds {}", refused.reason));
+        }
+    }
+    None
+}
+
+/// Entities trimmed, emptied ones dropped, each once.
+fn tidy_entities(entities: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entity in entities {
+        let entity = entity.trim();
+        if !entity.is_empty() && !out.iter().any(|e| e == entity) {
+            out.push(entity.to_owned());
+        }
+    }
+    out
+}
+
+/// The scope an answer names for an origin's person and project.
+fn scope_for(answer: ScopeAnswer, origin: &Origin) -> RuntimeResult<MemoryScope> {
+    match (answer, origin.project) {
+        (ScopeAnswer::Project, Some(project)) => Ok(answer.scope(origin.principal_id, project)),
+        (ScopeAnswer::Project, None) => Err(RuntimeError::Refused(
+            "there is no project here to remember it in; remember it everywhere instead".to_owned(),
+        )),
+        (ScopeAnswer::Everywhere, _) => {
+            Ok(MemoryScope::new([ScopeBinding::User(origin.principal_id)])?)
+        }
+    }
+}
+
+/// The person a scope binds to, if any.
+fn user_of(scope: &MemoryScope) -> Option<PrincipalId> {
+    scope.bindings().iter().find_map(|b| match b {
+        ScopeBinding::User(person) => Some(*person),
+        _ => None,
+    })
+}
+
+/// "fs.read ×3, process.run" from operation kinds, in first-use order.
+fn summarize_kinds<'a>(kinds: impl Iterator<Item = &'a str>) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for kind in kinds {
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+    }
+    counts
+        .iter()
+        .map(|(kind, n)| {
+            if *n == 1 {
+                (*kind).to_owned()
+            } else {
+                format!("{kind} ×{n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Content cut to a memory's bound at a character boundary.
+fn clip_to_bound(content: &str) -> String {
+    let bound = oath_core::memory::MAX_CONTENT_BYTES;
+    if content.len() <= bound {
+        return content.to_owned();
+    }
+    let mut end = bound - '…'.len_utf8();
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &content[..end])
+}

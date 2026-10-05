@@ -542,6 +542,28 @@ impl PythonHost {
         }
     }
 
+    /// End one session's kernel, saved and then asked to end, recorded as a
+    /// host stopping records it: its session is closing.
+    pub(crate) async fn close(&self, session_id: SessionId) {
+        let slot = self
+            .kernels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+        let Some(slot) = slot else {
+            return;
+        };
+        let Some(session) = slot.lock().await.take() else {
+            return;
+        };
+        if !session.kernel.has_ended() && self.save_held(&session).await.ended.is_none() {
+            session.kernel.shutdown(SHUTDOWN_GRACE).await;
+        } else {
+            session.kernel.stop().await;
+        }
+        self.record_end(&session, KernelEndReason::Shutdown);
+    }
+
     fn record_end(&self, session: &SessionKernel, reason: KernelEndReason) {
         let record = &session.record;
         if let Err(error) = self.writer.commit(

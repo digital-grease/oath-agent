@@ -30,12 +30,20 @@
 //! decided by the same capability a direct tool uses. [`python`] provisions the
 //! managed runtime.
 //!
+//! # Native memory
+//!
+//! [`memory`] is memory's host side: a candidate becomes a proposal, the rules
+//! curate it, and what they decide commits with its event; a person's
+//! "remember", command, correction, pin and forget act on their own memory; a
+//! session's close withdraws its questions, ends its kernel and processes, and
+//! consolidates it into an episode. Recall and the memory tools, embeddings and
+//! a model curator arrive.
+//!
 //! # What is deliberately absent
 //!
 //! * **Child agents.** Admission control delegation contract arrive.
 //!   [`action::HarnessAction`] interprets `agents.delegate` and refuses it,
 //!   which is different from not understanding it.
-//! * **Memory.**. Shadow pipeline has nothing to append to yet.
 //! * **A scheduler.** The design owns admission, concurrency, and durable
 //!   budgets. [`budget`] bounds one turn in memory, which is what and no more.
 //! * **Waiting on anything but an approval.** Wake conditions are approvals,
@@ -53,6 +61,7 @@ pub mod error;
 pub mod eval;
 pub mod host_commands;
 pub mod kernels;
+pub mod memory;
 pub mod policy_files;
 pub mod python;
 pub mod session;

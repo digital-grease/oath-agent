@@ -446,6 +446,24 @@ impl HeldProcesses {
         }
     }
 
+    /// End every process held for `session`, recording each as a host
+    /// stopping records it: its session is closing. Returns once every end
+    /// is recorded.
+    pub(crate) async fn shutdown_session(&self, session: SessionId) {
+        let held: Vec<Arc<Held>> = lock(&self.held)
+            .values()
+            .filter(|h| h.session == session)
+            .cloned()
+            .collect();
+        for process in &held {
+            process.request_stop();
+        }
+        for process in held {
+            let mut ended = process.ended.clone();
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+    }
+
     /// Let go of the oldest ended processes beyond [`KEPT_ENDED`].
     fn forget_oldest_ended(&self, just_ended: ProcessId) {
         let mut order = lock(&self.ended_order);

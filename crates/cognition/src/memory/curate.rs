@@ -107,7 +107,9 @@ pub fn rules(proposal: &MemoryProposal, ctx: RulesContext<'_>) -> Verdict {
         }
         return Verdict::Decided(Decision {
             action: CurationAction::Supersede,
-            status: ProposalStatus::Superseded,
+            // The proposal became the memory that supersedes the old one, so
+            // it is accepted, naming what it became.
+            status: ProposalStatus::Accepted,
             reason: format!("the person corrected {}", old.id),
             target: Some(old.id),
             promotion: Some(promotion(proposal, scope.clone())),

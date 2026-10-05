@@ -1499,3 +1499,229 @@ fn hydrate_proposal(
     )?;
     Ok(proposal)
 }
+
+// ── What the memory service reads of the ledger ────────────────────────────
+
+/// An event a proposal cites, as much of it as decides the evidence edge's
+/// authority and family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEvent {
+    /// The event.
+    pub id: EventId,
+    /// Its durable type.
+    pub event_type: String,
+    /// Its stream's kind, as stored.
+    pub stream_kind: String,
+    /// Its stream's identity.
+    pub stream_id: String,
+    /// The principal it was recorded for, if any.
+    pub principal_id: Option<oath_core::ids::PrincipalId>,
+    /// The session it belongs to, if any.
+    pub session_id: Option<SessionId>,
+}
+
+/// The events `ids` name, in the order given; one not in the ledger is left
+/// out.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Vec<SourceEvent>> {
+    let mut statement = connection.prepare(
+        "SELECT type, stream_kind, stream_id, principal_id, session_id FROM events WHERE id = ?1",
+    )?;
+    let mut out = Vec::new();
+    for id in ids {
+        let row = statement
+            .query_row([id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .optional()?;
+        if let Some((event_type, stream_kind, stream_id, principal, session)) = row {
+            out.push(SourceEvent {
+                id: *id,
+                event_type,
+                stream_kind,
+                stream_id,
+                principal_id: opt_id_from_sql("events", "principal_id", principal)?,
+                session_id: opt_id_from_sql("events", "session_id", session)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The first and last events of a session's own work, for consolidation:
+/// memory's own events and the session's close are left out, so that
+/// consolidating, recalling or closing does not lengthen the range a later
+/// consolidation sees.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn work_range(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Option<(EventId, EventId)>> {
+    let bound = |order: &str| -> StoreResult<Option<EventId>> {
+        connection
+            .query_row(
+                &format!(
+                    "SELECT id FROM events
+                     WHERE session_id = ?1 AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
+                     ORDER BY global_seq {order} LIMIT 1"
+                ),
+                [session.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| id_from_sql("events", "id", &raw))
+            .transpose()
+    };
+    Ok(bound("ASC")?.zip(bound("DESC")?))
+}
+
+/// The types and stream identities of the events `cause` caused.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn caused_by(connection: &Connection, cause: EventId) -> StoreResult<Vec<(String, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT type, stream_id FROM events WHERE causation_id = ?1 ORDER BY global_seq",
+    )?;
+    let rows = statement.query_map([cause.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The artifact a proposal's words were stored in, from its
+/// `memory.proposal.created`.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn proposal_body(
+    connection: &Connection,
+    proposal: MemoryProposalId,
+) -> StoreResult<Option<oath_core::ids::ArtifactId>> {
+    connection
+        .query_row(
+            "SELECT json_extract(payload, '$.body_artifact_id') FROM events
+             WHERE type = 'memory.proposal.created'
+               AND json_extract(payload, '$.proposal_id') = ?1",
+            [proposal.to_string()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(|raw| id_from_sql("events", "payload", &raw))
+        .transpose()
+}
+
+/// The proposals that became or merged into `memory`, whose words forgetting
+/// it clears.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn proposals_of(
+    connection: &Connection,
+    memory: MemoryId,
+) -> StoreResult<Vec<MemoryProposalId>> {
+    let ids = strings(
+        connection,
+        "SELECT id FROM memory_proposals WHERE memory_id = ?1 ORDER BY created_at, id",
+        &memory.to_string(),
+    )?;
+    ids.iter()
+        .map(|raw| id_from_sql("memory_proposals", "id", raw))
+        .collect()
+}
+
+/// The session a proposal's evidence came from, if any.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn proposal_session(
+    connection: &Connection,
+    proposal: MemoryProposalId,
+) -> StoreResult<Option<SessionId>> {
+    connection
+        .query_row(
+            "SELECT e.session_id FROM memory_proposal_sources s JOIN events e ON e.id = s.event_id
+             WHERE s.proposal_id = ?1 AND e.session_id IS NOT NULL
+             ORDER BY s.position LIMIT 1",
+            [proposal.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| id_from_sql("events", "session_id", &raw))
+        .transpose()
+}
+
+/// The relations an event recorded.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn relations_recorded_by(
+    connection: &Connection,
+    event: EventId,
+) -> StoreResult<Vec<MemoryRelation>> {
+    let mut statement = connection.prepare(
+        "SELECT source_memory_id, relation, target_memory_id, created_at
+         FROM memory_relations WHERE source_event_id = ?1 ORDER BY rowid",
+    )?;
+    let mut rows = statement.query([event.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        const T: &str = "memory_relations";
+        out.push(MemoryRelation {
+            source_memory_id: id_from_sql(T, "source_memory_id", &column::<String>(row, 0)?)?,
+            relation: enum_from_sql(T, "relation", &column::<String>(row, 1)?)?,
+            target_memory_id: id_from_sql(T, "target_memory_id", &column::<String>(row, 2)?)?,
+            created_at: timestamp_from_sql(T, "created_at", &column::<String>(row, 3)?)?,
+            source_event_id: event,
+        });
+    }
+    Ok(out)
+}
+
+/// The kind and status of every operation of a session's tasks, in the order
+/// they were requested: what an episode's approach and failures are read from.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn session_operations(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Vec<(String, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT o.kind, o.status FROM operations o JOIN tasks t ON t.id = o.task_id
+         WHERE t.session_id = ?1 ORDER BY o.requested_at, o.id",
+    )?;
+    let rows = statement.query_map([session.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Every memory and proposal forgotten, for finishing their purge at host
+/// start: a forget commits before its artifacts are purged.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn forgotten_proposals(connection: &Connection) -> StoreResult<Vec<MemoryProposalId>> {
+    let mut statement = connection
+        .prepare("SELECT id FROM memory_proposals WHERE forgotten_at IS NOT NULL ORDER BY id")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|raw| id_from_sql("memory_proposals", "id", &raw?))
+        .collect()
+}
