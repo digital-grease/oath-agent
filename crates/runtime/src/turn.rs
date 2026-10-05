@@ -1293,8 +1293,12 @@ impl TurnRunner<'_> {
                 }
                 HarnessAction::DirectToolCall(call)
                 | HarnessAction::PythonExecutionRequest(call)
+                | HarnessAction::MemoryProposal(call)
                     if matches!(action, HarnessAction::DirectToolCall(_))
-                        || self.python.is_some() =>
+                        || (matches!(action, HarnessAction::PythonExecutionRequest(_))
+                            && self.python.is_some())
+                        || (matches!(action, HarnessAction::MemoryProposal(_))
+                            && self.memory.is_some()) =>
                 {
                     // A Python execution is one tool call against the budget,
                     // whatever host calls it makes. **Provisional**: its host
@@ -1345,6 +1349,12 @@ impl TurnRunner<'_> {
                             call.name,
                             unavailable.name()
                         ),
+                        None if matches!(unavailable, HarnessAction::MemoryProposal(_)) => {
+                            format!(
+                                "`{}` is not available: this host keeps no memory",
+                                call.name
+                            )
+                        }
                         None => {
                             format!("`{}` is not available: this host runs no Python", call.name)
                         }
@@ -1568,6 +1578,9 @@ impl TurnRunner<'_> {
         let mut tools = ToolCatalog::descriptors();
         if self.python.is_some() {
             tools.push(ToolCatalog::python_descriptor());
+        }
+        if self.memory.is_some() {
+            tools.extend(ToolCatalog::memory_descriptors());
         }
         tools
     }

@@ -25,6 +25,7 @@ pub mod artifact;
 pub mod diff;
 pub mod filesystem;
 pub mod glob;
+pub mod memory;
 pub mod process;
 
 use std::sync::Arc;

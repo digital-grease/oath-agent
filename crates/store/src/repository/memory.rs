@@ -1774,3 +1774,63 @@ pub fn proposal_tasks(
         .map(|raw| id_from_sql("events", "task_id", raw))
         .collect()
 }
+
+/// The latest message the person sent in a session: what an agent's proposal
+/// cites as the person's words.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn latest_user_message(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Option<EventId>> {
+    connection
+        .query_row(
+            "SELECT id FROM events
+             WHERE session_id = ?1 AND type = 'session.user_message.received'
+             ORDER BY global_seq DESC LIMIT 1",
+            [session.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| id_from_sql("events", "id", &raw))
+        .transpose()
+}
+
+/// The events that ended the operations named, in `session`: what an agent's
+/// proposal cites as a tool's observation. An operation not of the session
+/// is left out.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn operation_outcomes(
+    connection: &Connection,
+    session: SessionId,
+    operations: &[oath_core::ids::OperationId],
+) -> StoreResult<Vec<EventId>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM events
+         WHERE stream_kind = ?1 AND stream_id = ?2 AND session_id = ?3
+           AND type IN ('operation.completed', 'operation.failed')
+         ORDER BY global_seq DESC LIMIT 1",
+    )?;
+    let mut out = Vec::new();
+    for operation in operations {
+        let found = statement
+            .query_row(
+                params![
+                    oath_core::event::StreamKind::Operation.label(),
+                    operation.to_string(),
+                    session.to_string()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(raw) = found {
+            out.push(id_from_sql("events", "id", &raw)?);
+        }
+    }
+    Ok(out)
+}

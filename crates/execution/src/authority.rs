@@ -91,6 +91,9 @@ impl SupportedCapabilities {
             "process.signal",
             "workspace.publish",
             "artifact.read",
+            // The memory tools and proposing.
+            "memory.read",
+            "memory.propose",
         ])
     }
 

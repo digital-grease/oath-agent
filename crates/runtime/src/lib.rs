@@ -62,6 +62,7 @@ pub mod eval;
 pub mod host_commands;
 pub mod kernels;
 pub mod memory;
+pub mod memory_tools;
 pub mod policy_files;
 pub mod python;
 pub mod recall;

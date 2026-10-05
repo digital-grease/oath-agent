@@ -85,11 +85,10 @@ impl HarnessAction {
 
     /// Whether this build can carry the action out.
     ///
-    /// Two of the five belong to subsystems later milestones deliver. They are
-    /// still *interpreted* here, because the interpretation layer is what
-    /// owns and a model that calls `memory.propose` should be told the tool is
-    /// unavailable rather than have its call silently treated as an ordinary
-    /// one.
+    /// One of the five belongs to a subsystem later work delivers. They are still
+    /// *interpreted* here, because the interpretation layer is what owns and a
+    /// model that calls `memory.propose` should be told the tool is unavailable
+    /// rather than have its call silently treated as an ordinary one.
     ///
     /// A Python execution is available in this build; whether a given host
     /// runs Python is the host's to say, and the loop says it.
@@ -97,7 +96,10 @@ impl HarnessAction {
     pub const fn is_available(&self) -> bool {
         matches!(
             self,
-            Self::DirectToolCall(_) | Self::PythonExecutionRequest(_) | Self::TaskStateProposal(_)
+            Self::DirectToolCall(_)
+                | Self::PythonExecutionRequest(_)
+                | Self::TaskStateProposal(_)
+                | Self::MemoryProposal(_)
         )
     }
 
@@ -107,9 +109,9 @@ impl HarnessAction {
         match self {
             Self::DirectToolCall(_)
             | Self::PythonExecutionRequest(_)
-            | Self::TaskStateProposal(_) => None,
+            | Self::TaskStateProposal(_)
+            | Self::MemoryProposal(_) => None,
             Self::AgentDelegationRequest(_) => Some("a later version, child agents"),
-            Self::MemoryProposal(_) => Some("a later version, native memory"),
         }
     }
 }
@@ -356,11 +358,23 @@ mod tests {
     #[test]
     fn unavailable_actions_are_interpreted_rather_than_ignored() {
         // The interpretation layer is; the subsystems are not. A model calling
-        // `memory.propose` gets told the tool is unavailable, which is a
+        // `agents.delegate` gets told the tool is unavailable, which is a
         // different thing from having its call misread.
+        let delegate = interpret_call(&call("agents.delegate"));
+        assert!(!delegate.is_available());
+        assert!(
+            delegate
+                .awaited_milestone()
+                .unwrap()
+                .contains("child agents")
+        );
+
+        // Delivered native memory: `memory.propose` is its own action, and
+        // available.
         let memory = interpret_call(&call("memory.propose"));
-        assert!(!memory.is_available());
-        assert!(memory.awaited_milestone().unwrap().contains("memory"));
+        assert!(matches!(memory, HarnessAction::MemoryProposal(_)));
+        assert!(memory.is_available());
+        assert_eq!(memory.awaited_milestone(), None);
 
         // Delivered persistent Python: interpreted as its own action, and
         // available.

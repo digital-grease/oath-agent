@@ -654,8 +654,14 @@ impl InProcessSessionRuntime {
             Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
                 Arc::clone(&self.db),
                 Arc::clone(&self.artifacts),
+                broker.clone(),
+            )),
+        )
+        .with_memory(
+            Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
                 broker,
             )),
+            self.memory.clone(),
         )
     }
 

@@ -29,11 +29,16 @@
 //! runtime's and its host calls are journaled as operations of their own. Its
 //! authority is decided here like any other call's.
 //!
-//! `agents.delegate` and `memory.propose` are deliberately **not** offered.
-//! Their subsystems do not exist, and advertising a tool whose call cannot be
-//! honoured would teach a model to make requests that always fail. The loop
-//! still interprets them if a model calls one anyway ([`crate::action`]), which
-//! is the difference between "not offered" and "not understood".
+//! The design adds the memory tools and `memory.propose`
+//! ([`ToolCatalog::memory_descriptors`]), offered by a host that keeps memory
+//! and authorized by `memory.read` and `memory.propose`; their work is the
+//! memory host's ([`crate::memory_tools`]).
+//!
+//! `agents.delegate` is deliberately **not** offered. Its subsystem does not
+//! exist, and advertising a tool whose call cannot be honoured would teach a
+//! model to make requests that always fail. The loop still interprets it if a
+//! model calls it anyway ([`crate::action`]), which is the difference between
+//! "not offered" and "not understood".
 
 use std::sync::Arc;
 
@@ -123,6 +128,11 @@ pub struct ToolCatalog {
     filesystem: Arc<dyn FilesystemCapability>,
     process: Arc<dyn ProcessCapability>,
     artifacts: Arc<dyn ArtifactCapability>,
+    /// Memory's authority and its host, when the host keeps memory.
+    memory: Option<(
+        Arc<dyn oath_execution::capability::memory::MemoryCapability>,
+        crate::memory::MemoryHost,
+    )>,
 }
 
 impl ToolCatalog {
@@ -137,7 +147,125 @@ impl ToolCatalog {
             filesystem,
             process,
             artifacts,
+            memory: None,
         }
+    }
+
+    /// The same catalogue, with the memory tools, authorized by `capability`
+    /// and carried out by `host`.
+    #[must_use]
+    pub fn with_memory(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::memory::MemoryCapability>,
+        host: crate::memory::MemoryHost,
+    ) -> Self {
+        self.memory = Some((capability, host));
+        self
+    }
+
+    /// The memory tools and `memory.propose`, offered by a host that keeps
+    /// memory.
+    #[must_use]
+    pub fn memory_descriptors() -> Vec<ToolDescriptor> {
+        let memory_id =
+            serde_json::json!({ "type": "string", "description": "A memory id, `memory_...`." });
+        vec![
+            ToolDescriptor {
+                name: "memory.search".into(),
+                description: "Search what was remembered in this session's scope: decisions, \
+                              constraints, preferences, facts and past episodes. Ranked; \
+                              shadow items are unverified inferences and say so."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+                        "include_history": { "type": "boolean", "description": "Also find what was superseded, retracted or expired, ranked lower." }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.get".into(),
+                description: "Read one memory with its type, scope, veracity, currency, authority \
+                              and confidence."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["memory_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "memory_id": memory_id,
+                        "fidelity": { "enum": ["gist", "full"] }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.related".into(),
+                description: "The memories one relation away from a memory: what supports, \
+                              contradicts or supersedes it."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["memory_id"], "additionalProperties": false,
+                    "properties": { "memory_id": memory_id }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.history".into(),
+                description: "A memory's supersession chain, oldest first, with when each applied."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["memory_id"], "additionalProperties": false,
+                    "properties": { "memory_id": memory_id }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.as_of".into(),
+                description: "What was remembered as current at a moment, for a query.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["query", "at"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "query": { "type": "string" },
+                        "at": { "type": "string", "description": "RFC 3339." }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.why".into(),
+                description: "Why a memory is believed: its evidence, their authority and \
+                              families, and how it was curated."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["memory_id"], "additionalProperties": false,
+                    "properties": { "memory_id": memory_id }
+                }),
+            },
+            ToolDescriptor {
+                name: "memory.propose".into(),
+                description: "Propose something worth remembering beyond this session. It is your \
+                              inference, cited to the person's latest message and to the \
+                              operations you name, and it stays an unverified shadow item until \
+                              it is established. Never propose credentials."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["content", "type"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "content": { "type": "string", "maxLength": 4096 },
+                        "type": { "enum": ["FACT", "DECISION", "CONSTRAINT", "PREFERENCE", "OBSERVATION", "HYPOTHESIS", "KNOWN_FAILURE", "PROCEDURE", "OPEN_QUESTION"] },
+                        "entities": { "type": "array", "items": { "type": "string" } },
+                        "rationale": { "type": "string" },
+                        "scope": { "enum": ["project", "task", "session"] },
+                        "cites": { "type": "array", "items": { "type": "string" }, "description": "Operation ids whose results it rests on." }
+                    }
+                }),
+            },
+        ]
     }
 
     /// What the model is told it may call.
@@ -522,6 +650,24 @@ impl ToolCatalog {
                             PreparedRequest::Python(request),
                         ))
                     }),
+                name if name.starts_with("memory.") => {
+                    match (
+                        &self.memory,
+                        crate::memory_tools::MemoryToolRequest::parse(name, &call.arguments),
+                    ) {
+                        (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
+                            let authorization = if request.proposes() {
+                                capability.authorize_propose(context)?
+                            } else {
+                                capability.authorize_read(context)?
+                            };
+                            Ok((authorization, PreparedRequest::Memory(request)))
+                        }),
+                        _ => Err(CapabilityError::UnsupportedOperation {
+                            detail: format!("`{name}` is not a tool this host offers"),
+                        }),
+                    }
+                }
                 other => Err(CapabilityError::UnsupportedOperation {
                     detail: format!("`{other}` is not a tool this build offers"),
                 }),
@@ -704,6 +850,14 @@ impl ToolCatalog {
                     .await?;
                 Ok(render_control(outcome))
             }
+            PreparedRequest::Memory(request) => match &self.memory {
+                Some((_, host)) => host
+                    .run_tool(&authorization, &request)
+                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host keeps no memory".to_owned(),
+                }),
+            },
             PreparedRequest::Python(_) => Err(CapabilityError::UnsupportedOperation {
                 detail: "`python.execute` runs in the session's kernel, which the loop holds"
                     .to_owned(),
@@ -908,6 +1062,7 @@ enum PreparedRequest {
     ArtifactRead(ArtifactReadRequest),
     ArtifactSearch(ArtifactSearchRequest),
     Python(PythonRequest),
+    Memory(crate::memory_tools::MemoryToolRequest),
 }
 
 /// The outcome of a call that could not complete.
@@ -987,7 +1142,8 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A read has no side effect at all.
         "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search"
-        | "process.read" | "process.status" => RecoveryStrategy::SafeRetry,
+        | "process.read" | "process.status" | "memory.search" | "memory.get" | "memory.related"
+        | "memory.history" | "memory.as_of" | "memory.why" => RecoveryStrategy::SafeRetry,
         // A staged local mutation with content hashes to reconcile against,
         // which is precisely what this strategy names.
         "patch" => RecoveryStrategy::JournalReconcile,

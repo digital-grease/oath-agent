@@ -195,6 +195,8 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         "process.spawn_background",
         "process.signal",
         "artifact.read",
+        "memory.read",
+        "memory.propose",
     ]
 }
 
@@ -250,17 +252,27 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 9);
+        assert_eq!(config.granted_capabilities.len(), 11);
         // Every namespace the tools reach, and nothing else: no network, no
-        // secrets, no agents, no memory.
+        // secrets, no agents.
         for capability in &config.granted_capabilities {
             assert!(matches!(
                 capability.namespace(),
                 oath_core::capability::CapabilityNamespace::Filesystem
                     | oath_core::capability::CapabilityNamespace::Process
                     | oath_core::capability::CapabilityNamespace::Artifact
+                    | oath_core::capability::CapabilityNamespace::Memory
             ));
         }
+        // Of memory, only reading and proposing: curating, pinning, deleting
+        // and administering are not an agent's.
+        let memory: Vec<String> = config
+            .granted_capabilities
+            .iter()
+            .filter(|c| c.namespace() == oath_core::capability::CapabilityNamespace::Memory)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(memory, vec!["memory.read", "memory.propose"]);
     }
 
     #[test]
