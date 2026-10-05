@@ -1,0 +1,645 @@
+//! The model curator (`cognition/11`).
+//!
+//! When a deployment is configured for it, a model decides what the rules
+//! hand over: an inference an agent proposed. Its call is a host workload's
+//! inference, `MEMORY_EXTRACTION`, routed, compiled, invoked and recorded as
+//! every model call is: a context demand, a route decision, a manifest and an
+//! invocation, each naming the session the curator serves and no turn, agent or
+//! task.
+//!
+//! What the model answers is a proposal about a proposal. It is read as a
+//! small JSON decision and passed back through the rules
+//! (`oath_cognition::memory::curate::admit_model_decision`) before anything is
+//! recorded: a model never promotes past them, never supersedes, and its own
+//! confidence never enters. An answer that cannot be read, or a call that
+//! fails, keeps the proposal as shadow, where a later consolidation may decide
+//! it again.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
+use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
+use oath_core::event::{ContentRef, DomainEvent, NewEvent, StreamRef};
+use oath_core::ids::{
+    ContextDemandId, ContextManifestId, EventId, InvocationId, MemoryId, RouteDecisionId,
+};
+use oath_core::inference::{
+    FinishReason, InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
+    Usage, WorkloadClass,
+};
+use oath_core::memory::{CurationAction, MemoryProposal};
+use oath_core::time::Clock;
+use oath_inference::contract::{InferenceOutputItem, InferenceRequest};
+use oath_inference::routing::{Router, RoutingPermissions};
+use oath_store::{EventStore, EventWriter, StateMutation};
+
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::memory::Origin;
+
+/// The longest one curator call may take. **Provisional:** a decision about
+/// one proposal is short; a curator slower than this is no curator.
+pub const CURATOR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the curator is told: its task, its limits, and the one form of
+/// answer that is read.
+pub const CURATOR_POLICY: &str = "You curate memory for a coding agent. You are shown one \
+proposed memory, the evidence it cites, and current memories that may say the same thing. \
+Decide what becomes of the proposal. Be conservative: memory that is wrong is worse than \
+memory that is missing. PROMOTE only a claim the evidence shown supports. MERGE when a \
+current memory shown already says the same thing, naming it. KEEP_SHADOW when it may be true \
+but is not established. REJECT when the evidence does not support it, or it is not worth \
+remembering. Set stated_by_person to true only when the person's own message shown states the \
+claim. Never repeat credentials. Answer with one JSON object and nothing else: \
+{\"action\": \"PROMOTE\" | \"MERGE\" | \"KEEP_SHADOW\" | \"REJECT\", \"merge_into\": \
+\"memory_...\" or null, \"stated_by_person\": true or false, \"reason\": \"one sentence\"}";
+
+/// What the curator's model is told when consolidating a session.
+pub const EXTRACTION_POLICY: &str = "You consolidate a coding session into memory. You are \
+shown its recent conversation. List what is worth remembering beyond this session: decisions \
+made, constraints and preferences stated, facts established, approaches that failed. Be \
+conservative and brief; at most five items, each one sentence. Never repeat credentials. Answer \
+with one JSON array and nothing else, each item {\"type\": \"DECISION\" | \"CONSTRAINT\" | \
+\"PREFERENCE\" | \"FACT\" | \"KNOWN_FAILURE\" | \"OBSERVATION\", \"content\": \"one sentence\"}, or [] \
+when nothing is.";
+
+/// The most candidates one consolidation extracts. **Provisional:** a
+/// session's few lasting points, not its minutes.
+pub const MAX_EXTRACTED: usize = 5;
+
+/// A candidate the model extracted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Extracted {
+    /// What kind of knowledge it is.
+    #[serde(rename = "type")]
+    pub r#type: oath_core::memory::MemoryType,
+    /// The claim.
+    pub content: String,
+}
+
+/// Read extracted candidates: the first JSON array in the answer, at most
+/// [`MAX_EXTRACTED`], episodes refused (an episode is the rules' to make).
+///
+/// # Errors
+///
+/// Returns why the answer is not a list of candidates.
+pub fn read_extracted(text: &str) -> Result<Vec<Extracted>, String> {
+    let start = text.find('[').ok_or("the curator's answer held no list")?;
+    let end = text.rfind(']').ok_or("the curator's answer held no list")?;
+    if end < start {
+        return Err("the curator's answer held no list".to_owned());
+    }
+    let items: Vec<Extracted> = serde_json::from_str(&text[start..=end])
+        .map_err(|e| format!("the curator's answer was not a list of candidates: {e}"))?;
+    Ok(items
+        .into_iter()
+        .filter(|item| item.r#type != oath_core::memory::MemoryType::Episode)
+        .take(MAX_EXTRACTED)
+        .collect())
+}
+
+/// What the model decided, as read from its answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ModelDecision {
+    /// What to do.
+    pub action: CurationAction,
+    /// For a merge, the memory merged into.
+    #[serde(default)]
+    pub merge_into: Option<MemoryId>,
+    /// Whether the person's own cited message states the claim.
+    #[serde(default)]
+    pub stated_by_person: bool,
+    /// Why, in a sentence.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// A model configured for `MEMORY_EXTRACTION`, and what its calls are
+/// recorded through.
+#[derive(Debug)]
+pub struct ModelCurator {
+    router: Router,
+    estimator: Arc<dyn TokenEstimator>,
+    writer: Arc<EventWriter>,
+    events: Arc<dyn EventStore>,
+    clock: Arc<dyn Clock>,
+    version: String,
+}
+
+/// What the curator is shown about a proposal, gathered by the memory host.
+#[derive(Debug, Clone)]
+pub struct CuratorBrief {
+    /// The proposal.
+    pub proposal: MemoryProposal,
+    /// The cited events' words, each with what it is.
+    pub evidence: Vec<(EventId, String, String)>,
+    /// Current memories that may say the same thing.
+    pub similar: Vec<(MemoryId, String)>,
+}
+
+impl ModelCurator {
+    /// A curator over `router`, whose one deployment is the curator's model.
+    pub(crate) fn new(
+        router: Router,
+        estimator: Arc<dyn TokenEstimator>,
+        writer: Arc<EventWriter>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let version = router.registry().deployments().first().map_or_else(
+            || "model/unknown".to_owned(),
+            |d| format!("model/{}-{}", d.model.family, d.model.version),
+        );
+        let events: Arc<dyn EventStore> =
+            Arc::new(oath_store::SqliteEventStore::from_writer(&writer));
+        Self {
+            router,
+            estimator,
+            writer,
+            events,
+            clock,
+            version,
+        }
+    }
+
+    /// The curator's version, recorded on its curations.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The events a cited event is, as the curator reads it.
+    pub(crate) fn describe(&self, event: EventId) -> Option<(String, String)> {
+        let envelope = self.events.read_one(event).ok().flatten()?;
+        let (kind, text) = match &envelope.payload {
+            DomainEvent::UserMessageReceived(message) => {
+                ("the person's message", content(&message.content))
+            }
+            DomainEvent::AssistantMessageCompleted(message) => {
+                ("the agent's message", content(&message.content))
+            }
+            DomainEvent::OperationCompleted(done) => {
+                ("a tool's result", content(&done.observation))
+            }
+            DomainEvent::OperationFailed(failed) => ("a tool's failure", failed.error.clone()),
+            other => ("an event", other.type_name().to_owned()),
+        };
+        Some((kind.to_owned(), text))
+    }
+
+    /// Ask the model about one proposal, recording the call. `Err` says why
+    /// no decision came back, quoting nothing of the proposal.
+    pub(crate) async fn decide(
+        &self,
+        origin: &Origin,
+        brief: &CuratorBrief,
+        caused_by: Option<EventId>,
+    ) -> Result<ModelDecision, String> {
+        let text = self
+            .ask(
+                origin,
+                WorkloadClass::MemoryExtraction,
+                fragments(brief),
+                caused_by,
+            )
+            .await?;
+        read_decision(&text)
+    }
+
+    /// Ask the model what a session's recent conversation holds that is worth
+    /// remembering: at most [`MAX_EXTRACTED`] candidates, each a proposal to be
+    /// curated as any other, never memory directly.
+    pub(crate) async fn extract(
+        &self,
+        origin: &Origin,
+        transcript: &str,
+        caused_by: Option<EventId>,
+    ) -> Result<Vec<Extracted>, String> {
+        let fragments = vec![
+            FragmentSource::full(
+                FragmentKind::Policy,
+                SemanticRole::SystemPolicy,
+                ContextAuthority::AdminSystemPolicy,
+                ContextPriority::Policy,
+                "policy:memory-consolidation",
+                EXTRACTION_POLICY,
+            ),
+            FragmentSource::full(
+                FragmentKind::Transcript,
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                ContextPriority::CurrentIntent,
+                "session:transcript",
+                transcript,
+            ),
+        ];
+        let text = self
+            .ask(
+                origin,
+                WorkloadClass::MemoryConsolidation,
+                fragments,
+                caused_by,
+            )
+            .await?;
+        read_extracted(&text)
+    }
+
+    /// One recorded model call for a host workload; its answer's text.
+    async fn ask(
+        &self,
+        origin: &Origin,
+        workload: WorkloadClass,
+        fragments: Vec<FragmentSource>,
+        caused_by: Option<EventId>,
+    ) -> Result<String, String> {
+        let session_id = origin.session_id.ok_or("a curator serves a session")?;
+        let situation = Situation {
+            session_id,
+            turn_id: None,
+            agent_id: None,
+            task: None,
+            state: None,
+            fragments,
+            tool_requirements: Vec::new(),
+            structured_output_required: false,
+        };
+        let failed = |error: RuntimeError| error.to_string();
+        let mut last = caused_by;
+        let now = self.clock.now();
+
+        let demand_id: ContextDemandId = self.writer.ids().next();
+        let demand = plan_demand(demand_id, &situation, self.estimator.as_ref(), now);
+        last = Some(
+            self.record(
+                origin,
+                StreamRef::session(session_id),
+                DomainEvent::ContextDemandPlanned(oath_core::event::ContextDemandPlanned {
+                    context_demand_id: demand_id,
+                    estimated_mandatory_tokens: demand.estimated_mandatory_tokens,
+                    estimated_desired_tokens: demand.estimated_desired_tokens,
+                    expected_output_tokens: demand.expected_output_tokens,
+                }),
+                last,
+                vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
+            )
+            .map_err(failed)?,
+        );
+
+        let intent = InferenceIntent {
+            id: self.writer.ids().next(),
+            workload_class: workload,
+            session_id,
+            agent_id: None,
+            task_id: None,
+            budget_id: None,
+            context_demand_id: Some(demand.id),
+            requirements: InferenceRequirements {
+                min_context_tokens: None,
+                min_output_tokens: demand.minimum_output_capacity,
+                required_modalities: demand.modality_requirements.clone(),
+                requires_tools: false,
+                requires_structured_output: false,
+                desired_reasoning: None,
+            },
+            desired_reasoning: None,
+            created_at: now,
+        };
+        let route_id: RouteDecisionId = self.writer.ids().next();
+        let route = self
+            .router
+            .select_with(
+                route_id,
+                &intent,
+                &demand,
+                None,
+                RoutingPermissions::NONE,
+                &[],
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+        last = Some(
+            self.record(
+                origin,
+                StreamRef::session(session_id),
+                DomainEvent::RouteSelected(oath_core::event::RouteSelected {
+                    route_decision_id: route.id,
+                    inference_intent_id: route.inference_intent_id,
+                    selected_model_id: route.selected_model_id,
+                    selected_deployment_id: route.selected_deployment_id,
+                    reasoning_effort: route.reasoning_effort,
+                }),
+                last,
+                vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+            )
+            .map_err(failed)?,
+        );
+        let entry = self
+            .router
+            .registry()
+            .get(route.selected_deployment_id)
+            .ok_or("the router chose a deployment it does not hold")?;
+        let adapter = Arc::clone(&entry.adapter);
+        last = Some(
+            self.record(
+                origin,
+                StreamRef::session(session_id),
+                DomainEvent::ContextCompilationStarted(
+                    oath_core::event::ContextCompilationStarted {
+                        context_demand_id: demand.id,
+                        route_decision_id: route.id,
+                    },
+                ),
+                last,
+                Vec::new(),
+            )
+            .map_err(failed)?,
+        );
+        let manifest_id: ContextManifestId = self.writer.ids().next();
+        let compiled = Compiler::new(self.estimator.as_ref())
+            .with_ids(self.writer.ids().as_ref())
+            .compile(
+                manifest_id,
+                route.id,
+                &adapter.constraints(),
+                &demand,
+                &situation,
+                now,
+            )
+            .map_err(|condition| format!("the curator's context did not fit: {condition:?}"))?;
+        last = Some(
+            self.record(
+                origin,
+                StreamRef::session(session_id),
+                DomainEvent::ContextCompiled(oath_core::event::ContextCompiled {
+                    context_manifest_id: compiled.manifest.id,
+                    selected_fragment_count: compiled.manifest.selected_fragments.len() as u32,
+                    excluded_candidate_count: compiled.manifest.excluded_candidates.len() as u32,
+                    input_budget: compiled.manifest.input_budget,
+                    output_reserve: compiled.manifest.output_reserve,
+                }),
+                last,
+                vec![StateMutation::InsertContextManifest(Box::new(
+                    compiled.manifest.clone(),
+                ))],
+            )
+            .map_err(failed)?,
+        );
+
+        let invocation_id: InvocationId = self.writer.ids().next();
+        let first = oath_core::inference::first_attempt();
+        last = Some(
+            self.record(
+                origin,
+                StreamRef::inference(invocation_id),
+                DomainEvent::InferenceInvocationStarted(
+                    oath_core::event::InferenceInvocationStarted {
+                        invocation_id,
+                        route_decision_id: route.id,
+                        context_manifest_id: compiled.manifest.id,
+                        attempt_index: first,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
+                    },
+                ),
+                last,
+                vec![StateMutation::InsertInferenceInvocation(Box::new(
+                    InferenceInvocation {
+                        id: invocation_id,
+                        route_decision_id: route.id,
+                        context_manifest_id: compiled.manifest.id,
+                        status: InvocationStatus::Started,
+                        started_at: self.clock.now(),
+                        completed_at: None,
+                        usage: Usage::default(),
+                        finish_reason: None,
+                        provider_request_id: None,
+                        provider_response_id: None,
+                        provider_state_ref: None,
+                        structured_output_mechanism: None,
+                        output_schema_artifact_ref: None,
+                        output_schema_digest: None,
+                        attempt_index: first,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
+                    },
+                ))],
+            )
+            .map_err(failed)?,
+        );
+
+        let request =
+            InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
+        let answered = tokio::time::timeout(CURATOR_TIMEOUT, adapter.invoke(request)).await;
+        let (status, usage, finish_reason, text) = match answered {
+            Ok(Ok(result)) => {
+                let text: String = result
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        InferenceOutputItem::AssistantText { text } => Some(text.clone()),
+                        InferenceOutputItem::StructuredOutput { value } => Some(value.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    InvocationStatus::Completed,
+                    result.usage,
+                    result.finish_reason,
+                    Some(text),
+                )
+            }
+            Ok(Err(error)) => (
+                InvocationStatus::Failed,
+                error.usage.as_deref().cloned().unwrap_or_default(),
+                FinishReason::Error,
+                None,
+            ),
+            Err(_) => (
+                InvocationStatus::Failed,
+                Usage::default(),
+                FinishReason::Error,
+                None,
+            ),
+        };
+        self.record(
+            origin,
+            StreamRef::inference(invocation_id),
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id,
+                    finish_reason,
+                    usage,
+                    structured_output_mechanism: None,
+                },
+            ),
+            last,
+            vec![StateMutation::CompleteInferenceInvocation {
+                invocation_id,
+                status,
+                usage,
+                finish_reason: Some(finish_reason),
+                structured_output_mechanism: None,
+            }],
+        )
+        .map_err(failed)?;
+        text.ok_or_else(|| "the curator's model call failed".to_owned())
+    }
+
+    fn record(
+        &self,
+        origin: &Origin,
+        stream: StreamRef,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+        mutations: Vec<StateMutation>,
+    ) -> RuntimeResult<EventId> {
+        let mut builder =
+            NewEvent::builder(stream, self.clock.now(), payload).principal(origin.principal_id);
+        if let Some(id) = origin.session_id {
+            builder = builder.session(id);
+        }
+        if let Some(id) = origin.project {
+            builder = builder.workspace(id);
+        }
+        if let Some(id) = caused_by {
+            builder = builder.caused_by(id);
+        }
+        Ok(self.writer.commit(builder.build(), mutations)?.id)
+    }
+}
+
+/// Read the model's decision: the first JSON object in its answer.
+///
+/// # Errors
+///
+/// Returns why the answer is not a decision.
+pub fn read_decision(text: &str) -> Result<ModelDecision, String> {
+    let start = text
+        .find('{')
+        .ok_or("the curator's answer held no decision")?;
+    let end = text
+        .rfind('}')
+        .ok_or("the curator's answer held no decision")?;
+    if end < start {
+        return Err("the curator's answer held no decision".to_owned());
+    }
+    serde_json::from_str(&text[start..=end])
+        .map_err(|e| format!("the curator's answer was not a decision: {e}"))
+}
+
+fn content(content: &ContentRef) -> String {
+    match content {
+        ContentRef::Inline { text, .. } => text.clone(),
+        ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
+    }
+}
+
+/// What the curator's model is shown: its policy, the proposal, the evidence
+/// and the similar memories, each with its own authority.
+fn fragments(brief: &CuratorBrief) -> Vec<FragmentSource> {
+    let proposal = &brief.proposal;
+    let word = |value: &dyn erased::Word| value.word();
+    let mut out = vec![
+        FragmentSource::full(
+            FragmentKind::Policy,
+            SemanticRole::SystemPolicy,
+            ContextAuthority::AdminSystemPolicy,
+            ContextPriority::Policy,
+            "policy:memory-curator",
+            CURATOR_POLICY,
+        ),
+        FragmentSource::full(
+            FragmentKind::UserIntent,
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            ContextPriority::CurrentIntent,
+            format!("memory-proposal:{}", proposal.id),
+            format!(
+                "Proposed memory {} ({}, proposed by {} as {}):\n{}\nRationale: {}",
+                proposal.id,
+                word(&proposal.proposed_type),
+                word(&proposal.proposed_by),
+                word(&proposal.authority),
+                proposal.proposed_content,
+                if proposal.rationale.is_empty() {
+                    "none given"
+                } else {
+                    &proposal.rationale
+                },
+            ),
+        ),
+    ];
+    for (event, kind, text) in &brief.evidence {
+        out.push(FragmentSource::full(
+            FragmentKind::ToolObservation,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            format!("event:{event}"),
+            format!("Cited evidence, {kind} ({event}):\n{text}"),
+        ));
+    }
+    for (memory, text) in &brief.similar {
+        out.push(FragmentSource::full(
+            FragmentKind::Memory,
+            SemanticRole::MemoryEvidence,
+            ContextAuthority::RetrievedMemory,
+            ContextPriority::WorkingSet,
+            format!("memory:{memory}"),
+            format!("Current memory {memory}:\n{text}"),
+        ));
+    }
+    out
+}
+
+/// A closed vocabulary's wire spelling, for the curator's prompt.
+mod erased {
+    pub(super) trait Word {
+        fn word(&self) -> String;
+    }
+
+    impl<T: serde::Serialize> Word for T {
+        fn word(&self) -> String {
+            serde_json::to_value(self)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_is_read_from_the_first_json_object() {
+        let decision = read_decision(
+            "Sure.\n{\"action\":\"PROMOTE\",\"stated_by_person\":true,\"reason\":\"said\"}",
+        )
+        .unwrap();
+        assert_eq!(decision.action, CurationAction::Promote);
+        assert!(decision.stated_by_person);
+        assert!(read_decision("no decision here").is_err());
+        assert!(read_decision("{\"action\":\"RETRACT_EVERYTHING\"}").is_err());
+    }
+
+    #[test]
+    fn extracted_candidates_are_bounded_and_never_episodes() {
+        let many: Vec<String> = (0..9)
+            .map(|i| format!("{{\"type\":\"FACT\",\"content\":\"fact {i}\"}}"))
+            .collect();
+        let text = format!(
+            "[{{\"type\":\"EPISODE\",\"content\":\"x\"}},{}]",
+            many.join(",")
+        );
+        let read = read_extracted(&text).unwrap();
+        assert_eq!(read.len(), MAX_EXTRACTED);
+        assert!(
+            read.iter()
+                .all(|e| e.r#type != oath_core::memory::MemoryType::Episode)
+        );
+        assert!(read_extracted("[]").unwrap().is_empty());
+        assert!(read_extracted("nothing").is_err());
+    }
+}

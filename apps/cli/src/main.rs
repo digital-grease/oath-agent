@@ -483,6 +483,32 @@ struct RunArgs {
 
     #[command(flatten)]
     embedding: EmbeddingArgs,
+
+    #[command(flatten)]
+    curator: CuratorArgs,
+}
+
+/// The model that curates memory, if any: without one, the rules curate alone
+/// and an agent's inference stays shadow.
+#[derive(Debug, Default, clap::Args)]
+struct CuratorArgs {
+    /// A model script for the curator, in the scripted-model file form.
+    #[arg(long, value_name = "FILE", conflicts_with = "curator_anthropic_model")]
+    curator_model_script: Option<PathBuf>,
+
+    /// A live Anthropic model for the curator. Naming one is consent to send
+    /// it proposed memories and the evidence they cite; it is reached at
+    /// `--anthropic-endpoint` with the key `--credential` names.
+    #[arg(long, value_name = "MODEL", requires_all = ["curator_context_limit", "curator_output_limit"])]
+    curator_anthropic_model: Option<String>,
+
+    /// The curator model's context window, in tokens.
+    #[arg(long, value_name = "TOKENS", requires = "curator_anthropic_model")]
+    curator_context_limit: Option<u64>,
+
+    /// The most output tokens one curator call may ask for.
+    #[arg(long, value_name = "TOKENS", requires = "curator_anthropic_model")]
+    curator_output_limit: Option<u64>,
 }
 
 /// Where memory's vectors come: at most one source, and none by default, when
@@ -975,6 +1001,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     credential_env: "ANTHROPIC_API_KEY".to_owned(),
                     allow: vec!["filesystem.read".to_owned()],
                     embedding: EmbeddingArgs::default(),
+                    curator: CuratorArgs::default(),
                 },
             )?;
             let session_id = block_on(runtime.create_session(objective))?;
@@ -1212,6 +1239,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 .with_python(&data_dir);
             if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
                 runtime = runtime.with_embedding(embedding);
+            }
+            if let Some(curator) = curator_source(run)? {
+                runtime = runtime.with_curator(curator);
             }
             let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
             config.idle_consolidation = (*idle_consolidation_minutes > 0)
@@ -1466,6 +1496,45 @@ fn runtime_config(
         .map_err(CliError::Runtime)
 }
 
+/// The curator model `run` names, if any.
+fn curator_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
+    let args = &run.curator;
+    if let Some(path) = &args.curator_model_script {
+        let script = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+            what: path.display().to_string(),
+            source,
+        })?;
+        return Ok(Some(ModelSource::Scripted { script }));
+    }
+    let Some(model) = &args.curator_anthropic_model else {
+        return Ok(None);
+    };
+    let (Some(context_limit), Some(output_limit)) =
+        (args.curator_context_limit, args.curator_output_limit)
+    else {
+        return Err(CliError::LimitsRequired);
+    };
+    Ok(Some(ModelSource::Anthropic(AnthropicDeployment {
+        model: model.clone(),
+        endpoint: run.anthropic_endpoint.clone(),
+        constraints: ModelConstraints {
+            context_limit,
+            output_limit,
+            supported_modalities: vec![Modality::Text],
+            supported_reasoning: vec![ReasoningIntensity::Off],
+            supports_tools: false,
+            supports_structured_output: false,
+        },
+        binding: CredentialBinding::for_provider(
+            CredentialBindingId::generate(),
+            run.credential.clone(),
+            "anthropic",
+            Some(run.credential_env.clone()),
+        ),
+        timeout: oath_runtime::live::DEFAULT_TIMEOUT,
+    })))
+}
+
 /// The embedding source `args` names, if any.
 fn embedding_config(
     args: &EmbeddingArgs,
@@ -1588,6 +1657,9 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     let mut config = runtime_config(&run.workspace, model, &run.allow)?.with_python(&data_dir);
     if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
         config = config.with_embedding(embedding);
+    }
+    if let Some(curator) = curator_source(run)? {
+        config = config.with_curator(curator);
     }
 
     // Before any session runs, as the daemon does.

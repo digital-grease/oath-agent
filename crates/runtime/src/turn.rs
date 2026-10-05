@@ -2294,10 +2294,10 @@ impl TurnRunner<'_> {
 
         Situation {
             session_id: handle.session_id,
-            turn_id,
-            agent_id: handle.agent_id,
-            task,
-            state,
+            turn_id: Some(turn_id),
+            agent_id: Some(handle.agent_id),
+            task: Some(task),
+            state: Some(state),
             fragments,
             tool_requirements: self
                 .offered_tools()
@@ -2319,6 +2319,7 @@ impl TurnRunner<'_> {
         InferenceIntent {
             id: self.writer.ids().next(),
             workload_class: WorkloadClass::AgentForeground,
+            session_id: handle.session_id,
             agent_id: Some(handle.agent_id),
             task_id: Some(task.id),
             budget_id: task.budget_id,

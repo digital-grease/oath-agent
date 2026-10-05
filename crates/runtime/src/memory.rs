@@ -63,6 +63,10 @@ pub const MAX_ENTITIES: usize = 32;
 pub const MAX_ENTITY_BYTES: usize = 128;
 /// The longest rationale. **Provisional:** a reason, not an argument.
 pub const MAX_RATIONALE_BYTES: usize = 1024;
+/// The most proposals one pass of the model curator decides. **Provisional:**
+/// a turn's or a consolidation's worth; the rest wait for the next pass.
+pub const MAX_MODEL_CURATIONS: usize = 8;
+
 /// The most of a task's objective an episode carries. **Provisional:** enough
 /// to recognise the work by, inside a memory's bound.
 pub const MAX_EPISODE_OBJECTIVE_CHARS: usize = 1000;
@@ -232,6 +236,8 @@ pub struct MemoryHost {
     embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
     /// Its space, once found or begun.
     space: Arc<std::sync::Mutex<Option<oath_core::ids::EmbeddingSpaceId>>>,
+    /// The model curator, when a deployment is configured for it.
+    curator: Option<Arc<crate::curator::ModelCurator>>,
 }
 
 impl MemoryHost {
@@ -252,7 +258,218 @@ impl MemoryHost {
             model_curator: false,
             embedder: None,
             space: Arc::new(std::sync::Mutex::new(None)),
+            curator: None,
         }
+    }
+
+    /// The same host, with a model curator deciding what the rules hand
+    /// over: an inference no longer goes straight to shadow, but waits,
+    /// `PROPOSED`, for [`MemoryHost::curate_with_model`].
+    #[must_use]
+    pub fn with_curator(mut self, curator: Arc<crate::curator::ModelCurator>) -> Self {
+        self.curator = Some(curator);
+        self.model_curator = true;
+        self
+    }
+
+    /// Ask the model curator about each proposal of `session` the rules hand
+    /// it, at most [`MAX_MODEL_CURATIONS`] at a time, and record what it
+    /// decides once the rules admit it; a decision they refuse, an answer that
+    /// cannot be read or a call that fails keeps the proposal as shadow.
+    /// Returns how many were decided. Nothing without a curator.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub async fn curate_with_model(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        let Some(curator) = self.curator.clone() else {
+            return Ok(0);
+        };
+        let origin = self.session_origin(session_id)?;
+        let situation = origin.situation();
+        let pending: Vec<MemoryProposal> = {
+            let reader = self.db.reader()?;
+            let mut all = memory_repo::proposals_for_session(
+                &reader,
+                session_id,
+                Some(ProposalStatus::Proposed),
+            )?;
+            all.extend(memory_repo::proposals_for_session(
+                &reader,
+                session_id,
+                Some(ProposalStatus::Shadow),
+            )?);
+            all
+        };
+        let mut decided = 0;
+        for proposal in pending.into_iter().take(MAX_MODEL_CURATIONS) {
+            let current =
+                memory_repo::eligible(&self.db.reader()?, &situation, true, self.clock.now())?;
+            let ctx = RulesContext {
+                origin: &situation,
+                current: &current,
+                supersedes: None,
+                model_curator: true,
+            };
+            match curate::rules(&proposal, ctx) {
+                Verdict::ForModel => {}
+                Verdict::Decided(decision) => {
+                    self.apply(&origin, &proposal, &decision, None, None)?;
+                    decided += 1;
+                    continue;
+                }
+                Verdict::AwaitingScope | Verdict::Unchanged => continue,
+            }
+            let brief = self.brief(&curator, &proposal)?;
+            let decision = match curator.decide(&origin, &brief, None).await {
+                Ok(answer) => {
+                    let cites_person = brief
+                        .evidence
+                        .iter()
+                        .any(|(_, kind, _)| kind == "the person's message");
+                    curate::admit_model_decision(
+                        &proposal,
+                        ctx,
+                        answer.action,
+                        answer.merge_into,
+                        answer.stated_by_person && cites_person,
+                    )
+                    // The model's own reason is not recorded: a curation's
+                    // reason names memories and evidence and never quotes
+                    // content, and a model's prose may.
+                    .map(|d| (d, (CuratorKind::Model, curator.version().to_owned())))
+                    .map_err(str::to_owned)
+                }
+                Err(why) => Err(why),
+            };
+            let (decision, by) = match decision {
+                Ok(admitted) => admitted,
+                Err(why) => (
+                    Decision {
+                        action: CurationAction::KeepShadow,
+                        status: ProposalStatus::Shadow,
+                        reason: format!("the model curator did not decide it: {why}"),
+                        target: None,
+                        promotion: None,
+                    },
+                    (CuratorKind::Rules, curate::RULES_VERSION.to_owned()),
+                ),
+            };
+            // A shadow item kept as shadow again is nothing to record.
+            if proposal.status == ProposalStatus::Shadow
+                && decision.action == CurationAction::KeepShadow
+            {
+                continue;
+            }
+            self.apply_by(&origin, &proposal, &decision, None, None, (by.0, &by.1))?;
+            decided += 1;
+        }
+        Ok(decided)
+    }
+
+    /// Let the curator's model read the session's recent conversation and
+    /// propose what is worth remembering, once per range of work, each
+    /// candidate a consolidation's proposal curated as any other. Returns how
+    /// many it proposed. Nothing without a curator.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error; a model that fails is logged and proposes
+    /// nothing.
+    pub async fn extract_with_model(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        let Some(curator) = self.curator.clone() else {
+            return Ok(0);
+        };
+        let reader = self.db.reader()?;
+        let Some((first, last)) = memory_repo::work_range(&reader, session_id)? else {
+            return Ok(0);
+        };
+        if memory_repo::episode_for_range(&reader, session_id, first, last)?.is_some()
+            || memory_repo::proposals_for_session(&reader, session_id, None)?
+                .iter()
+                .any(|p| {
+                    p.proposed_by == Proposer::Consolidation && p.source_events.contains(&last)
+                })
+        {
+            return Ok(0);
+        }
+        drop(reader);
+        let events = oath_store::SqliteEventStore::from_writer(&self.writer);
+        let tail = crate::situation::transcript_tail(&events, session_id, None)?;
+        if tail.is_empty() {
+            return Ok(0);
+        }
+        let transcript = tail
+            .iter()
+            .map(|entry| format!("{}: {}", entry.speaker, entry.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let origin = Origin {
+            agent_id: None,
+            ..self.session_origin(session_id)?
+        };
+        let extracted = match curator.extract(&origin, &transcript, None).await {
+            Ok(extracted) => extracted,
+            Err(why) => {
+                tracing::warn!(%session_id, why, "the model extracted nothing");
+                return Ok(0);
+            }
+        };
+        let mut proposed = 0;
+        for item in extracted {
+            let outcome = self.propose(
+                &origin,
+                ProposalRequest {
+                    proposed_by: Proposer::Consolidation,
+                    authority: EvidenceAuthority::AgentInference,
+                    r#type: item.r#type,
+                    content: item.content,
+                    entities: Vec::new(),
+                    rationale: String::new(),
+                    scope: None,
+                    source_events: vec![first, last],
+                    supersedes: None,
+                    caused_by: None,
+                },
+            )?;
+            if matches!(outcome, Proposed::Recorded { .. }) {
+                proposed += 1;
+            }
+        }
+        Ok(proposed)
+    }
+
+    /// What the curator is shown about a proposal: the words of the events it
+    /// cites, and the current memories whose words are nearest its own.
+    fn brief(
+        &self,
+        curator: &crate::curator::ModelCurator,
+        proposal: &MemoryProposal,
+    ) -> RuntimeResult<crate::curator::CuratorBrief> {
+        let evidence = proposal
+            .source_events
+            .iter()
+            .filter_map(|event| {
+                curator
+                    .describe(*event)
+                    .map(|(kind, text)| (*event, kind, text))
+            })
+            .collect();
+        let reader = self.db.reader()?;
+        let mut similar = Vec::new();
+        for (owner, _) in memory_repo::search_text(&reader, &proposal.proposed_content, 5)? {
+            if let memory_repo::IndexOwner::Memory(id) = owner
+                && let Some(memory) = memory_repo::get(&reader, id)?
+                && memory.is_current_at(self.clock.now())
+            {
+                similar.push((id, memory.content));
+            }
+        }
+        Ok(crate::curator::CuratorBrief {
+            proposal: proposal.clone(),
+            evidence,
+            similar,
+        })
     }
 
     /// The same host, embedding memory with `embedder`.
@@ -625,6 +842,28 @@ impl MemoryHost {
         episode: Option<EpisodeDraft>,
         caused_by: Option<EventId>,
     ) -> RuntimeResult<Curated> {
+        self.apply_by(
+            origin,
+            proposal,
+            decision,
+            episode,
+            caused_by,
+            (CuratorKind::Rules, curate::RULES_VERSION),
+        )
+    }
+
+    /// As [`MemoryHost::apply`], recording the curator that decided and its
+    /// version.
+    fn apply_by(
+        &self,
+        origin: &Origin,
+        proposal: &MemoryProposal,
+        decision: &Decision,
+        episode: Option<EpisodeDraft>,
+        caused_by: Option<EventId>,
+        by: (CuratorKind, &str),
+    ) -> RuntimeResult<Curated> {
+        let (curator, version) = by;
         let now = self.clock.now();
         let curated_id: EventId = self.writer.ids().next();
         let created: Option<MemoryId> = decision
@@ -640,8 +879,8 @@ impl MemoryHost {
             id: self.writer.ids().next(),
             proposal_id: proposal.id,
             action: decision.action,
-            curator: CuratorKind::Rules,
-            curator_version: curate::RULES_VERSION.to_owned(),
+            curator,
+            curator_version: version.to_owned(),
             memory_id: named,
             reason: decision.reason.clone(),
             decided_at: now,
@@ -675,7 +914,7 @@ impl MemoryHost {
                 entities: proposal.proposed_entities.clone(),
                 tags: Vec::new(),
                 created_by: promotion.created_by,
-                curator_version: Some(curate::RULES_VERSION.to_owned()),
+                curator_version: Some(version.to_owned()),
                 forgotten_at: None,
             };
             mutations.push(StateMutation::InsertMemory {

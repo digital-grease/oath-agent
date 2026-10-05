@@ -463,6 +463,7 @@ mod tests {
 
     fn intent(requirements: InferenceRequirements) -> InferenceIntent {
         InferenceIntent {
+            session_id: oath_core::ids::SessionId::generate(),
             id: InferenceIntentId::generate(),
             workload_class: WorkloadClass::AgentForeground,
             agent_id: None,

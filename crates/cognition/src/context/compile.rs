@@ -243,9 +243,9 @@ impl<'a> Compiler<'a> {
             manifest: ContextManifest {
                 id: manifest_id,
                 session_id: situation.session_id,
-                turn_id: Some(situation.turn_id),
-                agent_id: Some(situation.agent_id),
-                task_id: Some(situation.task_id()),
+                turn_id: situation.turn_id,
+                agent_id: situation.agent_id,
+                task_id: situation.task_id(),
                 context_demand_id: demand.id,
                 route_decision_id,
                 model_constraints_fingerprint: constraints.fingerprint(),
@@ -377,10 +377,10 @@ mod tests {
         ) -> Result<CompiledContext, ContextUnsatisfied> {
             let situation = Situation {
                 session_id: self.task.session_id,
-                turn_id: TurnId::generate(),
-                agent_id: AgentId::generate(),
-                task: &self.task,
-                state: &self.state,
+                turn_id: Some(TurnId::generate()),
+                agent_id: Some(AgentId::generate()),
+                task: Some(&self.task),
+                state: Some(&self.state),
                 fragments,
                 tool_requirements: Vec::new(),
                 structured_output_required: false,

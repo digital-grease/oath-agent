@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{
     AgentId, ArtifactId, BudgetId, ContextDemandId, ContextManifestId, CredentialBindingId,
     CredentialPoolId, DeploymentId, InferenceIntentId, InvocationId, ModelId, PrincipalId,
-    RouteDecisionId, RouteLeaseId, TaskId,
+    RouteDecisionId, RouteLeaseId, SessionId, TaskId,
 };
 use crate::time::Timestamp;
 
@@ -266,7 +266,10 @@ pub struct InferenceIntent {
     pub id: InferenceIntentId,
     /// What the invocation is for.
     pub workload_class: WorkloadClass,
-    /// Which agent needs it.
+    /// The session it serves: an agent's, or the one a host workload such as
+    /// the memory curator works for.
+    pub session_id: SessionId,
+    /// Which agent needs it; absent only for a host workload.
     pub agent_id: Option<AgentId>,
     /// Which task it serves.
     pub task_id: Option<TaskId>,

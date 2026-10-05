@@ -57,6 +57,7 @@
 pub mod action;
 pub mod budget;
 pub mod config;
+pub mod curator;
 pub mod error;
 pub mod eval;
 pub mod host_commands;

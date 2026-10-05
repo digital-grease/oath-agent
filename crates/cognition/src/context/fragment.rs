@@ -124,14 +124,16 @@ impl FragmentSource {
 pub struct Situation<'a> {
     /// The session.
     pub session_id: SessionId,
-    /// The turn being planned.
-    pub turn_id: TurnId,
-    /// The agent that will be invoked.
-    pub agent_id: AgentId,
-    /// The responsibility contract.
-    pub task: &'a Task,
+    /// The turn being planned; absent only for a host workload, which has
+    /// no turn.
+    pub turn_id: Option<TurnId>,
+    /// The agent that will be invoked; absent, with the turn, only for a
+    /// host workload.
+    pub agent_id: Option<AgentId>,
+    /// The responsibility contract, when there is a task.
+    pub task: Option<&'a Task>,
     /// Execution progress against it.
-    pub state: &'a TaskState,
+    pub state: Option<&'a TaskState>,
     /// The candidate fragments, in the order the loop gathered them.
     pub fragments: Vec<FragmentSource>,
     /// The tools the invocation will need.
@@ -141,10 +143,10 @@ pub struct Situation<'a> {
 }
 
 impl Situation<'_> {
-    /// The task this situation is about.
+    /// The task this situation is about, if any.
     #[must_use]
-    pub fn task_id(&self) -> TaskId {
-        self.task.id
+    pub fn task_id(&self) -> Option<TaskId> {
+        self.task.map(|task| task.id)
     }
 }
 

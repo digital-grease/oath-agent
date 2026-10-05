@@ -64,9 +64,9 @@ pub fn plan_demand(
     ContextDemand {
         id,
         session_id: situation.session_id,
-        turn_id: Some(situation.turn_id),
-        agent_id: Some(situation.agent_id),
-        task_id: Some(situation.task_id()),
+        turn_id: situation.turn_id,
+        agent_id: situation.agent_id,
+        task_id: situation.task_id(),
         mandatory_semantic_roles: mandatory_roles,
         estimated_mandatory_tokens: mandatory,
         estimated_desired_tokens: desired,
@@ -153,10 +153,10 @@ mod tests {
     ) -> Situation<'a> {
         Situation {
             session_id: task.session_id,
-            turn_id: TurnId::generate(),
-            agent_id: AgentId::generate(),
-            task,
-            state,
+            turn_id: Some(TurnId::generate()),
+            agent_id: Some(AgentId::generate()),
+            task: Some(task),
+            state: Some(state),
             fragments,
             tool_requirements: vec!["inspect.file".into()],
             structured_output_required: false,

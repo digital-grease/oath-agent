@@ -451,6 +451,34 @@ impl InProcessSessionRuntime {
             .as_ref()
             .map(|source| build_embedder(source, Arc::clone(&resolver)))
             .transpose()?;
+        // The curator's model is a deployment of its own, routed by a router
+        // of its own: an agent's turn is never routed to it, nor it to the
+        // agent's model.
+        let curator = config
+            .curator
+            .as_ref()
+            .map(|model| {
+                let router = Router::new(build_registry(
+                    model,
+                    writer.ids().as_ref(),
+                    Arc::clone(&resolver),
+                )?);
+                let adapter = Arc::clone(
+                    &router
+                        .registry()
+                        .deployments()
+                        .first()
+                        .expect("a registry is never built empty")
+                        .adapter,
+                );
+                Ok::<_, RuntimeError>(Arc::new(crate::curator::ModelCurator::new(
+                    router,
+                    Arc::new(AdapterEstimator { adapter }),
+                    Arc::clone(&writer),
+                    Arc::clone(&clock),
+                )))
+            })
+            .transpose()?;
         let router = Router::new(build_registry(
             &config.model,
             writer.ids().as_ref(),
@@ -475,6 +503,9 @@ impl InProcessSessionRuntime {
         if let Some(embedder) = embedder {
             memory = memory.with_embedder(embedder);
         }
+        if let Some(curator) = curator {
+            memory = memory.with_curator(curator);
+        }
         let mut built = Self {
             db,
             writer,
@@ -491,6 +522,15 @@ impl InProcessSessionRuntime {
         };
         built.python = built.python_host();
         Ok(built)
+    }
+
+    /// After a turn, let the model curator decide what the turn proposed,
+    /// where one is configured. A failure is logged, not the turn's: the
+    /// proposals wait for the next pass, or a consolidation.
+    async fn curate_after_turn(&self, session_id: SessionId) {
+        if let Err(error) = self.memory.curate_with_model(session_id).await {
+            tracing::warn!(%error, %session_id, "the model curator could not run");
+        }
     }
 
     /// Close a session as `by`: withdraw its pending scope questions, end
@@ -536,6 +576,8 @@ impl InProcessSessionRuntime {
             python.close(session_id).await;
         }
         self.supervisor.shutdown_session(session_id).await;
+        self.memory.extract_with_model(session_id).await?;
+        self.memory.curate_with_model(session_id).await?;
         let consolidation = self.memory.consolidate(session_id)?;
         self.writer.commit(
             NewEvent::builder(
@@ -865,9 +907,11 @@ impl SessionRuntime for InProcessSessionRuntime {
             python: self.python.as_ref(),
             memory: Some(&self.memory),
         };
-        runner
+        let outcome = runner
             .run(&handle, task, state, instruction, trigger.id)
-            .await
+            .await;
+        self.curate_after_turn(session_id).await;
+        outcome
     }
 
     async fn resume(
@@ -919,7 +963,9 @@ impl SessionRuntime for InProcessSessionRuntime {
             python: self.python.as_ref(),
             memory: Some(&self.memory),
         };
-        runner.resume(&handle, resumption).await
+        let outcome = runner.resume(&handle, resumption).await;
+        self.curate_after_turn(session_id).await;
+        outcome
     }
 
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
@@ -979,6 +1025,8 @@ impl SessionRuntime for InProcessSessionRuntime {
                     .to_owned(),
             ));
         }
+        self.memory.extract_with_model(session_id).await?;
+        self.memory.curate_with_model(session_id).await?;
         self.memory.consolidate(session_id)
     }
 
@@ -1556,7 +1604,7 @@ struct SessionIdentity {
 /// The seam for: the compiler prices fragments with the tokenizer of the model
 /// it is compiling for, rather than with a shared guess.
 #[derive(Debug)]
-struct AdapterEstimator {
+pub(crate) struct AdapterEstimator {
     adapter: Arc<dyn ProviderAdapter>,
 }
 
@@ -1566,7 +1614,7 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     }
 }
 
-fn build_registry(
+pub(crate) fn build_registry(
     model: &ModelSource,
     ids: &dyn IdSource,
     resolver: Arc<dyn oath_inference::credential::CredentialResolver>,

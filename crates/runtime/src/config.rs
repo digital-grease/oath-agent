@@ -96,6 +96,10 @@ pub struct RuntimeConfig {
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
+    /// The model that curates memory, if any: a deployment for
+    /// `MEMORY_EXTRACTION`, separate from the agent's. `None`: the rules curate
+    /// alone, and an inference stays shadow.
+    pub curator: Option<ModelSource>,
 }
 
 /// An embedding source, as the person configures it: at most one.
@@ -137,7 +141,15 @@ impl RuntimeConfig {
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             python_data_dir: None,
             embedding: None,
+            curator: None,
         }
+    }
+
+    /// Curate memory with `model` as well as the rules.
+    #[must_use]
+    pub fn with_curator(mut self, model: ModelSource) -> Self {
+        self.curator = Some(model);
+        self
     }
 
     /// Embed memory with `source`.
