@@ -323,10 +323,12 @@ impl MemoryHost {
             let brief = self.brief(&curator, &proposal)?;
             let decision = match curator.decide(&origin, &brief, None).await {
                 Ok(answer) => {
-                    let cites_person = brief
-                        .evidence
-                        .iter()
-                        .any(|(_, kind, _)| kind == "the person's message");
+                    // The model's word is not enough: the person's cited
+                    // message must itself state the claim.
+                    let cites_person = brief.evidence.iter().any(|(_, kind, text)| {
+                        kind == "the person's message"
+                            && curate::stated_in(text, &proposal.proposed_content)
+                    });
                     curate::admit_model_decision(
                         &proposal,
                         ctx,

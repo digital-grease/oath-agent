@@ -316,6 +316,42 @@ fn is_duplicate(proposal: &MemoryProposal, scope: &MemoryScope, memory: &Memory)
         && normalize(&memory.content) == normalize(&proposal.proposed_content)
 }
 
+/// How much of a claim's meaningful words the person's message must hold for
+/// the claim to be found stated there. **Provisional:** most of them, so a
+/// restatement in the model's words still counts and a claim the message
+/// merely touches on does not.
+pub const STATED_OVERLAP: f64 = 0.6;
+
+/// Whether `claim` is stated in `message`, the person's own words: most of
+/// the claim's meaningful words appear in the message. The check a model
+/// curator's "the person said it" must pass before the claim is the person's: a
+/// model cannot make a claim the person's by saying so.
+#[must_use]
+pub fn stated_in(message: &str, claim: &str) -> bool {
+    let words = |text: &str| -> std::collections::BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .filter(|w| !STOP_WORDS.contains(&w.as_str()))
+            .collect()
+    };
+    let (said, claimed) = (words(message), words(claim));
+    if claimed.len() < 2 {
+        return false;
+    }
+    let found = claimed.iter().filter(|w| said.contains(*w)).count();
+    found as f64 / claimed.len() as f64 >= STATED_OVERLAP
+}
+
+/// Words too common to show that a message states a claim.
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "are", "was", "were", "that", "this", "with", "from", "have", "has",
+    "had", "will", "would", "should", "could", "can", "all", "any", "our", "your", "their", "its",
+    "not", "but", "use", "using", "used", "from", "into", "onto", "out", "about", "what", "which",
+    "who", "how", "when", "where", "why", "there", "here", "then", "than", "also", "just", "very",
+    "they", "them", "you", "she", "his", "her", "him", "let", "lets",
+];
+
 /// Content compared for duplication: lower case, whitespace collapsed,
 /// trailing punctuation dropped.
 #[must_use]
@@ -750,6 +786,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // A claim is the person's only when their message states it.
+    #[test]
+    fn a_claim_is_stated_only_where_the_message_holds_most_of_it() {
+        assert!(stated_in(
+            "we ship releases on Tuesdays",
+            "releases ship on Tuesdays"
+        ));
+        // A claim with words the message never said is not stated there.
+        assert!(!stated_in(
+            "let's use nextest from now on",
+            "the team will use nextest for every crate in the workspace"
+        ));
+        assert!(!stated_in(
+            "how is the release branch?",
+            "the integration tests all pass on the release branch"
+        ));
+        assert!(!stated_in("yes", "the cache is warm"));
+        assert!(!stated_in("cache", "cache"), "one word is not a claim");
     }
 
     #[test]
