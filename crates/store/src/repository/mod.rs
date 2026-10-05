@@ -23,6 +23,7 @@ pub mod constraint;
 pub mod grant;
 pub mod inference;
 pub mod kernel;
+pub mod memory;
 pub mod operation;
 pub mod policy;
 pub mod principal;

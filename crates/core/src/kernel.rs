@@ -19,7 +19,8 @@ use crate::time::Timestamp;
 ///
 /// A kernel is recorded once it has announced itself, so there is no starting
 /// state: one that never announces is a failed start, recorded only as its
-/// process ending `FAILED`.
+/// process ending, `CANCELLED` when the host stopped it for not announcing in
+/// time and `EXITED` when it ended first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

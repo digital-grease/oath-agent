@@ -4,7 +4,7 @@
 //! answer to "which sessions exist and what are they doing", and it survives
 //! every client that ever attached to it.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::checkpoint::LedgerCursor;
@@ -528,4 +528,53 @@ fn turn_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Turn> {
         started_at: timestamp_from_sql(TURN_TABLE, "started_at", &column::<String>(row, 6)?)?,
         completed_at: opt_timestamp_from_sql(TURN_TABLE, "completed_at", opt_text(row, 7)?)?,
     })
+}
+
+/// Close a session: `ACTIVE` to `COMPLETED`, refused while a turn of it runs
+/// or waits. A closed session takes no further turns, since a turn begins only
+/// in an active session.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown session and
+/// [`StoreError::InvalidTransition`] for one not active, or with a turn in
+/// flight.
+pub(crate) fn close(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let id = session_id.to_string();
+    let changed = tx.execute(
+        "UPDATE sessions SET status = ?1, updated_at = ?2, version = version + 1
+         WHERE id = ?3 AND status = ?4
+           AND NOT EXISTS (SELECT 1 FROM turns
+                           WHERE session_id = ?3 AND status IN (?5, ?6))",
+        params![
+            enum_to_sql(&SessionStatus::Completed)?,
+            now.to_rfc3339(),
+            &id,
+            enum_to_sql(&SessionStatus::Active)?,
+            enum_to_sql(&TurnStatus::Running)?,
+            enum_to_sql(&TurnStatus::Waiting)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    let status: Option<String> = tx
+        .query_row("SELECT status FROM sessions WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match status {
+        None => Err(StoreError::NotFound { entity: ENTITY, id }),
+        Some(actual) => Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual,
+            target: "COMPLETED by a close, which only an active session with no turn \
+                     running or waiting takes",
+        }),
+    }
 }

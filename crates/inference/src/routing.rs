@@ -479,8 +479,8 @@ mod tests {
         ContextDemand {
             id: ContextDemandId::generate(),
             session_id: SessionId::generate(),
-            turn_id: TurnId::generate(),
-            agent_id: AgentId::generate(),
+            turn_id: Some(TurnId::generate()),
+            agent_id: Some(AgentId::generate()),
             task_id: None,
             mandatory_semantic_roles: Vec::new(),
             estimated_mandatory_tokens: mandatory,

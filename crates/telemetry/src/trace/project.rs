@@ -262,8 +262,8 @@ pub struct OmittedCandidates<'a> {
 pub struct OmittedCandidate<'a> {
     /// The manifest.
     pub manifest_id: ContextManifestId,
-    /// The turn.
-    pub turn_id: TurnId,
+    /// The turn; absent for a host workload's compilation.
+    pub turn_id: Option<TurnId>,
     /// What was dropped.
     pub source: &'a str,
     /// Why, as this view may see it.

@@ -64,8 +64,8 @@ pub fn plan_demand(
     ContextDemand {
         id,
         session_id: situation.session_id,
-        turn_id: situation.turn_id,
-        agent_id: situation.agent_id,
+        turn_id: Some(situation.turn_id),
+        agent_id: Some(situation.agent_id),
         task_id: Some(situation.task_id()),
         mandatory_semantic_roles: mandatory_roles,
         estimated_mandatory_tokens: mandatory,

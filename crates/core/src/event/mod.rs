@@ -12,6 +12,7 @@
 //! > Current-state tables represent what is true now.
 
 mod envelope;
+mod memory;
 mod payload;
 mod stream;
 mod upcast;
@@ -33,6 +34,14 @@ pub use payload::{
     TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnResumed,
     TurnStarted, TurnWaiting, UserMessageReceived, WorkspaceCreated, WorkspaceEnded,
     WorkspaceTrustGranted, WorkspaceTrustRevoked,
+};
+pub use payload::{
+    EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,
+    MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten, MemoryIndexRebuilt,
+    MemoryProposalCreated, MemoryProposalRefused, MemoryRecalled, MemoryRelationAdded,
+    MemoryRetentionChanged, MemoryRetracted, MemoryScopeQuestionAnswered,
+    MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn, MemorySuperseded, MemoryVerified,
+    RecallChannel, RecallPath, SessionClosed,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

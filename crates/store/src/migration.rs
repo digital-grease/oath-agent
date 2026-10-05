@@ -21,6 +21,15 @@ pub struct Migration {
     pub name: &'static str,
     /// The statements to run, applied inside one transaction.
     pub sql: &'static str,
+    /// Whether it rebuilds a table other tables reference.
+    ///
+    /// SQLite changes a column's constraints only by rebuilding its table,
+    /// and a referenced table can be rebuilt only with foreign-key enforcement
+    /// off, which cannot be switched inside a transaction. Such a migration
+    /// runs with enforcement off, is checked with `PRAGMA foreign_key_check`
+    /// before it commits, and enforcement is switched back on whatever
+    /// happens: SQLite's own procedure for a table rebuild.
+    pub rebuilds_tables: bool,
 }
 
 /// Every migration this build knows, in ascending version order.
@@ -29,66 +38,85 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 1,
         name: "initial_schema",
         sql: include_str!("migrations/0001_initial_schema.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 2,
         name: "structured_output_contract",
         sql: include_str!("migrations/0002_structured_output_contract.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 3,
         name: "capability_policy_approval_trust",
         sql: include_str!("migrations/0003_capability_policy_approval_trust.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 4,
         name: "policy_rule_approved_by",
         sql: include_str!("migrations/0004_policy_rule_approved_by.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 5,
         name: "task_constraints",
         sql: include_str!("migrations/0005_task_constraints.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 6,
         name: "manifest_candidate_coverage",
         sql: include_str!("migrations/0006_manifest_candidate_coverage.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 7,
         name: "artifact_content_state_and_invocation_lineage",
         sql: include_str!("migrations/0007_artifact_content_state_and_invocation_lineage.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 8,
         name: "sandboxes_and_processes",
         sql: include_str!("migrations/0008_sandboxes_and_processes.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 9,
         name: "policy_settings_and_deliverables",
         sql: include_str!("migrations/0009_policy_settings_and_deliverables.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 10,
         name: "workspaces_changesets_and_file_rules",
         sql: include_str!("migrations/0010_workspaces_changesets_and_file_rules.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 11,
         name: "publish_backup_modes",
         sql: include_str!("migrations/0011_publish_backup_modes.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 12,
         name: "approval_expiry",
         sql: include_str!("migrations/0012_approval_expiry.sql"),
+        rebuilds_tables: false,
     },
     Migration {
         version: 13,
         name: "python_kernels_and_snapshots",
         sql: include_str!("migrations/0013_python_kernels_and_snapshots.sql"),
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 14,
+        name: "memory_and_host_workloads",
+        sql: include_str!("migrations/0014_memory_and_host_workloads.sql"),
+        rebuilds_tables: true,
     },
 ];
 
@@ -153,19 +181,14 @@ pub fn apply_all(connection: &Connection) -> StoreResult<()> {
             continue;
         }
 
-        let tx = connection.unchecked_transaction()?;
-        tx.execute_batch(migration.sql)
-            .map_err(|e| StoreError::Migration {
-                version: migration.version,
-                name: migration.name.to_owned(),
-                message: e.to_string(),
-            })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, checksum, applied_at)
-             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            rusqlite::params![migration.version, migration.name, checksum],
-        )?;
-        tx.commit()?;
+        if migration.rebuilds_tables {
+            connection.pragma_update(None, "foreign_keys", "OFF")?;
+        }
+        let applied = apply_one(connection, migration, &checksum);
+        if migration.rebuilds_tables {
+            connection.pragma_update(None, "foreign_keys", "ON")?;
+        }
+        applied?;
         tracing::info!(
             version = migration.version,
             name = migration.name,
@@ -173,6 +196,37 @@ pub fn apply_all(connection: &Connection) -> StoreResult<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Apply one migration and its bookkeeping row in one transaction, checking
+/// every reference first when it rebuilt tables with enforcement off.
+fn apply_one(connection: &Connection, migration: &Migration, checksum: &str) -> StoreResult<()> {
+    let failed = |message: String| StoreError::Migration {
+        version: migration.version,
+        name: migration.name.to_owned(),
+        message,
+    };
+    let tx = connection.unchecked_transaction()?;
+    tx.execute_batch(migration.sql)
+        .map_err(|e| failed(e.to_string()))?;
+    if migration.rebuilds_tables {
+        let broken: i64 =
+            tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        if broken > 0 {
+            return Err(failed(format!(
+                "the rebuild left {broken} reference(s) unresolved"
+            )));
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        rusqlite::params![migration.version, migration.name, checksum],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -242,6 +296,107 @@ mod tests {
         apply_all(&connection).unwrap();
         assert_eq!(current_version(&connection).unwrap(), version);
         assert_eq!(version, target_version());
+    }
+
+    #[test]
+    fn rebuilding_referenced_tables_keeps_every_row_and_reference() {
+        // 0014 rebuilds `context_demands` and `context_manifests`, which
+        // invocations reference, with enforcement off. A database at 13 holding
+        // the whole chain upgrades with every row and reference kept, and
+        // enforcement is back on afterwards.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                     checksum TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 13) {
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, status, created_at)
+                     VALUES ('principal_1', 'LOCAL_USER', 'ACTIVE', 't');
+                 INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                     VALUES ('session_1', 'principal_1', 'ACTIVE', 't', 't');
+                 INSERT INTO context_demands (id, session_id, turn_id, agent_id, task_id,
+                     estimated_mandatory_tokens, estimated_desired_tokens,
+                     expected_output_tokens, structured_output_required,
+                     mandatory_semantic_roles, modality_requirements,
+                     tool_requirements, created_at)
+                     VALUES ('demand_1', 'session_1', 'turn_1', 'agent_1', NULL,
+                     1, 2, 3, 0, '[]', '[]', '[]', 't');
+                 INSERT INTO route_decisions (id, inference_intent_id,
+                     selected_model_id, selected_deployment_id, candidate_scores,
+                     exclusions, reasoning_effort, policy_version, created_at)
+                     VALUES ('route_1', 'intent_1', 'model_1', 'deployment_1',
+                     '[]', '[]', 'OFF', 'v1', 't');
+                 INSERT INTO context_manifests (id, session_id, turn_id, agent_id,
+                     context_demand_id, route_decision_id,
+                     model_constraints_fingerprint, context_limit, input_budget,
+                     output_reserve, selected_fragments, excluded_candidates,
+                     created_at, excluded_candidates_coverage)
+                     VALUES ('manifest_1', 'session_1', 'turn_1', 'agent_1',
+                     'demand_1', 'route_1', 'f', 10, 5, 5, '[]', '[]', 't', 'COMPLETE');
+                 INSERT INTO inference_invocations (id, route_decision_id,
+                     context_manifest_id, status, started_at, usage)
+                     VALUES ('invocation_1', 'route_1', 'manifest_1', 'COMPLETED', 't', '{}');",
+            )
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+        assert_eq!(current_version(&connection).unwrap(), target_version());
+
+        let kept: (String, String, String) = connection
+            .query_row(
+                "SELECT m.turn_id, m.excluded_candidates_coverage, i.context_manifest_id
+                 FROM inference_invocations i JOIN context_manifests m
+                   ON m.id = i.context_manifest_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept,
+            (
+                "turn_1".to_owned(),
+                "COMPLETE".to_owned(),
+                "manifest_1".to_owned()
+            )
+        );
+        let enforced: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enforced, 1, "enforcement is back on");
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO inference_invocations (id, route_decision_id,
+                         context_manifest_id, status, started_at, usage)
+                     VALUES ('invocation_2', 'route_1', 'manifest_gone', 'COMPLETED', 't', '{}')",
+                    [],
+                )
+                .is_err(),
+            "the rebuilt table is referenced as the old one was"
+        );
+
+        // A host workload's demand names neither a turn nor an agent; nothing
+        // names one without the other.
+        let demand = |id: &str, turn: Option<&str>, agent: Option<&str>| {
+            connection.execute(
+                "INSERT INTO context_demands (id, session_id, turn_id, agent_id,
+                     estimated_mandatory_tokens, estimated_desired_tokens,
+                     expected_output_tokens, structured_output_required,
+                     mandatory_semantic_roles, modality_requirements,
+                     tool_requirements, created_at)
+                 VALUES (?1, 'session_1', ?2, ?3, 1, 2, 3, 0, '[]', '[]', '[]', 't')",
+                rusqlite::params![id, turn, agent],
+            )
+        };
+        assert!(demand("demand_host", None, None).is_ok());
+        assert!(demand("demand_half", Some("turn_2"), None).is_err());
     }
 
     #[test]

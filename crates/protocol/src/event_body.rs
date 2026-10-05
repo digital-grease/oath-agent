@@ -126,6 +126,23 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "turn_id": waiting.turn_id,
             "approval_ids": waiting.approval_ids,
         })),
+        DomainEvent::SessionClosed(closed) => Some(json!({
+            "session_id": closed.session_id,
+        })),
+        // Identities only: what the person is asked, and the words they asked
+        // to have remembered, are in the snapshot and never in a frame, which a
+        // forget could not reach.
+        DomainEvent::MemoryScopeQuestionRaised(raised) => Some(json!({
+            "question_id": raised.question_id,
+            "proposal_id": raised.proposal_id,
+        })),
+        DomainEvent::MemoryScopeQuestionAnswered(answered) => Some(json!({
+            "question_id": answered.question_id,
+            "answer": crate::dto::ScopeAnswer::from(answered.answer),
+        })),
+        DomainEvent::MemoryScopeQuestionWithdrawn(withdrawn) => Some(json!({
+            "question_id": withdrawn.question_id,
+        })),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.
         _ => None,

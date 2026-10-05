@@ -382,6 +382,108 @@ pub enum StateMutation {
         /// Which turn.
         turn_id: oath_core::ids::TurnId,
     },
+    /// Close a session. Commits with `session.closed`.
+    CloseSession {
+        /// Which session.
+        session_id: oath_core::ids::SessionId,
+    },
+    /// Record a memory proposal. Commits with `memory.proposal.created`.
+    InsertMemoryProposal(Box<oath_core::memory::MemoryProposal>),
+    /// Record a curator's decision and set the proposal's status. Commits with
+    /// `memory.curated`.
+    CurateMemoryProposal {
+        /// The decision.
+        curation: Box<oath_core::memory::MemoryCuration>,
+        /// The status the proposal takes.
+        status: oath_core::memory::ProposalStatus,
+    },
+    /// Record a memory with its evidence. Commits with `memory.created`.
+    InsertMemory {
+        /// The memory.
+        memory: Box<oath_core::memory::Memory>,
+        /// Its evidence.
+        evidence: Vec<oath_core::memory::MemoryEvidence>,
+    },
+    /// Add evidence to a memory. Commits with `memory.evidence.added`.
+    AddMemoryEvidence {
+        /// Which memory.
+        memory_id: oath_core::ids::MemoryId,
+        /// The evidence.
+        evidence: Vec<oath_core::memory::MemoryEvidence>,
+        /// The confidence it now has, if changed.
+        confidence: Option<oath_core::memory::UnitInterval>,
+    },
+    /// Relate two memories. Commits with `memory.relation.added`.
+    InsertMemoryRelation(Box<oath_core::memory::MemoryRelation>),
+    /// Set a memory's veracity and confidence. Commits with `memory.verified`
+    /// or `memory.retracted`.
+    SetMemoryVeracity {
+        /// Which memory.
+        memory_id: oath_core::ids::MemoryId,
+        /// The veracity it takes.
+        veracity: oath_core::memory::Veracity,
+        /// The confidence it takes with it.
+        confidence: oath_core::memory::UnitInterval,
+    },
+    /// Supersede an active memory. Commits with `memory.superseded`.
+    SupersedeMemory {
+        /// Which memory.
+        memory_id: oath_core::ids::MemoryId,
+        /// When it stopped being current.
+        valid_until: Timestamp,
+    },
+    /// Expire an active memory. Commits with `memory.expired`.
+    ExpireMemory {
+        /// Which memory.
+        memory_id: oath_core::ids::MemoryId,
+    },
+    /// Set a memory's retention. Commits with `memory.retention.changed`.
+    SetMemoryRetention {
+        /// Which memory.
+        memory_id: oath_core::ids::MemoryId,
+        /// The tier it takes.
+        retention_tier: oath_core::memory::RetentionTier,
+        /// The importance it takes.
+        importance: oath_core::memory::UnitInterval,
+    },
+    /// Clear the words of a memory and of proposals. Commits with
+    /// `memory.forgotten`.
+    ForgetMemory {
+        /// The memory, if one.
+        memory_id: Option<oath_core::ids::MemoryId>,
+        /// The proposals.
+        proposal_ids: Vec<oath_core::ids::MemoryProposalId>,
+    },
+    /// Ask the person a proposal's scope. Commits with
+    /// `memory.scope_question.raised`.
+    InsertMemoryScopeQuestion(Box<oath_core::memory::MemoryScopeQuestion>),
+    /// Record the person's answer and the scope it gives. Commits with
+    /// `memory.scope_question.answered`.
+    AnswerMemoryScopeQuestion {
+        /// Which question.
+        question_id: oath_core::ids::MemoryScopeQuestionId,
+        /// The answer.
+        answer: oath_core::memory::ScopeAnswer,
+        /// The scope it names.
+        scope: oath_core::memory::MemoryScope,
+    },
+    /// End a pending question unanswered. Commits with
+    /// `memory.scope_question.withdrawn`.
+    WithdrawMemoryScopeQuestion {
+        /// Which question.
+        question_id: oath_core::ids::MemoryScopeQuestionId,
+    },
+    /// Record what an episode summarizes. Commits with the episode's
+    /// `memory.created`.
+    InsertEpisodeDetail(Box<oath_core::memory::EpisodeDetail>),
+    /// Record an embedding space. Commits with `embedding.space.created`.
+    InsertEmbeddingSpace(Box<oath_core::memory::EmbeddingSpace>),
+    /// Count a recall against the memories it selected. Commits with
+    /// `memory.recalled`.
+    RecordMemoryAccess {
+        /// The memories selected.
+        memory_ids: Vec<oath_core::ids::MemoryId>,
+    },
     /// Advance a projection's watermark.
     SetProjectionOffset {
         /// Which projector.
@@ -695,8 +797,8 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, changeset, constraint, grant, inference, kernel, operation, policy,
-        principal, process, projection, sandbox, session, task, trust, workspace,
+        agent, approval, changeset, constraint, grant, inference, kernel, memory, operation,
+        policy, principal, process, projection, sandbox, session, task, trust, workspace,
     };
 
     match mutation {
@@ -901,6 +1003,54 @@ fn apply_mutation(
         StateMutation::RevokePolicyRule { rule_id } => policy::revoke(tx, *rule_id, now)?,
         StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
         StateMutation::WaitTurn { turn_id } => session::wait_turn(tx, *turn_id)?,
+        StateMutation::CloseSession { session_id } => session::close(tx, *session_id, now)?,
+        StateMutation::InsertMemoryProposal(p) => memory::insert_proposal(tx, p)?,
+        StateMutation::CurateMemoryProposal { curation, status } => {
+            memory::curate(tx, curation, *status)?
+        }
+        StateMutation::InsertMemory {
+            memory: m,
+            evidence,
+        } => memory::insert_memory(tx, m, evidence)?,
+        StateMutation::AddMemoryEvidence {
+            memory_id,
+            evidence,
+            confidence,
+        } => memory::add_evidence(tx, *memory_id, evidence, *confidence)?,
+        StateMutation::InsertMemoryRelation(r) => memory::insert_relation(tx, r)?,
+        StateMutation::SetMemoryVeracity {
+            memory_id,
+            veracity,
+            confidence,
+        } => memory::set_veracity(tx, *memory_id, *veracity, *confidence, now)?,
+        StateMutation::SupersedeMemory {
+            memory_id,
+            valid_until,
+        } => memory::supersede(tx, *memory_id, *valid_until, now)?,
+        StateMutation::ExpireMemory { memory_id } => memory::expire(tx, *memory_id, now)?,
+        StateMutation::SetMemoryRetention {
+            memory_id,
+            retention_tier,
+            importance,
+        } => memory::set_retention(tx, *memory_id, *retention_tier, *importance, now)?,
+        StateMutation::ForgetMemory {
+            memory_id,
+            proposal_ids,
+        } => memory::forget(tx, *memory_id, proposal_ids, now)?,
+        StateMutation::InsertMemoryScopeQuestion(q) => memory::insert_question(tx, q)?,
+        StateMutation::AnswerMemoryScopeQuestion {
+            question_id,
+            answer,
+            scope,
+        } => memory::answer_question(tx, *question_id, *answer, scope, now)?,
+        StateMutation::WithdrawMemoryScopeQuestion { question_id } => {
+            memory::withdraw_question(tx, *question_id)?
+        }
+        StateMutation::InsertEpisodeDetail(e) => memory::insert_episode(tx, e)?,
+        StateMutation::InsertEmbeddingSpace(e) => memory::insert_space(tx, e)?,
+        StateMutation::RecordMemoryAccess { memory_ids } => {
+            memory::record_access(tx, memory_ids, now)?
+        }
         StateMutation::InsertKernel(k) => kernel::insert(tx, k)?,
         StateMutation::EndKernel { kernel_id, reason } => {
             kernel::end(tx, *kernel_id, *reason, now)?

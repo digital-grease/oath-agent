@@ -293,10 +293,11 @@ pub struct ContextDemand {
     pub id: ContextDemandId,
     /// The session this belongs to.
     pub session_id: SessionId,
-    /// The turn this belongs to.
-    pub turn_id: TurnId,
-    /// The agent that will be invoked.
-    pub agent_id: AgentId,
+    /// The turn this belongs to; absent only for a host workload, a memory
+    /// curator's or a consolidation's.
+    pub turn_id: Option<TurnId>,
+    /// The agent that will be invoked; absent only for a host workload.
+    pub agent_id: Option<AgentId>,
     /// The task in focus.
     pub task_id: Option<TaskId>,
     /// Semantic roles that must be present for the invocation to be valid.
@@ -403,10 +404,10 @@ pub struct ContextManifest {
     pub id: ContextManifestId,
     /// The session this belongs to.
     pub session_id: SessionId,
-    /// The turn this belongs to.
-    pub turn_id: TurnId,
-    /// The agent that was invoked.
-    pub agent_id: AgentId,
+    /// The turn this belongs to; absent only for a host workload.
+    pub turn_id: Option<TurnId>,
+    /// The agent that was invoked; absent only for a host workload.
+    pub agent_id: Option<AgentId>,
     /// The task in focus.
     pub task_id: Option<TaskId>,
     /// The pre-route demand this compilation satisfied.

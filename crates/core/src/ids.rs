@@ -325,10 +325,23 @@ define_id!(
 );
 define_id!(
     /// A structured derived knowledge object.
-    ///
-    /// Memory records themselves arrive; the identity exists now so the event
-    /// ledger can carry `MEMORY` streams.
     MemoryId => "memory"
+);
+define_id!(
+    /// A candidate for memory, not yet memory.
+    MemoryProposalId => "mproposal"
+);
+define_id!(
+    /// What decided a memory proposal.
+    MemoryCurationId => "mcuration"
+);
+define_id!(
+    /// A question put to the person about where a memory applies.
+    MemoryScopeQuestionId => "mquestion"
+);
+define_id!(
+    /// The model and dimension a set of comparable vectors came.
+    EmbeddingSpaceId => "espace"
 );
 define_id!(
     /// Pre-route estimate of an invocation's attention requirements.

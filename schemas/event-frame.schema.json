@@ -90,7 +90,11 @@
         "task.state.updated",
         "inference.invocation.completed",
         "agent.output.delta",
-        "daemon.stopping"
+        "daemon.stopping",
+        "session.closed",
+        "memory.scope_question.raised",
+        "memory.scope_question.answered",
+        "memory.scope_question.withdrawn"
       ]
     },
     "SessionId": {

@@ -99,6 +99,14 @@ pub enum PublicEvent {
     /// push the first streaming milestone back to free strings. Nothing emits
     /// it yet; nothing streams.
     AgentOutputDelta,
+    /// A session was closed by a person.
+    SessionClosed,
+    /// The person is asked where a memory applies.
+    MemoryScopeQuestionRaised,
+    /// And answered.
+    MemoryScopeQuestionAnswered,
+    /// Or the question ended unanswered.
+    MemoryScopeQuestionWithdrawn,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -138,6 +146,10 @@ impl PublicEvent {
             Self::TaskStateUpdated => "task.state.updated",
             Self::InferenceInvocationCompleted => "inference.invocation.completed",
             Self::AgentOutputDelta => "agent.output.delta",
+            Self::SessionClosed => "session.closed",
+            Self::MemoryScopeQuestionRaised => "memory.scope_question.raised",
+            Self::MemoryScopeQuestionAnswered => "memory.scope_question.answered",
+            Self::MemoryScopeQuestionWithdrawn => "memory.scope_question.withdrawn",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -168,6 +180,10 @@ impl PublicEvent {
         Self::InferenceInvocationCompleted,
         Self::AgentOutputDelta,
         Self::DaemonStopping,
+        Self::SessionClosed,
+        Self::MemoryScopeQuestionRaised,
+        Self::MemoryScopeQuestionAnswered,
+        Self::MemoryScopeQuestionWithdrawn,
     ];
 }
 
@@ -341,6 +357,28 @@ pub const WITHHELD: &[&str] = &[
     "kernel.ended",
     "kernel.snapshot.created",
     "kernel.restored",
+    // ── Memory, ───────────────────────────────────────────────── How the host
+    // formed, curated, recalled and indexed what it learned. Withheld: they
+    // describe how the host reached an answer, and a memory's words travel only
+    // in artifacts that forgetting purges, which a client must never have been
+    // handed as a public value.
+    "memory.proposal.created",
+    "memory.proposal.refused",
+    "memory.curated",
+    "memory.created",
+    "memory.evidence.added",
+    "memory.relation.added",
+    "memory.verified",
+    "memory.retracted",
+    "memory.superseded",
+    "memory.expired",
+    "memory.retention.changed",
+    "memory.forgotten",
+    "memory.consolidation.started",
+    "memory.consolidation.completed",
+    "memory.recalled",
+    "memory.embedding_space.created",
+    "memory.index.rebuilt",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -389,6 +427,18 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // usage, which is the part a client showing progress or spend needs.
         DomainEvent::InferenceInvocationCompleted(_) => {
             Some(PublicEvent::InferenceInvocationCompleted)
+        }
+        // ── A session's end, and the questions a person answers ─────────────
+        // Exposed: a client shows a session's end, and must put a scope
+        // question in front of the person who answers it. What the question
+        // asks is in the snapshot, not in the event.
+        DomainEvent::SessionClosed(_) => Some(PublicEvent::SessionClosed),
+        DomainEvent::MemoryScopeQuestionRaised(_) => Some(PublicEvent::MemoryScopeQuestionRaised),
+        DomainEvent::MemoryScopeQuestionAnswered(_) => {
+            Some(PublicEvent::MemoryScopeQuestionAnswered)
+        }
+        DomainEvent::MemoryScopeQuestionWithdrawn(_) => {
+            Some(PublicEvent::MemoryScopeQuestionWithdrawn)
         }
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.

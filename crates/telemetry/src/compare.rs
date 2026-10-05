@@ -1499,7 +1499,7 @@ mod tests {
             ManifestTrace {
                 manifest_id: self.0.next_id(),
                 event_id: self.0.next_id(),
-                turn_id: self.0.next_id(),
+                turn_id: Some(self.0.next_id()),
                 sensitivity: Sensitivity::Normal,
                 context_limit: 1_000,
                 input_budget: 500,

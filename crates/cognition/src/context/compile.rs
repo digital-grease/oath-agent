@@ -243,8 +243,8 @@ impl<'a> Compiler<'a> {
             manifest: ContextManifest {
                 id: manifest_id,
                 session_id: situation.session_id,
-                turn_id: situation.turn_id,
-                agent_id: situation.agent_id,
+                turn_id: Some(situation.turn_id),
+                agent_id: Some(situation.agent_id),
                 task_id: Some(situation.task_id()),
                 context_demand_id: demand.id,
                 route_decision_id,

@@ -754,6 +754,37 @@ impl From<oath_core::session::TurnStatus> for TurnState {
     }
 }
 
+/// Where a person said a memory applies, as the wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`]: a domain
+/// vocabulary crossing the boundary is converted, never passed through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ScopeAnswer {
+    /// This project, for this person.
+    Project,
+    /// This person, everywhere.
+    Everywhere,
+}
+
+impl From<oath_core::memory::ScopeAnswer> for ScopeAnswer {
+    fn from(answer: oath_core::memory::ScopeAnswer) -> Self {
+        match answer {
+            oath_core::memory::ScopeAnswer::Project => Self::Project,
+            oath_core::memory::ScopeAnswer::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
+impl From<ScopeAnswer> for oath_core::memory::ScopeAnswer {
+    fn from(answer: ScopeAnswer) -> Self {
+        match answer {
+            ScopeAnswer::Project => Self::Project,
+            ScopeAnswer::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
 /// Why a turn's loop stopped, as the wire describes it.
 ///
 /// A deliberate copy, for the reason given on [`SessionState`]. The other axis;

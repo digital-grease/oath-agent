@@ -102,8 +102,8 @@ pub(crate) fn insert_demand(tx: &Transaction<'_>, demand: &ContextDemand) -> Sto
         params![
             demand.id.to_string(),
             demand.session_id.to_string(),
-            demand.turn_id.to_string(),
-            demand.agent_id.to_string(),
+            demand.turn_id.map(|id| id.to_string()),
+            demand.agent_id.map(|id| id.to_string()),
             demand.task_id.map(|id| id.to_string()),
             mandatory_tokens,
             desired_tokens,
@@ -161,8 +161,8 @@ fn demand_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextDemand> {
             "session_id",
             &column::<String>(row, 1)?,
         )?,
-        turn_id: id_from_sql::<TurnId>(DEMAND_TABLE, "turn_id", &column::<String>(row, 2)?)?,
-        agent_id: id_from_sql::<AgentId>(DEMAND_TABLE, "agent_id", &column::<String>(row, 3)?)?,
+        turn_id: opt_id_from_sql::<TurnId>(DEMAND_TABLE, "turn_id", opt_text(row, 2)?)?,
+        agent_id: opt_id_from_sql::<AgentId>(DEMAND_TABLE, "agent_id", opt_text(row, 3)?)?,
         task_id: opt_id_from_sql::<TaskId>(DEMAND_TABLE, "task_id", opt_text(row, 4)?)?,
         estimated_mandatory_tokens: u64_from_sql(
             DEMAND_TABLE,
@@ -351,8 +351,8 @@ pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) 
         params![
             manifest.id.to_string(),
             manifest.session_id.to_string(),
-            manifest.turn_id.to_string(),
-            manifest.agent_id.to_string(),
+            manifest.turn_id.map(|id| id.to_string()),
+            manifest.agent_id.map(|id| id.to_string()),
             manifest.task_id.map(|id| id.to_string()),
             manifest.context_demand_id.to_string(),
             manifest.route_decision_id.to_string(),
@@ -435,8 +435,8 @@ fn manifest_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextManifest> {
             "session_id",
             &column::<String>(row, 1)?,
         )?,
-        turn_id: id_from_sql::<TurnId>(MANIFEST_TABLE, "turn_id", &column::<String>(row, 2)?)?,
-        agent_id: id_from_sql::<AgentId>(MANIFEST_TABLE, "agent_id", &column::<String>(row, 3)?)?,
+        turn_id: opt_id_from_sql::<TurnId>(MANIFEST_TABLE, "turn_id", opt_text(row, 2)?)?,
+        agent_id: opt_id_from_sql::<AgentId>(MANIFEST_TABLE, "agent_id", opt_text(row, 3)?)?,
         task_id: opt_id_from_sql::<TaskId>(MANIFEST_TABLE, "task_id", opt_text(row, 4)?)?,
         context_demand_id: id_from_sql::<ContextDemandId>(
             MANIFEST_TABLE,

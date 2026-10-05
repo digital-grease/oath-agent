@@ -511,8 +511,9 @@ pub struct ManifestTrace {
     pub manifest_id: ContextManifestId,
     /// The `context.compiled` event.
     pub event_id: EventId,
-    /// The turn it was compiled for.
-    pub turn_id: TurnId,
+    /// The turn it was compiled for; absent for a host workload's, a memory
+    /// curator's or a consolidation's.
+    pub turn_id: Option<TurnId>,
     /// The event's classification, which its content fields inherit.
     pub sensitivity: Sensitivity,
     /// The route's window.

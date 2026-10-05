@@ -67,6 +67,21 @@ fn samples() -> Vec<DomainEvent> {
             turn_id: TurnId::generate(),
             approval_ids: vec![oath_core::ids::ApprovalRequestId::generate()],
         }),
+        DomainEvent::SessionClosed(oath_core::event::SessionClosed {
+            session_id: SessionId::generate(),
+        }),
+        DomainEvent::MemoryScopeQuestionRaised(oath_core::event::MemoryScopeQuestionRaised {
+            question_id: oath_core::ids::MemoryScopeQuestionId::generate(),
+            proposal_id: oath_core::ids::MemoryProposalId::generate(),
+            session_id: SessionId::generate(),
+        }),
+        DomainEvent::MemoryScopeQuestionAnswered(oath_core::event::MemoryScopeQuestionAnswered {
+            question_id: oath_core::ids::MemoryScopeQuestionId::generate(),
+            answer: oath_core::memory::ScopeAnswer::Everywhere,
+        }),
+        DomainEvent::MemoryScopeQuestionWithdrawn(oath_core::event::MemoryScopeQuestionWithdrawn {
+            question_id: oath_core::ids::MemoryScopeQuestionId::generate(),
+        }),
         DomainEvent::ToolCallRequested(ToolCallRequested {
             operation_id: OperationId::generate(),
             tool_name: "workspace.patch".to_owned(),

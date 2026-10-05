@@ -40,6 +40,15 @@ use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
+
+pub use super::memory::{
+    EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,
+    MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten, MemoryIndexRebuilt,
+    MemoryProposalCreated, MemoryProposalRefused, MemoryRecalled, MemoryRelationAdded,
+    MemoryRetentionChanged, MemoryRetracted, MemoryScopeQuestionAnswered,
+    MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn, MemorySuperseded, MemoryVerified,
+    RecallChannel, RecallPath, SessionClosed,
+};
 use crate::workspace::{
     FileChangeKind, Workspace, WorkspaceBackendKind, WorkspaceChangeSet, WorkspaceMode,
     WorkspaceStatus, WorkspaceTrust, WorkspaceTrustSubject,
@@ -1426,6 +1435,69 @@ pub enum DomainEvent {
     /// See [`KernelRestored`].
     #[serde(rename = "kernel.restored")]
     KernelRestored(KernelRestored),
+    /// See [`MemoryProposalCreated`].
+    #[serde(rename = "memory.proposal.created")]
+    MemoryProposalCreated(MemoryProposalCreated),
+    /// See [`MemoryProposalRefused`].
+    #[serde(rename = "memory.proposal.refused")]
+    MemoryProposalRefused(MemoryProposalRefused),
+    /// See [`MemoryCurated`].
+    #[serde(rename = "memory.curated")]
+    MemoryCurated(MemoryCurated),
+    /// See [`MemoryCreated`].
+    #[serde(rename = "memory.created")]
+    MemoryCreated(MemoryCreated),
+    /// See [`MemoryEvidenceAdded`].
+    #[serde(rename = "memory.evidence.added")]
+    MemoryEvidenceAdded(MemoryEvidenceAdded),
+    /// See [`MemoryRelationAdded`].
+    #[serde(rename = "memory.relation.added")]
+    MemoryRelationAdded(MemoryRelationAdded),
+    /// See [`MemoryVerified`].
+    #[serde(rename = "memory.verified")]
+    MemoryVerified(MemoryVerified),
+    /// See [`MemoryRetracted`].
+    #[serde(rename = "memory.retracted")]
+    MemoryRetracted(MemoryRetracted),
+    /// See [`MemorySuperseded`].
+    #[serde(rename = "memory.superseded")]
+    MemorySuperseded(MemorySuperseded),
+    /// See [`MemoryExpired`].
+    #[serde(rename = "memory.expired")]
+    MemoryExpired(MemoryExpired),
+    /// See [`MemoryRetentionChanged`].
+    #[serde(rename = "memory.retention.changed")]
+    MemoryRetentionChanged(MemoryRetentionChanged),
+    /// See [`MemoryForgotten`].
+    #[serde(rename = "memory.forgotten")]
+    MemoryForgotten(MemoryForgotten),
+    /// See [`MemoryScopeQuestionRaised`].
+    #[serde(rename = "memory.scope_question.raised")]
+    MemoryScopeQuestionRaised(MemoryScopeQuestionRaised),
+    /// See [`MemoryScopeQuestionAnswered`].
+    #[serde(rename = "memory.scope_question.answered")]
+    MemoryScopeQuestionAnswered(MemoryScopeQuestionAnswered),
+    /// See [`MemoryScopeQuestionWithdrawn`].
+    #[serde(rename = "memory.scope_question.withdrawn")]
+    MemoryScopeQuestionWithdrawn(MemoryScopeQuestionWithdrawn),
+    /// See [`MemoryConsolidationStarted`].
+    #[serde(rename = "memory.consolidation.started")]
+    MemoryConsolidationStarted(MemoryConsolidationStarted),
+    /// See [`MemoryConsolidationCompleted`].
+    #[serde(rename = "memory.consolidation.completed")]
+    MemoryConsolidationCompleted(MemoryConsolidationCompleted),
+    /// See [`MemoryRecalled`].
+    #[serde(rename = "memory.recalled")]
+    MemoryRecalled(MemoryRecalled),
+    /// See [`EmbeddingSpaceCreated`].
+    #[serde(rename = "memory.embedding_space.created")]
+    EmbeddingSpaceCreated(EmbeddingSpaceCreated),
+    /// See [`MemoryIndexRebuilt`].
+    #[serde(rename = "memory.index.rebuilt")]
+    MemoryIndexRebuilt(MemoryIndexRebuilt),
+    /// See [`SessionClosed`].
+    #[serde(rename = "session.closed")]
+    SessionClosed(SessionClosed),
 }
 
 impl DomainEvent {
@@ -1494,6 +1566,27 @@ impl DomainEvent {
             Self::KernelEnded(_) => "kernel.ended",
             Self::KernelSnapshotCreated(_) => "kernel.snapshot.created",
             Self::KernelRestored(_) => "kernel.restored",
+            Self::MemoryProposalCreated(_) => "memory.proposal.created",
+            Self::MemoryProposalRefused(_) => "memory.proposal.refused",
+            Self::MemoryCurated(_) => "memory.curated",
+            Self::MemoryCreated(_) => "memory.created",
+            Self::MemoryEvidenceAdded(_) => "memory.evidence.added",
+            Self::MemoryRelationAdded(_) => "memory.relation.added",
+            Self::MemoryVerified(_) => "memory.verified",
+            Self::MemoryRetracted(_) => "memory.retracted",
+            Self::MemorySuperseded(_) => "memory.superseded",
+            Self::MemoryExpired(_) => "memory.expired",
+            Self::MemoryRetentionChanged(_) => "memory.retention.changed",
+            Self::MemoryForgotten(_) => "memory.forgotten",
+            Self::MemoryScopeQuestionRaised(_) => "memory.scope_question.raised",
+            Self::MemoryScopeQuestionAnswered(_) => "memory.scope_question.answered",
+            Self::MemoryScopeQuestionWithdrawn(_) => "memory.scope_question.withdrawn",
+            Self::MemoryConsolidationStarted(_) => "memory.consolidation.started",
+            Self::MemoryConsolidationCompleted(_) => "memory.consolidation.completed",
+            Self::MemoryRecalled(_) => "memory.recalled",
+            Self::EmbeddingSpaceCreated(_) => "memory.embedding_space.created",
+            Self::MemoryIndexRebuilt(_) => "memory.index.rebuilt",
+            Self::SessionClosed(_) => "session.closed",
         }
     }
 
@@ -1530,6 +1623,9 @@ impl DomainEvent {
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
+            Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
+            Self::MemoryCreated(e) => return vec![e.body_artifact_id],
+            Self::MemoryRecalled(e) => return e.candidates_artifact_id.into_iter().collect(),
             Self::ChangeSetCreated(e) => {
                 return std::iter::once(e.diff_artifact_id)
                     .chain(e.test_artifact_ids.iter().copied())
@@ -1547,6 +1643,15 @@ impl DomainEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authority::EvidenceAuthority;
+    use crate::ids::{
+        EmbeddingSpaceId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId,
+    };
+    use crate::memory::{
+        CurationAction, CuratorKind, Currency, EmbeddingSource, MemoryCreator, MemoryRelationKind,
+        MemoryScope, MemoryType, ProposalStatus, Proposer, RetentionTier, ScopeAnswer,
+        UnitInterval, Veracity,
+    };
 
     fn all_variants() -> Vec<DomainEvent> {
         vec![
@@ -1862,6 +1967,130 @@ mod tests {
                 &["x".to_owned()],
                 &[],
             )),
+            DomainEvent::MemoryProposalCreated(MemoryProposalCreated {
+                proposal_id: MemoryProposalId::generate(),
+                proposed_by: Proposer::Agent,
+                proposed_type: MemoryType::Hypothesis,
+                authority: EvidenceAuthority::AgentInference,
+                body_artifact_id: ArtifactId::generate(),
+                source_events: vec![EventId::generate()],
+                proposed_scope: Some(MemoryScope::global()),
+            }),
+            DomainEvent::MemoryProposalRefused(MemoryProposalRefused {
+                proposed_by: Proposer::Agent,
+                reason: "holds credential material".into(),
+            }),
+            DomainEvent::MemoryCurated(MemoryCurated {
+                curation_id: MemoryCurationId::generate(),
+                proposal_id: MemoryProposalId::generate(),
+                action: CurationAction::KeepShadow,
+                curator: CuratorKind::Rules,
+                curator_version: "rules/1".into(),
+                memory_id: None,
+                proposal_status: ProposalStatus::Shadow,
+                reason: "an inference, uncorroborated".into(),
+            }),
+            DomainEvent::MemoryCreated(MemoryCreated {
+                memory_id: MemoryId::generate(),
+                r#type: MemoryType::Decision,
+                authority: EvidenceAuthority::UserExplicit,
+                veracity: Veracity::Verified,
+                currency: Currency::Active,
+                retention_tier: RetentionTier::Durable,
+                importance: UnitInterval::ONE,
+                confidence: UnitInterval::ONE,
+                retrieval_priority: UnitInterval::ONE,
+                scope: MemoryScope::global(),
+                created_by: MemoryCreator::Person,
+                curator_version: None,
+                valid_from: None,
+                valid_until: None,
+                body_artifact_id: ArtifactId::generate(),
+                evidence: Vec::new(),
+                embedding_space_id: None,
+            }),
+            DomainEvent::MemoryEvidenceAdded(MemoryEvidenceAdded {
+                memory_id: MemoryId::generate(),
+                evidence: Vec::new(),
+                confidence: UnitInterval::ONE,
+            }),
+            DomainEvent::MemoryRelationAdded(MemoryRelationAdded {
+                source_memory_id: MemoryId::generate(),
+                relation: MemoryRelationKind::Supersedes,
+                target_memory_id: MemoryId::generate(),
+            }),
+            DomainEvent::MemoryVerified(MemoryVerified {
+                memory_id: MemoryId::generate(),
+            }),
+            DomainEvent::MemoryRetracted(MemoryRetracted {
+                memory_id: MemoryId::generate(),
+            }),
+            DomainEvent::MemorySuperseded(MemorySuperseded {
+                memory_id: MemoryId::generate(),
+                superseded_by: MemoryId::generate(),
+                valid_until: Timestamp::UNIX_EPOCH,
+            }),
+            DomainEvent::MemoryExpired(MemoryExpired {
+                memory_id: MemoryId::generate(),
+            }),
+            DomainEvent::MemoryRetentionChanged(MemoryRetentionChanged {
+                memory_id: MemoryId::generate(),
+                retention_tier: RetentionTier::Pinned,
+                importance: UnitInterval::ONE,
+            }),
+            DomainEvent::MemoryForgotten(MemoryForgotten {
+                memory_id: Some(MemoryId::generate()),
+                proposal_ids: vec![MemoryProposalId::generate()],
+            }),
+            DomainEvent::MemoryScopeQuestionRaised(MemoryScopeQuestionRaised {
+                question_id: MemoryScopeQuestionId::generate(),
+                proposal_id: MemoryProposalId::generate(),
+                session_id: SessionId::generate(),
+            }),
+            DomainEvent::MemoryScopeQuestionAnswered(MemoryScopeQuestionAnswered {
+                question_id: MemoryScopeQuestionId::generate(),
+                answer: ScopeAnswer::Project,
+            }),
+            DomainEvent::MemoryScopeQuestionWithdrawn(MemoryScopeQuestionWithdrawn {
+                question_id: MemoryScopeQuestionId::generate(),
+            }),
+            DomainEvent::MemoryConsolidationStarted(MemoryConsolidationStarted {
+                session_id: SessionId::generate(),
+                first_event_id: EventId::generate(),
+                last_event_id: EventId::generate(),
+            }),
+            DomainEvent::MemoryConsolidationCompleted(MemoryConsolidationCompleted {
+                session_id: SessionId::generate(),
+                last_event_id: EventId::generate(),
+                episode_id: None,
+                proposals_decided: 0,
+                duplicates_merged: 0,
+                memories_expired: 0,
+            }),
+            DomainEvent::MemoryRecalled(MemoryRecalled {
+                path: RecallPath::Proactive,
+                selected: vec![MemoryId::generate()],
+                shadow_selected: Vec::new(),
+                channels: vec![RecallChannel::Exact, RecallChannel::Lexical],
+                failed_channels: Vec::new(),
+                candidates_artifact_id: Some(ArtifactId::generate()),
+                embedding_space_id: None,
+                failure: None,
+            }),
+            DomainEvent::EmbeddingSpaceCreated(EmbeddingSpaceCreated {
+                space_id: EmbeddingSpaceId::generate(),
+                source: EmbeddingSource::Local,
+                model: "all-MiniLM-L6-v2".into(),
+                deployment: "local".into(),
+                dimensions: 384,
+            }),
+            DomainEvent::MemoryIndexRebuilt(MemoryIndexRebuilt {
+                space_id: EmbeddingSpaceId::generate(),
+                vectors: 0,
+            }),
+            DomainEvent::SessionClosed(SessionClosed {
+                session_id: SessionId::generate(),
+            }),
         ]
     }
 
@@ -1944,11 +2173,32 @@ mod tests {
                 DomainEvent::KernelEnded(_) => 46,
                 DomainEvent::KernelSnapshotCreated(_) => 47,
                 DomainEvent::KernelRestored(_) => 48,
+                DomainEvent::MemoryProposalCreated(_) => 49,
+                DomainEvent::MemoryProposalRefused(_) => 50,
+                DomainEvent::MemoryCurated(_) => 51,
+                DomainEvent::MemoryCreated(_) => 52,
+                DomainEvent::MemoryEvidenceAdded(_) => 53,
+                DomainEvent::MemoryRelationAdded(_) => 54,
+                DomainEvent::MemoryVerified(_) => 55,
+                DomainEvent::MemoryRetracted(_) => 56,
+                DomainEvent::MemorySuperseded(_) => 57,
+                DomainEvent::MemoryExpired(_) => 58,
+                DomainEvent::MemoryRetentionChanged(_) => 59,
+                DomainEvent::MemoryForgotten(_) => 60,
+                DomainEvent::MemoryScopeQuestionRaised(_) => 61,
+                DomainEvent::MemoryScopeQuestionAnswered(_) => 62,
+                DomainEvent::MemoryScopeQuestionWithdrawn(_) => 63,
+                DomainEvent::MemoryConsolidationStarted(_) => 64,
+                DomainEvent::MemoryConsolidationCompleted(_) => 65,
+                DomainEvent::MemoryRecalled(_) => 66,
+                DomainEvent::EmbeddingSpaceCreated(_) => 67,
+                DomainEvent::MemoryIndexRebuilt(_) => 68,
+                DomainEvent::SessionClosed(_) => 69,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 49);
+        assert_eq!(listed.len(), 70);
     }
 
     #[test]
@@ -1972,9 +2222,9 @@ mod tests {
         // Event model: the sixteen events, and the seventeen authority, trust,
         // broker-decision, operation-authorization, process, sandbox and
         // structured-output rows now writes, and the ten workspace, change-set,
-        // rule-withdrawal, turn-waiting and turn-resumption rows, and the four
-        // kernel rows.
-        assert_eq!(all_variants().len(), 49);
+        // rule-withdrawal, turn-waiting and turn-resumption rows, the four
+        // kernel rows, and the twenty-one memory and session-close rows.
+        assert_eq!(all_variants().len(), 70);
     }
 
     #[test]
@@ -2032,6 +2282,26 @@ mod tests {
                 "kernel.restored",
                 "kernel.snapshot.created",
                 "kernel.started",
+                "memory.consolidation.completed",
+                "memory.consolidation.started",
+                "memory.created",
+                "memory.curated",
+                "memory.embedding_space.created",
+                "memory.evidence.added",
+                "memory.expired",
+                "memory.forgotten",
+                "memory.index.rebuilt",
+                "memory.proposal.created",
+                "memory.proposal.refused",
+                "memory.recalled",
+                "memory.relation.added",
+                "memory.retention.changed",
+                "memory.retracted",
+                "memory.scope_question.answered",
+                "memory.scope_question.raised",
+                "memory.scope_question.withdrawn",
+                "memory.superseded",
+                "memory.verified",
                 "operation.authorized",
                 "operation.completed",
                 "operation.failed",
@@ -2042,6 +2312,7 @@ mod tests {
                 "process.started",
                 "sandbox.denied",
                 "session.assistant_message.completed",
+                "session.closed",
                 "session.created",
                 "session.user_message.received",
                 "task.deliverable.produced",
@@ -2087,6 +2358,7 @@ mod tests {
                         | "process"
                         | "sandbox"
                         | "kernel"
+                        | "memory"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

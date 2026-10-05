@@ -422,6 +422,13 @@ fn tables_are_strict_so_a_type_error_fails_the_write() {
         if kind != "table" || name.starts_with("sqlite_") {
             continue;
         }
+        // The full-text index is an FTS5 virtual table, and SQLite makes its
+        // own shadow tables for it; neither can be STRICT. It is derived and
+        // rebuildable, never written by a ledger event, so the type error this
+        // test guards against cannot reach it.
+        if name == "memory_fts" || name.starts_with("memory_fts_") {
+            continue;
+        }
         assert!(
             sql.to_uppercase().contains("STRICT"),
             "table {name} should be STRICT so a wrong type fails at write time"

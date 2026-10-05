@@ -54,8 +54,8 @@ fn a_demand(h: &Harness, b: &Bootstrap, turn_id: TurnId) -> ContextDemand {
     ContextDemand {
         id: h.world.next_id(),
         session_id: b.session_id,
-        turn_id,
-        agent_id: b.agent_id,
+        turn_id: Some(turn_id),
+        agent_id: Some(b.agent_id),
         task_id: Some(b.task_id),
         mandatory_semantic_roles: vec![
             SemanticRole::SystemPolicy,
@@ -117,8 +117,8 @@ fn a_manifest(
     ContextManifest {
         id: h.world.next_id(),
         session_id: b.session_id,
-        turn_id,
-        agent_id: b.agent_id,
+        turn_id: Some(turn_id),
+        agent_id: Some(b.agent_id),
         task_id: Some(b.task_id),
         context_demand_id: demand.id,
         route_decision_id: route.id,
@@ -200,7 +200,7 @@ fn an_invocation(
 fn commit_demand(h: &Harness, b: &Bootstrap, demand: &ContextDemand) -> StoreResult<EventEnvelope> {
     h.writer.commit(
         NewEvent::builder(
-            StreamRef::turn(demand.turn_id),
+            StreamRef::turn(demand.turn_id.unwrap()),
             h.now(),
             DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
                 context_demand_id: demand.id,
@@ -211,7 +211,7 @@ fn commit_demand(h: &Harness, b: &Bootstrap, demand: &ContextDemand) -> StoreRes
         )
         .id(h.world.next_id())
         .session(b.session_id)
-        .turn(demand.turn_id)
+        .turn(demand.turn_id.unwrap())
         .agent(b.agent_id)
         .build(),
         vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
@@ -252,7 +252,7 @@ fn commit_manifest(
 ) -> StoreResult<EventEnvelope> {
     h.writer.commit(
         NewEvent::builder(
-            StreamRef::turn(manifest.turn_id),
+            StreamRef::turn(manifest.turn_id.unwrap()),
             h.now(),
             DomainEvent::ContextCompiled(ContextCompiled {
                 context_manifest_id: manifest.id,
@@ -264,7 +264,7 @@ fn commit_manifest(
         )
         .id(h.world.next_id())
         .session(b.session_id)
-        .turn(manifest.turn_id)
+        .turn(manifest.turn_id.unwrap())
         .agent(b.agent_id)
         .build(),
         vec![StateMutation::InsertContextManifest(Box::new(

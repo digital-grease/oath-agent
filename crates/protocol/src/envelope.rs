@@ -297,13 +297,16 @@ mod tests {
         // cannot prove the rule; what it can do is fail loudly if someone
         // reaches for the obvious way to break it. Checked over the whole
         // vocabulary rather than one fixture, because the rule is about every
-        // name this protocol can send.
+        // name this protocol can send. Whole words, split on the name's own
+        // separators: "answered" holds "red" and says nothing about colour.
         for name in crate::event_name::PublicEvent::ALL {
-            for ui_word in ["modal", "color", "colour", "red", "toast", "dialog"] {
-                assert!(
-                    !name.as_str().contains(ui_word),
-                    "{name} reads as an instruction about showing it"
-                );
+            for word in name.as_str().split(['.', '_']) {
+                for ui_word in ["modal", "color", "colour", "red", "toast", "dialog"] {
+                    assert_ne!(
+                        word, ui_word,
+                        "{name} reads as an instruction about showing it"
+                    );
+                }
             }
         }
     }
