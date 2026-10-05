@@ -29,17 +29,22 @@
 //!   where rule that a proposal cannot amend a contract is enforced at the boundary
 //!   where a model's JSON becomes a typed change.
 //!
+//! # Scope
+//!
+//! * [`memory`] — memory policy without storage or a model: the secret gate,
+//!   the "remember" phrase, confidence and evidence families, the rules
+//!   curator, and ranking. The ranking and confidence numbers are provisional
+//!   stay open.
+//!
 //! # What is deliberately absent
 //!
-//! Memory. `oath_core::ids::MemoryId` and the locked epistemic ordering exist in
-//! `core`; formation, consolidation, retrieval, and injection arrive, and the
-//! context checkpoints and compaction that the design describes arrive. Leave the
-//! ranking and optimization algorithms unresolved, so an interface for them now
-//! would be guessing at a signature rather than recording a decision.
+//! The context checkpoints and compaction that
+//! the design describes arrive leaves the optimization algorithm unresolved.
 
 #![forbid(unsafe_code)]
 
 pub mod context;
+pub mod memory;
 pub mod task;
 
 pub use context::{
