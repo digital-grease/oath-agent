@@ -50,6 +50,11 @@ pub const PROACTIVE_LIMIT: usize = 5;
 pub const PROACTIVE_TOKENS: u64 = 1_200;
 /// The most results explicit recall returns. **Provisional.**
 pub const EXPLICIT_LIMIT: usize = 20;
+/// How similar a memory must be to the query to be a candidate on that alone.
+/// **Provisional:** for the pinned model a related memory scores about 0.7
+/// and an unrelated one about 0.45; 0.6 admits the first and not the second.
+/// An endpoint's model may sit differently, which telemetry will show.
+pub const SEMANTIC_FLOOR: f64 = 0.6;
 /// How many full-text matches a recall considers before scoring.
 /// **Provisional:** enough that scoring, not the index, decides.
 const LEXICAL_CANDIDATES: usize = 50;
@@ -201,6 +206,8 @@ impl MemoryHost {
         let current_only = request.path != RecallPath::Explicit || !request.include_history;
         let eligible = memory_repo::eligible(&reader, &situation, current_only, now)?;
         let mut channels = Vec::new();
+        let mut failed_channels = Vec::new();
+        let mut embedded_in = None;
 
         let mut candidates: Vec<Recalled> = Vec::new();
         match request.path {
@@ -219,7 +226,7 @@ impl MemoryHost {
                             &memory,
                             origin,
                             request,
-                            (false, None),
+                            (false, None, None),
                             contradicted,
                             now,
                         );
@@ -247,10 +254,47 @@ impl MemoryHost {
                         .find(|((o, _), _)| *o == owner)
                         .map(|(_, n)| *n)
                 };
+                // The semantic channel, where an embedding source is
+                // configured: the query embedded, compared within its space
+                // alone. A failure is recorded and recall goes on with the
+                // other channels.
+                let mut similarity = std::collections::HashMap::new();
+                if !request.query.trim().is_empty() {
+                    match self.embedding_space() {
+                        Ok(Some((embedder, space))) => {
+                            channels.push(RecallChannel::Semantic);
+                            match embedder.embed(
+                                &[request.query.to_owned()],
+                                oath_inference::embedding::EmbedPurpose::Query,
+                            ) {
+                                Ok(query) => {
+                                    embedded_in = Some(space);
+                                    for (owner, vector) in memory_repo::vectors(&reader, space)? {
+                                        if let (IndexOwner::Memory(id), Some(score)) =
+                                            (owner, rank::cosine(&query[0], &vector))
+                                        {
+                                            similarity.insert(id, score);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "the semantic channel failed");
+                                    failed_channels.push(RecallChannel::Semantic);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "the semantic channel failed");
+                            failed_channels.push(RecallChannel::Semantic);
+                        }
+                    }
+                }
                 for memory in eligible {
                     let exact = rank::exact_match(request.query, &memory.content, &memory.entities);
                     let lexical = lexical_of(IndexOwner::Memory(memory.id));
-                    if !exact && lexical.is_none() {
+                    let semantic = similarity.get(&memory.id).copied();
+                    if !exact && lexical.is_none() && semantic.is_none_or(|s| s < SEMANTIC_FLOOR) {
                         continue;
                     }
                     let contradicted = memory_repo::relations(&reader, memory.id)?
@@ -260,7 +304,7 @@ impl MemoryHost {
                         &memory,
                         origin,
                         request,
-                        (exact, lexical),
+                        (exact, lexical, semantic),
                         contradicted,
                         now,
                     );
@@ -369,12 +413,11 @@ impl MemoryHost {
                     selected: memories.clone(),
                     shadow_selected: shadows,
                     channels,
-                    // No embedding source is configured in this build yet, so
-                    // the semantic channel does not run rather than fail; the
-                    // absent space says so.
-                    failed_channels: Vec::new(),
+                    // Without an embedding source the semantic channel does
+                    // not run rather than fail, and no space is named.
+                    failed_channels,
                     candidates_artifact_id: Some(artifact.id),
-                    embedding_space_id: None,
+                    embedding_space_id: embedded_in,
                     failure: None,
                 }),
                 caused_by,
@@ -397,11 +440,11 @@ impl MemoryHost {
         memory: &Memory,
         origin: &Origin,
         request: &RecallRequest<'_>,
-        matched: (bool, Option<f64>),
+        matched: (bool, Option<f64>, Option<f64>),
         contradicted: bool,
         now: oath_core::time::Timestamp,
     ) -> Score {
-        let (exact, lexical) = matched;
+        let (exact, lexical, semantic) = matched;
         let touched = memory
             .last_accessed_at
             .map_or(memory.updated_at, |at| at.max(memory.updated_at));
@@ -409,7 +452,7 @@ impl MemoryHost {
             &Signals {
                 exact,
                 lexical,
-                semantic: None,
+                semantic,
                 scope: &memory.scope,
                 bound_to_task: origin.task_id.is_some_and(|task| {
                     memory.scope.bindings().contains(&ScopeBinding::Task(task))

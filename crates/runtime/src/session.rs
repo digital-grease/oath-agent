@@ -351,6 +351,37 @@ pub struct InProcessSessionRuntime {
     policy_warnings: Vec<String>,
 }
 
+/// The embedding source a configuration names. A configured one that cannot be
+/// used refuses to build the runtime: the person asked for it, and a host that
+/// silently ran without it would recall less than they think.
+pub(crate) fn build_embedder(
+    source: &crate::config::EmbeddingConfig,
+    resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+) -> RuntimeResult<Arc<dyn oath_inference::embedding::Embedder>> {
+    use oath_inference::embedding::{EndpointEmbedder, LocalEmbedder};
+    let unusable =
+        |e: oath_inference::embedding::EmbedError| RuntimeError::Configuration(e.to_string());
+    Ok(match source {
+        crate::config::EmbeddingConfig::Endpoint {
+            url,
+            model,
+            dimensions,
+            credential,
+        } => Arc::new(
+            EndpointEmbedder::new(
+                url,
+                model,
+                *dimensions,
+                credential.clone().map(|binding| (binding, resolver)),
+            )
+            .map_err(unusable)?,
+        ),
+        crate::config::EmbeddingConfig::Local { dir } => {
+            Arc::new(LocalEmbedder::load(dir).map_err(unusable)?)
+        }
+    })
+}
+
 impl InProcessSessionRuntime {
     /// Build a runtime over an open database and artifact store.
     ///
@@ -415,6 +446,11 @@ impl InProcessSessionRuntime {
             )?
             .warnings;
         }
+        let embedder = config
+            .embedding
+            .as_ref()
+            .map(|source| build_embedder(source, Arc::clone(&resolver)))
+            .transpose()?;
         let router = Router::new(build_registry(
             &config.model,
             writer.ids().as_ref(),
@@ -430,12 +466,15 @@ impl InProcessSessionRuntime {
             Arc::clone(&clock),
             Arc::clone(&artifacts),
         ));
-        let memory = crate::memory::MemoryHost::new(
+        let mut memory = crate::memory::MemoryHost::new(
             Arc::clone(&db),
             Arc::clone(&writer),
             Arc::clone(&artifacts),
             Arc::clone(&clock),
         );
+        if let Some(embedder) = embedder {
+            memory = memory.with_embedder(embedder);
+        }
         let mut built = Self {
             db,
             writer,

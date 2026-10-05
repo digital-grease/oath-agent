@@ -42,6 +42,7 @@ pub mod anthropic;
 pub mod catalog;
 pub mod contract;
 pub mod credential;
+pub mod embedding;
 pub mod error;
 pub mod fallback;
 pub mod http;

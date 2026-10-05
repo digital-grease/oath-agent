@@ -204,6 +204,120 @@ impl HttpTransport for HyperTransport {
     }
 }
 
+/// The most redirects a download follows. **Provisional:** a model host
+/// redirects once, to its content network; five is generous.
+pub const MAX_REDIRECTS: usize = 5;
+
+impl HyperTransport {
+    /// Download `url` into `dest`, keeping it only if its SHA-256 is
+    /// `expected_sha256` and it is at most `max_bytes`. Redirects are followed
+    /// to HTTPS only; the file is written beside `dest` and renamed into
+    /// place, so a failed download leaves nothing that looks complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the file could not be fetched, was too
+    /// large, or did not match its digest.
+    pub async fn download_verified(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected_sha256: &str,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        use sha2::Digest as _;
+        use std::io::Write as _;
+        let exchange = async {
+            let mut url = url.to_owned();
+            let mut response = None;
+            for _ in 0..=MAX_REDIRECTS {
+                let uri = check_url(&url)?;
+                if uri.scheme_str() != Some("https") && !uri.host().is_some_and(is_loopback) {
+                    return Err(TransportError::Refused(
+                        "a download is fetched over HTTPS".to_owned(),
+                    ));
+                }
+                let request = hyper::Request::get(uri.clone())
+                    .body(Full::new(Bytes::new()))
+                    .map_err(|e| TransportError::Refused(e.to_string()))?;
+                let answered = self
+                    .client
+                    .request(request)
+                    .await
+                    .map_err(|e| TransportError::Connect(e.to_string()))?;
+                if answered.status().is_redirection() {
+                    let location = answered
+                        .headers()
+                        .get(http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            TransportError::Read("a redirect without a location".to_owned())
+                        })?;
+                    url = if location.starts_with('/') {
+                        format!(
+                            "{}://{}{location}",
+                            uri.scheme_str().unwrap_or("https"),
+                            uri.authority().map(|a| a.as_str()).unwrap_or_default()
+                        )
+                    } else {
+                        location.to_owned()
+                    };
+                    continue;
+                }
+                response = Some(answered);
+                break;
+            }
+            let response =
+                response.ok_or_else(|| TransportError::Read("too many redirects".to_owned()))?;
+            if !response.status().is_success() {
+                return Err(TransportError::Read(format!(
+                    "status {}",
+                    response.status().as_u16()
+                )));
+            }
+            let partial = dest.with_extension("partial");
+            let mut file =
+                std::fs::File::create(&partial).map_err(|e| TransportError::Read(e.to_string()))?;
+            let mut hasher = sha2::Sha256::new();
+            let mut written = 0_u64;
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| TransportError::Read(e.to_string()))?;
+                if let Some(data) = frame.data_ref() {
+                    written += data.len() as u64;
+                    if written > max_bytes {
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(TransportError::Read(format!(
+                            "larger than {max_bytes} bytes"
+                        )));
+                    }
+                    hasher.update(data);
+                    file.write_all(data)
+                        .map_err(|e| TransportError::Read(e.to_string()))?;
+                }
+            }
+            file.sync_all()
+                .map_err(|e| TransportError::Read(e.to_string()))?;
+            let digest: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if digest != expected_sha256 {
+                let _ = std::fs::remove_file(&partial);
+                return Err(TransportError::Read(format!(
+                    "its digest is {digest}, not the {expected_sha256} pinned"
+                )));
+            }
+            std::fs::rename(&partial, dest).map_err(|e| TransportError::Read(e.to_string()))
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| TransportError::Timeout(timeout))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

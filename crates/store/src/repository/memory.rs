@@ -1834,3 +1834,44 @@ pub fn operation_outcomes(
     }
     Ok(out)
 }
+
+/// The embedding space a memory or shadow item has a vector in, if any: what
+/// its `memory.created` names.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn vector_space(
+    connection: &Connection,
+    owner: IndexOwner,
+) -> StoreResult<Option<EmbeddingSpaceId>> {
+    connection
+        .query_row(
+            "SELECT space_id FROM memory_vectors WHERE owner_kind = ?1 AND owner_id = ?2 LIMIT 1",
+            params![owner.kind(), owner.id()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| id_from_sql("memory_vectors", "space_id", &raw))
+        .transpose()
+}
+
+/// Every memory not forgotten, with its words: what an index rebuild embeds.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn live_contents(connection: &Connection) -> StoreResult<Vec<(MemoryId, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT id, content FROM memories WHERE forgotten_at IS NULL ORDER BY created_at, id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push((
+            id_from_sql("memories", "id", &column::<String>(row, 0)?)?,
+            column(row, 1)?,
+        ));
+    }
+    Ok(out)
+}

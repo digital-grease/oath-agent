@@ -113,6 +113,19 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+# The local embedding source: a pinned sentence-embedding model run on the CPU
+# in the host process. candle and tokenizers in pure Rust: candle's default
+# features add no accelerator, and tokenizers' defaults are turned off because
+# they compile Oniguruma (C) and esaxx (C++); `fancy-regex` is the pure-Rust
+# pattern engine in their place. The Rust toolchain alone builds the binary.
+candle-core = { version = "0.11", default-features = false }
+candle-nn = { version = "0.11", default-features = false }
+candle-transformers = { version = "0.11", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+# The digests the local model's files are checked against are the ones its
+# publisher states, SHA-256.
+sha2 = "0.10"
+
 # Host credential storage: the Secret Service keyring, over D-Bus in pure Rust,
 # and memory that is wiped when a credential is dropped.
 keyring-core = "1"

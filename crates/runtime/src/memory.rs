@@ -228,6 +228,10 @@ pub struct MemoryHost {
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
     model_curator: bool,
+    /// Where vectors come from, when an embedding source is configured.
+    embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
+    /// Its space, once found or begun.
+    space: Arc<std::sync::Mutex<Option<oath_core::ids::EmbeddingSpaceId>>>,
 }
 
 impl MemoryHost {
@@ -246,7 +250,151 @@ impl MemoryHost {
             artifacts,
             clock,
             model_curator: false,
+            embedder: None,
+            space: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// The same host, embedding memory with `embedder`.
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn oath_inference::embedding::Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self.space = Arc::new(std::sync::Mutex::new(None));
+        self
+    }
+
+    /// The configured embedding source and its space, the space found or
+    /// begun the first time it is needed: a space begins with
+    /// `memory.embedding_space.created`, naming the model and deployment
+    /// memory content is sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn embedding_space(
+        &self,
+    ) -> RuntimeResult<
+        Option<(
+            Arc<dyn oath_inference::embedding::Embedder>,
+            oath_core::ids::EmbeddingSpaceId,
+        )>,
+    > {
+        let Some(embedder) = &self.embedder else {
+            return Ok(None);
+        };
+        let mut cached = self
+            .space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(space) = *cached {
+            return Ok(Some((Arc::clone(embedder), space)));
+        }
+        let identity = embedder.identity();
+        let space = match memory_repo::find_space(
+            &self.db.reader()?,
+            identity.source,
+            &identity.model,
+            &identity.deployment,
+            identity.dimensions,
+        )? {
+            Some(space) => space.id,
+            None => {
+                let space = oath_core::memory::EmbeddingSpace {
+                    id: self.writer.ids().next(),
+                    source: identity.source,
+                    model: identity.model.clone(),
+                    deployment: identity.deployment.clone(),
+                    dimensions: identity.dimensions,
+                    created_at: self.clock.now(),
+                };
+                self.writer.commit(
+                    NewEvent::builder(
+                        StreamRef::system(),
+                        self.clock.now(),
+                        DomainEvent::EmbeddingSpaceCreated(
+                            oath_core::event::EmbeddingSpaceCreated::from(&space),
+                        ),
+                    )
+                    .build(),
+                    vec![StateMutation::InsertEmbeddingSpace(Box::new(space.clone()))],
+                )?;
+                space.id
+            }
+        };
+        *cached = Some(space);
+        Ok(Some((Arc::clone(embedder), space)))
+    }
+
+    /// Embed memories into the configured space, as passages. Derived, so a
+    /// failure leaves a memory without a vector and is not an error of the
+    /// memory's: it is logged, and found again by a rebuild.
+    fn embed_memories(&self, memories: &[(MemoryId, String)]) -> usize {
+        let space = match self.embedding_space() {
+            Ok(Some(space)) => space,
+            Ok(None) => return 0,
+            Err(error) => {
+                tracing::warn!(%error, "could not begin the embedding space");
+                return 0;
+            }
+        };
+        let (embedder, space_id) = space;
+        let texts: Vec<String> = memories.iter().map(|(_, text)| text.clone()).collect();
+        match embedder.embed(&texts, oath_inference::embedding::EmbedPurpose::Passage) {
+            Ok(vectors) => {
+                let mut stored = 0;
+                for ((memory_id, _), vector) in memories.iter().zip(vectors) {
+                    match memory_repo::put_vector(
+                        &self.db,
+                        memory_repo::IndexOwner::Memory(*memory_id),
+                        space_id,
+                        &vector,
+                    ) {
+                        Ok(()) => stored += 1,
+                        Err(error) => {
+                            tracing::warn!(%error, %memory_id, "could not store a vector")
+                        }
+                    }
+                }
+                stored
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not embed memory; recall has its other channels");
+                0
+            }
+        }
+    }
+
+    /// Rebuild the configured space's index from canonical memory: every
+    /// vector dropped, every memory not forgotten embedded again, and
+    /// `memory.index.rebuilt` recorded. `None` with no embedding source
+    /// configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn rebuild_index(&self) -> RuntimeResult<Option<(oath_core::ids::EmbeddingSpaceId, u64)>> {
+        let Some((_, space)) = self.embedding_space()? else {
+            return Ok(None);
+        };
+        memory_repo::clear_vectors(&self.db, space)?;
+        let memories = memory_repo::live_contents(&self.db.reader()?)?;
+        let mut stored = 0_u64;
+        for batch in memories.chunks(oath_inference::embedding::MAX_BATCH) {
+            stored += self.embed_memories(batch) as u64;
+        }
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                self.clock.now(),
+                DomainEvent::MemoryIndexRebuilt(oath_core::event::MemoryIndexRebuilt {
+                    space_id: space,
+                    vectors: stored,
+                }),
+            )
+            .build(),
+            Vec::new(),
+        )?;
+        Ok(Some((space, stored)))
     }
 
     /// The origin of an act in `session`: its person, the project its agent
@@ -602,6 +750,11 @@ impl MemoryHost {
         );
         event.id = curated_id;
         let envelope = self.writer.commit(event, mutations)?;
+        // Embedded once it exists and before its record is written, so the
+        // record names the space its words were sent.
+        if let Some(memory_id) = created {
+            self.embed_memories(&[(memory_id, proposal.proposed_content.clone())]);
+        }
         self.write_records(&envelope)?;
 
         Ok(match (decision.action, created, superseded) {
@@ -771,7 +924,10 @@ impl MemoryHost {
             valid_until: memory.valid_until,
             body_artifact_id: body,
             evidence: memory_repo::evidence(reader, memory_id)?,
-            embedding_space_id: None,
+            embedding_space_id: memory_repo::vector_space(
+                reader,
+                memory_repo::IndexOwner::Memory(memory_id),
+            )?,
         })))
     }
 
@@ -1599,6 +1755,22 @@ impl MemoryHost {
         }
         builder.build()
     }
+}
+
+/// The embedding source `source` names, its key, where it needs one,
+/// resolved by the host's keyring and environment: for a host that keeps
+/// memory without running sessions, as the CLI's memory commands do.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Configuration`] for a source that cannot be used.
+pub fn embedder_for(
+    source: &crate::config::EmbeddingConfig,
+) -> RuntimeResult<Arc<dyn oath_inference::embedding::Embedder>> {
+    crate::session::build_embedder(
+        source,
+        Arc::new(oath_inference::credential::HostCredentialResolver::system()),
+    )
 }
 
 /// An episode's detail before the memory it belongs to has an identity.

@@ -74,12 +74,19 @@ pub mod workspaces;
 
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
-pub use config::{ModelSource, RuntimeConfig, tool_capabilities};
+pub use config::{EmbeddingConfig, ModelSource, RuntimeConfig, tool_capabilities};
 /// What a host needs to configure a live deployment, re-exported so a host
 /// application configures one without depending on the inference crate.
 pub mod live {
     pub use oath_inference::anthropic::{AnthropicDeployment, DEFAULT_ENDPOINT, DEFAULT_TIMEOUT};
     pub use oath_inference::credential::{CredentialBinding, CredentialSource};
+}
+/// What a host needs to provision the local embedding model, re-exported for
+/// the same reason as [`live`].
+pub mod embedding {
+    pub use oath_inference::embedding::{
+        PINNED_MODEL, install_local_model, local_model_dir, local_model_installed,
+    };
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{

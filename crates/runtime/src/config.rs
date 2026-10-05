@@ -93,6 +93,31 @@ pub struct RuntimeConfig {
     /// directory. `None` for a runtime that runs no Python: a `python.execute`
     /// then fails, saying so.
     pub python_data_dir: Option<PathBuf>,
+    /// Where memory's vectors come from, if anywhere. `None`: recall runs its
+    /// exact and full-text channels only.
+    pub embedding: Option<EmbeddingConfig>,
+}
+
+/// An embedding source, as the person configures it: at most one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddingConfig {
+    /// An OpenAI-compatible embeddings endpoint, local or hosted.
+    Endpoint {
+        /// The full URL of its embeddings route.
+        url: String,
+        /// The model it serves, by the name it knows it by.
+        model: String,
+        /// The vectors' length, as the operator declares it.
+        dimensions: u32,
+        /// Its key, if it needs one, resolved by the host at each call.
+        credential: Option<oath_inference::credential::CredentialBinding>,
+    },
+    /// The pinned local model, installed in `dir` by
+    /// `oath memory install-embedder`.
+    Local {
+        /// Where its files are.
+        dir: PathBuf,
+    },
 }
 
 impl RuntimeConfig {
@@ -111,7 +136,15 @@ impl RuntimeConfig {
             limits: TurnLimits::default(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             python_data_dir: None,
+            embedding: None,
         }
+    }
+
+    /// Embed memory with `source`.
+    #[must_use]
+    pub fn with_embedding(mut self, source: EmbeddingConfig) -> Self {
+        self.embedding = Some(source);
+        self
     }
 
     /// Run Python, with the managed runtime provisioned under `data_dir`.

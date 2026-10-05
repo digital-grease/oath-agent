@@ -201,6 +201,10 @@ enum MemoryCommand {
         /// The session it is remembered in, if any.
         #[arg(long)]
         session: Option<SessionId>,
+        /// Where its vectors come from, in this process; with a daemon, the
+        /// daemon's source applies.
+        #[command(flatten)]
+        embedding: EmbeddingArgs,
     },
     /// Correct a memory: what is true instead, which supersedes it.
     Correct {
@@ -208,6 +212,9 @@ enum MemoryCommand {
         memory: oath_core::ids::MemoryId,
         /// What is true instead.
         content: String,
+        /// Where its vectors come from, in this process.
+        #[command(flatten)]
+        embedding: EmbeddingArgs,
     },
     /// Pin a memory, so it is always in view.
     Pin {
@@ -238,6 +245,14 @@ enum MemoryCommand {
     Consolidate {
         /// The session.
         session: SessionId,
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Download the local embedding model, checking every file's digest.
+    InstallEmbedder,
+    /// Rebuild the vector index from what is remembered, with the embedding
+    /// source the run arguments configure.
+    Reindex {
         #[command(flatten)]
         run: RunArgs,
     },
@@ -465,6 +480,37 @@ struct RunArgs {
     /// before anything runs.
     #[arg(long, value_name = "CAPABILITY", value_delimiter = ',')]
     allow: Vec<String>,
+
+    #[command(flatten)]
+    embedding: EmbeddingArgs,
+}
+
+/// Where memory's vectors come: at most one source, and none by default, when
+/// recall uses its exact and full-text channels only.
+#[derive(Debug, Default, clap::Args)]
+struct EmbeddingArgs {
+    /// An OpenAI-compatible embeddings endpoint, its full URL. HTTPS, or
+    /// plain HTTP to a loopback address. Naming one is consent to send memory
+    /// content and queries to it.
+    #[arg(long, value_name = "URL", conflicts_with = "local_embedder", requires_all = ["embedding_model", "embedding_dimensions"])]
+    embedding_endpoint: Option<String>,
+
+    /// The endpoint's model, by the name it knows it by.
+    #[arg(long, value_name = "MODEL", requires = "embedding_endpoint")]
+    embedding_model: Option<String>,
+
+    /// The endpoint's vector length, as the operator declares it.
+    #[arg(long, value_name = "N", requires = "embedding_endpoint")]
+    embedding_dimensions: Option<u32>,
+
+    /// The keyring entry `oath`/`<NAME>` holding the endpoint's key, if it
+    /// needs one.
+    #[arg(long, value_name = "NAME", requires = "embedding_endpoint")]
+    embedding_credential: Option<String>,
+
+    /// Embed with the local model `oath memory install-embedder` installed.
+    #[arg(long)]
+    local_embedder: bool,
 }
 
 // Parsed once per process from the command line; boxing `RunArgs` would
@@ -739,6 +785,45 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Memory(MemoryCommand::InstallEmbedder) => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let model = oath_runtime::embedding::PINNED_MODEL;
+            if oath_runtime::embedding::local_model_installed(&data_dir).is_none() {
+                eprintln!(
+                    "downloading {} at {} and checking each file's digest",
+                    model.name,
+                    &model.revision[..12]
+                );
+            }
+            let dir = block_on_multi(async move {
+                oath_runtime::embedding::install_local_model(&data_dir)
+                    .await
+                    .map_err(|e| {
+                        CliError::Runtime(oath_runtime::RuntimeError::Configuration(e.to_string()))
+                    })
+            })?;
+            println!("model     {}", model.name);
+            println!("revision  {}", model.revision);
+            println!("path      {}", dir.display());
+            Ok(())
+        }
+
+        Command::Memory(MemoryCommand::Reindex { run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let memory = runtime
+                .memory()
+                .expect("the in-process runtime keeps memory");
+            match memory.rebuild_index().map_err(CliError::Runtime)? {
+                Some((space, vectors)) => println!("rebuilt {space}: {vectors} vectors"),
+                None => println!(
+                    "no embedding source is configured; pass --embedding-endpoint or --local-embedder"
+                ),
+            }
+            Ok(())
+        }
+
         Command::Memory(command) => {
             let request = memory_request(command)?;
             let response = match &remote {
@@ -763,8 +848,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         )
                         .map_err(CliError::Store)?,
                     );
-                    let memory =
+                    let mut memory =
                         oath_runtime::memory::MemoryHost::new(db, writer, artifacts, clock);
+                    let embedding = match command {
+                        MemoryCommand::Remember { embedding, .. }
+                        | MemoryCommand::Correct { embedding, .. } => {
+                            embedding_config(embedding, &data_dir)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(source) = embedding {
+                        memory = memory.with_embedder(
+                            oath_runtime::memory::embedder_for(&source)
+                                .map_err(CliError::Runtime)?,
+                        );
+                    }
                     memory.recover().map_err(CliError::Runtime)?;
                     oath_daemon::answer_memory_request(
                         &memory,
@@ -876,6 +974,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     credential: "anthropic".to_owned(),
                     credential_env: "ANTHROPIC_API_KEY".to_owned(),
                     allow: vec!["filesystem.read".to_owned()],
+                    embedding: EmbeddingArgs::default(),
                 },
             )?;
             let session_id = block_on(runtime.create_session(objective))?;
@@ -1109,8 +1208,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => default_endpoint(cli)?,
             };
             // Python's runtime lives beside the host's other state.
-            let runtime = runtime_config(&run.workspace, required_model(run)?, &run.allow)?
+            let mut runtime = runtime_config(&run.workspace, required_model(run)?, &run.allow)?
                 .with_python(&data_dir);
+            if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
+                runtime = runtime.with_embedding(embedding);
+            }
             let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
             config.idle_consolidation = (*idle_consolidation_minutes > 0)
                 .then(|| std::time::Duration::from_secs(idle_consolidation_minutes * 60));
@@ -1364,6 +1466,38 @@ fn runtime_config(
         .map_err(CliError::Runtime)
 }
 
+/// The embedding source `args` names, if any.
+fn embedding_config(
+    args: &EmbeddingArgs,
+    data_dir: &std::path::Path,
+) -> Result<Option<oath_runtime::EmbeddingConfig>, CliError> {
+    if args.local_embedder {
+        let dir = oath_runtime::embedding::local_model_installed(data_dir).ok_or_else(|| {
+            CliError::Runtime(oath_runtime::RuntimeError::Configuration(
+                "the local embedding model is not installed; run `oath memory install-embedder`"
+                    .to_owned(),
+            ))
+        })?;
+        return Ok(Some(oath_runtime::EmbeddingConfig::Local { dir }));
+    }
+    let Some(url) = &args.embedding_endpoint else {
+        return Ok(None);
+    };
+    Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
+        url: url.clone(),
+        model: args.embedding_model.clone().unwrap_or_default(),
+        dimensions: args.embedding_dimensions.unwrap_or_default(),
+        credential: args.embedding_credential.as_ref().map(|name| {
+            CredentialBinding::for_provider(
+                CredentialBindingId::generate(),
+                name.clone(),
+                "embeddings",
+                None,
+            )
+        }),
+    }))
+}
+
 /// The model `run` names, if it names one.
 fn model_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
     if let Some(model) = &run.anthropic_model {
@@ -1451,7 +1585,10 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     let model = model_source(run)?.unwrap_or(ModelSource::Scripted {
         script: "{\"turns\":[]}".to_owned(),
     });
-    let config = runtime_config(&run.workspace, model, &run.allow)?.with_python(&data_dir);
+    let mut config = runtime_config(&run.workspace, model, &run.allow)?.with_python(&data_dir);
+    if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
+        config = config.with_embedding(embedding);
+    }
 
     // Before any session runs, as the daemon does.
     oath_runtime::workspaces::recover_workspaces(
@@ -1735,6 +1872,7 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
             kind,
             scope,
             session,
+            ..
         } => {
             let scope = match stated_scope(*scope) {
                 Some(scope) => scope,
@@ -1754,7 +1892,9 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
                 path,
             })
         }
-        MemoryCommand::Correct { memory, content } => Request::MemoryCorrect(MemoryCorrectParams {
+        MemoryCommand::Correct {
+            memory, content, ..
+        } => Request::MemoryCorrect(MemoryCorrectParams {
             memory_id: *memory,
             content: content.clone(),
         }),
@@ -1770,8 +1910,10 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
                 answer,
             })
         }
-        MemoryCommand::Consolidate { .. } => {
-            unreachable!("consolidation is routed through the runtime")
+        MemoryCommand::Consolidate { .. }
+        | MemoryCommand::InstallEmbedder
+        | MemoryCommand::Reindex { .. } => {
+            unreachable!("these are routed before a request is built")
         }
     })
 }
