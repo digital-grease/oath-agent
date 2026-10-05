@@ -256,6 +256,45 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// Returns [`RuntimeError::SessionNotFound`] if there is no such session.
     async fn snapshot(&self, session_id: SessionId) -> RuntimeResult<SessionRecords>;
 
+    /// Close a session as `by`: withdraw its scope questions, end what it
+    /// holds, consolidate it, and end it `COMPLETED`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] where a runtime has no memory, and
+    /// as [`InProcessSessionRuntime::close_session`] otherwise.
+    async fn close(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        let _ = (by, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime does not close sessions".to_owned(),
+        ))
+    }
+
+    /// Consolidate a session left open: `None` when its work was consolidated
+    /// already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] where a runtime has no memory.
+    async fn consolidate(
+        &self,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        let _ = session_id;
+        Err(RuntimeError::Refused(
+            "this runtime has no memory to consolidate into".to_owned(),
+        ))
+    }
+
+    /// Native memory's host side, where a runtime has one.
+    fn memory(&self) -> Option<&crate::memory::MemoryHost> {
+        None
+    }
+
     /// End what this host holds for its sessions, recording each end: its
     /// host is stopping. Long-running processes end `CANCELLED`. Returns once
     /// every end is recorded. A host calls it once, last.
@@ -413,12 +452,6 @@ impl InProcessSessionRuntime {
         };
         built.python = built.python_host();
         Ok(built)
-    }
-
-    /// Native memory's host side, over this runtime's store.
-    #[must_use]
-    pub fn memory(&self) -> &crate::memory::MemoryHost {
-        &self.memory
     }
 
     /// Close a session as `by`: withdraw its pending scope questions, end
@@ -876,6 +909,34 @@ impl SessionRuntime for InProcessSessionRuntime {
             }
         }
         Ok(out)
+    }
+
+    async fn close(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        self.close_session(by, session_id).await
+    }
+
+    async fn consolidate(
+        &self,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        if session_repo::list_turns(&self.db.reader()?, session_id)?
+            .iter()
+            .any(|t| matches!(t.status, TurnStatus::Running | TurnStatus::Waiting))
+        {
+            return Err(RuntimeError::Refused(
+                "a turn of the session is running or waiting; consolidate it once it ends"
+                    .to_owned(),
+            ));
+        }
+        self.memory.consolidate(session_id)
+    }
+
+    fn memory(&self) -> Option<&crate::memory::MemoryHost> {
+        Some(&self.memory)
     }
 
     async fn shutdown(&self) {

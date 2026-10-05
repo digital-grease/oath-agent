@@ -257,6 +257,125 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`SessionCloseParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.close"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionCloseParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryRememberParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.remember"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryRememberParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryForgetParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.forget"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryForgetParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryPinParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.pin"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryPinParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryCorrectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.correct"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryCorrectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryAnswerScopeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.answer_scope"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryAnswerScopeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryConsolidateParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.consolidate"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryConsolidateParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -662,6 +781,235 @@
       "description": "Opaque durable identifier of the form `grant_<uuid>`.",
       "type": "string",
       "pattern": "^grant_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionCloseParams": {
+      "description": "Parameters for [`Method::SessionClose`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "MemoryRememberParams": {
+      "description": "Parameters for [`Method::MemoryRemember`].\n\nWho remembers is the connection's identified principal. The project a\n`PROJECT` answer means is the session's, when one is named, or else the\nworkspace root of `path`.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "What to remember, in the person's words.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "What kind of knowledge it is.",
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "scope": {
+          "description": "Where it applies: this project, or everywhere for this person.",
+          "$ref": "#/$defs/ScopeAnswer"
+        },
+        "session_id": {
+          "description": "The session it is remembered in, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "description": "The directory whose project is meant, when no session is named.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content",
+        "kind",
+        "scope"
+      ]
+    },
+    "MemoryKind": {
+      "description": "What kind of knowledge a memory is, as the wire spells it. A deliberate\ncopy: a durable vocabulary crossing the boundary is converted, never passed\nthrough.",
+      "oneOf": [
+        {
+          "description": "Durable knowledge about the world or the work.",
+          "type": "string",
+          "const": "FACT"
+        },
+        {
+          "description": "A choice that was made.",
+          "type": "string",
+          "const": "DECISION"
+        },
+        {
+          "description": "Something that must or must not be done.",
+          "type": "string",
+          "const": "CONSTRAINT"
+        },
+        {
+          "description": "What someone wants.",
+          "type": "string",
+          "const": "PREFERENCE"
+        },
+        {
+          "description": "Something observed, as observed.",
+          "type": "string",
+          "const": "OBSERVATION"
+        },
+        {
+          "description": "A claim not yet established.",
+          "type": "string",
+          "const": "HYPOTHESIS"
+        },
+        {
+          "description": "An approach that failed, and how.",
+          "type": "string",
+          "const": "KNOWN_FAILURE"
+        },
+        {
+          "description": "How to do a recurring piece of work.",
+          "type": "string",
+          "const": "PROCEDURE"
+        },
+        {
+          "description": "A stretch of past work.",
+          "type": "string",
+          "const": "EPISODE"
+        },
+        {
+          "description": "Something still to be found out.",
+          "type": "string",
+          "const": "OPEN_QUESTION"
+        }
+      ]
+    },
+    "ScopeAnswer": {
+      "description": "Where a person said a memory applies, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]: a domain\nvocabulary crossing the boundary is converted, never passed through.",
+      "oneOf": [
+        {
+          "description": "This project, for this person.",
+          "type": "string",
+          "const": "PROJECT"
+        },
+        {
+          "description": "This person, everywhere.",
+          "type": "string",
+          "const": "EVERYWHERE"
+        }
+      ]
+    },
+    "MemoryForgetParams": {
+      "description": "Parameters for [`Method::MemoryForget`]: one of the two.",
+      "type": "object",
+      "properties": {
+        "memory_id": {
+          "description": "A memory, and every proposal that became or merged into it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposal_id": {
+          "description": "A proposal that became no memory.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryProposalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MemoryId": {
+      "description": "Opaque durable identifier of the form `memory_<uuid>`.",
+      "type": "string",
+      "pattern": "^memory_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryProposalId": {
+      "description": "Opaque durable identifier of the form `mproposal_<uuid>`.",
+      "type": "string",
+      "pattern": "^mproposal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryPinParams": {
+      "description": "Parameters for [`Method::MemoryPin`].",
+      "type": "object",
+      "properties": {
+        "memory_id": {
+          "description": "Which memory.",
+          "$ref": "#/$defs/MemoryId"
+        }
+      },
+      "required": [
+        "memory_id"
+      ]
+    },
+    "MemoryCorrectParams": {
+      "description": "Parameters for [`Method::MemoryCorrect`].",
+      "type": "object",
+      "properties": {
+        "memory_id": {
+          "description": "The memory corrected.",
+          "$ref": "#/$defs/MemoryId"
+        },
+        "content": {
+          "description": "What is true instead, in the person's words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "memory_id",
+        "content"
+      ]
+    },
+    "MemoryAnswerScopeParams": {
+      "description": "Parameters for [`Method::MemoryAnswerScope`].",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "Which question.",
+          "$ref": "#/$defs/MemoryScopeQuestionId"
+        },
+        "answer": {
+          "description": "The answer.",
+          "$ref": "#/$defs/ScopeAnswer"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ]
+    },
+    "MemoryScopeQuestionId": {
+      "description": "Opaque durable identifier of the form `mquestion_<uuid>`.",
+      "type": "string",
+      "pattern": "^mquestion_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryConsolidateParams": {
+      "description": "Parameters for [`Method::MemoryConsolidate`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
     }
   }
 }

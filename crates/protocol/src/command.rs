@@ -16,14 +16,14 @@
 use serde::{Deserialize, Serialize};
 
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, GrantId, PolicyRuleId, PrincipalId, SessionId, TaskId,
-    WorkspaceTrustId,
+    AgentId, ApprovalRequestId, ArtifactId, GrantId, MemoryId, MemoryProposalId,
+    MemoryScopeQuestionId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceTrustId,
 };
 
 use crate::cursor::EventCursor;
 use crate::dto::{
-    ApprovalAnswer, ArtifactSummary, ConsideredRule, PolicyVerdictSummary, SessionSnapshot,
-    SessionSummary, TaskSummary,
+    ApprovalAnswer, ArtifactSummary, ConsideredRule, MemoryKind, MemoryOutcome,
+    PolicyVerdictSummary, ScopeAnswer, SessionSnapshot, SessionSummary, TaskSummary,
 };
 use crate::envelope::{Hello, HelloResult};
 
@@ -84,6 +84,9 @@ pub enum Method {
     /// Retain a session but stop scheduling it.
     #[serde(rename = "session.archive")]
     SessionArchive,
+    /// End a session `COMPLETED` and consolidate it.
+    #[serde(rename = "session.close")]
+    SessionClose,
 
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
@@ -112,6 +115,24 @@ pub enum Method {
     /// Explain why a memory was recalled.
     #[serde(rename = "memory.inspect")]
     MemoryInspect,
+    /// Remember something as the person's.
+    #[serde(rename = "memory.remember")]
+    MemoryRemember,
+    /// Forget a memory, or a proposal that became none.
+    #[serde(rename = "memory.forget")]
+    MemoryForget,
+    /// Pin a memory.
+    #[serde(rename = "memory.pin")]
+    MemoryPin,
+    /// Correct a memory: a new one that supersedes it.
+    #[serde(rename = "memory.correct")]
+    MemoryCorrect,
+    /// Answer a scope question.
+    #[serde(rename = "memory.answer_scope")]
+    MemoryAnswerScope,
+    /// Consolidate a session left open.
+    #[serde(rename = "memory.consolidate")]
+    MemoryConsolidate,
     /// Read a trace.
     #[serde(rename = "trace.inspect")]
     TraceInspect,
@@ -150,6 +171,7 @@ impl Method {
             Self::SessionCancel => "session.cancel",
             Self::SessionFork => "session.fork",
             Self::SessionArchive => "session.archive",
+            Self::SessionClose => "session.close",
             Self::ApprovalResolve => "approval.resolve",
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
@@ -158,6 +180,12 @@ impl Method {
             Self::ArtifactSearch => "artifact.search",
             Self::ContextInspect => "context.inspect",
             Self::MemoryInspect => "memory.inspect",
+            Self::MemoryRemember => "memory.remember",
+            Self::MemoryForget => "memory.forget",
+            Self::MemoryPin => "memory.pin",
+            Self::MemoryCorrect => "memory.correct",
+            Self::MemoryAnswerScope => "memory.answer_scope",
+            Self::MemoryConsolidate => "memory.consolidate",
             Self::TraceInspect => "trace.inspect",
             Self::ConfigInspect => "config.inspect",
             Self::PolicyExplain => "policy.explain",
@@ -182,6 +210,7 @@ impl Method {
             Self::SessionCancel,
             Self::SessionFork,
             Self::SessionArchive,
+            Self::SessionClose,
             Self::ApprovalResolve,
             Self::TaskInspect,
             Self::AgentInspect,
@@ -190,6 +219,12 @@ impl Method {
             Self::ArtifactSearch,
             Self::ContextInspect,
             Self::MemoryInspect,
+            Self::MemoryRemember,
+            Self::MemoryForget,
+            Self::MemoryPin,
+            Self::MemoryCorrect,
+            Self::MemoryAnswerScope,
+            Self::MemoryConsolidate,
             Self::TraceInspect,
             Self::ConfigInspect,
             Self::PolicyExplain,
@@ -223,6 +258,13 @@ impl Method {
                 | Self::WorkspaceTrust
                 | Self::WorkspaceUntrust
                 | Self::GrantRevoke
+                | Self::SessionClose
+                | Self::MemoryRemember
+                | Self::MemoryForget
+                | Self::MemoryPin
+                | Self::MemoryCorrect
+                | Self::MemoryAnswerScope
+                | Self::MemoryConsolidate
         )
     }
 }
@@ -448,6 +490,111 @@ pub struct GrantRevokeParams {
     pub reason: String,
 }
 
+/// Parameters for [`Method::SessionClose`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionCloseParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionClose`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionCloseResult {
+    /// The episode its consolidation made, if it made one.
+    pub episode_id: Option<MemoryId>,
+}
+
+/// Parameters for [`Method::MemoryRemember`].
+///
+/// Who remembers is the connection's identified principal. The project a
+/// `PROJECT` answer means is the session's, when one is named, or else the
+/// workspace root of `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryRememberParams {
+    /// What to remember, in the person's words.
+    pub content: String,
+    /// What kind of knowledge it is.
+    pub kind: MemoryKind,
+    /// Where it applies: this project, or everywhere for this person.
+    pub scope: ScopeAnswer,
+    /// The session it is remembered in, if any.
+    pub session_id: Option<SessionId>,
+    /// The directory whose project is meant, when no session is named.
+    pub path: Option<String>,
+}
+
+/// What became of a person's act on memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryActResult {
+    /// What happened.
+    pub outcome: MemoryOutcome,
+    /// The memory it became, merged into, or now is.
+    pub memory_id: Option<MemoryId>,
+    /// The proposal it was recorded as, if it was.
+    pub proposal_id: Option<MemoryProposalId>,
+    /// The question asked, when the person must choose a scope.
+    pub question_id: Option<MemoryScopeQuestionId>,
+    /// Why, when it was rejected or refused; never quoting what was refused.
+    pub reason: Option<String>,
+}
+
+/// Parameters for [`Method::MemoryForget`]: one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryForgetParams {
+    /// A memory, and every proposal that became or merged into it.
+    pub memory_id: Option<MemoryId>,
+    /// A proposal that became no memory.
+    pub proposal_id: Option<MemoryProposalId>,
+}
+
+/// Parameters for [`Method::MemoryPin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryPinParams {
+    /// Which memory.
+    pub memory_id: MemoryId,
+}
+
+/// Parameters for [`Method::MemoryCorrect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryCorrectParams {
+    /// The memory corrected.
+    pub memory_id: MemoryId,
+    /// What is true instead, in the person's words.
+    pub content: String,
+}
+
+/// Parameters for [`Method::MemoryAnswerScope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryAnswerScopeParams {
+    /// Which question.
+    pub question_id: MemoryScopeQuestionId,
+    /// The answer.
+    pub answer: ScopeAnswer,
+}
+
+/// Parameters for [`Method::MemoryConsolidate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryConsolidateParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::MemoryConsolidate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryConsolidateResult {
+    /// Whether anything was consolidated: `false` when the session's work was
+    /// consolidated already, or it has done none.
+    pub consolidated: bool,
+    /// The episode made, if one was.
+    pub episode_id: Option<MemoryId>,
+    /// Proposals decided.
+    pub proposals_decided: u32,
+    /// Proposals merged into a memory that already said the same.
+    pub duplicates_merged: u32,
+    /// Memories expired.
+    pub memories_expired: u32,
+}
+
 /// A typed request, for the methods that have a shape at this milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "method", content = "params")]
@@ -498,6 +645,27 @@ pub enum Request {
     /// See [`GrantRevokeParams`].
     #[serde(rename = "grant.revoke")]
     GrantRevoke(GrantRevokeParams),
+    /// See [`SessionCloseParams`].
+    #[serde(rename = "session.close")]
+    SessionClose(SessionCloseParams),
+    /// See [`MemoryRememberParams`].
+    #[serde(rename = "memory.remember")]
+    MemoryRemember(MemoryRememberParams),
+    /// See [`MemoryForgetParams`].
+    #[serde(rename = "memory.forget")]
+    MemoryForget(MemoryForgetParams),
+    /// See [`MemoryPinParams`].
+    #[serde(rename = "memory.pin")]
+    MemoryPin(MemoryPinParams),
+    /// See [`MemoryCorrectParams`].
+    #[serde(rename = "memory.correct")]
+    MemoryCorrect(MemoryCorrectParams),
+    /// See [`MemoryAnswerScopeParams`].
+    #[serde(rename = "memory.answer_scope")]
+    MemoryAnswerScope(MemoryAnswerScopeParams),
+    /// See [`MemoryConsolidateParams`].
+    #[serde(rename = "memory.consolidate")]
+    MemoryConsolidate(MemoryConsolidateParams),
 }
 
 impl Request {
@@ -520,13 +688,21 @@ impl Request {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke(_) => Method::GrantRevoke,
+            Self::SessionClose(_) => Method::SessionClose,
+            Self::MemoryRemember(_) => Method::MemoryRemember,
+            Self::MemoryForget(_) => Method::MemoryForget,
+            Self::MemoryPin(_) => Method::MemoryPin,
+            Self::MemoryCorrect(_) => Method::MemoryCorrect,
+            Self::MemoryAnswerScope(_) => Method::MemoryAnswerScope,
+            Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
         }
     }
 
     /// Whether the request acts on authority, and so needs a connection whose
     /// principal the host identified. Answering an approval, trusting or
     /// untrusting a workspace and revoking a grant are acts a person takes; a
-    /// connection with no peer identity takes none of them.
+    /// connection with no peer identity takes none of them. So are closing a
+    /// session and every act on memory, which are the person's own.
     #[must_use]
     pub const fn acts_on_authority(&self) -> bool {
         matches!(
@@ -535,6 +711,13 @@ impl Request {
                 | Self::WorkspaceTrust(_)
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
+                | Self::SessionClose(_)
+                | Self::MemoryRemember(_)
+                | Self::MemoryForget(_)
+                | Self::MemoryPin(_)
+                | Self::MemoryCorrect(_)
+                | Self::MemoryAnswerScope(_)
+                | Self::MemoryConsolidate(_)
         )
     }
 }
@@ -589,6 +772,27 @@ pub enum Response {
     /// Revoking returns nothing; the record says what happened.
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
+    /// See [`SessionCloseResult`].
+    #[serde(rename = "session.close")]
+    SessionClose(SessionCloseResult),
+    /// See [`MemoryActResult`].
+    #[serde(rename = "memory.remember")]
+    MemoryRemember(MemoryActResult),
+    /// Forgetting returns nothing; `memory.forgotten` records it.
+    #[serde(rename = "memory.forget")]
+    MemoryForget,
+    /// Pinning returns nothing; the memory's record says what happened.
+    #[serde(rename = "memory.pin")]
+    MemoryPin,
+    /// See [`MemoryActResult`].
+    #[serde(rename = "memory.correct")]
+    MemoryCorrect(MemoryActResult),
+    /// See [`MemoryActResult`].
+    #[serde(rename = "memory.answer_scope")]
+    MemoryAnswerScope(MemoryActResult),
+    /// See [`MemoryConsolidateResult`].
+    #[serde(rename = "memory.consolidate")]
+    MemoryConsolidate(MemoryConsolidateResult),
 }
 
 impl Response {
@@ -611,6 +815,13 @@ impl Response {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
+            Self::SessionClose(_) => Method::SessionClose,
+            Self::MemoryRemember(_) => Method::MemoryRemember,
+            Self::MemoryForget => Method::MemoryForget,
+            Self::MemoryPin => Method::MemoryPin,
+            Self::MemoryCorrect(_) => Method::MemoryCorrect,
+            Self::MemoryAnswerScope(_) => Method::MemoryAnswerScope,
+            Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
         }
     }
 }
@@ -646,6 +857,7 @@ mod tests {
             "session.cancel",
             "session.fork",
             "session.archive",
+            "session.close",
             "approval.resolve",
             "task.inspect",
             "agent.inspect",
@@ -654,6 +866,12 @@ mod tests {
             "artifact.search",
             "context.inspect",
             "memory.inspect",
+            "memory.remember",
+            "memory.forget",
+            "memory.pin",
+            "memory.correct",
+            "memory.answer_scope",
+            "memory.consolidate",
             "trace.inspect",
             "config.inspect",
             "policy.explain",

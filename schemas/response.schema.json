@@ -241,6 +241,117 @@
       "required": [
         "method"
       ]
+    },
+    {
+      "description": "See [`SessionCloseResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.close"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionCloseResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`MemoryActResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.remember"
+        },
+        "result": {
+          "$ref": "#/$defs/MemoryActResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "Forgetting returns nothing; `memory.forgotten` records it.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.forget"
+        }
+      },
+      "required": [
+        "method"
+      ]
+    },
+    {
+      "description": "Pinning returns nothing; the memory's record says what happened.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.pin"
+        }
+      },
+      "required": [
+        "method"
+      ]
+    },
+    {
+      "description": "See [`MemoryActResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.correct"
+        },
+        "result": {
+          "$ref": "#/$defs/MemoryActResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`MemoryActResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.answer_scope"
+        },
+        "result": {
+          "$ref": "#/$defs/MemoryActResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`MemoryConsolidateResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.consolidate"
+        },
+        "result": {
+          "$ref": "#/$defs/MemoryConsolidateResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -624,6 +735,14 @@
           },
           "default": []
         },
+        "pending_memory_questions": {
+          "description": "The session's scope questions still waiting for the person, oldest first:\nwhat a client answers with `memory.answer_scope`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingMemoryQuestion"
+          },
+          "default": []
+        },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
           "$ref": "#/$defs/EventCursor"
@@ -871,6 +990,34 @@
           "const": "UNKNOWN"
         }
       ]
+    },
+    "PendingMemoryQuestion": {
+      "description": "A scope question waiting for the person: what they asked to be remembered,\nand whether it is for this project or everywhere.",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "What `memory.answer_scope` names.",
+          "$ref": "#/$defs/MemoryScopeQuestionId"
+        },
+        "content": {
+          "description": "What the person asked to be remembered, in their words.",
+          "type": "string"
+        },
+        "asked_at": {
+          "description": "When it was asked.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "question_id",
+        "content",
+        "asked_at"
+      ]
+    },
+    "MemoryScopeQuestionId": {
+      "description": "Opaque durable identifier of the form `mquestion_<uuid>`.",
+      "type": "string",
+      "pattern": "^mquestion_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
@@ -1248,6 +1395,171 @@
           ]
         }
       }
+    },
+    "SessionCloseResult": {
+      "description": "Result of [`Method::SessionClose`].",
+      "type": "object",
+      "properties": {
+        "episode_id": {
+          "description": "The episode its consolidation made, if it made one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MemoryId": {
+      "description": "Opaque durable identifier of the form `memory_<uuid>`.",
+      "type": "string",
+      "pattern": "^memory_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryActResult": {
+      "description": "What became of a person's act on memory.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "description": "What happened.",
+          "$ref": "#/$defs/MemoryOutcome"
+        },
+        "memory_id": {
+          "description": "The memory it became, merged into, or now is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposal_id": {
+          "description": "The proposal it was recorded as, if it was.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryProposalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "question_id": {
+          "description": "The question asked, when the person must choose a scope.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryScopeQuestionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "description": "Why, when it was rejected or refused; never quoting what was refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "outcome"
+      ]
+    },
+    "MemoryOutcome": {
+      "description": "What became of something a person asked memory to do: a wire vocabulary of\nthis document.",
+      "oneOf": [
+        {
+          "description": "It became a memory.",
+          "type": "string",
+          "const": "REMEMBERED"
+        },
+        {
+          "description": "A memory already said it; this was added to it as evidence.",
+          "type": "string",
+          "const": "MERGED"
+        },
+        {
+          "description": "It became a memory replacing another, which stays as history.",
+          "type": "string",
+          "const": "SUPERSEDED"
+        },
+        {
+          "description": "It is kept as an unverified shadow item.",
+          "type": "string",
+          "const": "SHADOW"
+        },
+        {
+          "description": "It was rejected; `reason` says why.",
+          "type": "string",
+          "const": "REJECTED"
+        },
+        {
+          "description": "The person is asked whether it is for this project or everywhere.",
+          "type": "string",
+          "const": "AWAITING_SCOPE"
+        },
+        {
+          "description": "It was refused before it was recorded; `reason` says why.",
+          "type": "string",
+          "const": "REFUSED"
+        }
+      ]
+    },
+    "MemoryProposalId": {
+      "description": "Opaque durable identifier of the form `mproposal_<uuid>`.",
+      "type": "string",
+      "pattern": "^mproposal_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryConsolidateResult": {
+      "description": "Result of [`Method::MemoryConsolidate`].",
+      "type": "object",
+      "properties": {
+        "consolidated": {
+          "description": "Whether anything was consolidated: `false` when the session's work was\nconsolidated already, or it has done none.",
+          "type": "boolean"
+        },
+        "episode_id": {
+          "description": "The episode made, if one was.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposals_decided": {
+          "description": "Proposals decided.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "duplicates_merged": {
+          "description": "Proposals merged into a memory that already said the same.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "memories_expired": {
+          "description": "Memories expired.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "consolidated",
+        "proposals_decided",
+        "duplicates_merged",
+        "memories_expired"
+      ]
     }
   }
 }

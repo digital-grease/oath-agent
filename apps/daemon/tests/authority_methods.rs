@@ -440,6 +440,54 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
                 "reason": "test",
             }),
         ),
+        // Closing a session and every act on memory are the person's own, and
+        // need a person.
+        (
+            "close",
+            "session.close",
+            serde_json::json!({ "session_id": SessionId::generate() }),
+        ),
+        (
+            "remember",
+            "memory.remember",
+            serde_json::json!({
+                "content": "x", "kind": "FACT", "scope": "EVERYWHERE",
+                "session_id": null, "path": null,
+            }),
+        ),
+        (
+            "forget",
+            "memory.forget",
+            serde_json::json!({
+                "memory_id": oath_core::ids::MemoryId::generate(),
+                "proposal_id": null,
+            }),
+        ),
+        (
+            "pin",
+            "memory.pin",
+            serde_json::json!({ "memory_id": oath_core::ids::MemoryId::generate() }),
+        ),
+        (
+            "correct",
+            "memory.correct",
+            serde_json::json!({
+                "memory_id": oath_core::ids::MemoryId::generate(), "content": "y",
+            }),
+        ),
+        (
+            "scope",
+            "memory.answer_scope",
+            serde_json::json!({
+                "question_id": oath_core::ids::MemoryScopeQuestionId::generate(),
+                "answer": "PROJECT",
+            }),
+        ),
+        (
+            "consolidate",
+            "memory.consolidate",
+            serde_json::json!({ "session_id": SessionId::generate() }),
+        ),
     ] {
         let (id, frame) = ask(id, method, params);
         writer.write(&frame).await.unwrap();

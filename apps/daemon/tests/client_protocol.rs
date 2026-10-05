@@ -168,7 +168,9 @@ async fn a_method_outside_the_vocabulary_is_answered_rather_than_disconnected() 
         .raw(serde_json::json!({
             "protocol": 1,
             "id": "cmd_probe",
-            "method": "memory.forget",
+            // Not declared by any milestone: `memory.forget` was this probe
+            // declared it.
+            "method": "memory.expand",
             "params": {},
         }))
         .await

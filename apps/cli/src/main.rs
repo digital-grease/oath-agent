@@ -164,6 +164,114 @@ enum Command {
     /// Provision and inspect the managed Python runtime.
     #[command(subcommand)]
     Python(PythonCommand),
+
+    /// Remember, correct, pin and forget what the agent knows of you.
+    #[command(subcommand)]
+    Memory(MemoryCommand),
+}
+
+/// Where a memory applies, as the person states it.
+#[derive(Debug, Clone, Copy, clap::Args)]
+#[group(multiple = false)]
+struct ScopeArgs {
+    /// For this project: the workspace root of the current directory.
+    #[arg(long)]
+    project: bool,
+    /// For you, everywhere.
+    #[arg(long)]
+    everywhere: bool,
+}
+
+// Parsed once per process from the command line, as `SessionCommand` is.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// Remember something as yours.
+    ///
+    /// Without `--project` or `--everywhere` you are asked which you mean;
+    /// where there is no terminal to ask at, the command is refused.
+    Remember {
+        /// What to remember, in your words.
+        content: String,
+        /// What kind of knowledge it is.
+        #[arg(long = "type", value_enum, default_value = "fact")]
+        kind: MemoryKindArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// The session it is remembered in, if any.
+        #[arg(long)]
+        session: Option<SessionId>,
+    },
+    /// Correct a memory: what is true instead, which supersedes it.
+    Correct {
+        /// The memory.
+        memory: oath_core::ids::MemoryId,
+        /// What is true instead.
+        content: String,
+    },
+    /// Pin a memory, so it is always in view.
+    Pin {
+        /// The memory.
+        memory: oath_core::ids::MemoryId,
+    },
+    /// Forget a memory, or a proposal that became none, clearing its words.
+    Forget {
+        /// The memory.
+        #[arg(
+            long,
+            conflicts_with = "proposal",
+            required_unless_present = "proposal"
+        )]
+        memory: Option<oath_core::ids::MemoryId>,
+        /// The proposal.
+        #[arg(long)]
+        proposal: Option<oath_core::ids::MemoryProposalId>,
+    },
+    /// Answer a scope question a session asked.
+    Answer {
+        /// The question.
+        question: oath_core::ids::MemoryScopeQuestionId,
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+    /// Consolidate a session left open.
+    Consolidate {
+        /// The session.
+        session: SessionId,
+        #[command(flatten)]
+        run: RunArgs,
+    },
+}
+
+/// The kinds of knowledge a person may state. An episode is consolidation's,
+/// not a person's to state.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MemoryKindArg {
+    Fact,
+    Decision,
+    Constraint,
+    Preference,
+    Observation,
+    Hypothesis,
+    KnownFailure,
+    Procedure,
+    OpenQuestion,
+}
+
+impl From<MemoryKindArg> for oath_protocol::dto::MemoryKind {
+    fn from(kind: MemoryKindArg) -> Self {
+        match kind {
+            MemoryKindArg::Fact => Self::Fact,
+            MemoryKindArg::Decision => Self::Decision,
+            MemoryKindArg::Constraint => Self::Constraint,
+            MemoryKindArg::Preference => Self::Preference,
+            MemoryKindArg::Observation => Self::Observation,
+            MemoryKindArg::Hypothesis => Self::Hypothesis,
+            MemoryKindArg::KnownFailure => Self::KnownFailure,
+            MemoryKindArg::Procedure => Self::Procedure,
+            MemoryKindArg::OpenQuestion => Self::OpenQuestion,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -266,6 +374,11 @@ enum DaemonCommand {
     Run {
         #[command(flatten)]
         run: RunArgs,
+
+        /// Consolidate a session after this many minutes without work; 0
+        /// never does.
+        #[arg(long, value_name = "MINUTES", default_value_t = 30)]
+        idle_consolidation_minutes: u64,
     },
     /// Report whether a daemon is reachable, and what it negotiated.
     Status,
@@ -394,6 +507,17 @@ enum SessionCommand {
     ///
     /// Through a daemon this also stops a turn that is running.
     Cancel {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Close a session: consolidate it into memory and end it.
+    ///
+    /// Refused while a turn runs or waits. A closed session takes no further
+    /// turns.
+    Close {
         /// The session.
         session: SessionId,
 
@@ -556,6 +680,100 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             };
             print_authority_response(&response);
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Close { session, .. }) if remote.is_some() => {
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            let response = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionClose(
+                        oath_protocol::command::SessionCloseParams { session_id },
+                    ))
+                    .await
+            })?;
+            if let Response::SessionClose(result) = response {
+                print_closed(result.episode_id);
+            }
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Close { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let closed = run_then_shut_down(
+                &runtime,
+                runtime.close(oath_core::principal::LOCAL_USER, *session),
+            )?;
+            print_closed(closed.and_then(|c| c.episode_id));
+            Ok(())
+        }
+
+        Command::Memory(MemoryCommand::Consolidate { session, run }) => {
+            let response = match &remote {
+                Some(endpoint) => {
+                    let session_id = *session;
+                    block_on_client(endpoint, |client| async move {
+                        client
+                            .call(Request::MemoryConsolidate(
+                                oath_protocol::command::MemoryConsolidateParams { session_id },
+                            ))
+                            .await
+                    })?
+                }
+                None => {
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let runtime = build_runtime(cli, run)?;
+                    let done = run_then_shut_down(&runtime, runtime.consolidate(*session))?;
+                    Response::MemoryConsolidate(oath_protocol::command::MemoryConsolidateResult {
+                        consolidated: done.is_some(),
+                        episode_id: done.as_ref().and_then(|d| d.episode_id),
+                        proposals_decided: done.as_ref().map_or(0, |d| d.proposals_decided),
+                        duplicates_merged: done.as_ref().map_or(0, |d| d.duplicates_merged),
+                        memories_expired: done.as_ref().map_or(0, |d| d.memories_expired),
+                    })
+                }
+            };
+            print_memory_response(&response);
+            Ok(())
+        }
+
+        Command::Memory(command) => {
+            let request = memory_request(command)?;
+            let response = match &remote {
+                Some(endpoint) => {
+                    block_on_client(endpoint, |client| async move { client.call(request).await })?
+                }
+                None => {
+                    // In-process, as the local user, by the function the
+                    // daemon answers.
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let data_dir =
+                        paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+                    let db = Arc::new(open_database(cli)?);
+                    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+                    let writer =
+                        Arc::new(EventWriter::new(Arc::clone(&db), Arc::clone(&clock), 16));
+                    let artifacts = Arc::new(
+                        LocalCasArtifactStore::open(
+                            paths::artifact_root(&data_dir),
+                            Arc::clone(&db),
+                            Arc::clone(&clock),
+                        )
+                        .map_err(CliError::Store)?,
+                    );
+                    let memory =
+                        oath_runtime::memory::MemoryHost::new(db, writer, artifacts, clock);
+                    memory.recover().map_err(CliError::Runtime)?;
+                    oath_daemon::answer_memory_request(
+                        &memory,
+                        Some(oath_core::principal::LOCAL_USER),
+                        request,
+                    )?
+                }
+            };
+            print_memory_response(&response);
             Ok(())
         }
 
@@ -880,7 +1098,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        Command::Daemon(DaemonCommand::Run { run }) => {
+        Command::Daemon(DaemonCommand::Run {
+            run,
+            idle_consolidation_minutes,
+        }) => {
             let data_dir =
                 paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
             let endpoint = match remote.clone() {
@@ -890,7 +1111,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // Python's runtime lives beside the host's other state.
             let runtime = runtime_config(&run.workspace, required_model(run)?, &run.allow)?
                 .with_python(&data_dir);
-            let config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
+            let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
+            config.idle_consolidation = (*idle_consolidation_minutes > 0)
+                .then(|| std::time::Duration::from_secs(idle_consolidation_minutes * 60));
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
                 let daemon = oath_daemon::Daemon::open(&config)?;
@@ -1242,6 +1465,15 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     // A process a previous in-process host left running is LOST.
     oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())
         .map_err(CliError::Runtime)?;
+    // And memory's work a previous host left part done.
+    oath_runtime::memory::MemoryHost::new(
+        Arc::clone(&db),
+        Arc::clone(&writer),
+        artifacts.clone(),
+        clock.clone(),
+    )
+    .recover()
+    .map_err(CliError::Runtime)?;
     let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
         .map_err(CliError::Runtime)?;
     // The person running the command is who can fix a misspelled key; the log
@@ -1491,6 +1723,154 @@ fn print_authority_response(response: &Response) {
     }
 }
 
+/// The protocol request a person's act on memory is.
+fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
+    use oath_protocol::command::{
+        MemoryAnswerScopeParams, MemoryCorrectParams, MemoryForgetParams, MemoryPinParams,
+        MemoryRememberParams,
+    };
+    Ok(match command {
+        MemoryCommand::Remember {
+            content,
+            kind,
+            scope,
+            session,
+        } => {
+            let scope = match stated_scope(*scope) {
+                Some(scope) => scope,
+                None => ask_scope(content)?,
+            };
+            // The directory is sent canonical and absolute: the host's
+            // working directory is not this process's.
+            let path = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .ok()
+                .map(|dir| dir.display().to_string());
+            Request::MemoryRemember(MemoryRememberParams {
+                content: content.clone(),
+                kind: (*kind).into(),
+                scope,
+                session_id: *session,
+                path,
+            })
+        }
+        MemoryCommand::Correct { memory, content } => Request::MemoryCorrect(MemoryCorrectParams {
+            memory_id: *memory,
+            content: content.clone(),
+        }),
+        MemoryCommand::Pin { memory } => Request::MemoryPin(MemoryPinParams { memory_id: *memory }),
+        MemoryCommand::Forget { memory, proposal } => Request::MemoryForget(MemoryForgetParams {
+            memory_id: *memory,
+            proposal_id: *proposal,
+        }),
+        MemoryCommand::Answer { question, scope } => {
+            let answer = stated_scope(*scope).ok_or(CliError::ScopeRequired)?;
+            Request::MemoryAnswerScope(MemoryAnswerScopeParams {
+                question_id: *question,
+                answer,
+            })
+        }
+        MemoryCommand::Consolidate { .. } => {
+            unreachable!("consolidation is routed through the runtime")
+        }
+    })
+}
+
+fn stated_scope(scope: ScopeArgs) -> Option<oath_protocol::dto::ScopeAnswer> {
+    if scope.project {
+        Some(oath_protocol::dto::ScopeAnswer::Project)
+    } else if scope.everywhere {
+        Some(oath_protocol::dto::ScopeAnswer::Everywhere)
+    } else {
+        None
+    }
+}
+
+/// Ask at the terminal whether a memory is for this project or everywhere;
+/// refused where there is no terminal to ask at.
+fn ask_scope(content: &str) -> Result<oath_protocol::dto::ScopeAnswer, CliError> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::ScopeRequired);
+    }
+    let mut stderr = std::io::stderr();
+    loop {
+        let _ = write!(
+            stderr,
+            "remember \"{content}\" for this (p)roject, or (e)verywhere? "
+        );
+        let _ = stderr.flush();
+        let mut line = String::new();
+        if std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|source| CliError::Io {
+                what: "the terminal".to_owned(),
+                source,
+            })?
+            == 0
+        {
+            return Err(CliError::ScopeRequired);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "p" | "project" => return Ok(oath_protocol::dto::ScopeAnswer::Project),
+            "e" | "everywhere" => return Ok(oath_protocol::dto::ScopeAnswer::Everywhere),
+            _ => {}
+        }
+    }
+}
+
+fn print_closed(episode: Option<oath_core::ids::MemoryId>) {
+    match episode {
+        Some(episode) => println!("closed; episode {episode}"),
+        None => println!("closed"),
+    }
+}
+
+fn print_memory_response(response: &Response) {
+    use oath_protocol::dto::MemoryOutcome;
+    match response {
+        Response::MemoryRemember(result)
+        | Response::MemoryCorrect(result)
+        | Response::MemoryAnswerScope(result) => {
+            let what = match result.outcome {
+                MemoryOutcome::Remembered => "remembered",
+                MemoryOutcome::Merged => "already known; added as evidence to",
+                MemoryOutcome::Superseded => "remembered, superseding the old; now",
+                MemoryOutcome::Shadow => "kept as an unverified shadow item",
+                MemoryOutcome::Rejected => "rejected",
+                MemoryOutcome::AwaitingScope => "waiting for a scope; question",
+                MemoryOutcome::Refused => "refused",
+            };
+            let id = result
+                .memory_id
+                .map(|id| id.to_string())
+                .or_else(|| result.question_id.map(|id| id.to_string()))
+                .unwrap_or_default();
+            println!("{what} {id}");
+            if let Some(reason) = &result.reason {
+                println!("  {reason}");
+            }
+        }
+        Response::MemoryForget => println!("forgotten"),
+        Response::MemoryPin => println!("pinned"),
+        Response::MemoryConsolidate(result) if result.consolidated => {
+            println!(
+                "consolidated: {} decided, {} merged, {} expired{}",
+                result.proposals_decided,
+                result.duplicates_merged,
+                result.memories_expired,
+                result
+                    .episode_id
+                    .map(|e| format!("; episode {e}"))
+                    .unwrap_or_default()
+            );
+        }
+        Response::MemoryConsolidate(_) => println!("nothing new to consolidate"),
+        other => println!("{other:?}"),
+    }
+}
+
 /// Print a task contract and its execution state, kept visibly apart.
 ///
 /// They are two records with two versions, and a display that merged them would
@@ -1594,6 +1974,11 @@ enum CliError {
          or stop the daemon to work in this process"
     )]
     DaemonIsServing { endpoint: String },
+
+    #[error(
+        "say where to remember it with --project or --everywhere; there is no terminal to ask at"
+    )]
+    ScopeRequired,
 
     #[error("the host answered {method} to a different request")]
     UnexpectedResponse { method: &'static str },

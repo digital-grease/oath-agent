@@ -42,12 +42,14 @@ use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
 use oath_core::ids::{PrincipalId, SessionId};
 use oath_core::time::{Clock, SystemClock};
 use oath_protocol::command::{
-    ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, Method, PolicyExplainParams,
+    ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, MemoryActResult,
+    MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryConsolidateResult, MemoryCorrectParams,
+    MemoryForgetParams, MemoryPinParams, MemoryRememberParams, Method, PolicyExplainParams,
     PolicyExplainResult, Request, Response, SessionAttachParams, SessionAttachResult,
-    SessionCancelParams, SessionCreateParams, SessionCreateResult, SessionDetachParams,
-    SessionListParams, SessionListResult, SessionPromptParams, SessionPromptResult,
-    SessionResumeParams, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
-    WorkspaceTrustResult, WorkspaceUntrustResult,
+    SessionCancelParams, SessionCloseParams, SessionCloseResult, SessionCreateParams,
+    SessionCreateResult, SessionDetachParams, SessionListParams, SessionListResult,
+    SessionPromptParams, SessionPromptResult, SessionResumeParams, TaskInspectParams,
+    TaskInspectResult, WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -131,6 +133,9 @@ pub struct Daemon {
     /// so the two cannot differ.
     authority: HostAuthority,
     registry: SessionRegistry,
+    /// How long a session goes without work before it is consolidated, if
+    /// ever. Set by the host after it is built.
+    idle_consolidation: std::sync::Mutex<Option<std::time::Duration>>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -240,6 +245,15 @@ impl Daemon {
         // And a process a predecessor left running is LOST: nothing supervised
         // it once its host stopped.
         oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())?;
+        // And memory's work a predecessor left part done: a decision's
+        // records, and the purges a forget asked for.
+        oath_runtime::memory::MemoryHost::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            artifacts.clone(),
+            Arc::clone(&clock),
+        )
+        .recover()?;
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -252,7 +266,7 @@ impl Daemon {
                 config.runtime.workspace_root.clone(),
                 config.runtime.policy_directories.clone(),
             );
-        Ok(Self::assemble(
+        let daemon = Self::assemble(
             db,
             writer,
             artifacts,
@@ -260,7 +274,18 @@ impl Daemon {
             clock,
             config.server_name.clone(),
             authority,
-        ))
+        );
+        daemon.consolidate_when_idle(config.idle_consolidation);
+        Ok(daemon)
+    }
+
+    /// Consolidate a session once it has gone `idle` without work, or never
+    /// for `None`. Takes effect when serving begins.
+    pub fn consolidate_when_idle(&self, idle: Option<std::time::Duration>) {
+        *self
+            .idle_consolidation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = idle;
     }
 
     /// Assemble a daemon over parts a caller already holds.
@@ -310,6 +335,7 @@ impl Daemon {
             runtime,
             authority,
             registry: SessionRegistry::new(clock),
+            idle_consolidation: std::sync::Mutex::new(None),
             server_name,
             connections: AtomicU64::new(0),
             live: std::sync::Mutex::new(Vec::new()),
@@ -384,6 +410,7 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown.clone());
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
         self.resume_what_waited();
+        self.watch_for_idle_sessions(shutdown.clone());
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
@@ -981,6 +1008,60 @@ impl Daemon {
                 ))
             }
 
+            Request::SessionClose(SessionCloseParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Through the session's worker, behind anything it is doing,
+                // so a close cannot interleave with a turn.
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let closed = worker
+                    .run_turn(Cancellation::new(), |_| async move {
+                        runtime.close(by, session_id).await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                Ok((
+                    Response::SessionClose(SessionCloseResult {
+                        episode_id: closed?.and_then(|c| c.episode_id),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::MemoryConsolidate(MemoryConsolidateParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                let session = session_repo::get(&self.db.reader()?, session_id)?
+                    .ok_or(DaemonError::SessionNotFound(session_id))?;
+                if session.principal_id != by {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is another principal's".to_owned(),
+                    )));
+                }
+                Ok((
+                    Response::MemoryConsolidate(consolidated(self.consolidate(session_id).await?)),
+                    None,
+                ))
+            }
+
+            memory @ (Request::MemoryRemember(_)
+            | Request::MemoryForget(_)
+            | Request::MemoryPin(_)
+            | Request::MemoryCorrect(_)
+            | Request::MemoryAnswerScope(_)) => {
+                let host = self.runtime.memory().ok_or_else(|| {
+                    DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "this host has no memory".to_owned(),
+                    ))
+                })?;
+                Ok((
+                    answer_memory_request(host, connection.principal, memory)?,
+                    None,
+                ))
+            }
+
             authority @ (Request::ApprovalResolve(_)
             | Request::PolicyExplain(_)
             | Request::WorkspaceTrust(_)
@@ -1002,6 +1083,89 @@ impl Daemon {
                 method: other.method().as_str().to_owned(),
                 arrival: arrival(other.method()),
             }),
+        }
+    }
+
+    /// Consolidate a session through its worker, behind anything it is
+    /// doing.
+    async fn consolidate(
+        &self,
+        session_id: SessionId,
+    ) -> DaemonResult<Option<oath_runtime::memory::Consolidation>> {
+        let worker = self.registry.worker_for(session_id);
+        let runtime = Arc::clone(&self.runtime);
+        let done = worker
+            .run_turn(Cancellation::new(), |_| async move {
+                runtime.consolidate(session_id).await
+            })
+            .await;
+        self.registry.release(session_id);
+        Ok(done?)
+    }
+
+    /// While serving, consolidate each session that has gone the idle
+    /// interval without work, once per stretch of inactivity: consolidating
+    /// work already consolidated does nothing. A session with a turn in hand is
+    /// left for the next look.
+    fn watch_for_idle_sessions(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(idle) = *self
+            .idle_consolidation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return;
+        };
+        if self.runtime.memory().is_none() {
+            return;
+        }
+        // Looked for at a tenth of the interval, at most once a minute: a
+        // session is consolidated within a little over the interval, and an
+        // idle host does almost nothing.
+        let every = (idle / 10)
+            .min(std::time::Duration::from_secs(60))
+            .max(std::time::Duration::from_millis(10));
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                daemon.consolidate_idle(idle).await;
+            }
+        });
+    }
+
+    async fn consolidate_idle(&self, idle: std::time::Duration) {
+        let Some(memory) = self.runtime.memory() else {
+            return;
+        };
+        let sessions = match memory.idle_sessions(idle) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(%error, "could not find idle sessions");
+                return;
+            }
+        };
+        for session_id in sessions {
+            if self.stopping() {
+                return;
+            }
+            if self.registry.running(session_id).is_some() {
+                continue;
+            }
+            match self.consolidate(session_id).await {
+                Ok(Some(done)) => tracing::info!(
+                    %session_id,
+                    episode = ?done.episode_id,
+                    "consolidated an idle session"
+                ),
+                Ok(None) => {}
+                // A turn waiting on an answer is not idle work to interrupt.
+                Err(error) => {
+                    tracing::debug!(%error, %session_id, "left an idle session for later")
+                }
+            }
         }
     }
 
@@ -1582,6 +1746,145 @@ pub fn answer_authority_request(
             method: other.method().as_str().to_owned(),
             arrival: arrival(other.method()),
         }),
+    }
+}
+
+/// Answer one of a person's acts on memory: remembering, forgetting, pinning,
+/// correcting, answering a scope question.
+///
+/// Public so that the CLI running in-process gives the answer the daemon
+/// does. `principal` is whoever the host identified; `None` refuses every act.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::Unauthorized`] with no identified principal,
+/// [`DaemonError::InvalidParams`] for a request the host cannot act on, and
+/// the runtime's refusal otherwise.
+pub fn answer_memory_request(
+    memory: &oath_runtime::memory::MemoryHost,
+    principal: Option<PrincipalId>,
+    request: Request,
+) -> DaemonResult<Response> {
+    use oath_runtime::memory::{ForgetTarget, Origin};
+    let by = identified(principal)?;
+    match request {
+        Request::MemoryRemember(MemoryRememberParams {
+            content,
+            kind,
+            scope,
+            session_id,
+            path,
+        }) => {
+            let origin = match (session_id, path) {
+                (Some(session_id), _) => memory.person_in_session(by, session_id)?,
+                (None, Some(path)) => Origin::person(by, memory.project_of(&absolute(&path)?)?),
+                (None, None) => Origin::person(by, None),
+            };
+            let proposed = memory.remember(&origin, &content, kind.into(), scope.into())?;
+            Ok(Response::MemoryRemember(act_result(proposed)))
+        }
+        Request::MemoryForget(MemoryForgetParams {
+            memory_id,
+            proposal_id,
+        }) => {
+            let target = match (memory_id, proposal_id) {
+                (Some(id), None) => ForgetTarget::Memory(id),
+                (None, Some(id)) => ForgetTarget::Proposal(id),
+                _ => {
+                    return Err(DaemonError::InvalidParams(
+                        "name a memory or a proposal, not both and not neither".to_owned(),
+                    ));
+                }
+            };
+            memory.forget(&Origin::person(by, None), target)?;
+            Ok(Response::MemoryForget)
+        }
+        Request::MemoryPin(MemoryPinParams { memory_id }) => {
+            memory.pin(&Origin::person(by, None), memory_id)?;
+            Ok(Response::MemoryPin)
+        }
+        Request::MemoryCorrect(MemoryCorrectParams { memory_id, content }) => {
+            let proposed = memory.correct(&Origin::person(by, None), memory_id, &content)?;
+            Ok(Response::MemoryCorrect(act_result(proposed)))
+        }
+        Request::MemoryAnswerScope(MemoryAnswerScopeParams {
+            question_id,
+            answer,
+        }) => {
+            let curated = memory.answer_scope(by, question_id, answer.into())?;
+            Ok(Response::MemoryAnswerScope(curated_result(None, curated)))
+        }
+        other => Err(DaemonError::MethodNotServed {
+            method: other.method().as_str().to_owned(),
+            arrival: arrival(other.method()),
+        }),
+    }
+}
+
+/// What a candidate came to, in the protocol's words.
+fn act_result(proposed: oath_runtime::memory::Proposed) -> MemoryActResult {
+    use oath_runtime::memory::Proposed;
+    match proposed {
+        Proposed::Refused { reason } => MemoryActResult {
+            outcome: oath_protocol::dto::MemoryOutcome::Refused,
+            memory_id: None,
+            proposal_id: None,
+            question_id: None,
+            reason: Some(reason),
+        },
+        Proposed::Recorded {
+            proposal_id,
+            curated,
+        } => curated_result(Some(proposal_id), curated),
+    }
+}
+
+fn curated_result(
+    proposal_id: Option<oath_core::ids::MemoryProposalId>,
+    curated: oath_runtime::memory::Curated,
+) -> MemoryActResult {
+    use oath_protocol::dto::MemoryOutcome;
+    use oath_runtime::memory::Curated;
+    let (outcome, memory_id, question_id, reason) = match curated {
+        Curated::Promoted(id) => (MemoryOutcome::Remembered, Some(id), None, None),
+        Curated::Merged(id) => (MemoryOutcome::Merged, Some(id), None, None),
+        Curated::Superseded { memory_id, .. } => {
+            (MemoryOutcome::Superseded, Some(memory_id), None, None)
+        }
+        Curated::Shadow | Curated::ForModel | Curated::Unchanged => {
+            (MemoryOutcome::Shadow, None, None, None)
+        }
+        Curated::Rejected { reason } => (MemoryOutcome::Rejected, None, None, Some(reason)),
+        Curated::AwaitingScope(question) => {
+            (MemoryOutcome::AwaitingScope, None, Some(question), None)
+        }
+    };
+    MemoryActResult {
+        outcome,
+        memory_id,
+        proposal_id,
+        question_id,
+        reason,
+    }
+}
+
+/// A consolidation, in the protocol's words.
+fn consolidated(done: Option<oath_runtime::memory::Consolidation>) -> MemoryConsolidateResult {
+    match done {
+        Some(done) => MemoryConsolidateResult {
+            consolidated: true,
+            episode_id: done.episode_id,
+            proposals_decided: done.proposals_decided,
+            duplicates_merged: done.duplicates_merged,
+            memories_expired: done.memories_expired,
+        },
+        None => MemoryConsolidateResult {
+            consolidated: false,
+            episode_id: None,
+            proposals_decided: 0,
+            duplicates_merged: 0,
+            memories_expired: 0,
+        },
     }
 }
 

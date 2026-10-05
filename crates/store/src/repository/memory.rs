@@ -1725,3 +1725,31 @@ pub fn forgotten_proposals(connection: &Connection) -> StoreResult<Vec<MemoryPro
     rows.map(|raw| id_from_sql("memory_proposals", "id", &raw?))
         .collect()
 }
+
+/// Each active session with the time of its last work, as
+/// [`work_range`] counts work: what idle consolidation reads.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn last_work(connection: &Connection) -> StoreResult<Vec<(SessionId, Timestamp)>> {
+    let mut statement = connection.prepare(
+        "SELECT s.id, (SELECT e.recorded_at FROM events e
+                       WHERE e.session_id = s.id AND e.type NOT LIKE 'memory.%'
+                         AND e.type <> 'session.closed'
+                       ORDER BY e.global_seq DESC LIMIT 1)
+         FROM sessions s WHERE s.status = 'ACTIVE' ORDER BY s.id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = column(row, 0)?;
+        if let Some(at) = opt_text(row, 1)? {
+            out.push((
+                id_from_sql("sessions", "id", &session)?,
+                timestamp_from_sql("events", "recorded_at", &at)?,
+            ));
+        }
+    }
+    Ok(out)
+}

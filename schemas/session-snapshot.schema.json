@@ -56,6 +56,14 @@
       },
       "default": []
     },
+    "pending_memory_questions": {
+      "description": "The session's scope questions still waiting for the person, oldest first:\nwhat a client answers with `memory.answer_scope`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PendingMemoryQuestion"
+      },
+      "default": []
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -512,6 +520,34 @@
           "const": "UNKNOWN"
         }
       ]
+    },
+    "PendingMemoryQuestion": {
+      "description": "A scope question waiting for the person: what they asked to be remembered,\nand whether it is for this project or everywhere.",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "What `memory.answer_scope` names.",
+          "$ref": "#/$defs/MemoryScopeQuestionId"
+        },
+        "content": {
+          "description": "What the person asked to be remembered, in their words.",
+          "type": "string"
+        },
+        "asked_at": {
+          "description": "When it was asked.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "question_id",
+        "content",
+        "asked_at"
+      ]
+    },
+    "MemoryScopeQuestionId": {
+      "description": "Opaque durable identifier of the form `mquestion_<uuid>`.",
+      "type": "string",
+      "pattern": "^mquestion_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",

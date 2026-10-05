@@ -88,6 +88,11 @@
           "const": "session.archive"
         },
         {
+          "description": "End a session `COMPLETED` and consolidate it.",
+          "type": "string",
+          "const": "session.close"
+        },
+        {
           "description": "Answer a pending approval.",
           "type": "string",
           "const": "approval.resolve"
@@ -126,6 +131,36 @@
           "description": "Explain why a memory was recalled.",
           "type": "string",
           "const": "memory.inspect"
+        },
+        {
+          "description": "Remember something as the person's.",
+          "type": "string",
+          "const": "memory.remember"
+        },
+        {
+          "description": "Forget a memory, or a proposal that became none.",
+          "type": "string",
+          "const": "memory.forget"
+        },
+        {
+          "description": "Pin a memory.",
+          "type": "string",
+          "const": "memory.pin"
+        },
+        {
+          "description": "Correct a memory: a new one that supersedes it.",
+          "type": "string",
+          "const": "memory.correct"
+        },
+        {
+          "description": "Answer a scope question.",
+          "type": "string",
+          "const": "memory.answer_scope"
+        },
+        {
+          "description": "Consolidate a session left open.",
+          "type": "string",
+          "const": "memory.consolidate"
         },
         {
           "description": "Read a trace.",

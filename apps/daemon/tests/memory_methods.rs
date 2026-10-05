@@ -1,0 +1,256 @@
+//! A person's acts on memory, and a session's close, over the real socket.
+//!
+//! Who acts is the connection's peer identity, never a field. The client sees
+//! a scope question in the snapshot and answers it; a close consolidates and
+//! ends the session; a daemon consolidates a session left idle.
+
+mod common;
+
+use std::time::Duration;
+
+use common::Harness;
+use oath_core::ids::SessionId;
+use oath_protocol::client::{Client, ClientError};
+use oath_protocol::command::{
+    MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryForgetParams, MemoryPinParams,
+    MemoryRememberParams, Request, Response, SessionAttachParams, SessionCloseParams,
+    SessionCreateParams, SessionPromptParams,
+};
+use oath_protocol::dto::{MemoryKind, MemoryOutcome, ScopeAnswer, SessionState};
+use oath_protocol::error::ProtocolErrorCode;
+
+async fn create(client: &Client) -> SessionId {
+    match client
+        .call(Request::SessionCreate(SessionCreateParams {
+            principal_id: None,
+            objective: "keep the store fast".into(),
+        }))
+        .await
+        .unwrap()
+    {
+        Response::SessionCreate(created) => created.session.session_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn prompt(client: &Client, session_id: SessionId, text: &str) {
+    client
+        .call(Request::SessionPrompt(SessionPromptParams {
+            session_id,
+            text: text.into(),
+            attachments: Vec::new(),
+        }))
+        .await
+        .unwrap();
+}
+
+async fn snapshot(client: &Client, session_id: SessionId) -> oath_protocol::dto::SessionSnapshot {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::SessionAttach(attached) => attached.snapshot,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn refusal(result: Result<Response, ClientError>) -> ProtocolErrorCode {
+    match result {
+        Err(ClientError::Server(error)) => error.code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remembering_over_the_socket_is_the_persons_and_can_be_pinned_and_forgotten() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let remembered = client
+        .call(Request::MemoryRemember(MemoryRememberParams {
+            content: "use WAL mode".into(),
+            kind: MemoryKind::Decision,
+            scope: ScopeAnswer::Everywhere,
+            session_id: None,
+            path: None,
+        }))
+        .await
+        .unwrap();
+    let Response::MemoryRemember(result) = remembered else {
+        panic!("{remembered:?}")
+    };
+    assert_eq!(result.outcome, MemoryOutcome::Remembered);
+    let memory_id = result.memory_id.unwrap();
+
+    assert!(matches!(
+        client
+            .call(Request::MemoryPin(MemoryPinParams { memory_id }))
+            .await
+            .unwrap(),
+        Response::MemoryPin
+    ));
+    assert!(matches!(
+        client
+            .call(Request::MemoryForget(MemoryForgetParams {
+                memory_id: Some(memory_id),
+                proposal_id: None,
+            }))
+            .await
+            .unwrap(),
+        Response::MemoryForget
+    ));
+    // Forgotten once; a second forget is refused.
+    assert_ne!(
+        refusal(
+            client
+                .call(Request::MemoryForget(MemoryForgetParams {
+                    memory_id: Some(memory_id),
+                    proposal_id: None,
+                }))
+                .await
+        ),
+        ProtocolErrorCode::UnauthorizedClient
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_memory_outside_any_project_is_refused() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let code = refusal(
+        client
+            .call(Request::MemoryRemember(MemoryRememberParams {
+                content: "tabs, not spaces".into(),
+                kind: MemoryKind::Preference,
+                scope: ScopeAnswer::Project,
+                session_id: None,
+                path: None,
+            }))
+            .await,
+    );
+    assert_ne!(code, ProtocolErrorCode::UnauthorizedClient);
+    harness.stop().await;
+}
+
+// The question is in the snapshot, and the client answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_question_reaches_the_snapshot_and_is_answered_over_the_socket() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(
+        &client,
+        session_id,
+        "remember: run clippy before every commit",
+    )
+    .await;
+
+    let pending = snapshot(&client, session_id).await.pending_memory_questions;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].content, "run clippy before every commit");
+
+    let answered = client
+        .call(Request::MemoryAnswerScope(MemoryAnswerScopeParams {
+            question_id: pending[0].question_id,
+            answer: ScopeAnswer::Project,
+        }))
+        .await
+        .unwrap();
+    let Response::MemoryAnswerScope(result) = answered else {
+        panic!("{answered:?}")
+    };
+    assert_eq!(result.outcome, MemoryOutcome::Remembered);
+    assert!(
+        snapshot(&client, session_id)
+            .await
+            .pending_memory_questions
+            .is_empty()
+    );
+    harness.stop().await;
+}
+
+// A close consolidates, ends the session, and takes no more turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_over_the_socket_consolidates_and_ends_the_session() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(&client, session_id, "look at the store").await;
+
+    let closed = client
+        .call(Request::SessionClose(SessionCloseParams { session_id }))
+        .await
+        .unwrap();
+    let Response::SessionClose(result) = closed else {
+        panic!("{closed:?}")
+    };
+    assert!(result.episode_id.is_some());
+    assert_eq!(
+        snapshot(&client, session_id).await.session.status,
+        SessionState::Completed
+    );
+
+    let again = client
+        .call(Request::SessionPrompt(SessionPromptParams {
+            session_id,
+            text: "more".into(),
+            attachments: Vec::new(),
+        }))
+        .await;
+    assert!(again.is_err(), "a closed session takes no turn");
+    // Consolidating it again finds nothing new.
+    let consolidated = client
+        .call(Request::MemoryConsolidate(MemoryConsolidateParams {
+            session_id,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        consolidated,
+        Response::MemoryConsolidate(result) if !result.consolidated
+    ));
+    harness.stop().await;
+}
+
+// A daemon consolidates a session left idle, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_consolidates_a_session_left_idle_once() {
+    let harness = Harness::start_with_idle(Duration::from_millis(50)).await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(&client, session_id, "do some work").await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let episodes = loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let completed = consolidations(&harness, session_id);
+        if completed > 0 || std::time::Instant::now() > deadline {
+            break completed;
+        }
+    };
+    assert_eq!(episodes, 1, "the idle session was consolidated");
+    // Given time to look again, it is not consolidated a second time.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(consolidations(&harness, session_id), 1);
+    harness.stop().await;
+}
+
+fn consolidations(harness: &Harness, session_id: SessionId) -> usize {
+    use oath_store::{EventQuery, EventStore as _};
+    let db = std::sync::Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            oath_store::paths::database_path(&harness.data_dir()),
+        ))
+        .unwrap(),
+    );
+    oath_store::SqliteEventStore::new(db, std::sync::Arc::default())
+        .read(&EventQuery::for_session(session_id))
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type.as_str() == "memory.consolidation.completed")
+        .count()
+}

@@ -36,7 +36,17 @@ pub struct DaemonConfig {
     /// how often that catch-up runs, and 256 is a few turns' worth of durable
     /// events.
     pub live_buffer: usize,
+    /// How long a session goes without work before the daemon consolidates
+    /// it, or `None` for never.
+    ///
+    /// **Provisional.** Thirty minutes is long enough that a person pausing to
+    /// read is not interrupted by a consolidation, and short enough that a
+    /// session left open overnight is remembered by morning.
+    pub idle_consolidation: Option<std::time::Duration>,
 }
+
+/// The idle-consolidation interval a daemon takes unless told otherwise.
+pub const DEFAULT_IDLE_CONSOLIDATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 impl DaemonConfig {
     /// A configuration serving `endpoint` from `data_dir`.
@@ -47,6 +57,7 @@ impl DaemonConfig {
             runtime,
             server_name: "oath".to_owned(),
             live_buffer: 256,
+            idle_consolidation: Some(DEFAULT_IDLE_CONSOLIDATION),
         }
     }
 }

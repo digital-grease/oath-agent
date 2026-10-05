@@ -110,8 +110,31 @@ pub fn build(
         .iter()
         .map(PendingApproval::from_domain)
         .collect(),
+        pending_memory_questions: pending_memory_questions(db, session_id)?,
         cursor,
     })
+}
+
+/// The session's scope questions still waiting for the person, each with
+/// what they asked to be remembered.
+fn pending_memory_questions(
+    db: &Database,
+    session_id: SessionId,
+) -> DaemonResult<Vec<oath_protocol::dto::PendingMemoryQuestion>> {
+    use oath_store::repository::memory as memory_repo;
+    let reader = &db.reader()?;
+    let mut out = Vec::new();
+    for question in memory_repo::pending_questions(reader, session_id)? {
+        let content = memory_repo::get_proposal(reader, question.proposal_id)?
+            .map(|p| p.proposed_content)
+            .unwrap_or_default();
+        out.push(oath_protocol::dto::PendingMemoryQuestion {
+            question_id: question.id,
+            content,
+            asked_at: question.asked_at,
+        });
+    }
+    Ok(out)
 }
 
 /// Whether a task counts as in flight for the snapshot's `active_tasks`.

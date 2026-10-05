@@ -272,6 +272,51 @@ impl MemoryHost {
         })
     }
 
+    /// The project `dir` is in: the workspace root recorded for it or for the
+    /// nearest directory above it, if a session has worked there. `None` for
+    /// a directory in no project this host knows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a path that is not a directory.
+    pub fn project_of(&self, dir: &std::path::Path) -> RuntimeResult<Option<WorkspaceId>> {
+        let canonical = std::fs::canonicalize(dir)
+            .map_err(|_| RuntimeError::Refused("the path does not name a directory".to_owned()))?;
+        let reader = self.db.reader()?;
+        for candidate in canonical.ancestors() {
+            let Some(text) = candidate.to_str() else {
+                continue;
+            };
+            if let Some(root) = oath_store::repository::workspace::find_root(&reader, text)? {
+                return Ok(Some(root.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The origin of a person's act in `session_id`: theirs, in the session's
+    /// project and task, with no agent acting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a session that is not `by`'s.
+    pub fn person_in_session(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<Origin> {
+        let origin = self.session_origin(session_id)?;
+        if origin.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's".to_owned(),
+            ));
+        }
+        Ok(Origin {
+            agent_id: None,
+            ..origin
+        })
+    }
+
     // ── Proposing and curating ─────────────────────────────────────────────
 
     /// Record a candidate as a proposal, or refuse it, and curate it as far
@@ -750,6 +795,43 @@ impl MemoryHost {
             written += self.write_records(curated)?;
         }
         Ok(written)
+    }
+
+    /// Finish what a stopped host left of memory's work: the records a
+    /// decision implies, and the purges a forget asked for. A host runs it
+    /// when it starts, before it serves a session. Returns how many records
+    /// it wrote and artifacts it purged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn recover(&self) -> RuntimeResult<(usize, usize)> {
+        let written = self.complete_records()?;
+        let purged = self.finish_purges()?;
+        if written > 0 {
+            tracing::info!(
+                count = written,
+                "wrote memory records a previous host left unwritten"
+            );
+        }
+        Ok((written, purged))
+    }
+
+    /// The active sessions whose last work is older than `idle`: what a
+    /// daemon consolidates. A session whose work was already consolidated is
+    /// among them, and consolidating it again does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn idle_sessions(&self, idle: std::time::Duration) -> RuntimeResult<Vec<SessionId>> {
+        let now = self.clock.now();
+        let cutoff = now.unix_nanos() - i128::try_from(idle.as_nanos()).unwrap_or(i128::MAX);
+        Ok(memory_repo::last_work(&self.db.reader()?)?
+            .into_iter()
+            .filter(|(_, last)| last.unix_nanos() <= cutoff)
+            .map(|(session, _)| session)
+            .collect())
     }
 
     // ── Scope questions ────────────────────────────────────────

@@ -14,7 +14,8 @@ use oath_core::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, PolicyEffect, PolicyLayer, ResourceScope,
 };
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
+    AgentId, ApprovalRequestId, ArtifactId, MemoryScopeQuestionId, PolicyRuleId, PrincipalId,
+    SessionId, TaskId, TurnId,
 };
 use oath_core::session::Session;
 use oath_core::task::{Task, TaskState as DomainTaskState};
@@ -335,6 +336,10 @@ pub struct SessionSnapshot {
     /// a client answers with `approval.resolve`.
     #[serde(default)]
     pub pending_approvals: Vec<PendingApproval>,
+    /// The session's scope questions still waiting for the person, oldest
+    /// first: what a client answers with `memory.answer_scope`.
+    #[serde(default)]
+    pub pending_memory_questions: Vec<PendingMemoryQuestion>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -553,6 +558,7 @@ mod tests {
             current_turn_id: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
+            pending_memory_questions: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -783,6 +789,102 @@ impl From<ScopeAnswer> for oath_core::memory::ScopeAnswer {
             ScopeAnswer::Everywhere => Self::Everywhere,
         }
     }
+}
+
+/// A scope question waiting for the person: what they asked to be remembered,
+/// and whether it is for this project or everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PendingMemoryQuestion {
+    /// What `memory.answer_scope` names.
+    pub question_id: MemoryScopeQuestionId,
+    /// What the person asked to be remembered, in their words.
+    pub content: String,
+    /// When it was asked.
+    pub asked_at: Timestamp,
+}
+
+/// What kind of knowledge a memory is, as the wire spells it. A deliberate
+/// copy: a durable vocabulary crossing the boundary is converted, never passed
+/// through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryKind {
+    /// Durable knowledge about the world or the work.
+    Fact,
+    /// A choice that was made.
+    Decision,
+    /// Something that must or must not be done.
+    Constraint,
+    /// What someone wants.
+    Preference,
+    /// Something observed, as observed.
+    Observation,
+    /// A claim not yet established.
+    Hypothesis,
+    /// An approach that failed, and how.
+    KnownFailure,
+    /// How to do a recurring piece of work.
+    Procedure,
+    /// A stretch of past work.
+    Episode,
+    /// Something still to be found out.
+    OpenQuestion,
+}
+
+impl From<MemoryKind> for oath_core::memory::MemoryType {
+    fn from(kind: MemoryKind) -> Self {
+        match kind {
+            MemoryKind::Fact => Self::Fact,
+            MemoryKind::Decision => Self::Decision,
+            MemoryKind::Constraint => Self::Constraint,
+            MemoryKind::Preference => Self::Preference,
+            MemoryKind::Observation => Self::Observation,
+            MemoryKind::Hypothesis => Self::Hypothesis,
+            MemoryKind::KnownFailure => Self::KnownFailure,
+            MemoryKind::Procedure => Self::Procedure,
+            MemoryKind::Episode => Self::Episode,
+            MemoryKind::OpenQuestion => Self::OpenQuestion,
+        }
+    }
+}
+
+impl From<oath_core::memory::MemoryType> for MemoryKind {
+    fn from(kind: oath_core::memory::MemoryType) -> Self {
+        use oath_core::memory::MemoryType as T;
+        match kind {
+            T::Fact => Self::Fact,
+            T::Decision => Self::Decision,
+            T::Constraint => Self::Constraint,
+            T::Preference => Self::Preference,
+            T::Observation => Self::Observation,
+            T::Hypothesis => Self::Hypothesis,
+            T::KnownFailure => Self::KnownFailure,
+            T::Procedure => Self::Procedure,
+            T::Episode => Self::Episode,
+            T::OpenQuestion => Self::OpenQuestion,
+        }
+    }
+}
+
+/// What became of something a person asked memory to do: a wire vocabulary of
+/// this document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryOutcome {
+    /// It became a memory.
+    Remembered,
+    /// A memory already said it; this was added to it as evidence.
+    Merged,
+    /// It became a memory replacing another, which stays as history.
+    Superseded,
+    /// It is kept as an unverified shadow item.
+    Shadow,
+    /// It was rejected; `reason` says why.
+    Rejected,
+    /// The person is asked whether it is for this project or everywhere.
+    AwaitingScope,
+    /// It was refused before it was recorded; `reason` says why.
+    Refused,
 }
 
 /// Why a turn's loop stopped, as the wire describes it.

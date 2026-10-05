@@ -77,6 +77,18 @@ impl Harness {
         Self::build_in(tempfile::tempdir().expect("temp dir"), script, live_buffer).await
     }
 
+    /// Start a daemon that consolidates a session once it has gone `idle`
+    /// without work.
+    pub async fn start_with_idle(idle: std::time::Duration) -> Self {
+        Self::build_configured(
+            tempfile::tempdir().expect("temp dir"),
+            ANSWERS,
+            256,
+            Some(idle),
+        )
+        .await
+    }
+
     /// Stop this daemon and start another over the same data directory and
     /// workspace, as a host restart does, driven by `script`.
     pub async fn restart_with(self, script: &str) -> Self {
@@ -90,6 +102,17 @@ impl Harness {
     }
 
     async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
+        // Never consolidated for being idle, unless a test asks: a background
+        // consolidation would add events a test counting them does not expect.
+        Self::build_configured(dir, script, live_buffer, None).await
+    }
+
+    async fn build_configured(
+        dir: tempfile::TempDir,
+        script: &str,
+        live_buffer: usize,
+        idle: Option<std::time::Duration>,
+    ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -114,6 +137,7 @@ impl Harness {
 
         let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
         config.live_buffer = live_buffer;
+        config.idle_consolidation = idle;
         let daemon = Daemon::open(&config).expect("open the daemon");
         let shutdown = Shutdown::new();
 
