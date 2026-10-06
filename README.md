@@ -61,6 +61,16 @@ What works today:
   same capability checks the direct tools use, each call recorded as an
   operation; long-running processes are started, read, written to and stopped
   as direct tools or from Python;
+- native memory: a person remembers, corrects, pins and forgets by command or
+  by saying "remember" in chat, and is asked where a memory applies when they
+  do not say; what an agent proposes is its inference, kept as a shadow item
+  until a curator decides it: deterministic rules, and optionally a configured
+  model that never decides past them. Each memory is scoped to a person, a
+  project, a task or a session; recall shows a model what applies there,
+  ranked, labelled with its standing and recorded, by exact and full-text
+  match and, where an embedding source is configured, by meaning. A closed or
+  idle session is consolidated into an episode. Every change is an event;
+  forgetting purges the words and keeps the record;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -79,11 +89,12 @@ What works today:
 - a basic terminal shell that attaches, watches, and prompts: closing it leaves
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
-  `events`, `daemon`, `approval`, `policy`, `workspace` and `grant` subcommands,
+  `events`, `daemon`, `approval`, `policy`, `workspace`, `grant` and `memory`
+  subcommands,
   running each session either in process or through the daemon.
 
-What deliberately does not exist yet: memory, subagents, MCP, and
-multi-provider routing..
+What deliberately does not exist yet: subagents, MCP, and multi-provider
+routing..
 
 ## Building
 
@@ -95,7 +106,10 @@ no system SQLite. Without bubblewrap everything builds, every process is
 refused rather than run unconfined, and the sandbox's adversarial tests fail
 rather than skip; without `uv` the binary runs, and Python and its tests fail
 rather than skip. `oath python install` provisions the runtime once, with
-network access; nothing installs anything at build time.
+network access; nothing installs anything at build time. Memory needs nothing
+more. Recall by meaning is optional: an OpenAI-compatible embedding endpoint,
+or a local model that `oath memory install-embedder` fetches once and checks
+against pinned digests.
 
 ```console
 $ cargo build --workspace
@@ -107,6 +121,8 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Native memory: proposals and curation, scope, recall, the memory tools,
+  embeddings, the model curator, consolidation, and what its sweep found.
 - Persistent Python: the managed runtime, a kernel per session, saves and
   restores, the `oath` SDK, and what its sweep found.
 - Workspace isolation, policy files and the approval client path, and what its
