@@ -866,6 +866,9 @@ impl Daemon {
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let events = Arc::clone(&self.events);
+                // Who sent it, as the socket says: a message is read for
+                // "remember" only when that is the session's person.
+                let principal = connection.principal;
                 // The ledger position is read *inside* the worker, after this
                 // continuation has the session to itself. Reading it before the
                 // queue would give two prompts arriving together the same
@@ -873,7 +876,9 @@ impl Daemon {
                 let (before, outcome) = worker
                     .run_turn(Cancellation::new(), |cancellation| async move {
                         let before = events.head();
-                        let outcome = runtime.prompt(session_id, &text, cancellation).await;
+                        let outcome = runtime
+                            .prompt_from(session_id, &text, cancellation, principal)
+                            .await;
                         (before, outcome)
                     })
                     .await;
@@ -1013,13 +1018,20 @@ impl Daemon {
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
                     return Err(DaemonError::SessionNotFound(session_id));
                 }
-                // Through the session's worker, behind anything it is doing,
-                // so a close cannot interleave with a turn.
+                // Refused while the session is doing anything, a turn above
+                // all, rather than queued behind it; then through its worker,
+                // so nothing starts while it closes.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is busy, with a turn or its memory; close it once it is idle"
+                            .to_owned(),
+                    )));
+                }
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let closed = worker
-                    .run_turn(Cancellation::new(), |_| async move {
-                        runtime.close(by, session_id).await
+                    .run_turn(Cancellation::new(), |cancellation| async move {
+                        runtime.close(by, session_id, cancellation).await
                     })
                     .await;
                 self.registry.release(session_id);
@@ -1095,8 +1107,8 @@ impl Daemon {
         let worker = self.registry.worker_for(session_id);
         let runtime = Arc::clone(&self.runtime);
         let done = worker
-            .run_turn(Cancellation::new(), |_| async move {
-                runtime.consolidate(session_id).await
+            .run_turn(Cancellation::new(), |cancellation| async move {
+                runtime.consolidate(session_id, cancellation).await
             })
             .await;
         self.registry.release(session_id);
@@ -1223,6 +1235,11 @@ impl Daemon {
     fn resume_in_background(self: &Arc<Self>, session_id: SessionId) {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
+            // A host that is stopping starts no turn: one resumed now would
+            // run past the runtime's shutdown (found).
+            if daemon.stopping() {
+                return;
+            }
             let worker = daemon.registry.worker_for(session_id);
             let runtime = Arc::clone(&daemon.runtime);
             let resumed = worker
@@ -1956,6 +1973,7 @@ fn explain(explanation: &oath_runtime::host_commands::PolicyExplanation) -> Poli
 const fn arrival(method: Method) -> &'static str {
     match method {
         Method::AgentInspect | Method::AgentCancel => "a later version",
+        // Deferred to sit beside `context.inspect`.
         Method::MemoryInspect => "a later version",
         Method::ContextInspect => "a later version",
         _ => "a later milestone",

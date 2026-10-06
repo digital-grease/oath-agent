@@ -114,10 +114,12 @@ hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # The local embedding source: a pinned sentence-embedding model run on the CPU
-# in the host process. candle and tokenizers in pure Rust: candle's default
-# features add no accelerator, and tokenizers' defaults are turned off because
-# they compile Oniguruma (C) and esaxx (C++); `fancy-regex` is the pure-Rust
-# pattern engine in their place. The Rust toolchain alone builds the binary.
+# in the host process, on candle and tokenizers. candle's default features add
+# no accelerator. tokenizers' defaults are turned off here, but candle-core
+# itself asks for tokenizers' `onig` feature, so Oniguruma (C) is compiled all
+# the same; the build already needed a C compiler for `ring`, `zstd-sys` and the
+# bundled SQLite. The design concerns what the binary needs to run, no Python
+# and no Node, and this keeps to it.
 candle-core = { version = "0.11", default-features = false }
 candle-nn = { version = "0.11", default-features = false }
 candle-transformers = { version = "0.11", default-features = false }

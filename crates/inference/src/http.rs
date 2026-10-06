@@ -229,11 +229,14 @@ impl HyperTransport {
         use sha2::Digest as _;
         use std::io::Write as _;
         let exchange = async {
+            // Over HTTPS, every hop; plain HTTP only for a download that
+            // began on this machine, as a test's does.
+            let local = check_url(url)?.scheme_str() == Some("http");
             let mut url = url.to_owned();
             let mut response = None;
             for _ in 0..=MAX_REDIRECTS {
                 let uri = check_url(&url)?;
-                if uri.scheme_str() != Some("https") && !uri.host().is_some_and(is_loopback) {
+                if !download_hop_permitted(local, &uri) {
                     return Err(TransportError::Refused(
                         "a download is fetched over HTTPS".to_owned(),
                     ));
@@ -318,9 +321,30 @@ impl HyperTransport {
     }
 }
 
+/// Whether a download may fetch `uri`, one hop of it: over HTTPS always, and
+/// over plain HTTP only when the download began over plain HTTP, which
+/// [`check_url`] allows only to this machine. A redirect never lowers a
+/// download begun over HTTPS to plain HTTP.
+fn download_hop_permitted(began_plain: bool, uri: &hyper::Uri) -> bool {
+    uri.scheme_str() == Some("https") || began_plain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // "redirects followed to HTTPS only". A download begun over HTTPS is
+    // refused a plain-HTTP hop, even to this machine; one begun over plain HTTP
+    // to this machine, a test's, is not.
+    #[test]
+    fn a_download_begun_over_https_is_never_redirected_to_plain_http() {
+        let local = "http://127.0.0.1:8080/model.safetensors".parse().unwrap();
+        let secure = "https://huggingface.co/model.safetensors".parse().unwrap();
+        assert!(!download_hop_permitted(false, &local));
+        assert!(download_hop_permitted(false, &secure));
+        assert!(download_hop_permitted(true, &local));
+        assert!(download_hop_permitted(true, &secure));
+    }
 
     #[test]
     fn https_is_accepted_anywhere() {

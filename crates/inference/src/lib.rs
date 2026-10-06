@@ -33,6 +33,12 @@
 //! call by a [`credential`] resolver from the Secret Service keyring or an
 //! environment variable. It changed what is registered, not what surrounds it.
 //!
+//! # Embeddings
+//!
+//! The design adds [`embedding`]: the provider-neutral `Embedder` contract, an
+//! OpenAI-compatible endpoint, and the pinned local model with its verified
+//! download. Memory owns what a vector means; this crate only produces one.
+//!
 //! Model catalog discovery, health tracking, quota, stickiness, and the fallback
 //! chain likewise arrive.
 

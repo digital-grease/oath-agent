@@ -281,7 +281,11 @@ impl MemoryHost {
     /// # Errors
     ///
     /// Returns the store's error.
-    pub async fn curate_with_model(&self, session_id: SessionId) -> RuntimeResult<usize> {
+    pub async fn curate_with_model(
+        &self,
+        session_id: SessionId,
+        cancellation: &crate::Cancellation,
+    ) -> RuntimeResult<usize> {
         let Some(curator) = self.curator.clone() else {
             return Ok(0);
         };
@@ -303,6 +307,11 @@ impl MemoryHost {
         };
         let mut decided = 0;
         for proposal in pending.into_iter().take(MAX_MODEL_CURATIONS) {
+            // A cancelled pass stops between proposals; what it did not reach
+            // stays for a later one.
+            if cancellation.is_cancelled() {
+                break;
+            }
             let current =
                 memory_repo::eligible(&self.db.reader()?, &situation, true, self.clock.now())?;
             let ctx = RulesContext {
@@ -320,8 +329,12 @@ impl MemoryHost {
                 }
                 Verdict::AwaitingScope | Verdict::Unchanged => continue,
             }
-            let brief = self.brief(&curator, &proposal)?;
-            let decision = match curator.decide(&origin, &brief, None).await {
+            let brief = self.brief(&curator, &proposal, &current)?;
+            let answered = tokio::select! {
+                answered = curator.decide(&origin, &brief, None) => answered,
+                () = cancellation.cancelled() => break,
+            };
+            let decision = match answered {
                 Ok(answer) => {
                     // The model's word is not enough: the person's cited
                     // message must itself state the claim.
@@ -378,7 +391,11 @@ impl MemoryHost {
     ///
     /// Returns the store's error; a model that fails is logged and proposes
     /// nothing.
-    pub async fn extract_with_model(&self, session_id: SessionId) -> RuntimeResult<usize> {
+    pub async fn extract_with_model(
+        &self,
+        session_id: SessionId,
+        cancellation: &crate::Cancellation,
+    ) -> RuntimeResult<usize> {
         let Some(curator) = self.curator.clone() else {
             return Ok(0);
         };
@@ -387,6 +404,7 @@ impl MemoryHost {
             return Ok(0);
         };
         if memory_repo::episode_for_range(&reader, session_id, first, last)?.is_some()
+            || memory_repo::consolidated_through(&reader, session_id, last)?
             || memory_repo::proposals_for_session(&reader, session_id, None)?
                 .iter()
                 .any(|p| {
@@ -410,7 +428,11 @@ impl MemoryHost {
             agent_id: None,
             ..self.session_origin(session_id)?
         };
-        let extracted = match curator.extract(&origin, &transcript, None).await {
+        let answered = tokio::select! {
+            answered = curator.extract(&origin, &transcript, None) => answered,
+            () = cancellation.cancelled() => return Ok(0),
+        };
+        let extracted = match answered {
             Ok(extracted) => extracted,
             Err(why) => {
                 tracing::warn!(%session_id, why, "the model extracted nothing");
@@ -447,6 +469,7 @@ impl MemoryHost {
         &self,
         curator: &crate::curator::ModelCurator,
         proposal: &MemoryProposal,
+        current: &[Memory],
     ) -> RuntimeResult<crate::curator::CuratorBrief> {
         let evidence = proposal
             .source_events
@@ -457,14 +480,22 @@ impl MemoryHost {
                     .map(|(kind, text)| (*event, kind, text))
             })
             .collect();
+        // Only memories eligible where the proposal's evidence came from:
+        // another project's or person's words never reach the curator's
+        // model.
         let reader = self.db.reader()?;
+        let allowed: std::collections::HashSet<memory_repo::IndexOwner> = current
+            .iter()
+            .map(|m| memory_repo::IndexOwner::Memory(m.id))
+            .collect();
         let mut similar = Vec::new();
-        for (owner, _) in memory_repo::search_text(&reader, &proposal.proposed_content, 5)? {
+        for (owner, _) in
+            memory_repo::search_text_within(&reader, &proposal.proposed_content, &allowed, 5)?
+        {
             if let memory_repo::IndexOwner::Memory(id) = owner
-                && let Some(memory) = memory_repo::get(&reader, id)?
-                && memory.is_current_at(self.clock.now())
+                && let Some(memory) = current.iter().find(|m| m.id == id)
             {
-                similar.push((id, memory.content));
+                similar.push((id, memory.content.clone()));
             }
         }
         Ok(crate::curator::CuratorBrief {
@@ -584,9 +615,9 @@ impl MemoryHost {
     }
 
     /// Rebuild the configured space's index from canonical memory: every
-    /// vector dropped, every memory not forgotten embedded again, and
-    /// `memory.index.rebuilt` recorded. `None` with no embedding source
-    /// configured.
+    /// memory not forgotten embedded again, its vector replaced in place, and
+    /// `memory.index.rebuilt` recorded with how many were written. `None` with
+    /// no embedding source configured.
     ///
     /// # Errors
     ///
@@ -595,11 +626,21 @@ impl MemoryHost {
         let Some((_, space)) = self.embedding_space()? else {
             return Ok(None);
         };
-        memory_repo::clear_vectors(&self.db, space)?;
+        // Rebuilt in place, never cleared first: each memory's vector is
+        // replaced as its new one is written, so a memory that fails to embed
+        // keeps the vector it had rather than none (found). Forgotten memories
+        // have none to keep.
         let memories = memory_repo::live_contents(&self.db.reader()?)?;
         let mut stored = 0_u64;
         for batch in memories.chunks(oath_inference::embedding::MAX_BATCH) {
             stored += self.embed_memories(batch) as u64;
+        }
+        let missed = memories.len() as u64 - stored.min(memories.len() as u64);
+        if missed > 0 {
+            tracing::warn!(
+                missed,
+                "memories could not be embedded; they keep their previous vectors"
+            );
         }
         self.writer.commit(
             NewEvent::builder(
@@ -1516,8 +1557,9 @@ impl MemoryHost {
                 (Some(memory_id), proposals, StreamRef::memory(memory_id))
             }
             ForgetTarget::Proposal(proposal_id) => {
-                let proposal =
-                    memory_repo::get_proposal(&reader, proposal_id)?.ok_or_else(|| {
+                let proposal = memory_repo::get_proposal(&reader, proposal_id)?
+                    .filter(|proposal| proposal.forgotten_at.is_none())
+                    .ok_or_else(|| {
                         RuntimeError::NotFound(format!("memory proposal {proposal_id}"))
                     })?;
                 if let Some(memory_id) = proposal.memory_id {
@@ -1538,6 +1580,31 @@ impl MemoryHost {
                     ));
                 }
                 let stream = session.map_or_else(StreamRef::system, StreamRef::session);
+                // A question about a proposal being forgotten asks nothing
+                // any more: it is withdrawn first, so the person is not asked
+                // to choose a scope for words that are gone.
+                if let Some(session_id) = session {
+                    for question in memory_repo::pending_questions(&reader, session_id)?
+                        .into_iter()
+                        .filter(|q| q.proposal_id == proposal_id)
+                    {
+                        self.writer.commit(
+                            self.event(
+                                origin,
+                                stream.clone(),
+                                DomainEvent::MemoryScopeQuestionWithdrawn(
+                                    MemoryScopeQuestionWithdrawn {
+                                        question_id: question.id,
+                                    },
+                                ),
+                                None,
+                            ),
+                            vec![StateMutation::WithdrawMemoryScopeQuestion {
+                                question_id: question.id,
+                            }],
+                        )?;
+                    }
+                }
                 (None, vec![proposal_id], stream)
             }
         };
@@ -1597,8 +1664,11 @@ impl MemoryHost {
     }
 
     /// The memory, if it is `by`'s: bound to them, or to no person at all.
+    /// A forgotten memory is not found: there is nothing left to pin,
+    /// correct or forget again.
     fn owned_memory(&self, by: PrincipalId, memory_id: MemoryId) -> RuntimeResult<Memory> {
         let memory = memory_repo::get(&self.db.reader()?, memory_id)?
+            .filter(|memory| memory.forgotten_at.is_none())
             .ok_or_else(|| RuntimeError::NotFound(format!("memory {memory_id}")))?;
         match user_of(&memory.scope) {
             Some(owner) if owner != by => Err(RuntimeError::Refused(
@@ -1625,7 +1695,9 @@ impl MemoryHost {
         let Some((first, last)) = memory_repo::work_range(&reader, session_id)? else {
             return Ok(None);
         };
-        if memory_repo::episode_for_range(&reader, session_id, first, last)?.is_some() {
+        if memory_repo::episode_for_range(&reader, session_id, first, last)?.is_some()
+            || memory_repo::consolidated_through(&reader, session_id, last)?
+        {
             return Ok(None);
         }
         drop(reader);
@@ -1661,6 +1733,28 @@ impl MemoryHost {
             all
         };
         for proposal in undecided {
+            // What an interrupted host left undecided, and nothing else will
+            // decide, is rejected rather than kept forever: an episode whose
+            // making stopped half way (this consolidation makes the range's
+            // episode afresh), and a proposal waiting on a scope with no
+            // question left to ask it.
+            if let Some(reason) = self.orphaned(session_id, &proposal)? {
+                self.apply(
+                    &origin,
+                    &proposal,
+                    &Decision {
+                        action: CurationAction::Reject,
+                        status: ProposalStatus::Rejected,
+                        reason,
+                        target: None,
+                        promotion: None,
+                    },
+                    None,
+                    Some(started.id),
+                )?;
+                decided += 1;
+                continue;
+            }
             match self.curate(&origin, proposal.id, None, Some(started.id))? {
                 Curated::Merged(_) => {
                     decided += 1;
@@ -1704,6 +1798,34 @@ impl MemoryHost {
             duplicates_merged: merged,
             memories_expired: expired,
         }))
+    }
+
+    /// Why a proposal is an orphan to reject, if it is one.
+    fn orphaned(
+        &self,
+        session_id: SessionId,
+        proposal: &MemoryProposal,
+    ) -> RuntimeResult<Option<String>> {
+        if proposal.status != ProposalStatus::Proposed {
+            return Ok(None);
+        }
+        if proposal.proposed_by == Proposer::Rules && proposal.proposed_type == MemoryType::Episode
+        {
+            return Ok(Some(
+                "an episode whose making was interrupted; the range is consolidated afresh"
+                    .to_owned(),
+            ));
+        }
+        if proposal.proposed_scope.is_none()
+            && !memory_repo::pending_questions(&self.db.reader()?, session_id)?
+                .iter()
+                .any(|q| q.proposal_id == proposal.id)
+        {
+            return Ok(Some(
+                "no scope was given, and no question is left to ask".to_owned(),
+            ));
+        }
+        Ok(None)
     }
 
     /// Expire every active memory in the session's situation whose validity

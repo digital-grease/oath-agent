@@ -74,6 +74,10 @@ pub struct RecallRequest<'a> {
     pub token_budget: Option<u64>,
     /// Whether explicit recall may return what is no longer current.
     pub include_history: bool,
+    /// Recall as of this moment rather than now (`memory.as_of`): only what
+    /// was valid then is a candidate, and currency is judged then, so
+    /// history takes no penalty for being history.
+    pub at: Option<oath_core::time::Timestamp>,
 }
 
 /// A recalled memory or shadow item, with its score.
@@ -203,8 +207,19 @@ impl MemoryHost {
         let now = self.clock().now();
         let reader = self.db().reader()?;
         let situation = origin.situation();
-        let current_only = request.path != RecallPath::Explicit || !request.include_history;
-        let eligible = memory_repo::eligible(&reader, &situation, current_only, now)?;
+        let current_only = request.at.is_none()
+            && (request.path != RecallPath::Explicit || !request.include_history);
+        let mut eligible = memory_repo::eligible(&reader, &situation, current_only, now)?;
+        if let Some(at) = request.at {
+            eligible.retain(|m| m.forgotten_at.is_none() && valid_at(m, at));
+        }
+        // Shadow items in scope, found before ranking so that the lexical
+        // channel searches only what is eligible.
+        let shadows = if request.path == RecallPath::Ambient || request.at.is_some() {
+            Vec::new()
+        } else {
+            memory_repo::shadow_eligible(&reader, &situation)?
+        };
         let mut channels = Vec::new();
         let mut failed_channels = Vec::new();
         let mut embedded_in = None;
@@ -243,7 +258,19 @@ impl MemoryHost {
                     Vec::new()
                 } else {
                     channels.push(RecallChannel::Lexical);
-                    memory_repo::search_text(&reader, request.query, LEXICAL_CANDIDATES)?
+                    // Ranked and capped within the scope, never across the
+                    // host.
+                    let allowed: std::collections::HashSet<IndexOwner> = eligible
+                        .iter()
+                        .map(|m| IndexOwner::Memory(m.id))
+                        .chain(shadows.iter().map(|p| IndexOwner::Proposal(p.id)))
+                        .collect();
+                    memory_repo::search_text_within(
+                        &reader,
+                        request.query,
+                        &allowed,
+                        LEXICAL_CANDIDATES,
+                    )?
                 };
                 let normalized =
                     rank::normalize_bm25(&lexical.iter().map(|(_, r)| *r).collect::<Vec<_>>());
@@ -313,7 +340,7 @@ impl MemoryHost {
                         score,
                     });
                 }
-                for proposal in memory_repo::shadow_eligible(&reader, &situation)? {
+                for proposal in shadows {
                     let lexical = lexical_of(IndexOwner::Proposal(proposal.id));
                     let exact = rank::exact_match(
                         request.query,
@@ -343,7 +370,9 @@ impl MemoryHost {
             }
         }
         drop(reader);
-        if candidates.is_empty() {
+        // A channel that failed is recorded even when nothing was found: the
+        // failure is the recall's to report.
+        if candidates.is_empty() && failed_channels.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -465,7 +494,9 @@ impl MemoryHost {
                 importance: memory.importance,
                 verified_or_created: memory.last_verified_at.unwrap_or(memory.created_at),
                 touched,
-                current: memory.is_current_at(now),
+                current: request
+                    .at
+                    .map_or_else(|| memory.is_current_at(now), |at| valid_at(memory, at)),
                 shadow: false,
                 contradicted,
             },
@@ -513,6 +544,14 @@ fn shadow_score(
         request.path,
         now,
     )
+}
+
+/// Whether a memory was in force at `at`: established by then and not yet
+/// ended, its currency then rather than now.
+fn valid_at(memory: &Memory, at: oath_core::time::Timestamp) -> bool {
+    memory.valid_from.unwrap_or(memory.created_at) <= at
+        && memory.valid_until.is_none_or(|until| at < until)
+        && memory.veracity != oath_core::memory::Veracity::Retracted
 }
 
 /// Whether a scope binds to a person or a project, as the person's standing

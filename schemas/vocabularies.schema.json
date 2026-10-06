@@ -71,6 +71,18 @@
     "approval_risk": {
       "description": "See [`ApprovalRiskLevel`].",
       "$ref": "#/$defs/ApprovalRiskLevel"
+    },
+    "scope_answer": {
+      "description": "See [`ScopeAnswer`]: it travels in `memory.scope_question.answered`.",
+      "$ref": "#/$defs/ScopeAnswer"
+    },
+    "memory_outcome": {
+      "description": "See [`MemoryOutcome`].",
+      "$ref": "#/$defs/MemoryOutcome"
+    },
+    "memory_kind": {
+      "description": "See [`MemoryKind`].",
+      "$ref": "#/$defs/MemoryKind"
     }
   },
   "required": [
@@ -90,7 +102,10 @@
     "policy_source",
     "rule_effect",
     "rule_standing",
-    "approval_risk"
+    "approval_risk",
+    "scope_answer",
+    "memory_outcome",
+    "memory_kind"
   ],
   "$defs": {
     "SessionState": {
@@ -709,6 +724,116 @@
           "description": "Nothing has rated it.",
           "type": "string",
           "const": "UNKNOWN"
+        }
+      ]
+    },
+    "ScopeAnswer": {
+      "description": "Where a person said a memory applies, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]: a domain\nvocabulary crossing the boundary is converted, never passed through.",
+      "oneOf": [
+        {
+          "description": "This project, for this person.",
+          "type": "string",
+          "const": "PROJECT"
+        },
+        {
+          "description": "This person, everywhere.",
+          "type": "string",
+          "const": "EVERYWHERE"
+        }
+      ]
+    },
+    "MemoryOutcome": {
+      "description": "What became of something a person asked memory to do: a wire vocabulary of\nthis document.",
+      "oneOf": [
+        {
+          "description": "It became a memory.",
+          "type": "string",
+          "const": "REMEMBERED"
+        },
+        {
+          "description": "A memory already said it; this was added to it as evidence.",
+          "type": "string",
+          "const": "MERGED"
+        },
+        {
+          "description": "It became a memory replacing another, which stays as history.",
+          "type": "string",
+          "const": "SUPERSEDED"
+        },
+        {
+          "description": "It is kept as an unverified shadow item.",
+          "type": "string",
+          "const": "SHADOW"
+        },
+        {
+          "description": "It was rejected; `reason` says why.",
+          "type": "string",
+          "const": "REJECTED"
+        },
+        {
+          "description": "The person is asked whether it is for this project or everywhere.",
+          "type": "string",
+          "const": "AWAITING_SCOPE"
+        },
+        {
+          "description": "It was refused before it was recorded; `reason` says why.",
+          "type": "string",
+          "const": "REFUSED"
+        }
+      ]
+    },
+    "MemoryKind": {
+      "description": "What kind of knowledge a memory is, as the wire spells it. A deliberate\ncopy: a durable vocabulary crossing the boundary is converted, never passed\nthrough.",
+      "oneOf": [
+        {
+          "description": "Durable knowledge about the world or the work.",
+          "type": "string",
+          "const": "FACT"
+        },
+        {
+          "description": "A choice that was made.",
+          "type": "string",
+          "const": "DECISION"
+        },
+        {
+          "description": "Something that must or must not be done.",
+          "type": "string",
+          "const": "CONSTRAINT"
+        },
+        {
+          "description": "What someone wants.",
+          "type": "string",
+          "const": "PREFERENCE"
+        },
+        {
+          "description": "Something observed, as observed.",
+          "type": "string",
+          "const": "OBSERVATION"
+        },
+        {
+          "description": "A claim not yet established.",
+          "type": "string",
+          "const": "HYPOTHESIS"
+        },
+        {
+          "description": "An approach that failed, and how.",
+          "type": "string",
+          "const": "KNOWN_FAILURE"
+        },
+        {
+          "description": "How to do a recurring piece of work.",
+          "type": "string",
+          "const": "PROCEDURE"
+        },
+        {
+          "description": "A stretch of past work.",
+          "type": "string",
+          "const": "EPISODE"
+        },
+        {
+          "description": "Something still to be found out.",
+          "type": "string",
+          "const": "OPEN_QUESTION"
         }
       ]
     }

@@ -269,6 +269,7 @@ async fn a_superseded_memory_is_not_shown_as_current_and_explicit_recall_finds_i
                 limit: 10,
                 token_budget: None,
                 include_history: true,
+                at: None,
             },
             &|t: &str| t.len() as u64 / 4,
             None,
@@ -340,6 +341,7 @@ async fn a_shadow_item_is_shown_only_within_its_task_and_rendered_unverified() {
                 limit: 5,
                 token_budget: None,
                 include_history: false,
+                at: None,
             },
             &|t: &str| t.len() as u64 / 4,
             None,
@@ -405,4 +407,78 @@ async fn every_recall_is_recorded_with_its_scores_and_none_of_the_words() {
         .unwrap()
         .unwrap();
     assert!(memory.access_count >= 1);
+}
+
+// Found: full-text search runs within what the situation may see. However many
+// better-matching memories another project holds, they do not crowd out this
+// project's one.
+#[tokio::test]
+async fn out_of_scope_matches_do_not_crowd_out_an_in_scope_one() {
+    let lab = Lab::new();
+    let host = lab.host();
+    let beta = lab.runtime("beta");
+    let (there, person) = open(&beta, "elsewhere").await;
+    let beta_project = host.session_origin(there).unwrap().project;
+    let words = [
+        "amber", "birch", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo",
+        "juniper", "kelp", "lumen", "maple", "nectar", "onyx", "pebble", "quartz", "raven",
+        "sable", "tundra",
+    ];
+    let mut made = 0;
+    for a in words {
+        for b in &words[..4] {
+            if let Proposed::Recorded {
+                curated: Curated::Promoted(_),
+                ..
+            } = host
+                .remember(
+                    &Origin::person(person, beta_project),
+                    &format!("rollback rollback {a} {b}"),
+                    MemoryType::Observation,
+                    ScopeAnswer::Project,
+                )
+                .unwrap()
+            {
+                made += 1;
+            }
+        }
+    }
+    assert!(made > 50, "only {made} out-of-scope matches were made");
+
+    let alpha = lab.runtime("alpha");
+    let (here, _) = open(&alpha, "here").await;
+    let origin = host.session_origin(here).unwrap();
+    let id = remembered(
+        &host
+            .remember(
+                &Origin::person(person, origin.project),
+                "a rollback here needs the migration lock released first, then a restart of every worker in the pool",
+                MemoryType::Observation,
+                ScopeAnswer::Project,
+            )
+            .unwrap(),
+    );
+    let found: Vec<MemoryId> = host
+        .recall(
+            &origin,
+            &RecallRequest {
+                path: RecallPath::Explicit,
+                query: "rollback",
+                query_entities: &[],
+                limit: 10,
+                token_budget: None,
+                include_history: false,
+                at: None,
+            },
+            &|t: &str| t.len() as u64 / 4,
+            None,
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r {
+            Recalled::Memory { memory, .. } => Some(memory.id),
+            Recalled::Shadow { .. } => None,
+        })
+        .collect();
+    assert_eq!(found, vec![id]);
 }

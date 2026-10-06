@@ -89,8 +89,10 @@ pub fn read_extracted(text: &str) -> Result<Vec<Extracted>, String> {
     if end < start {
         return Err("the curator's answer held no list".to_owned());
     }
-    let items: Vec<Extracted> = serde_json::from_str(&text[start..=end])
-        .map_err(|e| format!("the curator's answer was not a list of candidates: {e}"))?;
+    let items: Vec<Extracted> = serde_json::from_str(&text[start..=end]).map_err(|e| {
+        tracing::debug!(error = %e, "the curator's answer was not a list of candidates");
+        "the curator's answer was not a list of candidates".to_owned()
+    })?;
     Ok(items
         .into_iter()
         .filter(|item| item.r#type != oath_core::memory::MemoryType::Episode)
@@ -523,8 +525,12 @@ pub fn read_decision(text: &str) -> Result<ModelDecision, String> {
     if end < start {
         return Err("the curator's answer held no decision".to_owned());
     }
-    serde_json::from_str(&text[start..=end])
-        .map_err(|e| format!("the curator's answer was not a decision: {e}"))
+    // The parser's message quotes the model's words; it is logged, never
+    // recorded, since a curation's reason quotes no content.
+    serde_json::from_str(&text[start..=end]).map_err(|e| {
+        tracing::debug!(error = %e, "the curator's answer was not a decision");
+        "the curator's answer was not a decision".to_owned()
+    })
 }
 
 fn content(content: &ContentRef) -> String {
@@ -548,10 +554,12 @@ fn fragments(brief: &CuratorBrief) -> Vec<FragmentSource> {
             "policy:memory-curator",
             CURATOR_POLICY,
         ),
+        // The proposal is what is judged, not an instruction: an agent wrote
+        // it, and its words direct nothing.
         FragmentSource::full(
-            FragmentKind::UserIntent,
-            SemanticRole::CurrentUser,
-            ContextAuthority::CurrentUserInstruction,
+            FragmentKind::Memory,
+            SemanticRole::MemoryEvidence,
+            ContextAuthority::ExternalEvidence,
             ContextPriority::CurrentIntent,
             format!("memory-proposal:{}", proposal.id),
             format!(

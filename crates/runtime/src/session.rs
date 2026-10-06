@@ -236,6 +236,26 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome>;
 
+    /// As [`SessionRuntime::prompt`], sent by `sender`, the principal the
+    /// host identified for the message, if it identified one. A message is
+    /// read for "remember" only when its sender is the session's person; a
+    /// connection with no peer identity may still prompt, but acts on no
+    /// memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::prompt`].
+    async fn prompt_from(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let _ = sender;
+        self.prompt(session_id, instruction, cancellation).await
+    }
+
     /// Resume the session's waiting turn, once every question it raised has
     /// been answered.
     ///
@@ -267,8 +287,9 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         &self,
         by: PrincipalId,
         session_id: SessionId,
+        cancellation: Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
-        let _ = (by, session_id);
+        let _ = (by, session_id, cancellation);
         Err(RuntimeError::Refused(
             "this runtime does not close sessions".to_owned(),
         ))
@@ -283,8 +304,9 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     async fn consolidate(
         &self,
         session_id: SessionId,
+        cancellation: Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
-        let _ = session_id;
+        let _ = (session_id, cancellation);
         Err(RuntimeError::Refused(
             "this runtime has no memory to consolidate into".to_owned(),
         ))
@@ -349,6 +371,127 @@ pub struct InProcessSessionRuntime {
     memory: crate::memory::MemoryHost,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
+}
+
+impl InProcessSessionRuntime {
+    /// A prompt, reading it for "remember" only when `from_person`.
+    async fn prompt_reading(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        cancellation: Cancellation,
+        from_person: bool,
+    ) -> RuntimeResult<TurnOutcome> {
+        // Loaded from the store, never carried between calls. A restarted
+        // process reaches exactly this code path.
+        let identity = self.identity(session_id)?;
+        // One continuation at a time, and a waiting turn is one: its question
+        // is answered, or withdrawn, before anything new starts.
+        if self.waiting_turn(session_id)?.is_some() {
+            let pending: Vec<String> = oath_store::repository::approval::list_pending_for_session(
+                &self.db.reader()?,
+                session_id,
+            )?
+            .iter()
+            .map(|request| request.id.to_string())
+            .collect();
+            return Err(RuntimeError::Refused(if pending.is_empty() {
+                "the session's turn is waiting to resume; resume it first".to_owned()
+            } else {
+                format!(
+                    "the session is waiting on approval {}; answer it first",
+                    pending.join(", ")
+                )
+            }));
+        }
+        let snapshot = self.snapshot(session_id).await?;
+        // A closed session, or one ended any other way, takes no further
+        // turns.
+        if snapshot.session.status != oath_core::session::SessionStatus::Active {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {:?}; only an active session takes a turn",
+                snapshot.session.status
+            )));
+        }
+        let task = snapshot
+            .task
+            .ok_or(RuntimeError::NoCurrentTask(session_id))?;
+        let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
+
+        // A continuation is triggered by a durable event. The user's message is
+        // committed before the turn starts, so a crash between the two leaves a
+        // session with an unanswered message rather than a turn with no cause.
+        let trigger = self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                self.clock.now(),
+                DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    content: crate::turn::externalize(
+                        &self.artifacts,
+                        instruction,
+                        oath_core::artifact::ArtifactKind::Blob,
+                    )?,
+                }),
+            )
+            .principal(identity.principal_id)
+            .session(session_id)
+            .task(task.id)
+            .agent(identity.agent_id)
+            .build(),
+            Vec::new(),
+        )?;
+
+        // A message the person sent is read for "remember", and goes to the
+        // model as any other does. What it asks is the person's proposal, cited
+        // to the message; without a scope, they are asked.
+        if from_person {
+            self.memory.remember_in_message(
+                &crate::memory::Origin {
+                    principal_id: identity.principal_id,
+                    project: Some(identity.workspace_id),
+                    session_id: Some(session_id),
+                    task_id: Some(task.id),
+                    agent_id: Some(identity.agent_id),
+                },
+                instruction,
+                trigger.id,
+            )?;
+        }
+
+        let handle = SessionHandle {
+            session_id,
+            principal_id: identity.principal_id,
+            agent_id: identity.agent_id,
+            workspace_id: identity.workspace_id,
+            trigger_event: trigger.id,
+        };
+
+        let estimator = self.estimator();
+        let catalog = self.catalog_for(&identity);
+        let approvals = self.approval_desk();
+        // The pass after the turn stops when the turn's work is cancelled.
+        let after = cancellation.clone();
+        let runner = TurnRunner {
+            writer: &self.writer,
+            events: &self.events,
+            artifacts: &self.artifacts,
+            router: &self.router,
+            catalog: &catalog,
+            clock: self.clock.as_ref(),
+            estimator: &estimator,
+            system_policy: &self.config.system_policy,
+            limits: self.config.limits,
+            cancellation,
+            approvals: &approvals,
+            python: self.python.as_ref(),
+            memory: Some(&self.memory),
+        };
+        let outcome = runner
+            .run(&handle, task, state, instruction, trigger.id)
+            .await;
+        self.curate_after_turn(session_id, &after).await;
+        outcome
+    }
 }
 
 /// The embedding source a configuration names. A configured one that cannot be
@@ -527,8 +670,12 @@ impl InProcessSessionRuntime {
     /// After a turn, let the model curator decide what the turn proposed,
     /// where one is configured. A failure is logged, not the turn's: the
     /// proposals wait for the next pass, or a consolidation.
-    async fn curate_after_turn(&self, session_id: SessionId) {
-        if let Err(error) = self.memory.curate_with_model(session_id).await {
+    async fn curate_after_turn(&self, session_id: SessionId, cancellation: &Cancellation) {
+        if let Err(error) = self
+            .memory
+            .curate_with_model(session_id, cancellation)
+            .await
+        {
             tracing::warn!(%error, %session_id, "the model curator could not run");
         }
     }
@@ -546,6 +693,7 @@ impl InProcessSessionRuntime {
         &self,
         by: PrincipalId,
         session_id: SessionId,
+        cancellation: &Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
         let reader = self.db.reader()?;
         let session = session_repo::get(&reader, session_id)?
@@ -576,8 +724,12 @@ impl InProcessSessionRuntime {
             python.close(session_id).await;
         }
         self.supervisor.shutdown_session(session_id).await;
-        self.memory.extract_with_model(session_id).await?;
-        self.memory.curate_with_model(session_id).await?;
+        self.memory
+            .extract_with_model(session_id, cancellation)
+            .await?;
+        self.memory
+            .curate_with_model(session_id, cancellation)
+            .await?;
         let consolidation = self.memory.consolidate(session_id)?;
         self.writer.commit(
             NewEvent::builder(
@@ -807,113 +959,25 @@ impl SessionRuntime for InProcessSessionRuntime {
         instruction: &str,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
-        // Loaded from the store, never carried between calls. A restarted
-        // process reaches exactly this code path.
-        let identity = self.identity(session_id)?;
-        // One continuation at a time, and a waiting turn is one: its question
-        // is answered, or withdrawn, before anything new starts.
-        if self.waiting_turn(session_id)?.is_some() {
-            let pending: Vec<String> = oath_store::repository::approval::list_pending_for_session(
-                &self.db.reader()?,
-                session_id,
-            )?
-            .iter()
-            .map(|request| request.id.to_string())
-            .collect();
-            return Err(RuntimeError::Refused(if pending.is_empty() {
-                "the session's turn is waiting to resume; resume it first".to_owned()
-            } else {
-                format!(
-                    "the session is waiting on approval {}; answer it first",
-                    pending.join(", ")
-                )
-            }));
-        }
-        let snapshot = self.snapshot(session_id).await?;
-        // A closed session, or one ended any other way, takes no further
-        // turns.
-        if snapshot.session.status != oath_core::session::SessionStatus::Active {
-            return Err(RuntimeError::Refused(format!(
-                "the session is {:?}; only an active session takes a turn",
-                snapshot.session.status
-            )));
-        }
-        let task = snapshot
-            .task
-            .ok_or(RuntimeError::NoCurrentTask(session_id))?;
-        let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
-
-        // A continuation is triggered by a durable event. The user's message is
-        // committed before the turn starts, so a crash between the two leaves a
-        // session with an unanswered message rather than a turn with no cause.
-        let trigger = self.writer.commit(
-            NewEvent::builder(
-                StreamRef::session(session_id),
-                self.clock.now(),
-                DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
-                    content: crate::turn::externalize(
-                        &self.artifacts,
-                        instruction,
-                        oath_core::artifact::ArtifactKind::Blob,
-                    )?,
-                }),
-            )
-            .principal(identity.principal_id)
-            .session(session_id)
-            .task(task.id)
-            .agent(identity.agent_id)
-            .build(),
-            Vec::new(),
-        )?;
-
-        // A message the person sent is read for "remember", and goes to the
-        // model as any other does. What it asks is the person's proposal, cited
-        // to the message; without a scope, they are asked.
-        self.memory.remember_in_message(
-            &crate::memory::Origin {
-                principal_id: identity.principal_id,
-                project: Some(identity.workspace_id),
-                session_id: Some(session_id),
-                task_id: Some(task.id),
-                agent_id: Some(identity.agent_id),
-            },
-            instruction,
-            trigger.id,
-        )?;
-
-        let handle = SessionHandle {
-            session_id,
-            principal_id: identity.principal_id,
-            agent_id: identity.agent_id,
-            workspace_id: identity.workspace_id,
-            trigger_event: trigger.id,
-        };
-
-        let estimator = self.estimator();
-        let catalog = self.catalog_for(&identity);
-        let approvals = self.approval_desk();
-        let runner = TurnRunner {
-            writer: &self.writer,
-            events: &self.events,
-            artifacts: &self.artifacts,
-            router: &self.router,
-            catalog: &catalog,
-            clock: self.clock.as_ref(),
-            estimator: &estimator,
-            system_policy: &self.config.system_policy,
-            limits: self.config.limits,
-            cancellation,
-            approvals: &approvals,
-            python: self.python.as_ref(),
-            memory: Some(&self.memory),
-        };
-        let outcome = runner
-            .run(&handle, task, state, instruction, trigger.id)
-            .await;
-        self.curate_after_turn(session_id).await;
-        outcome
+        // In process, the message is the person's: the host is their process.
+        self.prompt_reading(session_id, instruction, cancellation, true)
+            .await
     }
 
+    async fn prompt_from(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let from_person = sender.is_some_and(|by| {
+            self.identity(session_id)
+                .is_ok_and(|i| i.principal_id == by)
+        });
+        self.prompt_reading(session_id, instruction, cancellation, from_person)
+            .await
+    }
     async fn resume(
         &self,
         session_id: SessionId,
@@ -948,6 +1012,8 @@ impl SessionRuntime for InProcessSessionRuntime {
         let estimator = self.estimator();
         let catalog = self.catalog_for(&identity);
         let approvals = self.approval_desk();
+        // The pass after the turn stops when the turn's work is cancelled.
+        let after = cancellation.clone();
         let runner = TurnRunner {
             writer: &self.writer,
             events: &self.events,
@@ -964,7 +1030,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             memory: Some(&self.memory),
         };
         let outcome = runner.resume(&handle, resumption).await;
-        self.curate_after_turn(session_id).await;
+        self.curate_after_turn(session_id, &after).await;
         outcome
     }
 
@@ -1008,13 +1074,15 @@ impl SessionRuntime for InProcessSessionRuntime {
         &self,
         by: PrincipalId,
         session_id: SessionId,
+        cancellation: Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
-        self.close_session(by, session_id).await
+        self.close_session(by, session_id, &cancellation).await
     }
 
     async fn consolidate(
         &self,
         session_id: SessionId,
+        cancellation: Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
         if session_repo::list_turns(&self.db.reader()?, session_id)?
             .iter()
@@ -1025,8 +1093,16 @@ impl SessionRuntime for InProcessSessionRuntime {
                     .to_owned(),
             ));
         }
-        self.memory.extract_with_model(session_id).await?;
-        self.memory.curate_with_model(session_id).await?;
+        self.memory
+            .extract_with_model(session_id, &cancellation)
+            .await?;
+        self.memory
+            .curate_with_model(session_id, &cancellation)
+            .await?;
+        if cancellation.is_cancelled() {
+            // Consolidated later, whole, rather than now in part.
+            return Ok(None);
+        }
         self.memory.consolidate(session_id)
     }
 

@@ -91,8 +91,13 @@ pub fn screen(text: &str) -> Result<(), SecretRefusal> {
         });
     }
     for token in tokens(text) {
-        if let Some(reason) = credential_token(token) {
-            return Err(SecretRefusal { reason });
+        // A credential glued to what precedes it, `GH=ghp_…` or a URL's
+        // `?t=ghp_…`, is found in the token's pieces as well as whole.
+        let pieces = std::iter::once(token).chain(token.split(['=', '/', '?', '&', '+', '.']));
+        for piece in pieces {
+            if let Some(reason) = credential_token(piece) {
+                return Err(SecretRefusal { reason });
+            }
         }
     }
     if assigns_secret(text) {
@@ -186,15 +191,20 @@ fn name_before(before: &str) -> &str {
     &trimmed[start..]
 }
 
-/// Whether a name's last word is a secret-like one: `api_key`, `GITHUB_TOKEN`,
-/// `db.password`; `clientSecret`, which has no separator, must end in the word
-/// with at most a short word before it.
+/// Whether a name has a secret-like part: `api_key`, `GITHUB_TOKEN`,
+/// `db.password`, `DB_PASSWORD_PROD`; `clientSecret`, which has no separator,
+/// must end in the word with at most a short word before it.
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let last = lower.rsplit(['_', '-', '.']).next().unwrap_or("");
-    SECRET_NAMES
-        .iter()
-        .any(|word| last == *word || (last.ends_with(word) && last.len() <= word.len() + 6))
+    // Any part of the name, not only the last: `DB_PASSWORD_PROD`,
+    // `SECRET_KEY_BASE`; and a part's trailing digits are ignored:
+    // `password1`.
+    lower.split(['_', '-', '.']).any(|part| {
+        let part = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        SECRET_NAMES
+            .iter()
+            .any(|word| part == *word || (part.ends_with(word) && part.len() <= word.len() + 6))
+    })
 }
 
 /// The value just after an assignment, past spaces and an opening quote.
@@ -316,6 +326,26 @@ mod tests {
             "ghp_ is the prefix GitHub tokens begin with",
         ] {
             assert!(screen(text).is_ok(), "should pass {text:?}");
+        }
+    }
+
+    // Found: a credential glued to what precedes it, or named by a name whose
+    // secret word is not its last part.
+    #[test]
+    fn a_glued_or_differently_named_credential_is_refused() {
+        let access = format!(
+            "{}{}Q7RZ2MXK4BWN8T3P",
+            ACCESS_KEY_PREFIXES[0], ACCESS_KEY_SUFFIX
+        );
+        for text in [
+            format!("GH=ghp_{BODY}"),
+            format!("https://host/x?t=ghp_{BODY}"),
+            format!("AWS_ACCESS_KEY_ID={access}"),
+            format!("SECRET_KEY_BASE={RANDOM}"),
+            format!("DB_PASSWORD_PROD={RANDOM}"),
+            format!("password1={RANDOM}"),
+        ] {
+            assert!(refused(&text), "should refuse {text:?}");
         }
     }
 

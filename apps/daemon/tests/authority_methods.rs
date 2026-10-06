@@ -727,26 +727,32 @@ async fn a_turn_answered_while_no_daemon_ran_is_resumed_when_one_starts() {
     assert_eq!(held.len(), 1);
     drop(client);
 
-    // Answered by another process while no daemon serves.
-    let harness = harness.restart_with("{\"turns\":[]}").await;
-    ApprovalDesk::new(
-        Arc::clone(&store.db),
-        Arc::clone(&store.writer),
-        Arc::clone(&store.clock),
-    )
-    .resolve(
-        held[0].id,
-        oath_core::capability::ApprovalResolution::Denied,
-        LOCAL_USER,
-    )
-    .unwrap();
+    // Answered by another process while no daemon serves: the daemon is
+    // stopped before the answer and the next starts after it. (Answering
+    // while a daemon served let that daemon resume the turn itself, on a
+    // script with nothing left in it, which is what made this test flaky;
+    // found.)
+    let resolve = || {
+        ApprovalDesk::new(
+            Arc::clone(&store.db),
+            Arc::clone(&store.writer),
+            Arc::clone(&store.clock),
+        )
+        .resolve(
+            held[0].id,
+            oath_core::capability::ApprovalResolution::Denied,
+            LOCAL_USER,
+        )
+        .unwrap();
+    };
     let harness = harness
-        .restart_with(
+        .restart_after(
             &serde_json::json!({ "turns": [
                 { "kind": "RESPOND", "finish_reason": "STOP",
                   "items": [{ "kind": "ASSISTANT_TEXT", "text": "I was not allowed" }] }
             ]})
             .to_string(),
+            resolve,
         )
         .await;
 

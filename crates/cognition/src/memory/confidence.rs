@@ -63,8 +63,8 @@ pub fn confidence(
 /// `CONTRADICTS` it.
 ///
 /// Supporting families are the distinct families of `SUPPORTS`, `VERIFIES`
-/// and `DERIVED_FROM` edges; the first is the establishing step's own, so
-/// only the rest are further. Contradicting families are the distinct
+/// and `DERIVED_FROM` edges; one with the memory's own authority is the
+/// establishing step's own family, so only the rest are further. Contradicting families are the distinct
 /// families of `CONTRADICTS` and `INVALIDATES` edges. Distinct families, not
 /// edges: one source repeating itself is one family.
 #[must_use]
@@ -88,9 +88,29 @@ pub fn from_evidence(
         EvidenceRelation::DerivedFrom,
     ]);
     let contradicting = families(&[EvidenceRelation::Contradicts, EvidenceRelation::Invalidates]);
+    // The establishing step's own family is not a further one: it is the
+    // family of an edge with the memory's own authority, where there is one.
+    // An inference citing the person and a tool has no such edge, and both
+    // count as further.
+    let own = evidence.iter().any(|e| {
+        // Every inference is one family, so an inference's own family is that
+        // one, whichever inferential authority an edge has.
+        (if authority.is_inferential() {
+            e.independent_family_id == INFERENCE_FAMILY
+        } else {
+            e.authority == authority
+        }) && matches!(
+            e.relation,
+            EvidenceRelation::Supports | EvidenceRelation::Verifies | EvidenceRelation::DerivedFrom
+        )
+    });
     confidence(
         authority,
-        supporting.saturating_sub(1),
+        if own {
+            supporting.saturating_sub(1)
+        } else {
+            supporting
+        },
         contradicting + other_contradictions,
         retracted,
     )
@@ -232,6 +252,32 @@ mod tests {
         let c = from_evidence(EvidenceAuthority::AgentInference, &evidence, 0, false).get();
         assert!((c - 0.45).abs() < 1e-9, "{c}");
         assert!(c < starting(EvidenceAuthority::TestReproduced));
+    }
+
+    // An inference citing the person and a tool counts both as further
+    // families; it has no edge of its own authority to discount.
+    #[test]
+    fn an_inferences_cited_evidence_all_counts_as_further_families() {
+        let world = DeterministicWorld::new(5);
+        let memory = world.next_id();
+        let evidence = [
+            edge(
+                &world,
+                memory,
+                EvidenceRelation::DerivedFrom,
+                EvidenceAuthority::UserExplicit,
+                "person:p",
+            ),
+            edge(
+                &world,
+                memory,
+                EvidenceRelation::DerivedFrom,
+                EvidenceAuthority::ToolDirectObservation,
+                "operation:x",
+            ),
+        ];
+        let c = from_evidence(EvidenceAuthority::AgentInference, &evidence, 0, false).get();
+        assert!((c - 0.5).abs() < 1e-9, "{c}");
     }
 
     #[test]

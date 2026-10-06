@@ -22,9 +22,10 @@
 //!
 //! # Milestone status
 //!
-//! This crate is at. Types listed ("Initial Schema Priority") are defined here.
-//! Memory-specific domain records are deliberately deferred; only [`ids::MemoryId`] and
-//! the locked epistemic [`authority::EvidenceAuthority`] ordering exist now.
+//! Defined the types listed ("Initial Schema Priority"); later milestones added
+//! their own records beside them. Added native memory's records in [`memory`]:
+//! memories and their evidence and relations, proposals and curation decisions,
+//! scope questions, episodes and embedding spaces.
 
 #![forbid(unsafe_code)]
 

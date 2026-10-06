@@ -172,6 +172,7 @@ fn search(host: &MemoryHost, query: &str) -> Vec<MemoryId> {
             limit: 10,
             token_budget: None,
             include_history: false,
+            at: None,
         },
         &|t: &str| t.len() as u64 / 4,
         None,
@@ -307,4 +308,55 @@ fn another_models_vectors_are_never_compared() {
     // Rebuilt into the new space, it is found.
     other.rebuild_index().unwrap();
     assert_eq!(search(&other, "which weekday ships releases"), vec![id]);
+}
+
+// Found: a vector computed while a forget committed is not written back, so a
+// forgotten memory's meaning does not survive it in the index.
+#[test]
+fn a_vector_for_a_forgotten_memory_is_not_written_back() {
+    let lab = Lab::new();
+    let host = lab.host(Some(Words::new("words-1")));
+    let id = remember(&host, "deploys go out on Tuesdays");
+    let space = lab
+        .of_type("memory.embedding_space.created")
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::EmbeddingSpaceCreated(space) => Some(space.space_id),
+            _ => None,
+        })
+        .unwrap();
+    let late = memory_repo::vectors(&lab.db.reader().unwrap(), space).unwrap()[0]
+        .1
+        .clone();
+    host.forget(&me(), ForgetTarget::Memory(id)).unwrap();
+    assert!(
+        memory_repo::vectors(&lab.db.reader().unwrap(), space)
+            .unwrap()
+            .is_empty()
+    );
+
+    // The write a slow embedding call would make after the forget.
+    memory_repo::put_vector(&lab.db, memory_repo::IndexOwner::Memory(id), space, &late).unwrap();
+    assert!(
+        memory_repo::vectors(&lab.db.reader().unwrap(), space)
+            .unwrap()
+            .is_empty(),
+        "the forgotten memory's vector came back"
+    );
+}
+
+// Found: a recall that found nothing because its semantic channel failed still
+// records that it failed, so "no memory matched" and "the source was down" are
+// told apart.
+#[test]
+fn a_failed_channel_is_recorded_when_nothing_else_is_found() {
+    let lab = Lab::new();
+    let words = Words::new("words-1");
+    let host = lab.host(Some(Arc::clone(&words)));
+    remember(&host, "deploys go out on Tuesdays");
+    words.failing.store(true, Ordering::Relaxed);
+
+    assert!(search(&host, "which weekday ships releases").is_empty());
+    let recall = last_recall(&lab);
+    assert_eq!(recall.failed_channels, vec![RecallChannel::Semantic]);
 }

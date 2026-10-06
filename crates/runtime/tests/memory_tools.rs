@@ -385,3 +385,65 @@ async fn without_memory_read_the_tools_are_denied() {
         "{said}"
     );
 }
+
+// Found: an agent that reads a memory and proposes it back citing the read is
+// repeating the memory, not corroborating it. A memory tool's operation is
+// never citable evidence, so the loop adds no family and cannot raise the
+// memory's confidence; another tool's observation still is.
+#[tokio::test]
+async fn a_memory_tools_operation_is_not_citable_evidence() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.dir.path().join("alpha").join("NOTES.md"),
+        "deploys: Tuesdays\n",
+    )
+    .unwrap();
+    let script = serde_json::json!({ "turns": [
+        call("memory.search", serde_json::json!({ "query": "when do deploys go out" })),
+        call("inspect.file", serde_json::json!({ "path": "NOTES.md" })),
+        text("done"),
+    ] });
+    let config = RuntimeConfig::new(
+        lab.dir.path().join("alpha"),
+        ModelSource::Scripted {
+            script: script.to_string(),
+        },
+    )
+    .granting(tool_capabilities())
+    .unwrap();
+    let rt = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    let session = run(&rt, "when do we deploy?").await;
+
+    let connection = rusqlite::Connection::open(lab.dir.path().join("state.db")).unwrap();
+    let operation = |kind: &str| -> oath_core::ids::OperationId {
+        connection
+            .query_row("SELECT id FROM operations WHERE kind = ?1", [kind], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (searched, inspected) = (operation("memory.search"), operation("inspect.file"));
+    let reader = lab.db.reader().unwrap();
+    assert!(
+        memory_repo::operation_outcomes(&reader, session, &[searched])
+            .unwrap()
+            .is_empty(),
+        "a memory read became evidence"
+    );
+    assert_eq!(
+        memory_repo::operation_outcomes(&reader, session, &[inspected])
+            .unwrap()
+            .len(),
+        1,
+        "another tool's observation is still citable"
+    );
+}

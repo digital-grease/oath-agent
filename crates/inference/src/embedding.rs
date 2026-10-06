@@ -11,9 +11,11 @@
 //!   against the digest this binary carries, and checked again when loaded.
 //!
 //! An [`Embedder`] is called synchronously, from wherever memory is written or
-//! recalled. Each call runs on a thread of its own, so it may be made from
-//! inside an async runtime without blocking it on network I/O or holding it
-//! while the CPU computes, and is bounded by [`EMBED_TIMEOUT`].
+//! recalled. Each call's work runs on a thread of its own, so a network call
+//! never needs the caller's async runtime and a call made from inside one
+//! does not panic; the caller's thread waits for it, at most
+//! [`EMBED_TIMEOUT`] a batch. A batch that outruns the timeout is abandoned
+//! rather than cancelled: its thread finishes on its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -388,20 +390,62 @@ impl Embedder for LocalEmbedder {
     }
 
     fn embed(&self, texts: &[String], purpose: EmbedPurpose) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let mut out = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(MAX_BATCH) {
-            let batch: Vec<String> = batch
+        let prepared: Vec<String> = texts
+            .iter()
+            .map(|t| match purpose {
+                EmbedPurpose::Query => format!("{}{t}", PINNED_MODEL.query_prefix),
+                EmbedPurpose::Passage => t.clone(),
+            })
+            .collect();
+        // A batch is padded to its longest text, so batches are made by
+        // padded cost, not by count, from texts sorted by length: one long
+        // memory never makes thirty-one short ones wait on it (found, where a
+        // count of 32 timed out).
+        let mut order: Vec<usize> = (0..prepared.len()).collect();
+        order.sort_by_key(|&i| prepared[i].len());
+        let mut out: Vec<Option<Vec<f32>>> = vec![None; prepared.len()];
+        let mut start = 0;
+        while start < order.len() {
+            let mut end = start;
+            loop {
+                end += 1;
+                if end >= order.len() {
+                    break;
+                }
+                let longest = estimated_tokens(&prepared[order[end]]);
+                if longest * (end - start + 1) > LOCAL_BATCH_TOKENS || end - start + 1 > MAX_BATCH {
+                    break;
+                }
+            }
+            let batch: Vec<String> = order[start..end]
                 .iter()
-                .map(|t| match purpose {
-                    EmbedPurpose::Query => format!("{}{t}", PINNED_MODEL.query_prefix),
-                    EmbedPurpose::Passage => t.clone(),
-                })
+                .map(|&i| prepared[i].clone())
                 .collect();
             let (model, tokenizer) = (Arc::clone(&self.model), Arc::clone(&self.tokenizer));
-            out.extend(bounded(move || Self::run(&model, &tokenizer, batch))?);
+            let vectors = bounded(move || Self::run(&model, &tokenizer, batch))?;
+            for (&i, vector) in order[start..end].iter().zip(vectors) {
+                out[i] = Some(vector);
+            }
+            start = end;
         }
-        checked(out, texts.len(), self.identity.dimensions)
+        checked(
+            out.into_iter().flatten().collect(),
+            texts.len(),
+            self.identity.dimensions,
+        )
     }
+}
+
+/// The most padded tokens one local batch holds. **Provisional:** measured on
+/// an eight-core CPU, a batch of this cost runs in a few seconds, well inside
+/// [`EMBED_TIMEOUT`]; a single text at the model's limit is always a batch of
+/// its own.
+pub const LOCAL_BATCH_TOKENS: usize = 2048;
+
+/// A text's tokens, estimated from its length: about four bytes a token,
+/// bounded by what the model reads.
+fn estimated_tokens(text: &str) -> usize {
+    (text.len() / 4 + 2).min(MAX_TOKENS)
 }
 
 // ── An endpoint ─────────────────────────────────────────────────────────────
@@ -735,6 +779,23 @@ mod tests {
         let cosine = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
         assert_eq!(query[0].len(), 384);
         assert!(cosine(&query[0], &passages[0]) > cosine(&query[0], &passages[1]) + 0.1);
+    }
+
+    // Found: one long memory among short ones timed out the whole batch. Run
+    // where the model is installed.
+    #[test]
+    #[ignore = "needs the pinned model's files; set OATH_EMBEDDER_DIR"]
+    fn one_long_memory_does_not_time_out_a_batch_of_short_ones() {
+        let dir = PathBuf::from(std::env::var("OATH_EMBEDDER_DIR").expect("OATH_EMBEDDER_DIR"));
+        let embedder = LocalEmbedder::load(&dir).unwrap();
+        let long = "the store keeps its ledger in sqlite and its artifacts on disk. ".repeat(80);
+        let mut texts: Vec<String> = (0..31)
+            .map(|i| format!("short memory number {i}"))
+            .collect();
+        texts.push(long[..4000].to_owned());
+        let vectors = embedder.embed(&texts, EmbedPurpose::Passage).unwrap();
+        assert_eq!(vectors.len(), 32);
+        assert!(vectors.iter().all(|v| v.len() == 384));
     }
 
     fn tempfile_dir() -> PathBuf {

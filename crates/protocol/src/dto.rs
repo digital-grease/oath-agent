@@ -1178,4 +1178,10 @@ pub struct Vocabularies {
     pub rule_standing: RuleStanding,
     /// See [`ApprovalRiskLevel`].
     pub approval_risk: ApprovalRiskLevel,
+    /// See [`ScopeAnswer`]: it travels in `memory.scope_question.answered`.
+    pub scope_answer: ScopeAnswer,
+    /// See [`MemoryOutcome`].
+    pub memory_outcome: MemoryOutcome,
+    /// See [`MemoryKind`].
+    pub memory_kind: MemoryKind,
 }

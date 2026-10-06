@@ -240,6 +240,9 @@ enum MemoryCommand {
         question: oath_core::ids::MemoryScopeQuestionId,
         #[command(flatten)]
         scope: ScopeArgs,
+        /// Where the memory's vectors come from, in this process.
+        #[command(flatten)]
+        embedding: EmbeddingArgs,
     },
     /// Consolidate a session left open.
     Consolidate {
@@ -776,7 +779,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime = build_runtime(cli, run)?;
             let closed = run_then_shut_down(
                 &runtime,
-                runtime.close(oath_core::principal::LOCAL_USER, *session),
+                runtime.close(
+                    oath_core::principal::LOCAL_USER,
+                    *session,
+                    Cancellation::new(),
+                ),
             )?;
             print_closed(closed.and_then(|c| c.episode_id));
             Ok(())
@@ -797,7 +804,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => {
                     refuse_if_a_daemon_is_serving(cli)?;
                     let runtime = build_runtime(cli, run)?;
-                    let done = run_then_shut_down(&runtime, runtime.consolidate(*session))?;
+                    let done = run_then_shut_down(
+                        &runtime,
+                        runtime.consolidate(*session, Cancellation::new()),
+                    )?;
                     Response::MemoryConsolidate(oath_protocol::command::MemoryConsolidateResult {
                         consolidated: done.is_some(),
                         episode_id: done.as_ref().and_then(|d| d.episode_id),
@@ -878,7 +888,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         oath_runtime::memory::MemoryHost::new(db, writer, artifacts, clock);
                     let embedding = match command {
                         MemoryCommand::Remember { embedding, .. }
-                        | MemoryCommand::Correct { embedding, .. } => {
+                        | MemoryCommand::Correct { embedding, .. }
+                        | MemoryCommand::Answer { embedding, .. } => {
                             embedding_config(embedding, &data_dir)?
                         }
                         _ => None,
@@ -889,7 +900,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                                 .map_err(CliError::Runtime)?,
                         );
                     }
-                    memory.recover().map_err(CliError::Runtime)?;
+                    // No recovery here: it is a host's to run when it starts,
+                    // and racing a live in-process host's own records would
+                    // duplicate them (found).
                     oath_daemon::answer_memory_request(
                         &memory,
                         Some(oath_core::principal::LOCAL_USER),
@@ -1975,7 +1988,9 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
             memory_id: *memory,
             proposal_id: *proposal,
         }),
-        MemoryCommand::Answer { question, scope } => {
+        MemoryCommand::Answer {
+            question, scope, ..
+        } => {
             let answer = stated_scope(*scope).ok_or(CliError::ScopeRequired)?;
             Request::MemoryAnswerScope(MemoryAnswerScopeParams {
                 question_id: *question,

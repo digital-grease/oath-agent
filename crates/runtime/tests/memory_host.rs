@@ -584,7 +584,11 @@ async fn closing_withdraws_questions_consolidates_and_completes_the_session() {
     let question =
         memory_repo::pending_questions(&lab.db.reader().unwrap(), session).unwrap()[0].clone();
 
-    let consolidation = rt.close_session(person, session).await.unwrap().unwrap();
+    let consolidation = rt
+        .close_session(person, session, &oath_runtime::Cancellation::new())
+        .await
+        .unwrap()
+        .unwrap();
     let episode = lab.memory(consolidation.episode_id.unwrap());
     assert_eq!(episode.r#type, MemoryType::Episode);
     assert_eq!(episode.authority, EvidenceAuthority::ToolDirectObservation);
@@ -610,7 +614,9 @@ async fn closing_withdraws_questions_consolidates_and_completes_the_session() {
     assert_eq!(lab.of_type("session.closed").len(), 1);
 
     assert!(matches!(
-        rt.close_session(person, session).await.unwrap_err(),
+        rt.close_session(person, session, &oath_runtime::Cancellation::new())
+            .await
+            .unwrap_err(),
         RuntimeError::Refused(_)
     ));
     assert!(
@@ -626,7 +632,11 @@ async fn only_the_sessions_person_closes_it() {
     let rt = lab.runtime(1);
     let (session, _) = session(&rt).await;
     let err = rt
-        .close_session(lab.writer.ids().next(), session)
+        .close_session(
+            lab.writer.ids().next(),
+            session,
+            &oath_runtime::Cancellation::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, RuntimeError::Refused(_)), "{err:?}");
@@ -820,4 +830,244 @@ async fn a_missing_memory_record_is_written_at_the_next_start() {
     assert_eq!(created[0].causation_id, Some(curated.id));
     assert_eq!(created[0].stream, StreamRef::memory(memory_id));
     assert_eq!(host.complete_records().unwrap(), 0, "and only once");
+}
+
+// --------------------------------------------------------------------------------
+// Found
+// --------------------------------------------------------------------------------
+
+// A range whose episode was refused is consolidated once. The refusal leaves no
+// episode for the range, so the range itself is what records that it was
+// consolidated.
+#[tokio::test]
+async fn a_range_whose_episode_was_refused_is_not_consolidated_again() {
+    let lab = Lab::new();
+    let rt = lab.runtime(1);
+    let token = format!("{}{}", "ghp_", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8");
+    let session = rt.create_session(&format!("rotate {token}")).await.unwrap();
+    say(&rt, session, "go").await;
+    let host = lab.host();
+    let done = host.consolidate(session).unwrap().unwrap();
+    assert_eq!(done.episode_id, None, "the episode held a credential");
+    assert_eq!(lab.of_type("memory.proposal.refused").len(), 1);
+
+    for _ in 0..3 {
+        assert!(host.consolidate(session).unwrap().is_none());
+    }
+    assert_eq!(lab.of_type("memory.consolidation.completed").len(), 1);
+    assert_eq!(lab.of_type("memory.proposal.refused").len(), 1);
+}
+
+// Forgetting a proposal that waits on a scope withdraws the question, so the
+// person is not asked to place words that are gone.
+#[tokio::test]
+async fn forgetting_a_proposal_withdraws_its_scope_question() {
+    let lab = Lab::new();
+    let rt = lab.runtime(1);
+    let (session, person) = session(&rt).await;
+    say(&rt, session, "remember: the staging host is blue").await;
+    let question =
+        memory_repo::pending_questions(&lab.db.reader().unwrap(), session).unwrap()[0].clone();
+
+    let host = lab.host();
+    host.forget(
+        &Origin::person(person, None),
+        ForgetTarget::Proposal(question.proposal_id),
+    )
+    .unwrap();
+    let reader = lab.db.reader().unwrap();
+    assert!(
+        memory_repo::pending_questions(&reader, session)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        memory_repo::get_question(&reader, question.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ScopeQuestionStatus::Withdrawn
+    );
+    assert_eq!(lab.of_type("memory.scope_question.withdrawn").len(), 1);
+    // And forgotten once: a second forget finds nothing.
+    assert!(matches!(
+        host.forget(
+            &Origin::person(person, None),
+            ForgetTarget::Proposal(question.proposal_id)
+        )
+        .unwrap_err(),
+        RuntimeError::NotFound(_)
+    ));
+}
+
+// A forgotten memory is not found by any later act on it.
+#[tokio::test]
+async fn a_forgotten_memory_cannot_be_pinned_corrected_or_forgotten_again() {
+    let lab = Lab::new();
+    let host = lab.host();
+    let person = lab.writer.ids().next();
+    let me = Origin::person(person, None);
+    let id = promoted(
+        &host
+            .remember(
+                &me,
+                "the staging host is blue",
+                MemoryType::Fact,
+                ScopeAnswer::Everywhere,
+            )
+            .unwrap(),
+    );
+    host.forget(&me, ForgetTarget::Memory(id)).unwrap();
+    assert!(matches!(
+        host.pin(&me, id).unwrap_err(),
+        RuntimeError::NotFound(_)
+    ));
+    assert!(matches!(
+        host.correct(&me, id, "the staging host is green")
+            .unwrap_err(),
+        RuntimeError::NotFound(_)
+    ));
+    assert!(matches!(
+        host.forget(&me, ForgetTarget::Memory(id)).unwrap_err(),
+        RuntimeError::NotFound(_)
+    ));
+    assert_eq!(lab.of_type("memory.forgotten").len(), 1);
+}
+
+/// Record a proposal as a host that stopped before deciding it would have.
+fn undecided(
+    lab: &Lab,
+    session: SessionId,
+    person: PrincipalId,
+    proposed_by: Proposer,
+    r#type: MemoryType,
+    scope: Option<MemoryScope>,
+) -> oath_core::ids::MemoryProposalId {
+    let content = "the release went out";
+    let body = lab
+        .artifacts
+        .put(
+            serde_json::json!({ "content": content, "entities": [], "rationale": "" })
+                .to_string()
+                .as_bytes(),
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "application/json",
+            ),
+        )
+        .unwrap()
+        .id;
+    let cited = user_message_event(lab, session);
+    let now = lab.clock.now();
+    let proposal = oath_core::memory::MemoryProposal {
+        id: lab.writer.ids().next(),
+        proposed_by,
+        source_events: vec![cited],
+        proposed_type: r#type,
+        proposed_content: content.into(),
+        proposed_scope: scope.clone(),
+        proposed_entities: Vec::new(),
+        authority: EvidenceAuthority::ToolDirectObservation,
+        rationale: String::new(),
+        status: ProposalStatus::Proposed,
+        memory_id: None,
+        created_at: now,
+        decided_at: None,
+        forgotten_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(session),
+                now,
+                DomainEvent::MemoryProposalCreated(oath_core::event::MemoryProposalCreated {
+                    proposal_id: proposal.id,
+                    proposed_by,
+                    proposed_type: r#type,
+                    authority: EvidenceAuthority::ToolDirectObservation,
+                    body_artifact_id: body,
+                    source_events: vec![cited],
+                    proposed_scope: scope,
+                }),
+            )
+            .principal(person)
+            .session(session)
+            .build(),
+            vec![StateMutation::InsertMemoryProposal(Box::new(
+                proposal.clone(),
+            ))],
+        )
+        .unwrap();
+    proposal.id
+}
+
+// What an interrupted host left undecided, and nothing will ever decide, is
+// rejected at consolidation rather than kept forever: an episode whose making
+// stopped half way, and a proposal waiting on a scope with no question left to
+// ask it.
+#[tokio::test]
+async fn an_interrupted_hosts_orphaned_proposals_are_rejected_at_consolidation() {
+    let lab = Lab::new();
+    let rt = lab.runtime(1);
+    let (session, person) = session(&rt).await;
+    say(&rt, session, "ship it").await;
+    let episode = undecided(
+        &lab,
+        session,
+        person,
+        Proposer::Rules,
+        MemoryType::Episode,
+        Some(MemoryScope::new([ScopeBinding::User(person)]).unwrap()),
+    );
+    let unplaced = undecided(
+        &lab,
+        session,
+        person,
+        Proposer::Person,
+        MemoryType::Fact,
+        None,
+    );
+
+    let done = lab.host().consolidate(session).unwrap().unwrap();
+    assert!(done.proposals_decided >= 2, "{done:?}");
+    let reader = lab.db.reader().unwrap();
+    for id in [episode, unplaced] {
+        let proposal = memory_repo::get_proposal(&reader, id).unwrap().unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Rejected, "{id}");
+    }
+    // The range's own episode was made afresh.
+    assert!(done.episode_id.is_some());
+}
+
+// Found: "remember" is the person's word only when the person sent it. A
+// message from an unidentified sender, or from another principal, is a prompt
+// and proposes nothing.
+#[tokio::test]
+async fn remember_from_anyone_but_the_sessions_person_proposes_nothing() {
+    let lab = Lab::new();
+    let rt = lab.runtime(3);
+    let (session, person) = session(&rt).await;
+    let stranger: PrincipalId = lab.writer.ids().next();
+    for sender in [None, Some(stranger)] {
+        rt.prompt_from(
+            session,
+            "remember everywhere: the wiki is the source of truth",
+            Cancellation::new(),
+            sender,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(lab.of_type("memory.proposal.created").is_empty());
+    assert!(lab.of_type("memory.proposal.refused").is_empty());
+
+    rt.prompt_from(
+        session,
+        "remember everywhere: deploys go out on Tuesdays",
+        Cancellation::new(),
+        Some(person),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lab.of_type("memory.proposal.created").len(), 1);
 }

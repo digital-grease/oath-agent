@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use common::Harness;
 use oath_core::ids::SessionId;
+use oath_core::memory::ScopeBinding;
 use oath_protocol::client::{Client, ClientError};
 use oath_protocol::command::{
     MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryForgetParams, MemoryPinParams,
@@ -84,6 +85,17 @@ async fn remembering_over_the_socket_is_the_persons_and_can_be_pinned_and_forgot
     };
     assert_eq!(result.outcome, MemoryOutcome::Remembered);
     let memory_id = result.memory_id.unwrap();
+    // "Everywhere" for a person is everywhere that person works: the scope
+    // binds the connection's peer, and nothing else.
+    let memory =
+        oath_store::repository::memory::get(&open_store(&harness).reader().unwrap(), memory_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        matches!(memory.scope.bindings(), [ScopeBinding::User(_)]),
+        "{:?}",
+        memory.scope
+    );
 
     assert!(matches!(
         client
@@ -102,8 +114,8 @@ async fn remembering_over_the_socket_is_the_persons_and_can_be_pinned_and_forgot
             .unwrap(),
         Response::MemoryForget
     ));
-    // Forgotten once; a second forget is refused.
-    assert_ne!(
+    // Forgotten once; a second forget finds nothing to forget.
+    assert_eq!(
         refusal(
             client
                 .call(Request::MemoryForget(MemoryForgetParams {
@@ -112,7 +124,7 @@ async fn remembering_over_the_socket_is_the_persons_and_can_be_pinned_and_forgot
                 }))
                 .await
         ),
-        ProtocolErrorCode::UnauthorizedClient
+        ProtocolErrorCode::NotFound
     );
     harness.stop().await;
 }
@@ -132,7 +144,7 @@ async fn a_project_memory_outside_any_project_is_refused() {
             }))
             .await,
     );
-    assert_ne!(code, ProtocolErrorCode::UnauthorizedClient);
+    assert_eq!(code, ProtocolErrorCode::Conflict);
     harness.stop().await;
 }
 
@@ -169,6 +181,41 @@ async fn a_scope_question_reaches_the_snapshot_and_is_answered_over_the_socket()
             .await
             .pending_memory_questions
             .is_empty()
+    );
+    harness.stop().await;
+}
+
+// Found: a close is refused while the session is doing anything, rather than
+// queued behind the work or run beside it. A held worker lease is what a turn
+// in flight holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_busy_session_is_refused_and_closes_once_it_is_idle() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(&client, session_id, "look at the store").await;
+
+    let _busy = harness.daemon.registry().worker_for(session_id);
+    let code = refusal(
+        client
+            .call(Request::SessionClose(SessionCloseParams { session_id }))
+            .await,
+    );
+    assert_eq!(code, ProtocolErrorCode::Conflict);
+    assert_eq!(
+        snapshot(&client, session_id).await.session.status,
+        SessionState::Active
+    );
+
+    harness.daemon.registry().release(session_id);
+    let closed = client
+        .call(Request::SessionClose(SessionCloseParams { session_id }))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Response::SessionClose(_)), "{closed:?}");
+    assert_eq!(
+        snapshot(&client, session_id).await.session.status,
+        SessionState::Completed
     );
     harness.stop().await;
 }
@@ -239,15 +286,18 @@ async fn a_daemon_consolidates_a_session_left_idle_once() {
     harness.stop().await;
 }
 
-fn consolidations(harness: &Harness, session_id: SessionId) -> usize {
-    use oath_store::{EventQuery, EventStore as _};
-    let db = std::sync::Arc::new(
+fn open_store(harness: &Harness) -> std::sync::Arc<oath_store::Database> {
+    std::sync::Arc::new(
         oath_store::Database::open(oath_store::DatabaseConfig::new(
             oath_store::paths::database_path(&harness.data_dir()),
         ))
         .unwrap(),
-    );
-    oath_store::SqliteEventStore::new(db, std::sync::Arc::default())
+    )
+}
+
+fn consolidations(harness: &Harness, session_id: SessionId) -> usize {
+    use oath_store::{EventQuery, EventStore as _};
+    oath_store::SqliteEventStore::new(open_store(harness), std::sync::Arc::default())
         .read(&EventQuery::for_session(session_id))
         .unwrap()
         .iter()

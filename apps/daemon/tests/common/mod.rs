@@ -101,6 +101,19 @@ impl Harness {
         Self::build_in(self.dir, script, 256).await
     }
 
+    /// Stop this daemon, run `between` while no daemon serves, then start
+    /// another over the same directory, driven by `script`.
+    pub async fn restart_after(self, script: &str, between: impl FnOnce()) -> Self {
+        self.shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(20), self.server)
+            .await
+            .expect("the daemon wound down when it was asked to")
+            .expect("the server task did not panic");
+        drop(self.daemon);
+        between();
+        Self::build_in(self.dir, script, 256).await
+    }
+
     async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
         // Never consolidated for being idle, unless a test asks: a background
         // consolidation would add events a test counting them does not expect.

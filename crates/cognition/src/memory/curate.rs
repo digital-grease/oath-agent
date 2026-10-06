@@ -339,8 +339,30 @@ pub fn stated_in(message: &str, claim: &str) -> bool {
     if claimed.len() < 2 {
         return false;
     }
+    // A claim that turns the person's words around is not what they said:
+    // the two must agree on negation.
+    if negated(message) != negated(claim) {
+        return false;
+    }
     let found = claimed.iter().filter(|w| said.contains(*w)).count();
     found as f64 / claimed.len() as f64 >= STATED_OVERLAP
+}
+
+/// Whether a sentence negates: a negating word, or a contracted `n't`.
+fn negated(text: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "not", "no", "never", "none", "nothing", "neither", "nor", "without", "cannot",
+    ];
+    let lower = text.to_lowercase();
+    lower.contains("n't")
+        || lower.contains("n\u{2019}t")
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            NEGATIONS.contains(&w)
+                || [
+                    "dont", "doesnt", "isnt", "wont", "cant", "shouldnt", "mustnt",
+                ]
+                .contains(&w)
+        })
 }
 
 /// Words too common to show that a message states a claim.
@@ -806,6 +828,20 @@ mod tests {
         ));
         assert!(!stated_in("yes", "the cache is warm"));
         assert!(!stated_in("cache", "cache"), "one word is not a claim");
+        // Turned around, it is not what was said.
+        assert!(!stated_in(
+            "We do not deploy the service on Fridays",
+            "We deploy the service on Fridays"
+        ));
+        assert!(!stated_in(
+            "Never commit directly to the main branch",
+            "Always commit directly to the main branch"
+        ));
+        assert!(!stated_in("we don't ship on Fridays", "we ship on Fridays"));
+        assert!(stated_in(
+            "we never ship on Fridays",
+            "never ship on Fridays"
+        ));
     }
 
     #[test]

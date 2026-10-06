@@ -36,8 +36,12 @@
 //! curate it, and what they decide commits with its event; a person's
 //! "remember", command, correction, pin and forget act on their own memory; a
 //! session's close withdraws its questions, ends its kernel and processes, and
-//! consolidates it into an episode. Recall and the memory tools, embeddings and
-//! a model curator arrive.
+//! consolidates it into an episode. [`recall`] shows a model what was
+//! remembered, scoped, ranked and labelled, and records each recall;
+//! [`memory_tools`] gives the agent memory tools under `memory.read` and
+//! `memory.propose`; [`curator`] is the configured model curator, run as a host
+//! workload of its own and never past the rules; the host embeds memory with the
+//! configured source and recalls by meaning within one embedding space.
 //!
 //! # What is deliberately absent
 //!

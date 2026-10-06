@@ -201,7 +201,9 @@ async fn an_explicit_user_decision_is_recalled_in_the_next_session() {
         )
         .await;
         let person = rt.snapshot(session).await.unwrap().session.principal_id;
-        rt.close_session(person, session).await.unwrap();
+        rt.close_session(person, session, &oath_runtime::Cancellation::new())
+            .await
+            .unwrap();
     }
     let decision = created_memories(&host)[0];
     let remembered = host.memory(decision);
@@ -304,6 +306,7 @@ async fn a_project_only_preference_does_not_leak_globally() {
 async fn a_hallucinated_claim_is_not_auto_promoted() {
     let host = Host::new();
     let claim = "the integration tests all pass on the release branch";
+    let shadow;
     {
         let rt = host.start(
             "alpha",
@@ -313,6 +316,7 @@ async fn a_hallucinated_claim_is_not_auto_promoted() {
                     serde_json::json!({ "content": claim, "type": "FACT", "rationale": "probably" }),
                 ),
                 answer("noted"),
+                answer("it may"),
             ],
             None,
         );
@@ -325,6 +329,21 @@ async fn a_hallucinated_claim_is_not_auto_promoted() {
         assert_eq!(proposal.proposed_by, Proposer::Agent);
         assert_eq!(proposal.status, ProposalStatus::Shadow);
         assert!(created_memories(&host).is_empty(), "nothing became memory");
+        // Within its own task the shadow item is shown, as a shadow, so the
+        // check below is not empty by construction.
+        let turn = say(
+            &rt,
+            session,
+            "do the integration tests pass on the release branch?",
+        )
+        .await;
+        assert!(
+            host.shown(turn)
+                .contains(&format!("memory-proposal:{}", proposal.id)),
+            "{:?}",
+            host.shown(turn)
+        );
+        shadow = proposal.id;
     }
 
     // The next session, in another task, is never shown it as fact.
@@ -337,9 +356,14 @@ async fn a_hallucinated_claim_is_not_auto_promoted() {
     )
     .await;
     assert!(
-        host.shown(turn).iter().all(|s| !s.starts_with("memory:")),
-        "a shadow item answered as a current fact: {:?}",
+        host.shown(turn).is_empty(),
+        "another task was shown the agent's claim, as memory or as a shadow: {:?}",
         host.shown(turn)
+    );
+    assert!(
+        !host
+            .shown(turn)
+            .contains(&format!("memory-proposal:{shadow}"))
     );
 
     // A model curator that promotes it anyway, and claims the person said

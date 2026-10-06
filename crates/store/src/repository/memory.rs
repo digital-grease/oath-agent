@@ -309,6 +309,23 @@ pub(crate) fn add_evidence(
     confidence: Option<UnitInterval>,
 ) -> StoreResult<()> {
     let id = memory_id.to_string();
+    // A forgotten memory takes no new evidence: a merge that raced the forget
+    // fails, and its proposal stays undecided.
+    let forgotten: Option<Option<String>> = tx
+        .query_row(
+            "SELECT forgotten_at FROM memories WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(Some(_)) = forgotten {
+        return Err(StoreError::InvalidTransition {
+            entity: MEMORY,
+            id,
+            actual: "forgotten".to_owned(),
+            target: "new evidence, which a forgotten memory takes none of",
+        });
+    }
     for edge in evidence {
         if edge.memory_id != memory_id {
             return Err(StoreError::Domain(oath_core::DomainError::Malformed {
@@ -803,10 +820,16 @@ pub fn put_vector(
     vector: &[f32],
 ) -> StoreResult<()> {
     let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // Only for what is still there: a forget that committed while this
+    // vector was being computed must not have it written back.
     db.writer()
         .execute(
             "INSERT OR REPLACE INTO memory_vectors (owner_kind, owner_id, space_id, vector)
-             VALUES (?1, ?2, ?3, ?4)",
+             SELECT ?1, ?2, ?3, ?4
+             WHERE (?1 = 'MEMORY' AND EXISTS (SELECT 1 FROM memories
+                                              WHERE id = ?2 AND forgotten_at IS NULL))
+                OR (?1 = 'PROPOSAL' AND EXISTS (SELECT 1 FROM memory_proposals
+                                                WHERE id = ?2 AND forgotten_at IS NULL))",
             params![owner.kind(), owner.id(), space.to_string(), bytes],
         )
         .map(|_| ())
@@ -1558,8 +1581,9 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
 }
 
 /// The first and last events of a session's own work, for consolidation:
-/// memory's own events and the session's close are left out, so that
-/// consolidating, recalling or closing does not lengthen the range a later
+/// memory's own events, the session's close, and a host workload's model
+/// calls (a curator's, with no turn) are left out, so that consolidating,
+/// recalling, curating or closing does not lengthen the range a later
 /// consolidation sees.
 ///
 /// # Errors
@@ -1575,6 +1599,7 @@ pub fn work_range(
                 &format!(
                     "SELECT id FROM events
                      WHERE session_id = ?1 AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
+                       AND NOT (turn_id IS NULL AND (type LIKE 'context.%' OR type LIKE 'inference.%'))
                      ORDER BY global_seq {order} LIMIT 1"
                 ),
                 [session.to_string()],
@@ -1736,6 +1761,8 @@ pub fn last_work(connection: &Connection) -> StoreResult<Vec<(SessionId, Timesta
     let mut statement = connection.prepare(
         "SELECT s.id, (SELECT e.recorded_at FROM events e
                        WHERE e.session_id = s.id AND e.type NOT LIKE 'memory.%'
+                         AND NOT (e.turn_id IS NULL
+                                  AND (e.type LIKE 'context.%' OR e.type LIKE 'inference.%'))
                          AND e.type <> 'session.closed'
                        ORDER BY e.global_seq DESC LIMIT 1)
          FROM sessions s WHERE s.status = 'ACTIVE' ORDER BY s.id",
@@ -1799,8 +1826,9 @@ pub fn latest_user_message(
 }
 
 /// The events that ended the operations named, in `session`: what an agent's
-/// proposal cites as a tool's observation. An operation not of the session
-/// is left out.
+/// proposal cites as a tool's observation. An operation not of the session is
+/// left out, and so is one of the memory tools': recalling a claim is not
+/// observing it, and adds no family.
 ///
 /// # Errors
 ///
@@ -1811,10 +1839,11 @@ pub fn operation_outcomes(
     operations: &[oath_core::ids::OperationId],
 ) -> StoreResult<Vec<EventId>> {
     let mut statement = connection.prepare(
-        "SELECT id FROM events
-         WHERE stream_kind = ?1 AND stream_id = ?2 AND session_id = ?3
-           AND type IN ('operation.completed', 'operation.failed')
-         ORDER BY global_seq DESC LIMIT 1",
+        "SELECT e.id FROM events e JOIN operations o ON o.id = e.stream_id
+         WHERE e.stream_kind = ?1 AND e.stream_id = ?2 AND e.session_id = ?3
+           AND e.type IN ('operation.completed', 'operation.failed')
+           AND o.kind NOT LIKE 'memory.%'
+         ORDER BY e.global_seq DESC LIMIT 1",
     )?;
     let mut out = Vec::new();
     for operation in operations {
@@ -1874,4 +1903,67 @@ pub fn live_contents(connection: &Connection) -> StoreResult<Vec<(MemoryId, Stri
         ));
     }
     Ok(out)
+}
+
+/// As [`search_text`], among `allowed` owners only, so a recall's lexical
+/// channel ranks and caps within its scope rather than across the host.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn search_text_within(
+    connection: &Connection,
+    query: &str,
+    allowed: &std::collections::HashSet<IndexOwner>,
+    limit: usize,
+) -> StoreResult<Vec<(IndexOwner, f64)>> {
+    let Some(expression) = fts_expression(query) else {
+        return Ok(Vec::new());
+    };
+    if allowed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare(
+        "SELECT owner_kind, owner_id, bm25(memory_fts) FROM memory_fts
+         WHERE memory_fts MATCH ?1 ORDER BY bm25(memory_fts)",
+    )?;
+    let mut rows = statement.query([expression])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = column(row, 0)?;
+        let id: String = column(row, 1)?;
+        let owner = IndexOwner::from_parts(&kind, &id)?;
+        if allowed.contains(&owner) {
+            out.push((owner, column(row, 2)?));
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a consolidation of `session` through `last` has completed, with
+/// or without an episode: what makes consolidating a range again do nothing,
+/// even when its episode was refused.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn consolidated_through(
+    connection: &Connection,
+    session: SessionId,
+    last: EventId,
+) -> StoreResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM events
+             WHERE session_id = ?1 AND type = 'memory.consolidation.completed'
+               AND json_extract(payload, '$.last_event_id') = ?2
+             LIMIT 1",
+            params![session.to_string(), last.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
