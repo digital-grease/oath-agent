@@ -202,6 +202,7 @@ impl<'a> Compiler<'a> {
                 context_authority: fragment.context_authority,
                 evidence_authority: fragment.evidence_authority,
                 freshness: fragment.freshness.clone(),
+                priority: Some(fragment.priority),
             });
             messages.push(SemanticMessage {
                 role: fragment.semantic_role,
@@ -257,6 +258,9 @@ impl<'a> Compiler<'a> {
                 // Every candidate this loop leaves out is pushed above; nothing
                 // samples the list, so it is the whole of what was dropped.
                 excluded_candidates_coverage: CandidateCoverage::Complete,
+                // No cap on optional fragments yet; budgeting sets one and
+                // records it here.
+                optional_budget: None,
                 created_at: now,
             },
             context: SemanticContext::new(manifest_id, messages),

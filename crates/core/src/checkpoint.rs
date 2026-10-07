@@ -1,4 +1,4 @@
-//! Historical position and runtime checkpoints.
+//! Historical position, context checkpoints and runtime checkpoints.
 //!
 //! (`LOCKED`, amended by `adr/ -ledger-cursor.md`): a historical position is a
 //! [`LedgerCursor`], never a per-stream sequence.
@@ -6,7 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::event::GlobalSeq;
-use crate::ids::{ArtifactId, EventId, SessionId, WorkspaceId};
+use crate::ids::{
+    AgentId, ArtifactId, ContextCheckpointId, EventId, MemoryId, OperationId, ProcessId, SessionId,
+    TaskId, TurnId, WorkspaceId,
+};
 use crate::time::Timestamp;
 
 /// A position in committed history.
@@ -64,7 +67,7 @@ pub struct RuntimeCheckpoint {
     /// The task-state version current at that position.
     pub task_state_version: Option<u64>,
     /// A context checkpoint, when one was written.
-    pub context_checkpoint_id: Option<ArtifactId>,
+    pub context_checkpoint_id: Option<ContextCheckpointId>,
     /// A workspace snapshot, when one was taken.
     pub workspace_snapshot_ref: Option<WorkspaceId>,
     /// How far memory consolidation had reached.
@@ -78,6 +81,87 @@ pub struct RuntimeCheckpoint {
     pub kernel_snapshot_artifact: Option<ArtifactId>,
     /// When the checkpoint was taken.
     pub created_at: Timestamp,
+}
+
+/// What compaction leaves in a model's context in place of the history it
+/// pages out.
+///
+/// Navigation, not evidence: the events it covers stay where they are, and the
+/// records it was assembled from remain what is true. It is assembled from
+/// canonical records by the host, never written by a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextCheckpoint {
+    /// Stable identity.
+    pub id: ContextCheckpointId,
+    /// The session whose history it covers.
+    pub session_id: SessionId,
+    /// The task of the turn whose compilation made it.
+    pub task_id: Option<TaskId>,
+    /// The agent of that turn.
+    pub agent_id: Option<AgentId>,
+    /// That turn.
+    pub turn_id: Option<TurnId>,
+    /// A session's checkpoints counted from 1.
+    pub sequence: u32,
+    /// The checkpoint before, absent only for the first.
+    pub parent_checkpoint_id: Option<ContextCheckpointId>,
+    /// The cut it covers: the session's events from its start through here.
+    /// A historical position, so a cursor.
+    pub covered_through: LedgerCursor,
+    /// Its [`CheckpointBody`], stored as an artifact.
+    pub body_artifact_id: ArtifactId,
+    /// When it was made.
+    pub created_at: Timestamp,
+}
+
+/// What a [`ContextCheckpoint`] holds.
+///
+/// Identities rather than copies of what was said or printed: a request and a
+/// failure are named by their event and operation, and their words are read
+/// from the ledger when the checkpoint is rendered, so purging the history a
+/// checkpoint covers leaves it nothing of its own to purge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CheckpointBody {
+    /// The task's objective.
+    pub goal: String,
+    /// The task's status and current step.
+    pub current_state: String,
+    /// What the task records as done, and each finished turn's outcome.
+    pub completed_work: Vec<String>,
+    /// The `DECISION` memories the session's proposals became.
+    pub accepted_decisions: Vec<MemoryId>,
+    /// The contract's constraints and the active runtime constraints.
+    pub active_constraints: Vec<String>,
+    /// Paths the session's operations wrote, created, deleted or renamed.
+    pub files_changed: Vec<String>,
+    /// Failed operations in the range.
+    pub known_failures: Vec<OperationId>,
+    /// `TaskState.unresolved`, in place "unresolved hypotheses", which places
+    /// in agent working memory.
+    pub unresolved: Vec<String>,
+    /// Plan steps not completed, and the task's current work.
+    pub pending_work: Vec<String>,
+    /// The person's messages in the range.
+    pub requests: Vec<EventId>,
+    /// Operations and processes the range produced.
+    pub important_identifiers: Vec<CheckpointHandle>,
+    /// Other memories recalled or made in the range.
+    pub memory_refs: Vec<MemoryId>,
+    /// Artifacts the range stored.
+    pub artifact_refs: Vec<ArtifactId>,
+}
+
+/// A handle a checkpoint names so it can be found again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", content = "id", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CheckpointHandle {
+    /// An operation.
+    Operation(OperationId),
+    /// A host-supervised process.
+    Process(ProcessId),
 }
 
 #[cfg(test)]

@@ -70,6 +70,12 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::SessionClosed(oath_core::event::SessionClosed {
             session_id: SessionId::generate(),
         }),
+        DomainEvent::ContextCheckpointCreated(oath_core::event::ContextCheckpointCreated {
+            checkpoint_id: oath_core::ids::ContextCheckpointId::generate(),
+            sequence: 1,
+            covered_through_event_id: oath_core::ids::EventId::generate(),
+            body_artifact_id: oath_core::ids::ArtifactId::generate(),
+        }),
         DomainEvent::MemoryScopeQuestionRaised(oath_core::event::MemoryScopeQuestionRaised {
             question_id: oath_core::ids::MemoryScopeQuestionId::generate(),
             proposal_id: oath_core::ids::MemoryProposalId::generate(),

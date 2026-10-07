@@ -352,6 +352,11 @@ define_id!(
     ContextManifestId => "manifest"
 );
 define_id!(
+    /// What compaction leaves in a model's context in place of the history it
+    /// pages out.
+    ContextCheckpointId => "ccheckpoint"
+);
+define_id!(
     /// One candidate unit of compiled context.
     ContextFragmentId => "fragment"
 );

@@ -200,6 +200,8 @@ pub enum StateMutation {
     InsertRouteDecision(Box<oath_core::inference::RouteDecision>),
     /// Record a compiled context manifest.
     InsertContextManifest(Box<oath_core::context::ContextManifest>),
+    /// Record a context checkpoint. Commits with `context.checkpoint.created`.
+    InsertContextCheckpoint(Box<oath_core::checkpoint::ContextCheckpoint>),
     /// Record a model invocation.
     InsertInferenceInvocation(Box<oath_core::inference::InferenceInvocation>),
     /// Close a model invocation.
@@ -797,8 +799,9 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, changeset, constraint, grant, inference, kernel, memory, operation,
-        policy, principal, process, projection, sandbox, session, task, trust, workspace,
+        agent, approval, changeset, constraint, context, grant, inference, kernel, memory,
+        operation, policy, principal, process, projection, sandbox, session, task, trust,
+        workspace,
     };
 
     match mutation {
@@ -1063,6 +1066,7 @@ fn apply_mutation(
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,
+        StateMutation::InsertContextCheckpoint(c) => context::insert(tx, c)?,
         StateMutation::InsertInferenceInvocation(i) => inference::insert_invocation(tx, i)?,
         StateMutation::CompleteInferenceInvocation {
             invocation_id,

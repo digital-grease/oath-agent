@@ -14,8 +14,8 @@ use common::{Bootstrap, Harness};
 use oath_core::artifact::{ArtifactContentState, ArtifactKind};
 use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
-    CandidateCoverage, ContextAuthority, ContextDemand, ContextManifest, ExcludedCandidate,
-    Fidelity, FragmentKind, Freshness, SelectedFragment, SemanticRole,
+    CandidateCoverage, ContextAuthority, ContextDemand, ContextManifest, ContextPriority,
+    ExcludedCandidate, Fidelity, FragmentKind, Freshness, SelectedFragment, SemanticRole,
 };
 use oath_core::event::{
     ContextCompiled, ContextDemandPlanned, DomainEvent, EventEnvelope, GlobalSeq,
@@ -138,6 +138,7 @@ fn a_manifest(
                 context_authority: ContextAuthority::AdminSystemPolicy,
                 evidence_authority: None,
                 freshness: Freshness::Static,
+                priority: Some(ContextPriority::Policy),
             },
             SelectedFragment {
                 fragment_id: h.world.next_id(),
@@ -152,6 +153,7 @@ fn a_manifest(
                 freshness: Freshness::SourceHash {
                     hash: "blake3:aa".into(),
                 },
+                priority: Some(ContextPriority::WorkingSet),
             },
         ],
         excluded_candidates: vec![ExcludedCandidate {
@@ -160,6 +162,7 @@ fn a_manifest(
             reason: "below the input budget cut line at P5".into(),
         }],
         excluded_candidates_coverage: CandidateCoverage::Complete,
+        optional_budget: Some(24_000),
         created_at: h.now(),
     }
 }

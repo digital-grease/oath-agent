@@ -107,6 +107,8 @@ pub enum PublicEvent {
     MemoryScopeQuestionAnswered,
     /// Or the question ended unanswered.
     MemoryScopeQuestionWithdrawn,
+    /// A session's context was compacted.
+    ContextCheckpointCreated,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -150,6 +152,7 @@ impl PublicEvent {
             Self::MemoryScopeQuestionRaised => "memory.scope_question.raised",
             Self::MemoryScopeQuestionAnswered => "memory.scope_question.answered",
             Self::MemoryScopeQuestionWithdrawn => "memory.scope_question.withdrawn",
+            Self::ContextCheckpointCreated => "context.checkpoint.created",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -184,6 +187,7 @@ impl PublicEvent {
         Self::MemoryScopeQuestionRaised,
         Self::MemoryScopeQuestionAnswered,
         Self::MemoryScopeQuestionWithdrawn,
+        Self::ContextCheckpointCreated,
     ];
 }
 
@@ -264,9 +268,7 @@ pub const WITHHELD: &[&str] = &[
     // Fragment counts, an input budget and an output reserve: the context
     // compiler's working numbers. The intended path for this material is
     // `context.inspect`, on request, where redaction can apply; pushing it
-    // unasked would route around that. Note that `context.inspect` answers
-    // `NOT_IMPLEMENTED`, so today the material is not reachable by a client at
-    // all. That is a gap in the request path, not a reason to push it unasked.
+    // unasked would route around that, serves `context.inspect`.
     "context.compiled",
     // Names the selected model and, more to the point, the selected deployment.
     // A deployment identifier is infrastructure: which endpoint in which region
@@ -440,6 +442,11 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::MemoryScopeQuestionWithdrawn(_) => {
             Some(PublicEvent::MemoryScopeQuestionWithdrawn)
         }
+        // ── Compaction ──────────────────────────────────────────────────────
+        // Exposed: a client can show that a session's context was compacted.
+        // The event names the checkpoint, its sequence and the event it covers
+        // through; the body stays an artifact.
+        DomainEvent::ContextCheckpointCreated(_) => Some(PublicEvent::ContextCheckpointCreated),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

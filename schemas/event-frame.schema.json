@@ -94,7 +94,8 @@
         "session.closed",
         "memory.scope_question.raised",
         "memory.scope_question.answered",
-        "memory.scope_question.withdrawn"
+        "memory.scope_question.withdrawn",
+        "context.checkpoint.created"
       ]
     },
     "SessionId": {

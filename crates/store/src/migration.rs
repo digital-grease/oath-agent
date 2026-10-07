@@ -118,6 +118,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0014_memory_and_host_workloads.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 15,
+        name: "context_checkpoints",
+        sql: include_str!("migrations/0015_context_checkpoints.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

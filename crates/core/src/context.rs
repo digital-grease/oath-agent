@@ -348,6 +348,11 @@ pub struct SelectedFragment {
     pub evidence_authority: Option<EvidenceAuthority>,
     /// Whether it was current at compilation time.
     pub freshness: Freshness,
+    /// The class it was, so a manifest says it without parsing
+    /// [`Self::reason`]. Absent from manifests written; a compiler writing
+    /// today always states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ContextPriority>,
 }
 
 /// A candidate the compiler considered and rejected.
@@ -433,6 +438,11 @@ pub struct ContextManifest {
     /// Whether [`Self::excluded_candidates`] is the whole of what was left out.
     #[serde(default)]
     pub excluded_candidates_coverage: CandidateCoverage,
+    /// The most the compiler would spend on optional fragments, P3 to P6, in
+    /// this compilation. The number is provisional, so the manifest records the
+    /// one it was compiled under; absent from manifests written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_budget: Option<u64>,
     /// When the compilation happened.
     pub created_at: Timestamp,
 }

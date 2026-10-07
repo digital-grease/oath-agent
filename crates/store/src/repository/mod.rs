@@ -20,6 +20,7 @@ pub mod agent;
 pub mod approval;
 pub mod changeset;
 pub mod constraint;
+pub mod context;
 pub mod grant;
 pub mod inference;
 pub mod kernel;

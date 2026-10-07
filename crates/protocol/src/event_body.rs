@@ -143,6 +143,13 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::MemoryScopeQuestionWithdrawn(withdrawn) => Some(json!({
             "question_id": withdrawn.question_id,
         })),
+        // That compaction happened, and how far it reaches; not what the
+        // checkpoint holds, which a client reads through `context.inspect`.
+        DomainEvent::ContextCheckpointCreated(created) => Some(json!({
+            "checkpoint_id": created.checkpoint_id,
+            "sequence": created.sequence,
+            "covered_through_event_id": created.covered_through_event_id,
+        })),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.
         _ => None,

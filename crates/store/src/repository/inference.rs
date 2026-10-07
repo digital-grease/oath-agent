@@ -328,7 +328,7 @@ const MANIFEST_COLUMNS: &str = "id, session_id, turn_id, agent_id, task_id, \
                                 context_demand_id, route_decision_id, \
                                 model_constraints_fingerprint, context_limit, input_budget, \
                                 output_reserve, selected_fragments, excluded_candidates, \
-                                created_at, excluded_candidates_coverage";
+                                created_at, excluded_candidates_coverage, optional_budget";
 
 /// Insert a context manifest.
 ///
@@ -346,8 +346,8 @@ pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) 
                                         model_constraints_fingerprint, context_limit,
                                         input_budget, output_reserve, selected_fragments,
                                         excluded_candidates, created_at,
-                                        excluded_candidates_coverage)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                        excluded_candidates_coverage, optional_budget)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             manifest.id.to_string(),
             manifest.session_id.to_string(),
@@ -375,6 +375,10 @@ pub(crate) fn insert_manifest(tx: &Transaction<'_>, manifest: &ContextManifest) 
             )?,
             manifest.created_at.to_rfc3339(),
             enum_to_sql(&manifest.excluded_candidates_coverage)?,
+            manifest
+                .optional_budget
+                .map(|budget| u64_to_sql(MANIFEST_TABLE, "optional_budget", budget))
+                .transpose()?,
         ],
     );
     match result {
@@ -469,6 +473,9 @@ fn manifest_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextManifest> {
             "excluded_candidates_coverage",
             &column::<String>(row, 14)?,
         )?,
+        optional_budget: column::<Option<i64>>(row, 15)?
+            .map(|budget| u64_from_sql(MANIFEST_TABLE, "optional_budget", budget))
+            .transpose()?,
         created_at: timestamp_from_sql(MANIFEST_TABLE, "created_at", &column::<String>(row, 13)?)?,
     })
 }

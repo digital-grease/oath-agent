@@ -25,10 +25,10 @@ use crate::capability::{
     PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceScope,
 };
 use crate::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextDemandId, ContextManifestId,
-    DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, KernelId, KernelSnapshotId,
-    ModelId, OperationId, PolicyRuleId, PrincipalId, ProcessId, PublishJournalId, RouteDecisionId,
-    SandboxId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
+    AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextCheckpointId, ContextDemandId,
+    ContextManifestId, DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, KernelId,
+    KernelSnapshotId, ModelId, OperationId, PolicyRuleId, PrincipalId, ProcessId, PublishJournalId,
+    RouteDecisionId, SandboxId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
@@ -238,6 +238,26 @@ pub struct ContextCompiled {
     pub input_budget: u64,
     /// Tokens held back for output.
     pub output_reserve: u64,
+}
+
+/// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
+/// in place of the history it paged out.
+///
+/// Names the checkpoint and carries no body: the body is an artifact, and its
+/// words are read from the ledger when it is rendered. The covered cut is a
+/// cursor in the record; the event carries its event identity only, since a
+/// `global_seq` is not a value to publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextCheckpointCreated {
+    /// The checkpoint.
+    pub checkpoint_id: ContextCheckpointId,
+    /// Its place in the session's checkpoints, from 1.
+    pub sequence: u32,
+    /// The last event it covers.
+    pub covered_through_event_id: EventId,
+    /// Its body.
+    pub body_artifact_id: ArtifactId,
 }
 
 /// A model invocation began.
@@ -1498,6 +1518,9 @@ pub enum DomainEvent {
     /// See [`SessionClosed`].
     #[serde(rename = "session.closed")]
     SessionClosed(SessionClosed),
+    /// See [`ContextCheckpointCreated`].
+    #[serde(rename = "context.checkpoint.created")]
+    ContextCheckpointCreated(ContextCheckpointCreated),
 }
 
 impl DomainEvent {
@@ -1587,6 +1610,7 @@ impl DomainEvent {
             Self::EmbeddingSpaceCreated(_) => "memory.embedding_space.created",
             Self::MemoryIndexRebuilt(_) => "memory.index.rebuilt",
             Self::SessionClosed(_) => "session.closed",
+            Self::ContextCheckpointCreated(_) => "context.checkpoint.created",
         }
     }
 
@@ -1625,6 +1649,7 @@ impl DomainEvent {
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryCreated(e) => return vec![e.body_artifact_id],
+            Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryRecalled(e) => return e.candidates_artifact_id.into_iter().collect(),
             Self::ChangeSetCreated(e) => {
                 return std::iter::once(e.diff_artifact_id)
@@ -2091,6 +2116,12 @@ mod tests {
             DomainEvent::SessionClosed(SessionClosed {
                 session_id: SessionId::generate(),
             }),
+            DomainEvent::ContextCheckpointCreated(ContextCheckpointCreated {
+                checkpoint_id: ContextCheckpointId::generate(),
+                sequence: 1,
+                covered_through_event_id: EventId::generate(),
+                body_artifact_id: ArtifactId::generate(),
+            }),
         ]
     }
 
@@ -2194,11 +2225,12 @@ mod tests {
                 DomainEvent::EmbeddingSpaceCreated(_) => 67,
                 DomainEvent::MemoryIndexRebuilt(_) => 68,
                 DomainEvent::SessionClosed(_) => 69,
+                DomainEvent::ContextCheckpointCreated(_) => 70,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 70);
+        assert_eq!(listed.len(), 71);
     }
 
     #[test]
@@ -2223,8 +2255,9 @@ mod tests {
         // broker-decision, operation-authorization, process, sandbox and
         // structured-output rows now writes, and the ten workspace, change-set,
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
-        // kernel rows, and the twenty-one memory and session-close rows.
-        assert_eq!(all_variants().len(), 70);
+        // kernel rows, the twenty-one memory and session-close rows context
+        // checkpoint.
+        assert_eq!(all_variants().len(), 71);
     }
 
     #[test]
@@ -2271,6 +2304,7 @@ mod tests {
                 "changeset.publish.started",
                 "changeset.published",
                 "changeset.rejected",
+                "context.checkpoint.created",
                 "context.compilation.started",
                 "context.compiled",
                 "context.demand.planned",
