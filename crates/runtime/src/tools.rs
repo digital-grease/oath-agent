@@ -134,6 +134,11 @@ pub struct ToolCatalog {
     /// Where a process's full output is read back from, host side, so its
     /// observation is extracted from the whole and not its head.
     output: Option<Arc<dyn oath_store::artifact::ArtifactStore>>,
+    /// History's authority and the ledger it reads.
+    history: Option<(
+        Arc<dyn oath_execution::capability::history::HistoryCapability>,
+        crate::history_tools::History,
+    )>,
     /// Memory's authority and its host, when the host keeps memory.
     memory: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -154,8 +159,27 @@ impl ToolCatalog {
             process,
             artifacts,
             output: None,
+            history: None,
             memory: None,
         }
+    }
+
+    /// The same catalogue, with the `history.*` tools, authorized by
+    /// `capability` and reading `history`.
+    #[must_use]
+    pub fn with_history(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::history::HistoryCapability>,
+        history: crate::history_tools::History,
+    ) -> Self {
+        self.history = Some((capability, history));
+        self
+    }
+
+    /// Whether this catalogue offers the `history.*` tools.
+    #[must_use]
+    pub const fn offers_history(&self) -> bool {
+        self.history.is_some()
     }
 
     /// The same catalogue, reading a process's full output back from `store`
@@ -677,6 +701,22 @@ impl ToolCatalog {
                             PreparedRequest::Python(request),
                         ))
                     }),
+                name if name.starts_with("history.") => {
+                    match (
+                        &self.history,
+                        crate::history_tools::HistoryToolRequest::parse(name, &call.arguments),
+                    ) {
+                        (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
+                            Ok((
+                                capability.authorize_read(context)?,
+                                PreparedRequest::History(request),
+                            ))
+                        }),
+                        _ => Err(CapabilityError::UnsupportedOperation {
+                            detail: format!("`{name}` is not a tool this host offers"),
+                        }),
+                    }
+                }
                 name if name.starts_with("memory.") => {
                     match (
                         &self.memory,
@@ -951,6 +991,14 @@ impl ToolCatalog {
                     detail: "this host keeps no memory".to_owned(),
                 }),
             },
+            PreparedRequest::History(request) => match &self.history {
+                Some((_, history)) => history
+                    .run_tool(&authorization, &request)
+                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host offers no history tools".to_owned(),
+                }),
+            },
             PreparedRequest::Python(_) => Err(CapabilityError::UnsupportedOperation {
                 detail: "`python.execute` runs in the session's kernel, which the loop holds"
                     .to_owned(),
@@ -1158,6 +1206,7 @@ enum PreparedRequest {
     ArtifactSearch(ArtifactSearchRequest),
     Python(PythonRequest),
     Memory(crate::memory_tools::MemoryToolRequest),
+    History(crate::history_tools::HistoryToolRequest),
 }
 
 /// The outcome of a call that could not complete.
@@ -1246,7 +1295,8 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         // A read has no side effect at all.
         "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search"
         | "process.read" | "process.status" | "memory.search" | "memory.get" | "memory.related"
-        | "memory.history" | "memory.as_of" | "memory.why" => RecoveryStrategy::SafeRetry,
+        | "memory.history" | "memory.as_of" | "memory.why" | "history.search" | "history.read"
+        | "history.event" => RecoveryStrategy::SafeRetry,
         // A staged local mutation with content hashes to reconcile against,
         // which is precisely what this strategy names.
         "patch" => RecoveryStrategy::JournalReconcile,

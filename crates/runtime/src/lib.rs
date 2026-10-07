@@ -73,6 +73,7 @@ pub mod config;
 pub mod curator;
 pub mod error;
 pub mod eval;
+pub mod history_tools;
 pub mod host_commands;
 pub mod kernels;
 pub mod memory;

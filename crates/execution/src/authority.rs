@@ -94,6 +94,8 @@ impl SupportedCapabilities {
             // The memory tools and proposing.
             "memory.read",
             "memory.propose",
+            // Paging a session's own history in.
+            "history.read",
         ])
     }
 

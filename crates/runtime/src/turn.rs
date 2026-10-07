@@ -1599,6 +1599,9 @@ impl TurnRunner<'_> {
         if self.memory.is_some() {
             tools.extend(ToolCatalog::memory_descriptors());
         }
+        if self.catalog.offers_history() {
+            tools.extend(crate::history_tools::descriptors());
+        }
         tools
     }
 

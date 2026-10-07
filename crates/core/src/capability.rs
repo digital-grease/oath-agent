@@ -46,6 +46,8 @@ pub enum CapabilityNamespace {
     Workspace,
     /// Reading and exporting artifacts.
     Artifact,
+    /// Paging a session's own history back. A new namespace to be decided.
+    History,
     /// Host-level runtime control.
     Host,
     /// Physical device access.
@@ -68,6 +70,7 @@ impl CapabilityNamespace {
             Self::Agents => "agents",
             Self::Workspace => "workspace",
             Self::Artifact => "artifact",
+            Self::History => "history",
             Self::Host => "host",
             Self::Device => "device",
             Self::Resource => "resource",
@@ -87,6 +90,7 @@ impl CapabilityNamespace {
             Self::Agents,
             Self::Workspace,
             Self::Artifact,
+            Self::History,
             Self::Host,
             Self::Device,
             Self::Resource,

@@ -181,7 +181,7 @@ impl Observation {
     }
 
     /// A memory tool's result by the memories it named, never their words.
-    fn by_identity(&self) -> String {
+    pub(crate) fn by_identity(&self) -> String {
         let mut named: Vec<&str> = Vec::new();
         for word in self
             .text

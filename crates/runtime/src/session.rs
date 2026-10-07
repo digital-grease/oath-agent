@@ -887,6 +887,14 @@ impl InProcessSessionRuntime {
             )),
         )
         .with_output_store(Arc::clone(&self.artifacts))
+        .with_history(
+            Arc::new(oath_execution::capability::history::BrokeredHistory::new(
+                broker.clone(),
+            )),
+            crate::history_tools::History::new(Arc::new(SqliteEventStore::from_writer(
+                &self.writer,
+            ))),
+        )
         .with_memory(
             Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
                 broker,

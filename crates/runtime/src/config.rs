@@ -242,6 +242,7 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         "artifact.read",
         "memory.read",
         "memory.propose",
+        "history.read",
     ]
 }
 
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 11);
+        assert_eq!(config.granted_capabilities.len(), 12);
         // Every namespace the tools reach, and nothing else: no network, no
         // secrets, no agents.
         for capability in &config.granted_capabilities {
@@ -307,6 +308,7 @@ mod tests {
                     | oath_core::capability::CapabilityNamespace::Process
                     | oath_core::capability::CapabilityNamespace::Artifact
                     | oath_core::capability::CapabilityNamespace::Memory
+                    | oath_core::capability::CapabilityNamespace::History
             ));
         }
         // Of memory, only reading and proposing: curating, pinning, deleting
