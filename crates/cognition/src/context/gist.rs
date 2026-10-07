@@ -21,7 +21,16 @@ pub const FAILURE_WORDS: &[&str] = &[
 ];
 
 /// Lines of context kept on each side of a failure-looking line.
+///
+/// **Provisional**: enough to show what led to a failure and what followed it,
+/// few enough that several failures fit one observation.
 pub const FAILURE_CONTEXT_LINES: usize = 2;
+
+/// The longest a line of a bounded rendering may be, in bytes.
+///
+/// **Provisional**: one minified or progress-bar line can be megabytes, and
+/// must not fill an observation by itself.
+pub const LINE_BYTES: usize = 240;
 
 /// The most lines the failure section keeps. **Provisional**.
 pub const MAX_FAILURE_LINES: usize = 40;
@@ -81,6 +90,71 @@ impl Extract {
         }
         out
     }
+}
+
+impl Extract {
+    /// The failure section and the tail within `budget` bytes: the tail
+    /// first, since it says how the run ended, then as many failure lines as
+    /// still fit, in order, each line clipped at [`LINE_BYTES`], saying how
+    /// many were left out.
+    #[must_use]
+    pub fn relevant_within(&self, budget: usize) -> String {
+        let mut tail = String::new();
+        if !self.tail.is_empty() {
+            let mut lines: Vec<String> = self
+                .tail
+                .iter()
+                .map(|(number, line)| format!("{number:>6}  {}\n", clip(line)))
+                .collect();
+            let header = "last lines:\n";
+            while !lines.is_empty()
+                && header.len() + lines.iter().map(String::len).sum::<usize>() > budget
+            {
+                lines.remove(0);
+            }
+            if !lines.is_empty() {
+                tail.push_str(header);
+                tail.extend(lines);
+            }
+        }
+        let room = budget.saturating_sub(tail.len());
+        let mut failures = String::new();
+        if !self.failures.is_empty() {
+            let header = format!("{} failure-looking line(s):\n", self.failure_count);
+            if header.len() < room {
+                failures.push_str(&header);
+                let mut shown = 0;
+                for entry in &self.failures {
+                    let line = match entry {
+                        Some((number, line)) => format!("{number:>6}  {}\n", clip(line)),
+                        None => "     …\n".to_owned(),
+                    };
+                    // Room for the line, and for saying more were left out.
+                    if failures.len() + line.len() + 32 > room {
+                        let left = self.failures.iter().flatten().count() - shown;
+                        failures.push_str(&format!("     … {left} more line(s)\n"));
+                        break;
+                    }
+                    if entry.is_some() {
+                        shown += 1;
+                    }
+                    failures.push_str(&line);
+                }
+            }
+        }
+        failures + &tail
+    }
+}
+
+fn clip(line: &str) -> String {
+    if line.len() <= LINE_BYTES {
+        return line.to_owned();
+    }
+    let mut end = LINE_BYTES;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
 }
 
 /// Whether a line looks like a failure.
@@ -178,6 +252,30 @@ mod tests {
         let extract = extract(&log);
         assert_eq!(extract.failure_count, 1_000);
         assert_eq!(extract.failures.iter().flatten().count(), MAX_FAILURE_LINES);
+    }
+
+    // Within a budget the tail is kept first and failure lines fill what is
+    // left, saying how many were left out; a giant line is clipped.
+    #[test]
+    fn a_bounded_rendering_keeps_the_tail_and_says_what_it_left_out() {
+        let mut log: Vec<String> = (1..=3_000).map(|i| format!("line {i} ok")).collect();
+        for i in (100..2_900).step_by(100) {
+            log[i] = format!(
+                "error[E0308]: mismatched types in module_{i} {}",
+                "x".repeat(80)
+            );
+        }
+        log.push(format!("progress {}", "#".repeat(10_000)));
+        log.push("error: could not compile `app`".to_owned());
+        let extract = extract(&log.join("\n"));
+        let rendered = extract.relevant_within(1_200);
+        assert!(rendered.len() <= 1_200, "{}", rendered.len());
+        assert!(rendered.contains("could not compile"), "{rendered}");
+        assert!(rendered.contains("more line(s)"), "{rendered}");
+        assert!(
+            !rendered.contains(&"#".repeat(LINE_BYTES + 1)),
+            "a giant line is clipped"
+        );
     }
 
     // Output with nothing failing has no failure section, only its tail.

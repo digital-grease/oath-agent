@@ -1724,15 +1724,15 @@
           "$ref": "#/$defs/ContextFragmentKind"
         },
         "role": {
-          "description": "Its standing when rendered.",
+          "description": "Its semantic role when rendered (`semantic_role`).",
           "$ref": "#/$defs/ContextRole"
         },
         "standing": {
-          "description": "Its context authority.",
+          "description": "Its standing among fragments (`context_authority`).",
           "$ref": "#/$defs/ContextStanding"
         },
         "class": {
-          "description": "Its class, absent for a manifest written.",
+          "description": "Its class (`priority`), absent for a manifest written.",
           "anyOf": [
             {
               "$ref": "#/$defs/ContextClass"
@@ -1859,7 +1859,7 @@
       ]
     },
     "ContextRole": {
-      "description": "The standing a fragment has when rendered, as the wire spells it. A\ndeliberate copy.",
+      "description": "A fragment's semantic role when rendered, `semantic_role`, as the wire\nspells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`SystemPolicy`.",

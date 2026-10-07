@@ -313,3 +313,51 @@ async fn a_search_is_stale_when_a_matched_file_changes() {
         stale.reason
     );
 }
+
+// A run with many long failures on both streams still names the artifacts
+// holding its output, keeps each stream's tail, and keeps its stderr section,
+// all within the observation's bound; nothing a bound would cut is what tells
+// the agent where the rest is.
+#[tokio::test]
+async fn many_failures_on_both_streams_keep_the_pointer_and_each_tail() {
+    let script = "for i in $(seq 1 3000); do \
+                  if [ $((i % 50)) -eq 0 ]; then \
+                  echo \"test module_$i::case ... FAILED (assertion left == right, left: 1, right: 2)\"; \
+                  else echo \"test module_$i::case ... ok\"; fi; done; \
+                  echo 'test result: FAILED. 2940 passed; 60 failed'; \
+                  for i in $(seq 1 3000); do \
+                  if [ $((i % 40)) -eq 0 ]; then \
+                  echo \"error[E0308]: mismatched types at src/module_$i.rs:10:5 expected u32 found i64\" >&2; \
+                  else echo \"   Compiling module_$i v0.1.0\" >&2; fi; done; \
+                  echo 'error: could not compile `app` due to 75 previous errors' >&2; exit 101";
+    let h = Harness::with(&[
+        tool(
+            "exec",
+            serde_json::json!({ "argv": ["/bin/sh", "-c", script], "timeout_ms": 30000 }),
+        ),
+        text("many failures"),
+    ]);
+    let session = h.runtime.create_session("run the tests").await.unwrap();
+    say(&h, session, "run the tests").await;
+
+    let observed = h.recorded("exec");
+    assert!(
+        observed.len() <= oath_runtime::tools::MAX_OBSERVATION_BYTES,
+        "{}",
+        observed.len()
+    );
+    assert!(!observed.contains("… truncated"), "{observed}");
+    let pointer = observed
+        .lines()
+        .find(|line| line.starts_with("full output: "))
+        .unwrap_or_else(|| panic!("no pointer: {observed}"));
+    assert!(pointer.contains("stdout in artifact_"), "{pointer}");
+    assert!(pointer.contains("stderr in artifact_"), "{pointer}");
+    assert!(
+        observed.contains("test result: FAILED. 2940 passed"),
+        "{observed}"
+    );
+    assert!(observed.contains("--- stderr: "), "{observed}");
+    assert!(observed.contains("could not compile `app`"), "{observed}");
+    assert!(observed.contains("more line(s)"), "{observed}");
+}

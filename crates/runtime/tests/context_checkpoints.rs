@@ -249,7 +249,9 @@ async fn the_next_checkpoint_waits_for_ten_more_and_carries_its_parent_forward()
 }
 
 // What the session's operations did is in the checkpoint, from their own
-// records: the file a patch changed and the operation that failed.
+// records: the file a patch changed and the operation that failed. The patch's
+// arguments are larger than an event holds inline, so they are stored as an
+// artifact and its path is read back from there.
 #[tokio::test]
 async fn a_checkpoint_records_the_files_changed_and_the_failures_from_operations() {
     let mut script = vec![
@@ -258,7 +260,7 @@ async fn a_checkpoint_records_the_files_changed_and_the_failures_from_operations
             serde_json::json!({
                 "path": "src/lib.rs",
                 "operations": [{ "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
-                                 "content": "fn two() {}" }]
+                                 "content": format!("fn two() {{}}\n{}", "// padding\n".repeat(900)) }]
             }),
         ),
         answer("patched"),
@@ -296,4 +298,118 @@ async fn a_checkpoint_records_the_files_changed_and_the_failures_from_operations
         full.contains(&format!("{}: ", body.known_failures[0])),
         "the failure is shown with its gist: {full}"
     );
+}
+
+// A checkpoint body that cannot be read does not stop compaction. The next
+// compilation assembles a checkpoint afresh from the session's start, the
+// ledger being canonical, and shows it.
+#[tokio::test]
+async fn an_unreadable_checkpoint_body_is_rebuilt_from_the_ledger() {
+    let h = Harness::answering(17);
+    let session = h.runtime.create_session("ship the release").await.unwrap();
+    h.converse(session, 16).await;
+    let first = context::latest(&h.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap();
+    h.artifacts.purge_content(first.body_artifact_id).unwrap();
+
+    h.converse(session, 1).await;
+    let reader = h.db.reader().unwrap();
+    let rebuilt = context::latest(&reader, session).unwrap().unwrap();
+    assert_eq!(rebuilt.sequence, 2);
+    assert_eq!(rebuilt.parent_checkpoint_id, Some(first.id));
+    let body = h.body(&rebuilt);
+    assert_eq!(
+        body.requests[0],
+        h.requests(session)[0],
+        "assembled from the session's start"
+    );
+    let shown = h.last_manifest(h.turn(session, 16));
+    assert!(checkpoint_in(&shown).is_some(), "and shown");
+}
+
+// Memories the session made, not only those it recalled, are named; and a
+// checkpoint's every rendering says it is navigation.
+#[tokio::test]
+async fn a_checkpoint_names_the_memories_made_and_every_rendering_is_navigation() {
+    let h = Harness::answering(16);
+    let session = h.runtime.create_session("ship the release").await.unwrap();
+    h.runtime
+        .prompt(
+            session,
+            "remember everywhere: tabs are preferred over spaces",
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    h.converse(session, 15).await;
+    let checkpoint = context::latest(&h.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap();
+    let body = h.body(&checkpoint);
+    let made = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&EventQuery::default())
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::MemoryCreated(created) => Some(created.memory_id),
+            _ => None,
+        })
+        .expect("the person's memory was made");
+    assert!(body.memory_refs.contains(&made), "{:?}", body.memory_refs);
+
+    // Named because it was made, not only because a later recall showed it:
+    // assembled again from the same range with every recall taken out, it is
+    // still there.
+    let reader = h.db.reader().unwrap();
+    let task_id = session_repo::get(&reader, session)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let task = oath_store::repository::task::get(&reader, task_id)
+        .unwrap()
+        .unwrap();
+    let state = oath_store::repository::task::get_state(&reader, task_id)
+        .unwrap()
+        .unwrap();
+    let without_recalls: Vec<_> = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&EventQuery::for_session(session))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.global_seq <= checkpoint.covered_through.global_seq)
+        .filter(|e| !matches!(e.payload, DomainEvent::MemoryRecalled(_)))
+        .collect();
+    let reassembled = oath_runtime::checkpoint::assemble(
+        None,
+        &without_recalls,
+        oath_runtime::checkpoint::Records {
+            task: &task,
+            state: &state,
+            constraints: &[],
+            decisions: &[],
+        },
+        &|_| None,
+    );
+    assert!(
+        reassembled.memory_refs.contains(&made),
+        "{:?}",
+        reassembled.memory_refs
+    );
+
+    let events = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&EventQuery::for_session(session))
+        .unwrap();
+    let fragment = oath_runtime::checkpoint::fragment(&checkpoint, &body, &events);
+    for rendering in &fragment.renderings {
+        assert!(
+            rendering
+                .text
+                .to_lowercase()
+                .contains("navigation, not evidence"),
+            "{:?}: {}",
+            rendering.fidelity,
+            rendering.text
+        );
+    }
 }

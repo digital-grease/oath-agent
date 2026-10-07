@@ -1286,3 +1286,30 @@ fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the
         "the one-use grant is still there for the call once the delete is answered"
     );
 }
+
+// An agent can put a FIFO where a file was. Reading one with no writer blocks
+// forever, and the host reads to hash before every compilation, so a FIFO is
+// refused at once, as a stale source, never read.
+#[test]
+fn a_fifo_in_place_of_a_file_is_refused_at_once_never_read() {
+    let f = Fixture::with(&["filesystem.read"]);
+    let path = f.root.path().join("src/lib.rs");
+    std::fs::remove_file(&path).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let fs = f.filesystem();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fs.current_hash("src/lib.rs"));
+    });
+    let hashed = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the host never blocks on a FIFO");
+    assert_eq!(
+        hashed, None,
+        "a FIFO has no content hash: it reads as stale"
+    );
+}

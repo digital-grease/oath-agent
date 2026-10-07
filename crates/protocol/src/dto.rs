@@ -516,7 +516,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
     }
 }
 
-/// The standing a fragment has when rendered, as the wire spells it. A deliberate copy.
+/// A fragment's semantic role when rendered, `semantic_role`, as the wire spells it. A deliberate copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ContextRole {

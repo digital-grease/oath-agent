@@ -54,7 +54,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # Linux only, and only for the sandbox's stop: a pidfd lets the supervisor
 # signal a PID namespace's init without the race a reused process number
 # would open, with no `unsafe` code of the workspace's own.
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

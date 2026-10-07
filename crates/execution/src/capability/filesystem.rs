@@ -381,8 +381,19 @@ impl LocalFilesystem {
         &self.root
     }
 
+    /// Read a regular file as text.
+    ///
+    /// The file is opened without blocking and the opened handle's own type
+    /// is checked, so a FIFO, a socket or a device an agent put in place of a
+    /// file is refused rather than read: reading a FIFO with no writer blocks
+    /// forever, and the host reads to hash before every compilation. Checking
+    /// the handle rather than the path leaves no window to swap the file
+    /// between the check and the read, and the read is bounded whatever the
+    /// file's metadata claimed.
     fn read_text(&self, resolved: &Path, path: &str) -> CapabilityResult<String> {
-        let metadata = std::fs::metadata(resolved).map_err(|e| match e.kind() {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let io = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::NotFound => CapabilityError::PathNotFound {
                 path: path.to_owned(),
             },
@@ -390,10 +401,21 @@ impl LocalFilesystem {
                 path: path.to_owned(),
                 source: e,
             },
-        })?;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(resolved)
+            .map_err(io)?;
+        let metadata = file.metadata().map_err(io)?;
         if metadata.is_dir() {
             return Err(CapabilityError::InvalidArguments {
                 detail: format!("{path} is a directory"),
+            });
+        }
+        if !metadata.is_file() {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!("{path} is not a regular file"),
             });
         }
         if metadata.len() > MAX_FILE_BYTES {
@@ -404,10 +426,15 @@ impl LocalFilesystem {
                 ),
             });
         }
-        let bytes = std::fs::read(resolved).map_err(|e| CapabilityError::Io {
-            path: path.to_owned(),
-            source: e,
-        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!("{path} grew past the {MAX_FILE_BYTES}-byte read limit"),
+            });
+        }
         String::from_utf8(bytes).map_err(|_| CapabilityError::UnsupportedOperation {
             detail: format!("{path} is not UTF-8 text"),
         })

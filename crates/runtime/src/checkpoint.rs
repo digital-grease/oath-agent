@@ -77,10 +77,13 @@ pub struct Records<'a> {
 /// Assemble a checkpoint's body from its parent's, the records, and the events
 /// of the range it newly covers.
 #[must_use]
+/// `arguments` reads a tool call's arguments, inline or from the artifact
+/// they were stored in when large, so a large patch's path is found too.
 pub fn assemble(
     parent: Option<&CheckpointBody>,
     range: &[EventEnvelope],
     records: Records<'_>,
+    arguments: &dyn Fn(&ContentRef) -> Option<String>,
 ) -> CheckpointBody {
     let mut body = parent.cloned().unwrap_or_default();
     body.goal.clone_from(&records.task.objective);
@@ -116,7 +119,8 @@ pub fn assemble(
                     CheckpointHandle::Operation(requested.operation_id),
                 );
                 if requested.tool_name == "patch"
-                    && let Some(path) = argument_path(&requested.arguments)
+                    && let Some(path) =
+                        arguments(&requested.arguments).and_then(|a| argument_path(&a))
                 {
                     patched.insert(requested.operation_id, path);
                 }
@@ -142,6 +146,9 @@ pub fn assemble(
                     word(&completed.outcome)
                 ),
             ),
+            DomainEvent::MemoryCreated(created) => {
+                push_unique(&mut body.memory_refs, created.memory_id);
+            }
             DomainEvent::MemoryRecalled(recalled) => {
                 for memory in &recalled.selected {
                     if !body.accepted_decisions.contains(memory) {
@@ -191,10 +198,11 @@ pub fn fragment(
     };
 
     let header = format!(
-        "Checkpoint {} covers this session through event {}. It is navigation, not evidence: \
-         the task's records shown beside it are what is true, and history.search and \
-         history.read page in what it names.",
-        checkpoint.sequence, checkpoint.covered_through.event_id
+        "Checkpoint {} covers this session's history up to its transcript tail. It is \
+         navigation, not evidence: the task's records shown beside it are what is true. \
+         history.search finds what it names, and history.read reads on from any request it \
+         lists.",
+        checkpoint.sequence
     );
 
     let mut full = format!("{header}\n");
@@ -270,10 +278,10 @@ pub fn fragment(
     ));
 
     let pointer = format!(
-        "Checkpoint {} covers this session through event {}: {} request(s), {} operation(s), {} \
-         failure(s); page them in with history.search or history.read.",
+        "Navigation, not evidence: checkpoint {} covers this session's history up to its \
+         transcript tail, {} request(s), {} operation(s), {} failure(s); find them with \
+         history.search.",
         checkpoint.sequence,
-        checkpoint.covered_through.event_id,
         body.requests.len(),
         body.important_identifiers.len(),
         body.known_failures.len()
@@ -331,11 +339,8 @@ fn word<T: serde::Serialize + std::fmt::Debug>(value: &T) -> String {
         .unwrap_or_else(|| format!("{value:?}"))
 }
 
-fn argument_path(arguments: &ContentRef) -> Option<String> {
-    let ContentRef::Inline { text, .. } = arguments else {
-        return None;
-    };
-    serde_json::from_str::<serde_json::Value>(text)
+fn argument_path(arguments: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(arguments)
         .ok()?
         .get("path")?
         .as_str()

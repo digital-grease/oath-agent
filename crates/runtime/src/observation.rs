@@ -169,7 +169,12 @@ impl Observation {
             ));
         }
         if self.artifacts.is_empty() {
-            pointer.push_str("; read it again with history.event");
+            // An operation is found by history.search; history.event takes an
+            // event, which this pointer does not name.
+            pointer.push_str(&format!(
+                "; find it again with history.search {}",
+                self.operation_id
+            ));
         } else {
             let names: Vec<String> = self.artifacts.iter().map(ToString::to_string).collect();
             pointer.push_str(&format!(
@@ -187,9 +192,11 @@ impl Observation {
             .text
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         {
-            if (word.starts_with("memory_") || word.starts_with("mproposal_"))
-                && !named.contains(&word)
-            {
+            // An identity parses as one: a word that only begins like one,
+            // `memory_limit` in a memory's own words, is not shown.
+            let is_identity = word.parse::<oath_core::ids::MemoryId>().is_ok()
+                || word.parse::<oath_core::ids::MemoryProposalId>().is_ok();
+            if is_identity && !named.contains(&word) {
                 named.push(word);
             }
         }
@@ -310,6 +317,24 @@ mod tests {
                 .iter()
                 .any(|r| r.text.contains("Tuesdays"))
         );
+    }
+
+    // A word in a memory that only begins like an identity is a word, and is
+    // not shown outside the memory's own turn.
+    #[test]
+    fn a_word_that_only_looks_like_an_identity_is_not_shown() {
+        let result = observation(
+            "memory.get",
+            "memory_0192f4a0-0000-7000-8000-000000000001 FACT: set memory_limit=8g and \
+             mproposal_cache-size to 4",
+        );
+        let shown = &result.fragment(Standing::EarlierTurn, None).renderings[0].text;
+        assert!(
+            shown.contains("memory_0192f4a0-0000-7000-8000-000000000001"),
+            "{shown}"
+        );
+        assert!(!shown.contains("memory_limit"), "{shown}");
+        assert!(!shown.contains("mproposal_cache"), "{shown}");
     }
 
     // A stale result is kept at `POINTER` only, says which file changed, and

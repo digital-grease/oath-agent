@@ -84,27 +84,43 @@ impl Lab {
 
     /// What the last call of `tool` returned, or why it failed.
     fn observed(&self, session: SessionId, tool: &str) -> (bool, String) {
+        self.observed_all(session, tool)
+            .pop()
+            .expect("the tool was called")
+    }
+
+    /// What every call of `tool` returned, or why it failed, in order.
+    fn observed_all(&self, session: SessionId, tool: &str) -> Vec<(bool, String)> {
         let events = self.events(session);
-        let operation = events
+        events
             .iter()
-            .rev()
-            .find_map(|e| match &e.payload {
+            .filter_map(|e| match &e.payload {
                 DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
                 _ => None,
             })
-            .expect("the tool was called");
-        events
-            .iter()
-            .find_map(|e| match &e.payload {
-                DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
-                    Some((true, inline(&c.observation)))
-                }
-                DomainEvent::OperationFailed(f) if f.operation_id == operation => {
-                    Some((false, f.error.clone()))
-                }
-                _ => None,
+            .map(|operation| {
+                events
+                    .iter()
+                    .find_map(|e| match &e.payload {
+                        DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
+                            Some((true, inline(&c.observation)))
+                        }
+                        DomainEvent::OperationFailed(f) if f.operation_id == operation => {
+                            Some((false, f.error.clone()))
+                        }
+                        _ => None,
+                    })
+                    .expect("it finished")
             })
-            .expect("it finished")
+            .collect()
+    }
+
+    fn all(&self, session: SessionId, event_type: &str) -> Vec<EventId> {
+        self.events(session)
+            .into_iter()
+            .filter(|e| e.event_type.as_str() == event_type)
+            .map(|e| e.id)
+            .collect()
     }
 
     fn first(&self, session: SessionId, event_type: &str) -> EventId {
@@ -208,10 +224,6 @@ async fn search_finds_what_was_said_and_shows_a_memory_result_by_identity() {
         !found.contains("operation.completed"),
         "a memory tool's result is not found by the words it held: {found}"
     );
-    assert!(
-        !found.contains("memory.recalled") && !found.contains("context.compiled"),
-        "memory's and the compiler's own events are not history's: {found}"
-    );
 
     let (ok, shown) = lab.observed(session, "history.event");
     assert!(ok, "{shown}");
@@ -252,6 +264,10 @@ async fn read_pages_in_order_and_event_shows_one_in_full() {
     let first_line = read.lines().nth(1).unwrap();
     assert!(first_line.starts_with(&said.to_string()), "{read}");
     assert!(first_line.contains("user: hello"), "{read}");
+    assert!(
+        first_line.contains("1970-01-01T"),
+        "a line says when: {read}"
+    );
 
     let (ok, event) = lab.observed(session, "history.event");
     assert!(ok, "{event}");
@@ -301,6 +317,136 @@ async fn another_sessions_event_and_a_memory_event_are_not_found() {
     say(&again, elsewhere, "and this one?").await;
     let (ok, said) = lab.observed(elsewhere, "history.event");
     assert!(!ok, "a memory event is not history's to show: {said}");
+    assert!(said.contains("no event"), "not found, not refused: {said}");
+}
+
+// A long session is paged. A search returns at most twenty however many it is
+// asked for and says when its page held fewer, without pointing a ranked list
+// at `history.read`; a read stops at its page or its limit and says where to
+// continue, never past the `to` it was given, and is refused when `to` comes
+// before `from`. No line is memory's or the compiler's own.
+#[tokio::test]
+async fn a_long_session_is_paged_within_the_limits() {
+    let lab = Lab::new();
+    let answers: Vec<_> = (0..30).map(|i| text(&format!("answer {i}"))).collect();
+    let first = lab.runtime(&answers, tool_capabilities());
+    let session = first.create_session("walk the list").await.unwrap();
+    for i in 0..30 {
+        say(
+            &first,
+            session,
+            &format!("check item {i} on the release list"),
+        )
+        .await;
+    }
+    let said = lab.all(session, "session.user_message.received");
+
+    let second = lab.runtime(
+        &[
+            call(
+                "history.search",
+                serde_json::json!({ "query": "release list", "limit": 500 }),
+            ),
+            call("history.read", serde_json::json!({ "from": said[0] })),
+            call(
+                "history.read",
+                serde_json::json!({ "from": said[0], "to": said[3], "limit": 2 }),
+            ),
+            call(
+                "history.read",
+                serde_json::json!({ "from": said[3], "to": said[0] }),
+            ),
+            call(
+                "history.read",
+                serde_json::json!({ "from": said[0], "to": said[1] }),
+            ),
+            text("done"),
+        ],
+        tool_capabilities(),
+    );
+    say(&second, session, "page through it").await;
+
+    let (ok, found) = lab.observed(session, "history.search");
+    assert!(ok, "{found}");
+    let heading = found.lines().next().unwrap();
+    let held: usize = heading.split(' ').next().unwrap().parse().unwrap();
+    let more: usize = heading
+        .split("; ")
+        .nth(1)
+        .map_or(0, |rest| rest.split(' ').next().unwrap().parse().unwrap());
+    assert_eq!(held + more, 20, "twenty at most: {heading}");
+    assert_eq!(found.lines().count(), held + 1);
+    assert!(!found.contains("history.read"), "{heading}");
+
+    let reads = lab.observed_all(session, "history.read");
+    assert_eq!(reads.len(), 4);
+
+    // From the start with no limit: the page stops, and the next read
+    // begins at the first event this one did not show.
+    let (ok, whole) = &reads[0];
+    assert!(ok, "{whole}");
+    let heading = whole.lines().next().unwrap();
+    let (count, next) = heading
+        .split_once(" event(s); continue with history.read from ")
+        .expect("the page says where to continue");
+    let count: usize = count.parse().unwrap();
+    assert!(count < 50, "the page, not the limit, stopped it: {heading}");
+    let order: Vec<EventId> = lab
+        .events(session)
+        .iter()
+        .filter(|e| {
+            let name = e.event_type.as_str();
+            [
+                "session.",
+                "turn.",
+                "task.",
+                "tool.",
+                "operation.",
+                "approval.",
+            ]
+            .iter()
+            .any(|f| name.starts_with(f))
+        })
+        .map(|e| e.id)
+        .collect();
+    let start = order.iter().position(|id| *id == said[0]).unwrap();
+    assert_eq!(next, order[start + count].to_string());
+    for line in whole.lines().skip(1) {
+        assert!(
+            !line.contains(" memory.") && !line.contains(" context."),
+            "only history's families: {line}"
+        );
+    }
+
+    // Bounded by `to` and a limit: continues within the bound.
+    let (ok, bounded) = &reads[1];
+    assert!(ok, "{bounded}");
+    assert_eq!(
+        bounded.lines().next().unwrap(),
+        format!(
+            "2 event(s); continue with history.read from {} to {}",
+            order[start + 2],
+            said[3]
+        )
+    );
+
+    // `to` before `from` is a mistake, said as one.
+    let (ok, backwards) = &reads[2];
+    assert!(!ok);
+    assert!(backwards.contains("comes before"), "{backwards}");
+
+    // A range that fits ends at its `to`, with nothing to continue.
+    let (ok, fitted) = &reads[3];
+    assert!(ok, "{fitted}");
+    assert!(!fitted.contains("continue"), "{fitted}");
+    assert!(
+        fitted
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with(&said[1].to_string()),
+        "{fitted}"
+    );
 }
 
 // Without `history.read`, the broker refuses.

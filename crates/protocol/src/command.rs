@@ -659,11 +659,11 @@ pub struct ContextFragmentView {
     pub source_ref: String,
     /// What it is.
     pub kind: ContextFragmentKind,
-    /// Its standing when rendered.
+    /// Its semantic role when rendered (`semantic_role`).
     pub role: ContextRole,
-    /// Its context authority.
+    /// Its standing among fragments (`context_authority`).
     pub standing: ContextStanding,
-    /// Its class, absent for a manifest written.
+    /// Its class (`priority`), absent for a manifest written.
     pub class: Option<ContextClass>,
     /// How much of it was rendered.
     pub fidelity: ContextFidelity,

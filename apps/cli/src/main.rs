@@ -1984,7 +1984,6 @@ fn block_on_multi<T>(
         .block_on(future)
 }
 
-/// Connect, run one call, and close.
 /// An inspection, through the daemon when one is reached and in process
 /// otherwise, by the function the daemon answers with, as the local user.
 /// A read, so a serving daemon does not stop it being answered in process.
@@ -2252,6 +2251,7 @@ mod erased_serialize {
     }
 }
 
+/// Connect, run one call, and close.
 fn block_on_client<F, Fut>(endpoint: &Endpoint, call: F) -> Result<Response, CliError>
 where
     F: FnOnce(Arc<Client>) -> Fut,

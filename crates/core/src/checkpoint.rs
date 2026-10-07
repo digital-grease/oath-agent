@@ -121,8 +121,13 @@ pub struct ContextCheckpoint {
 /// failure are named by their event and operation, and their words are read
 /// from the ledger when the checkpoint is rendered, so purging the history a
 /// checkpoint covers leaves it nothing of its own to purge.
+///
+/// Every field defaults when absent, so a body written before a field was
+/// added still reads: expects the body to gain `TaskState`'s hypotheses and
+/// decisions when they are given shapes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default)]
 pub struct CheckpointBody {
     /// The task's objective.
     pub goal: String,

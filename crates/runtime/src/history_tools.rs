@@ -35,12 +35,15 @@ pub const MAX_SEARCH_RESULTS: usize = 20;
 /// The most events one read returns. **Provisional**.
 pub const MAX_READ_EVENTS: usize = 50;
 
-/// How long one event's line in a search or a read may be.
+/// How long one event's line in a search or a read may be. **Provisional**:
+/// long enough for an event's identity, time, type and the opening of what it
+/// says, short enough that a page holds several.
 pub const LINE_CHARS: usize = 240;
 
 /// How much of an observation a page of events fills before it stops and
 /// says where to continue, below the observation's own bound so the place to
-/// continue from is never what the bound cuts off.
+/// continue from is never what the bound cuts off. **Provisional**: set under
+/// the observation bound with room for the heading.
 const PAGE_BYTES: usize = 1_800;
 
 /// The families a history tool shows. Closed.
@@ -213,21 +216,31 @@ impl History {
                     Some(to) => position(&shown, to)?,
                     None => shown.len().saturating_sub(1),
                 };
-                let limit = read
-                    .limit
-                    .unwrap_or(MAX_READ_EVENTS)
-                    .clamp(1, MAX_READ_EVENTS);
-                let range: Vec<&EventEnvelope> = shown[start..=end.max(start)]
-                    .iter()
-                    .take(limit)
-                    .copied()
-                    .collect();
-                Ok(page(
-                    &range,
-                    &tools,
-                    "event(s)",
-                    shown.get(start + limit).copied(),
-                ))
+                if end < start {
+                    return Err(CapabilityError::InvalidArguments {
+                        detail: format!(
+                            "{} comes before {}; read from the earlier event",
+                            read.to.map(|to| to.to_string()).unwrap_or_default(),
+                            read.from
+                        ),
+                    });
+                }
+                let limit = bounded(read.limit, MAX_READ_EVENTS);
+                let range = &shown[start..=end];
+                let taken = &range[..range.len().min(limit)];
+                let (lines, values, cut) = page(taken, &tools);
+                // Where to continue: the first event the page did not hold,
+                // whether the page or the limit stopped it, and never past
+                // the `to` the call named.
+                let next = cut.map_or_else(|| range.get(taken.len()), |at| taken.get(at));
+                let mut text = format!("{} event(s)", lines.len());
+                if let Some(next) = next {
+                    text.push_str(&format!("; continue with history.read from {}", next.id));
+                    if let Some(to) = read.to {
+                        text.push_str(&format!(" to {to}"));
+                    }
+                }
+                Ok((format!("{text}\n{}", lines.join("\n")), values))
             }
             HistoryToolRequest::Event(EventRequest { id }) => {
                 let event = shown[position(&shown, *id)?];
@@ -275,10 +288,7 @@ impl History {
                 }
                 all
             });
-        let limit = search
-            .limit
-            .unwrap_or(MAX_SEARCH_RESULTS)
-            .clamp(1, MAX_SEARCH_RESULTS);
+        let limit = bounded(search.limit, MAX_SEARCH_RESULTS);
         let mut scored: Vec<(usize, &EventEnvelope)> = shown
             .iter()
             .filter(|e| search.task.is_none_or(|task| e.task_id == Some(task)))
@@ -300,47 +310,47 @@ impl History {
                 serde_json::Value::Array(Vec::new()),
             );
         }
-        page(&found, tools, "matching event(s)", None)
+        let (lines, values, cut) = page(&found, tools);
+        let mut text = format!("{} matching event(s)", lines.len());
+        // A search's results are ranked, not in the ledger's order, so a
+        // page it could not hold is not continued with history.read: the
+        // rest are found by asking for fewer, or for more exact words.
+        if cut.is_some() {
+            text.push_str(&format!(
+                "; {} more did not fit, so ask with a lower limit or more exact words",
+                found.len() - lines.len()
+            ));
+        }
+        (format!("{text}\n{}", lines.join("\n")), values)
     }
 }
 
-/// Lines for `events`, as many as fit a page, saying where to continue when
-/// they do not all fit or `next` follows.
+/// Lines for `events`, as many as fit a page, with where the page stopped
+/// when they did not all fit.
 fn page(
     events: &[&EventEnvelope],
     tools: &HashMap<OperationId, String>,
-    what: &str,
-    next: Option<&EventEnvelope>,
-) -> (String, serde_json::Value) {
+) -> (Vec<String>, serde_json::Value, Option<usize>) {
     let mut lines = Vec::new();
     let mut values = Vec::new();
     let mut used = 0;
-    let mut cut = None;
     for (index, event) in events.iter().enumerate() {
         let line = line(event, tools);
         if used + line.len() > PAGE_BYTES && !lines.is_empty() {
-            cut = Some(event.id);
-            let _ = index;
-            break;
+            return (lines, serde_json::Value::Array(values), Some(index));
         }
         used += line.len() + 1;
         lines.push(line);
         values.push(summary(event));
     }
-    let continue_from = cut.or_else(|| next.map(|e| e.id));
-    let mut text = format!("{} {what}", lines.len());
-    if let Some(from) = continue_from {
-        text.push_str(&format!("; continue with history.read from {from}"));
-    }
-    text.push('\n');
-    text.push_str(&lines.join("\n"));
-    (text, serde_json::Value::Array(values))
+    (lines, serde_json::Value::Array(values), None)
 }
 
 fn line(event: &EventEnvelope, tools: &HashMap<OperationId, String>) -> String {
     let text = format!(
-        "{} {}{}: {}",
+        "{} {} {}{}: {}",
         event.id,
+        event.occurred_at.to_rfc3339(),
         event.event_type.as_str(),
         event
             .turn_id
@@ -474,10 +484,32 @@ fn word<T: serde::Serialize + std::fmt::Debug>(value: &T) -> String {
         .unwrap_or_else(|| format!("{value:?}"))
 }
 
+/// A call's limit, or `max` when it names none, never below one or above
+/// `max`.
+fn bounded(limit: Option<usize>, max: usize) -> usize {
+    limit.unwrap_or(max).clamp(1, max)
+}
+
 fn clip(text: &str, chars: usize) -> String {
     if text.chars().count() <= chars {
         text.to_owned()
     } else {
         format!("{}…", text.chars().take(chars).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A search returns at most twenty and a read at most fifty, whatever a call
+    // asks for, and at least one.
+    #[test]
+    fn a_limit_is_held_within_its_cap() {
+        assert_eq!(bounded(Some(500), MAX_SEARCH_RESULTS), 20);
+        assert_eq!(bounded(Some(500), MAX_READ_EVENTS), 50);
+        assert_eq!(bounded(None, MAX_READ_EVENTS), 50);
+        assert_eq!(bounded(Some(0), MAX_READ_EVENTS), 1);
+        assert_eq!(bounded(Some(7), MAX_SEARCH_RESULTS), 7);
     }
 }

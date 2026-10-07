@@ -999,7 +999,7 @@
       ]
     },
     "ContextRole": {
-      "description": "The standing a fragment has when rendered, as the wire spells it. A\ndeliberate copy.",
+      "description": "A fragment's semantic role when rendered, `semantic_role`, as the wire\nspells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`SystemPolicy`.",

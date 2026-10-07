@@ -2351,14 +2351,30 @@ impl TurnRunner<'_> {
             serde_json::from_slice(&bytes)
                 .map_err(|e| RuntimeError::Configuration(format!("a checkpoint body: {e}")))
         };
-        let covered = latest.as_ref().map(|c| c.covered_through.global_seq);
-        let Some(last) = crate::checkpoint::due(all, tail_start, covered) else {
-            return latest
-                .map(|checkpoint| body_of(&checkpoint).map(|body| (checkpoint, body)))
-                .transpose();
+        // A body that cannot be read is not a reason to stop compacting: the
+        // ledger is canonical, so the next checkpoint is assembled afresh from
+        // the session's start, and made now rather than when ten more messages
+        // have left the tail.
+        let parent = match latest.as_ref().map(body_of).transpose() {
+            Ok(parent) => parent,
+            Err(error) => {
+                tracing::warn!(%error, session = %handle.session_id,
+                    "the latest checkpoint's body cannot be read; assembling afresh");
+                None
+            }
+        };
+        let rebuild = latest.is_some() && parent.is_none();
+        let covered = if rebuild {
+            None
+        } else {
+            latest.as_ref().map(|c| c.covered_through.global_seq)
+        };
+        let due = crate::checkpoint::due(all, tail_start, covered)
+            .or_else(|| (rebuild && tail_start > 0).then(|| tail_start - 1));
+        let Some(last) = due else {
+            return Ok(latest.zip(parent));
         };
 
-        let parent = latest.as_ref().map(body_of).transpose()?;
         let range: Vec<EventEnvelope> = all[..=last]
             .iter()
             .filter(|event| covered.is_none_or(|seq| event.global_seq > seq))
@@ -2389,6 +2405,16 @@ impl TurnRunner<'_> {
                 state: &progress.state,
                 constraints: &progress.constraints,
                 decisions: &decisions,
+            },
+            &|arguments: &oath_core::event::ContentRef| match arguments {
+                oath_core::event::ContentRef::Inline { text, .. } => Some(text.clone()),
+                // A call's arguments stored whole as an artifact when large:
+                // read back, so a large patch's path is found.
+                oath_core::event::ContentRef::Artifact { artifact_id, .. } => self
+                    .artifacts
+                    .get(*artifact_id)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok()),
             },
         );
         let bytes = serde_json::to_vec(&body)

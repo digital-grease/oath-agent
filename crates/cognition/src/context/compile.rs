@@ -240,12 +240,19 @@ impl<'a> Compiler<'a> {
                     ));
                     continue;
                 }
+                // The reason names the limit that left it out, which is the one
+                // even its cheapest rendering breaks. The fullest may break a
+                // different one.
+                let cheapest_limit = fragment
+                    .by_descending_fidelity()
+                    .last()
+                    .and_then(|rendering| limit(self.estimator.estimate(&rendering.text)));
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
                     source_ref: Some(fragment.source_ref.clone()),
                     reason: exclusion_reason(
                         &place,
-                        first_limit.unwrap_or(Limit::Budget),
+                        cheapest_limit.unwrap_or(Limit::Budget),
                         &budget,
                         spent,
                         optional_spent,
@@ -907,6 +914,42 @@ mod tests {
                 .iter()
                 .any(|f| f.kind == FragmentKind::Policy),
             "mandatory material beyond the cap is still compiled"
+        );
+    }
+
+    // An exclusion names the limit that left it out, which is the one its
+    // cheapest rendering breaks. Here the fullest breaks the input budget while
+    // the cheapest fits it and breaks only the optional cap.
+    #[test]
+    fn an_exclusion_names_the_limit_its_cheapest_rendering_breaks() {
+        let bench = Bench::new();
+        let limit = 16_000;
+        let input = limit - 2_048 - PROVIDER_OVERHEAD_TOKENS - TOOL_RESERVE_TOKENS;
+        let manifest = bench
+            .compile(
+                vec![
+                    policy(&"p".repeat(4 * (input as usize / 4))),
+                    intent("go"),
+                    observation("operation:1", &"o".repeat(4 * input as usize)).with_rendering(
+                        Fidelity::Pointer,
+                        "x".repeat(4 * (input as usize * 3 / 5)),
+                    ),
+                ],
+                limit,
+            )
+            .unwrap()
+            .manifest;
+        let excluded = &manifest.excluded_candidates[0];
+        assert_eq!(excluded.source_ref.as_deref(), Some("operation:1"));
+        assert!(
+            excluded.reason.contains("left of the optional cap"),
+            "{}",
+            excluded.reason
+        );
+        assert!(
+            !excluded.reason.contains("input budget"),
+            "{}",
+            excluded.reason
         );
     }
 

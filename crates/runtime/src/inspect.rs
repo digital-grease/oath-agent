@@ -85,7 +85,7 @@ pub fn explain_context(
         ManifestChoice::Manifest(id) => inference::get_manifest(&reader, id)?,
     }
     .filter(|manifest| manifest.session_id == session_id)
-    .ok_or_else(|| RuntimeError::NotFound(format!("a context of session {session_id}")))?;
+    .ok_or_else(|| RuntimeError::NotFound(format!("context of session {session_id}")))?;
 
     let checkpoint = manifest
         .selected_fragments

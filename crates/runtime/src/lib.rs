@@ -49,7 +49,9 @@
 //! compilation, at four fidelities, kept as a pointer once a file it was read
 //! from has changed; [`checkpoint`] assembles what compaction leaves in place of
 //! the history that leaves the transcript tail, from records and never by a
-//! model.
+//! model. [`history_tools`] lets the agent page its own session's history back
+//! in under `history.read`, and [`inspect`] is what a person reads to learn why
+//! a context held what it did, and to list and read their memory.
 //!
 //! # What is deliberately absent
 //!

@@ -818,22 +818,20 @@ impl ToolCatalog {
 
     /// What a process's run shows the model.
     ///
-    /// The summary, then each stream: whole when it was small, and otherwise
-    /// what the one generic extractor finds in the *whole* output, read back
-    /// from its artifact, its failure-looking lines with context and its tail,
-    /// rather than the head an observation used to quote. Then the artifacts
-    /// holding the full output, so the agent can read them.
+    /// Built within the observation's bound rather than cut to it: the
+    /// summary, then the artifacts holding the full output, so they are never
+    /// what a bound removes, then each stream in an equal share of what is
+    /// left. A small stream is quoted, its end kept if it must be shortened; a
+    /// stored one is what the one generic extractor finds in the *whole*
+    /// output, read back from its artifact: its tail, and as many
+    /// failure-looking lines as still fit.
     fn render_exec(&self, outcome: &oath_execution::capability::process::ExecOutcome) -> String {
         use oath_cognition::context::gist;
-        let mut rendered = outcome.summary.clone();
-        let mut pointers = Vec::new();
-        for (stream, payload) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
-            match payload {
-                ResultPayload::Inline { text } => {
-                    if !text.trim().is_empty() {
-                        rendered.push_str(&format!("\n--- {stream} ---\n{text}"));
-                    }
-                }
+        let streams = [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)];
+        let pointers: Vec<String> = streams
+            .iter()
+            .filter_map(|(stream, payload)| match payload {
+                ResultPayload::Inline { .. } => None,
                 ResultPayload::Summarized {
                     artifact_id,
                     total_bytes,
@@ -842,9 +840,35 @@ impl ToolCatalog {
                 | ResultPayload::Artifact {
                     artifact_id,
                     total_bytes,
-                } => {
-                    let preview = payload.preview();
-                    pointers.push(format!("{stream} in {artifact_id} ({total_bytes} bytes)"));
+                } => Some(format!("{stream} in {artifact_id} ({total_bytes} bytes)")),
+            })
+            .collect();
+        let mut rendered = clip_end(&outcome.summary, MAX_OBSERVATION_BYTES / 3);
+        if !pointers.is_empty() {
+            rendered.push_str(&format!(
+                "\nfull output: {}; read it with artifact.read",
+                pointers.join(", ")
+            ));
+        }
+        let present: Vec<_> = streams
+            .iter()
+            .filter(|(_, payload)| match payload {
+                ResultPayload::Inline { text } => !text.trim().is_empty(),
+                _ => true,
+            })
+            .collect();
+        if present.is_empty() {
+            return rendered;
+        }
+        // Headroom below the bound for the section headers and newlines.
+        let share = MAX_OBSERVATION_BYTES.saturating_sub(rendered.len() + 64) / present.len();
+        for (stream, payload) in present {
+            match payload {
+                ResultPayload::Inline { text } => {
+                    rendered.push_str(&format!("\n--- {stream} ---\n{}", keep_end(text, share)));
+                }
+                ResultPayload::Summarized { artifact_id, .. }
+                | ResultPayload::Artifact { artifact_id, .. } => {
                     let whole = self.output.as_ref().and_then(|store| {
                         store
                             .get(*artifact_id)
@@ -854,25 +878,24 @@ impl ToolCatalog {
                     match whole {
                         Some(text) => {
                             let extract = gist::extract(&text);
-                            rendered.push_str(&format!(
-                                "\n--- {stream}: {} lines ---\n{}",
-                                extract.line_count,
-                                extract.relevant_lines()
-                            ));
+                            let heading =
+                                format!("\n--- {stream}: {} lines ---\n", extract.line_count);
+                            let body = extract.relevant_within(share.saturating_sub(heading.len()));
+                            rendered.push_str(&heading);
+                            rendered.push_str(&body);
                         }
-                        None if !preview.trim().is_empty() => {
-                            rendered.push_str(&format!("\n--- {stream} (start) ---\n{preview}"));
+                        None => {
+                            let preview = payload.preview();
+                            if !preview.trim().is_empty() {
+                                rendered.push_str(&format!(
+                                    "\n--- {stream} (start) ---\n{}",
+                                    clip_end(preview, share)
+                                ));
+                            }
                         }
-                        None => {}
                     }
                 }
             }
-        }
-        if !pointers.is_empty() {
-            rendered.push_str(&format!(
-                "\nfull output: {}; read it with artifact.read",
-                pointers.join(", ")
-            ));
         }
         rendered
     }
@@ -1320,6 +1343,31 @@ fn render_error(tool: &str, error: &CapabilityError) -> String {
         rendered.push_str(&format!("\nsuggested next step: {next}"));
     }
     rendered
+}
+
+/// The first `bytes` of `text`, on a character boundary, marked when cut.
+fn clip_end(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    let mut end = bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// The last `bytes` of `text`, on a character boundary, marked when cut: the
+/// end of a short output is where it says how it went.
+fn keep_end(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
 }
 
 /// Trim an observation to [`MAX_OBSERVATION_BYTES`] without splitting a
