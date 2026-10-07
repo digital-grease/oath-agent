@@ -38,6 +38,7 @@ pub mod compile;
 pub mod demand;
 pub mod estimator;
 pub mod fragment;
+pub mod gist;
 
 pub use compile::{CompiledContext, Compiler, TokenBudget};
 pub use demand::plan_demand;

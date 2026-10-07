@@ -355,6 +355,20 @@ pub struct SelectedFragment {
     pub priority: Option<ContextPriority>,
 }
 
+/// A file a tool's result was sourced from, and the content hash its read
+/// observed.
+///
+/// Recorded with the operation that read it, so a later compilation can hash
+/// the path again and tell a fragment built from it stale.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SourceFile {
+    /// The workspace-relative path read.
+    pub path: String,
+    /// Its content hash when it was read.
+    pub content_hash: String,
+}
+
 /// A candidate the compiler considered and rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

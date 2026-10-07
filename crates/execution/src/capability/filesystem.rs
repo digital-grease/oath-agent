@@ -145,6 +145,11 @@ pub struct SearchResults {
     pub truncated: bool,
     /// How many files were examined.
     pub files_searched: u64,
+    /// Every file a hit was reported in, with its content hash when it was
+    /// searched, so the observation can be found stale when any of them
+    /// changes. Read anyway to search.
+    #[serde(default)]
+    pub files: Vec<oath_core::context::SourceFile>,
 }
 
 /// One mutation within a patch.
@@ -288,6 +293,19 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         authorization: Authorization,
         request: &PatchRequest,
     ) -> CapabilityResult<PatchOutcome>;
+
+    /// The current content hash of a workspace-relative `path`, the hash a
+    /// read of it would report, or `None` when it no longer exists or cannot
+    /// be read.
+    ///
+    /// Host side and unauthorized, because it discloses nothing: it reads to
+    /// hash and returns only the hash, so the host can tell a fragment built
+    /// from the file stale. A capability that cannot say answers `None`, which
+    /// a caller reads as stale.
+    fn current_hash(&self, path: &str) -> Option<String> {
+        let _ = path;
+        None
+    }
 
     /// Read part or all of a file.
     ///
@@ -501,6 +519,12 @@ fn bounds(
 
 #[async_trait]
 impl FilesystemCapability for LocalFilesystem {
+    fn current_hash(&self, path: &str) -> Option<String> {
+        let resolved = self.root.resolve(path).ok()?;
+        let text = self.read_text(&resolved, path).ok()?;
+        Some(content_hash(text.as_bytes()))
+    }
+
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[read_capability()])
     }
@@ -593,6 +617,7 @@ impl FilesystemCapability for LocalFilesystem {
         let limit = request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
 
         let mut hits = Vec::new();
+        let mut files = Vec::new();
         let mut truncated = false;
         let mut files_searched = 0u64;
         // Explicit stack rather than recursion: directory depth is workspace
@@ -647,6 +672,7 @@ impl FilesystemCapability for LocalFilesystem {
                 let Ok(text) = self.read_text(&path, &relative) else {
                     continue;
                 };
+                let hits_before = hits.len();
                 for (index, line) in text.lines().enumerate() {
                     if !line.contains(&request.query) {
                         continue;
@@ -661,6 +687,12 @@ impl FilesystemCapability for LocalFilesystem {
                         text: line.to_owned(),
                     });
                 }
+                if hits.len() > hits_before {
+                    files.push(oath_core::context::SourceFile {
+                        path: relative.clone(),
+                        content_hash: content_hash(text.as_bytes()),
+                    });
+                }
                 if truncated {
                     break;
                 }
@@ -671,10 +703,12 @@ impl FilesystemCapability for LocalFilesystem {
         }
         hits.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
 
+        files.sort();
         Ok(SearchResults {
             hits,
             truncated,
             files_searched,
+            files,
         })
     }
 

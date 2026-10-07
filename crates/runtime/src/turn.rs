@@ -223,7 +223,12 @@ pub(crate) struct TurnRunner<'a> {
 struct TurnProgress {
     task: Task,
     state: TaskState,
+    /// The turn's own notes for the next compilation: an overflow, a refused
+    /// proposal, a tool that is not available.
     observations: Vec<FragmentSource>,
+    /// The results of the tools this turn ran, rendered fresh for each
+    /// compilation so their fidelity and freshness are decided then.
+    results: Vec<crate::observation::Observation>,
     /// What this turn has already learned, so a repeat is recognisable.
     ///
     /// No-progress signals are all forms of "the same thing happened again",
@@ -375,6 +380,7 @@ impl TurnRunner<'_> {
             task,
             state,
             observations: Vec::new(),
+            results: Vec::new(),
             seen_observations: std::collections::BTreeSet::new(),
             last_event: started.id,
             consecutive_refused: 0,
@@ -593,6 +599,7 @@ impl TurnRunner<'_> {
             task,
             state,
             observations: Vec::new(),
+            results: Vec::new(),
             seen_observations: std::collections::BTreeSet::new(),
             last_event: resumed.id,
             consecutive_refused: 0,
@@ -606,12 +613,11 @@ impl TurnRunner<'_> {
             recall_query: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
-        for (name, operation_id, text) in &history.observations {
-            progress.observations.push(situation::observation_fragment(
-                format!("operation:{operation_id} ({name})"),
-                text,
-            ));
-            progress.seen_observations.insert(format!("{name}:{text}"));
+        for result in &history.observations {
+            progress
+                .seen_observations
+                .insert(format!("{}:{}", result.tool, result.text));
+            progress.results.push(result.clone());
         }
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
@@ -680,6 +686,7 @@ impl TurnRunner<'_> {
                     approval_required: None,
                     value: None,
                     error_kind: Some("denied"),
+                    sources: Vec::new(),
                 };
                 if let Err(reason) =
                     self.record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -741,6 +748,9 @@ impl TurnRunner<'_> {
                 observations.insert(0, constraints);
             }
             observations.extend(self.recall_for(handle, progress, instruction));
+            observations.extend(
+                self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
+            );
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
@@ -1924,10 +1934,14 @@ impl TurnRunner<'_> {
         outcome: &ToolOutcome,
     ) -> Result<(), StopReason> {
         self.journal_outcome(handle, turn_id, progress, outcome)?;
-        progress.observations.push(situation::observation_fragment(
-            format!("operation:{} ({})", outcome.operation_id, call.name),
-            &outcome.observation,
-        ));
+        progress.results.push(crate::observation::Observation {
+            tool: call.name.clone(),
+            operation_id: outcome.operation_id,
+            text: outcome.observation.clone(),
+            artifacts: outcome.artifacts.clone(),
+            sources: outcome.sources.clone(),
+            failed: outcome.status != OperationStatus::Completed,
+        });
         Ok(())
     }
 
@@ -1945,6 +1959,7 @@ impl TurnRunner<'_> {
                 observation: outcome
                     .content()
                     .map_err(|e| StopReason::Host(RuntimeError::Domain(e)))?,
+                sources: outcome.sources.clone(),
             })
         } else {
             DomainEvent::OperationFailed(oath_core::event::OperationFailed {
@@ -2272,6 +2287,24 @@ impl TurnRunner<'_> {
             .collect()
     }
 
+    /// Tool results as fragments, each checked against the files it was
+    /// sourced from as they are now, and a pointer when one has changed.
+    fn result_fragments(
+        &self,
+        results: &[crate::observation::Observation],
+        standing: crate::observation::Standing,
+    ) -> Vec<FragmentSource> {
+        results
+            .iter()
+            .map(|result| {
+                let stale = result
+                    .stale_source(|path| self.catalog.current_hash(path))
+                    .cloned();
+                result.fragment(standing, stale.as_ref())
+            })
+            .collect()
+    }
+
     fn build_situation<'s>(
         &self,
         handle: &SessionHandle,
@@ -2288,13 +2321,21 @@ impl TurnRunner<'_> {
             situation::state_fragment(state),
         ];
         fragments.extend(observations);
-        // A transcript that cannot be read is not a reason to fail a turn: the
-        // tail is P4 material the compiler drops first under pressure anyway.
-        if let Ok(tail) =
-            situation::transcript_tail(self.events, handle.session_id, Some(handle.trigger_event))
-            && let Some(fragment) = situation::transcript_fragment(&tail)
-        {
-            fragments.push(fragment);
+        // The transcript tail, and the earlier turns' results within it. A
+        // ledger that cannot be read is not a reason to fail a turn: the tail
+        // is P4 material the compiler drops first.
+        if let Ok(recent) = situation::recent(
+            self.events,
+            handle.session_id,
+            Some(handle.trigger_event),
+            Some(turn_id),
+        ) {
+            if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
+                fragments.push(fragment);
+            }
+            fragments.extend(
+                self.result_fragments(&recent.results, crate::observation::Standing::EarlierTurn),
+            );
         }
 
         Situation {
@@ -2853,6 +2894,7 @@ fn python_outcome(
         approval_required: None,
         value: None,
         error_kind: None,
+        sources: Vec::new(),
     })
 }
 
@@ -3030,8 +3072,8 @@ pub(crate) struct Resumption {
 /// What a turn did before it waited, rebuilt from its events.
 #[derive(Default)]
 pub(crate) struct TurnHistory {
-    /// Each finished call's tool, operation, and observation, in order.
-    pub(crate) observations: Vec<(String, OperationId, String)>,
+    /// Each finished call's result, in order.
+    pub(crate) observations: Vec<crate::observation::Observation>,
     /// What it had spent.
     pub(crate) spend: crate::budget::TurnSpend,
     /// Whether it recorded a deliverable.

@@ -100,6 +100,9 @@ pub struct ToolOutcome {
     /// What kind of failure this was, as a Python host call reports it, when it
     /// failed.
     pub error_kind: Option<&'static str>,
+    /// The files the result was sourced from, with the hash each read
+    /// observed, so the fragment it becomes can be found stale.
+    pub sources: Vec<oath_core::context::SourceFile>,
 }
 
 impl ToolOutcome {
@@ -128,6 +131,9 @@ pub struct ToolCatalog {
     filesystem: Arc<dyn FilesystemCapability>,
     process: Arc<dyn ProcessCapability>,
     artifacts: Arc<dyn ArtifactCapability>,
+    /// Where a process's full output is read back from, host side, so its
+    /// observation is extracted from the whole and not its head.
+    output: Option<Arc<dyn oath_store::artifact::ArtifactStore>>,
     /// Memory's authority and its host, when the host keeps memory.
     memory: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -147,8 +153,29 @@ impl ToolCatalog {
             filesystem,
             process,
             artifacts,
+            output: None,
             memory: None,
         }
+    }
+
+    /// The same catalogue, reading a process's full output back from `store`
+    /// to extract its observation from the whole.
+    #[must_use]
+    pub fn with_output_store(
+        mut self,
+        store: Arc<dyn oath_store::artifact::ArtifactStore>,
+    ) -> Self {
+        self.output = Some(store);
+        self
+    }
+
+    /// The current content hash of `path` in this catalogue's workspace, or
+    /// `None` when it no longer exists or cannot be read. A host-side check
+    /// that a fragment is fresh: it reads to hash, and returns nothing of the
+    /// content.
+    #[must_use]
+    pub fn current_hash(&self, path: &str) -> Option<String> {
+        self.filesystem.current_hash(path)
     }
 
     /// The same catalogue, with the memory tools, authorized by `capability`
@@ -714,6 +741,7 @@ impl ToolCatalog {
                 approval_required: None,
                 value: success.value,
                 error_kind: None,
+                sources: success.sources,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -748,6 +776,67 @@ impl ToolCatalog {
         failure(operation_id, call, error)
     }
 
+    /// What a process's run shows the model.
+    ///
+    /// The summary, then each stream: whole when it was small, and otherwise
+    /// what the one generic extractor finds in the *whole* output, read back
+    /// from its artifact, its failure-looking lines with context and its tail,
+    /// rather than the head an observation used to quote. Then the artifacts
+    /// holding the full output, so the agent can read them.
+    fn render_exec(&self, outcome: &oath_execution::capability::process::ExecOutcome) -> String {
+        use oath_cognition::context::gist;
+        let mut rendered = outcome.summary.clone();
+        let mut pointers = Vec::new();
+        for (stream, payload) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
+            match payload {
+                ResultPayload::Inline { text } => {
+                    if !text.trim().is_empty() {
+                        rendered.push_str(&format!("\n--- {stream} ---\n{text}"));
+                    }
+                }
+                ResultPayload::Summarized {
+                    artifact_id,
+                    total_bytes,
+                    ..
+                }
+                | ResultPayload::Artifact {
+                    artifact_id,
+                    total_bytes,
+                } => {
+                    let preview = payload.preview();
+                    pointers.push(format!("{stream} in {artifact_id} ({total_bytes} bytes)"));
+                    let whole = self.output.as_ref().and_then(|store| {
+                        store
+                            .get(*artifact_id)
+                            .ok()
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    });
+                    match whole {
+                        Some(text) => {
+                            let extract = gist::extract(&text);
+                            rendered.push_str(&format!(
+                                "\n--- {stream}: {} lines ---\n{}",
+                                extract.line_count,
+                                extract.relevant_lines()
+                            ));
+                        }
+                        None if !preview.trim().is_empty() => {
+                            rendered.push_str(&format!("\n--- {stream} (start) ---\n{preview}"));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if !pointers.is_empty() {
+            rendered.push_str(&format!(
+                "\nfull output: {}; read it with artifact.read",
+                pointers.join(", ")
+            ));
+        }
+        rendered
+    }
+
     async fn run(
         &self,
         authorization: Authorization,
@@ -770,7 +859,13 @@ impl ToolCatalog {
                 if content.truncated {
                     rendered.push_str("… truncated; ask for a line range\n");
                 }
-                Ok(Success::text(rendered).with_value(&content))
+                let source = oath_core::context::SourceFile {
+                    path: content.path.clone(),
+                    content_hash: content.content_hash.clone(),
+                };
+                Ok(Success::text(rendered)
+                    .with_value(&content)
+                    .with_sources(vec![source]))
             }
             PreparedRequest::Search(request) => {
                 let results = self
@@ -786,7 +881,10 @@ impl ToolCatalog {
                 for hit in &results.hits {
                     rendered.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
                 }
-                Ok(Success::text(rendered).with_value(&results))
+                let sources = results.files.clone();
+                Ok(Success::text(rendered)
+                    .with_value(&results)
+                    .with_sources(sources))
             }
             PreparedRequest::Patch(request) => {
                 let outcome = self
@@ -805,6 +903,7 @@ impl ToolCatalog {
                     observation: rendered,
                     artifacts: outcome.diff_artifact_id.into_iter().collect(),
                     value: None,
+                    sources: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -817,18 +916,12 @@ impl ToolCatalog {
                     .into_iter()
                     .filter_map(ResultPayload::artifact_id)
                     .collect();
-                let mut rendered = outcome.summary.clone();
-                for (stream, payload) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)]
-                {
-                    let preview = payload.preview();
-                    if !preview.trim().is_empty() {
-                        rendered.push_str(&format!("\n--- {stream} ---\n{preview}"));
-                    }
-                }
+                let rendered = self.render_exec(&outcome);
                 Ok(Success {
                     observation: rendered,
                     artifacts,
                     value: None,
+                    sources: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -941,6 +1034,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 observation: rendered,
                 artifacts: report.artifacts,
                 value: Some(value),
+                sources: Vec::new(),
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -949,6 +1043,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             observation: describe(&report),
             value: Some(report_value(&report)),
             artifacts: report.artifacts,
+            sources: Vec::new(),
         },
     }
 }
@@ -1082,6 +1177,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         },
         value: None,
         error_kind: Some(error.sdk_kind()),
+        sources: Vec::new(),
     }
 }
 
@@ -1089,6 +1185,7 @@ struct Success {
     observation: String,
     artifacts: Vec<ArtifactId>,
     value: Option<serde_json::Value>,
+    sources: Vec<oath_core::context::SourceFile>,
 }
 
 impl Success {
@@ -1097,7 +1194,13 @@ impl Success {
             observation: observation.into(),
             artifacts: Vec::new(),
             value: None,
+            sources: Vec::new(),
         }
+    }
+
+    fn with_sources(mut self, sources: Vec<oath_core::context::SourceFile>) -> Self {
+        self.sources = sources;
+        self
     }
 
     fn with_value(mut self, value: &impl serde::Serialize) -> Self {

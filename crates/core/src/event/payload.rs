@@ -354,6 +354,11 @@ pub struct OperationCompleted {
     pub operation_id: OperationId,
     /// A bounded description of what happened.
     pub observation: ContentRef,
+    /// The files its result was sourced from, each with the hash its read
+    /// observed, so a fragment built from it can be found stale later. Empty
+    /// for a result not sourced from files, and for events written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::context::SourceFile>,
 }
 
 /// An effectful operation did not succeed.
@@ -1744,6 +1749,7 @@ mod tests {
             DomainEvent::OperationCompleted(OperationCompleted {
                 operation_id: OperationId::generate(),
                 observation: ContentRef::inline("ok").unwrap(),
+                sources: Vec::new(),
             }),
             DomainEvent::OperationFailed(OperationFailed {
                 operation_id: OperationId::generate(),
@@ -2470,12 +2476,14 @@ mod tests {
         let event = DomainEvent::OperationCompleted(OperationCompleted {
             operation_id: OperationId::generate(),
             observation: ContentRef::artifact(artifact, "1200 lines").unwrap(),
+            sources: Vec::new(),
         });
         assert_eq!(event.referenced_artifacts(), vec![artifact]);
 
         let inline = DomainEvent::OperationCompleted(OperationCompleted {
             operation_id: OperationId::generate(),
             observation: ContentRef::inline("ok").unwrap(),
+            sources: Vec::new(),
         });
         assert!(inline.referenced_artifacts().is_empty());
     }

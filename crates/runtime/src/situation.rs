@@ -74,6 +74,112 @@ pub fn transcript_tail(
     Ok(entries)
 }
 
+/// What the recent past holds for a compilation: the transcript tail, and the
+/// results of the tools earlier turns ran while it was being said.
+#[derive(Debug, Clone, Default)]
+pub struct Recent {
+    /// The tail, as [`transcript_tail`] gives it.
+    pub tail: Vec<TranscriptEntry>,
+    /// Each result of a tool call an earlier turn's model made, recorded since
+    /// the tail's first message, in order. Results from before the tail are a
+    /// checkpoint's to cover, and `history.*`'s to page back in.
+    pub results: Vec<crate::observation::Observation>,
+}
+
+/// Read the transcript tail and the earlier turns' results within it, in one
+/// pass over the session's events.
+///
+/// `exclude` is as for [`transcript_tail`]; `current` is the turn being
+/// compiled for, whose own results the loop carries itself.
+///
+/// # Errors
+///
+/// Returns [`oath_store::StoreError`] if the ledger cannot be read.
+pub fn recent(
+    events: &dyn EventStore,
+    session_id: SessionId,
+    exclude: Option<EventId>,
+    current: Option<oath_core::ids::TurnId>,
+) -> StoreResult<Recent> {
+    let all = events.read(&EventQuery::for_session(session_id))?;
+    let mut messages: Vec<(usize, TranscriptEntry)> = Vec::new();
+    for (index, envelope) in all.iter().enumerate() {
+        if Some(envelope.id) == exclude {
+            continue;
+        }
+        let entry = match &envelope.payload {
+            DomainEvent::UserMessageReceived(message) => TranscriptEntry {
+                speaker: "user",
+                text: render_content(&message.content),
+            },
+            DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
+                speaker: "assistant",
+                text: render_content(&message.content),
+            },
+            _ => continue,
+        };
+        messages.push((index, entry));
+    }
+    if messages.len() > TRANSCRIPT_TAIL_MESSAGES {
+        messages.drain(..messages.len() - TRANSCRIPT_TAIL_MESSAGES);
+    }
+    let from = messages.first().map_or(all.len(), |(index, _)| *index);
+
+    let mut names = std::collections::HashMap::new();
+    let mut results = Vec::new();
+    for envelope in &all[from..] {
+        if envelope.turn_id.is_none() || envelope.turn_id == current {
+            continue;
+        }
+        let artifacts = || {
+            envelope
+                .artifact_refs
+                .iter()
+                .map(|reference| reference.artifact_id)
+                .collect()
+        };
+        match &envelope.payload {
+            DomainEvent::ToolCallRequested(requested) => {
+                names.insert(requested.operation_id, requested.tool_name.clone());
+            }
+            // Only the results of calls the model made: an operation with no
+            // tool call before it, a Python execution's SDK call for one, is
+            // part of its execution's result, not a result of its own.
+            DomainEvent::OperationCompleted(completed) => {
+                let Some(tool) = names.get(&completed.operation_id).cloned() else {
+                    continue;
+                };
+                results.push(crate::observation::Observation {
+                    tool,
+                    operation_id: completed.operation_id,
+                    text: render_content(&completed.observation),
+                    artifacts: artifacts(),
+                    sources: completed.sources.clone(),
+                    failed: false,
+                });
+            }
+            DomainEvent::OperationFailed(failed) => {
+                let Some(tool) = names.get(&failed.operation_id).cloned() else {
+                    continue;
+                };
+                results.push(crate::observation::Observation {
+                    tool,
+                    operation_id: failed.operation_id,
+                    text: failed.error.clone(),
+                    artifacts: artifacts(),
+                    sources: Vec::new(),
+                    failed: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(Recent {
+        tail: messages.into_iter().map(|(_, entry)| entry).collect(),
+        results,
+    })
+}
+
 fn render_content(content: &ContentRef) -> String {
     match content {
         ContentRef::Inline { text, .. } => text.clone(),

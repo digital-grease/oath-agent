@@ -886,6 +886,7 @@ impl InProcessSessionRuntime {
                 broker.clone(),
             )),
         )
+        .with_output_store(Arc::clone(&self.artifacts))
         .with_memory(
             Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
                 broker,
@@ -1385,15 +1386,25 @@ impl InProcessSessionRuntime {
                         .cloned()
                         .unwrap_or_default();
                     let text = self.content_text(&completed.observation)?;
-                    history
-                        .observations
-                        .push((name, completed.operation_id, text));
+                    history.observations.push(crate::observation::Observation {
+                        tool: name,
+                        operation_id: completed.operation_id,
+                        text,
+                        artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
+                        sources: completed.sources.clone(),
+                        failed: false,
+                    });
                 }
                 E::OperationFailed(failed) => {
                     let name = names.get(&failed.operation_id).cloned().unwrap_or_default();
-                    history
-                        .observations
-                        .push((name, failed.operation_id, failed.error.clone()));
+                    history.observations.push(crate::observation::Observation {
+                        tool: name,
+                        operation_id: failed.operation_id,
+                        text: failed.error.clone(),
+                        artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
+                        sources: Vec::new(),
+                        failed: true,
+                    });
                 }
                 E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
                 E::InferenceInvocationCompleted(completed) => {
