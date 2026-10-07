@@ -14,6 +14,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Without debug info. With it, the workspace's 69 test and binary
+  # executables come to about 30 GB, more than a runner's disk holds, and the
+  # linker fails with a bus error; without it the whole target is about 4 GB.
+  # Nothing CI runs reads debug info.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 
 jobs:
   check:

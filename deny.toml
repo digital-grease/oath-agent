@@ -9,6 +9,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Each entry is an advisory accepted on purpose, with the reason it does not
+# apply. Remove an entry once the dependency that carries it moves on.
+ignore = [
+    # `paste` is unmaintained, not vulnerable. It is a compile-time macro
+    # crate that candle's `gemm` uses for the local embedding model, and no
+    # maintained release exists to move to.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained compile-time macro via candle's gemm; no safe upgrade" },
+]
 
 [licenses]
 version = 2
