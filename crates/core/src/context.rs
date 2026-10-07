@@ -561,6 +561,187 @@ pub struct ContextUnsatisfied {
     pub unmet_requirements: Vec<String>,
 }
 
+// ── Every value, for whoever converts these vocabularies ───────────────────
+//
+// Three of these enums are `#[non_exhaustive]`, so a crate converting them
+// must match with a wildcard, and a value added here would fall through it
+// unseen. Each `ALL` lists every value, and a test in this crate, where a match
+// is exhaustive, fails until a new value is listed; a converting crate tests
+// that it maps every listed value.
+
+impl FragmentKind {
+    /// Every value, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Policy,
+        Self::UserIntent,
+        Self::TaskState,
+        Self::TaskConstraint,
+        Self::Plan,
+        Self::ProjectInstruction,
+        Self::Skill,
+        Self::WorkingMemory,
+        Self::Code,
+        Self::ToolObservation,
+        Self::Transcript,
+        Self::Memory,
+        Self::AgentResult,
+        Self::Checkpoint,
+        Self::ArtifactGist,
+    ];
+}
+
+impl SemanticRole {
+    /// Every value, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::SystemPolicy,
+        Self::AgentContract,
+        Self::CurrentUser,
+        Self::ProjectInstruction,
+        Self::TaskState,
+        Self::Skill,
+        Self::MemoryEvidence,
+        Self::ToolObservation,
+        Self::Transcript,
+        Self::AgentResult,
+    ];
+}
+
+impl ContextAuthority {
+    /// Every value, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::ExternalEvidence,
+        Self::SkillContribution,
+        Self::RetrievedMemory,
+        Self::ActiveTaskState,
+        Self::TrustedProjectPolicy,
+        Self::CurrentUserInstruction,
+        Self::AdminSystemPolicy,
+    ];
+}
+
+impl ContextPriority {
+    /// Every value, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::RecoverableDetail,
+        Self::HistoricalContext,
+        Self::RecentTail,
+        Self::WorkingSet,
+        Self::Anchors,
+        Self::CurrentIntent,
+        Self::Policy,
+    ];
+}
+
+impl Fidelity {
+    /// Every value, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Absent,
+        Self::Pointer,
+        Self::Gist,
+        Self::Compact,
+        Self::Relevant,
+        Self::Full,
+    ];
+}
+
+#[cfg(test)]
+mod every_value_is_listed {
+    use super::*;
+
+    // Exhaustive here, where the enums are declared: a value added without
+    // joining `ALL` fails to compile below or fails the count.
+
+    #[test]
+    fn every_fragment_kind_is_listed() {
+        let index = |value: FragmentKind| match value {
+            FragmentKind::Policy => 0,
+            FragmentKind::UserIntent => 1,
+            FragmentKind::TaskState => 2,
+            FragmentKind::TaskConstraint => 3,
+            FragmentKind::Plan => 4,
+            FragmentKind::ProjectInstruction => 5,
+            FragmentKind::Skill => 6,
+            FragmentKind::WorkingMemory => 7,
+            FragmentKind::Code => 8,
+            FragmentKind::ToolObservation => 9,
+            FragmentKind::Transcript => 10,
+            FragmentKind::Memory => 11,
+            FragmentKind::AgentResult => 12,
+            FragmentKind::Checkpoint => 13,
+            FragmentKind::ArtifactGist => 14,
+        };
+        let listed: std::collections::BTreeSet<usize> =
+            FragmentKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(listed.len(), 15);
+    }
+
+    #[test]
+    fn every_semantic_role_is_listed() {
+        let index = |value: SemanticRole| match value {
+            SemanticRole::SystemPolicy => 0,
+            SemanticRole::AgentContract => 1,
+            SemanticRole::CurrentUser => 2,
+            SemanticRole::ProjectInstruction => 3,
+            SemanticRole::TaskState => 4,
+            SemanticRole::Skill => 5,
+            SemanticRole::MemoryEvidence => 6,
+            SemanticRole::ToolObservation => 7,
+            SemanticRole::Transcript => 8,
+            SemanticRole::AgentResult => 9,
+        };
+        let listed: std::collections::BTreeSet<usize> =
+            SemanticRole::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(listed.len(), 10);
+    }
+
+    #[test]
+    fn every_context_authority_is_listed() {
+        let index = |value: ContextAuthority| match value {
+            ContextAuthority::ExternalEvidence => 0,
+            ContextAuthority::SkillContribution => 1,
+            ContextAuthority::RetrievedMemory => 2,
+            ContextAuthority::ActiveTaskState => 3,
+            ContextAuthority::TrustedProjectPolicy => 4,
+            ContextAuthority::CurrentUserInstruction => 5,
+            ContextAuthority::AdminSystemPolicy => 6,
+        };
+        let listed: std::collections::BTreeSet<usize> =
+            ContextAuthority::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(listed.len(), 7);
+    }
+
+    #[test]
+    fn every_context_priority_is_listed() {
+        let index = |value: ContextPriority| match value {
+            ContextPriority::RecoverableDetail => 0,
+            ContextPriority::HistoricalContext => 1,
+            ContextPriority::RecentTail => 2,
+            ContextPriority::WorkingSet => 3,
+            ContextPriority::Anchors => 4,
+            ContextPriority::CurrentIntent => 5,
+            ContextPriority::Policy => 6,
+        };
+        let listed: std::collections::BTreeSet<usize> =
+            ContextPriority::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(listed.len(), 7);
+    }
+
+    #[test]
+    fn every_fidelity_is_listed() {
+        let index = |value: Fidelity| match value {
+            Fidelity::Absent => 0,
+            Fidelity::Pointer => 1,
+            Fidelity::Gist => 2,
+            Fidelity::Compact => 3,
+            Fidelity::Relevant => 4,
+            Fidelity::Full => 5,
+        };
+        let listed: std::collections::BTreeSet<usize> =
+            Fidelity::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(listed.len(), 6);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

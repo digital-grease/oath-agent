@@ -431,6 +431,23 @@ pub fn list_manifests_for_turn(
     Ok(out)
 }
 
+/// A session's most recent manifest, an agent's or a host workload's.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn latest_manifest_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<ContextManifest>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {MANIFEST_COLUMNS} FROM context_manifests WHERE session_id = ?1
+         ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    rows.next()?.map(manifest_from_row).transpose()
+}
+
 fn manifest_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextManifest> {
     Ok(ContextManifest {
         id: id_from_sql::<ContextManifestId>(MANIFEST_TABLE, "id", &column::<String>(row, 0)?)?,

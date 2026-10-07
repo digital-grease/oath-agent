@@ -376,6 +376,40 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`ContextInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "context.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/ContextInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`MemoryInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/MemoryInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -1009,6 +1043,209 @@
       },
       "required": [
         "session_id"
+      ]
+    },
+    "ContextInspectParams": {
+      "description": "Parameters for [`Method::ContextInspect`]: a session, and at most one of a\nturn or a manifest. Neither means the session's latest manifest.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn_id": {
+          "description": "Its last manifest in this turn.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "manifest_id": {
+          "description": "This manifest.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextManifestId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ContextManifestId": {
+      "description": "Opaque durable identifier of the form `manifest_<uuid>`.",
+      "type": "string",
+      "pattern": "^manifest_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryInspectParams": {
+      "description": "Parameters for [`Method::MemoryInspect`]: a memory to show, or a listing's\nfilters.",
+      "type": "object",
+      "properties": {
+        "memory_id": {
+          "description": "Show this memory in full; every other field is then ignored.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Only memories with a binding of this kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryScopeKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "description": "Only memories of this kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "veracity": {
+          "description": "Only memories of this veracity.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryVeracity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currency": {
+          "description": "Only memories of this currency.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryCurrency"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pinned": {
+          "description": "Only pinned memories, or only unpinned ones.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "At most this many.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "after": {
+          "description": "The page after this memory.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MemoryScopeKind": {
+      "description": "A kind of scope binding, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Global`.",
+          "type": "string",
+          "const": "GLOBAL"
+        },
+        {
+          "description": "`User`.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "`Project`.",
+          "type": "string",
+          "const": "PROJECT"
+        },
+        {
+          "description": "`Task`.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "`Session`.",
+          "type": "string",
+          "const": "SESSION"
+        }
+      ]
+    },
+    "MemoryVeracity": {
+      "description": "Whether a memory is established, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Unverified`.",
+          "type": "string",
+          "const": "UNVERIFIED"
+        },
+        {
+          "description": "`Verified`.",
+          "type": "string",
+          "const": "VERIFIED"
+        },
+        {
+          "description": "`Retracted`.",
+          "type": "string",
+          "const": "RETRACTED"
+        }
+      ]
+    },
+    "MemoryCurrency": {
+      "description": "Whether a memory is current, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Active`.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "`Superseded`.",
+          "type": "string",
+          "const": "SUPERSEDED"
+        },
+        {
+          "description": "`Expired`.",
+          "type": "string",
+          "const": "EXPIRED"
+        }
       ]
     }
   }

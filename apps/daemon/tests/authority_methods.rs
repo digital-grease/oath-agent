@@ -488,6 +488,22 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
             "memory.consolidate",
             serde_json::json!({ "session_id": SessionId::generate() }),
         ),
+        // Both inspections disclose a person's memory, and need a person too.
+        (
+            "context",
+            "context.inspect",
+            serde_json::json!({
+                "session_id": SessionId::generate(), "turn_id": null, "manifest_id": null,
+            }),
+        ),
+        (
+            "inspect",
+            "memory.inspect",
+            serde_json::json!({
+                "memory_id": null, "scope": null, "kind": null, "veracity": null,
+                "currency": null, "pinned": null, "limit": null, "after": null,
+            }),
+        ),
     ] {
         let (id, frame) = ask(id, method, params);
         writer.write(&frame).await.unwrap();

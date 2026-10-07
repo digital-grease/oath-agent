@@ -35,6 +35,7 @@
 
 pub mod config;
 pub mod error;
+pub mod inspect;
 pub mod registry;
 pub mod server;
 pub mod snapshot;

@@ -432,8 +432,620 @@ pub struct ArtifactSummary {
     pub preview: String,
 }
 
+// ── Context and memory inspection ────────────────────────────
+//
+// `context.inspect` and `memory.inspect` carry these, each a deliberate copy
+// of a domain vocabulary converted at the boundary. Three domain vocabularies
+// are `#[non_exhaustive]`, so their conversion is fallible: a value this build
+// does not map is refused rather than passed through, and
+// `every_domain_value_has_a_wire_value` fails until it is mapped.
+
+/// A domain value this build has no wire value for.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{vocabulary} value {value} has no wire value in this build")]
+pub struct UnmappedValue {
+    /// Which vocabulary.
+    pub vocabulary: &'static str,
+    /// The value, as the domain names it.
+    pub value: String,
+}
+
+/// What a fragment is to the compiler, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextFragmentKind {
+    /// `Policy`.
+    Policy,
+    /// `UserIntent`.
+    UserIntent,
+    /// `TaskState`.
+    TaskState,
+    /// `TaskConstraint`.
+    TaskConstraint,
+    /// `Plan`.
+    Plan,
+    /// `ProjectInstruction`.
+    ProjectInstruction,
+    /// `Skill`.
+    Skill,
+    /// `WorkingMemory`.
+    WorkingMemory,
+    /// `Code`.
+    Code,
+    /// `ToolObservation`.
+    ToolObservation,
+    /// `Transcript`.
+    Transcript,
+    /// `Memory`.
+    Memory,
+    /// `AgentResult`.
+    AgentResult,
+    /// `Checkpoint`.
+    Checkpoint,
+    /// `ArtifactGist`.
+    ArtifactGist,
+}
+
+impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
+    type Error = UnmappedValue;
+
+    fn try_from(value: oath_core::context::FragmentKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            oath_core::context::FragmentKind::Policy => Self::Policy,
+            oath_core::context::FragmentKind::UserIntent => Self::UserIntent,
+            oath_core::context::FragmentKind::TaskState => Self::TaskState,
+            oath_core::context::FragmentKind::TaskConstraint => Self::TaskConstraint,
+            oath_core::context::FragmentKind::Plan => Self::Plan,
+            oath_core::context::FragmentKind::ProjectInstruction => Self::ProjectInstruction,
+            oath_core::context::FragmentKind::Skill => Self::Skill,
+            oath_core::context::FragmentKind::WorkingMemory => Self::WorkingMemory,
+            oath_core::context::FragmentKind::Code => Self::Code,
+            oath_core::context::FragmentKind::ToolObservation => Self::ToolObservation,
+            oath_core::context::FragmentKind::Transcript => Self::Transcript,
+            oath_core::context::FragmentKind::Memory => Self::Memory,
+            oath_core::context::FragmentKind::AgentResult => Self::AgentResult,
+            oath_core::context::FragmentKind::Checkpoint => Self::Checkpoint,
+            oath_core::context::FragmentKind::ArtifactGist => Self::ArtifactGist,
+            other => {
+                return Err(UnmappedValue {
+                    vocabulary: "ContextFragmentKind",
+                    value: format!("{other:?}"),
+                });
+            }
+        })
+    }
+}
+
+/// The standing a fragment has when rendered, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextRole {
+    /// `SystemPolicy`.
+    SystemPolicy,
+    /// `AgentContract`.
+    AgentContract,
+    /// `CurrentUser`.
+    CurrentUser,
+    /// `ProjectInstruction`.
+    ProjectInstruction,
+    /// `TaskState`.
+    TaskState,
+    /// `Skill`.
+    Skill,
+    /// `MemoryEvidence`.
+    MemoryEvidence,
+    /// `ToolObservation`.
+    ToolObservation,
+    /// `Transcript`.
+    Transcript,
+    /// `AgentResult`.
+    AgentResult,
+}
+
+impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
+    type Error = UnmappedValue;
+
+    fn try_from(value: oath_core::context::SemanticRole) -> Result<Self, Self::Error> {
+        Ok(match value {
+            oath_core::context::SemanticRole::SystemPolicy => Self::SystemPolicy,
+            oath_core::context::SemanticRole::AgentContract => Self::AgentContract,
+            oath_core::context::SemanticRole::CurrentUser => Self::CurrentUser,
+            oath_core::context::SemanticRole::ProjectInstruction => Self::ProjectInstruction,
+            oath_core::context::SemanticRole::TaskState => Self::TaskState,
+            oath_core::context::SemanticRole::Skill => Self::Skill,
+            oath_core::context::SemanticRole::MemoryEvidence => Self::MemoryEvidence,
+            oath_core::context::SemanticRole::ToolObservation => Self::ToolObservation,
+            oath_core::context::SemanticRole::Transcript => Self::Transcript,
+            oath_core::context::SemanticRole::AgentResult => Self::AgentResult,
+            other => {
+                return Err(UnmappedValue {
+                    vocabulary: "ContextRole",
+                    value: format!("{other:?}"),
+                });
+            }
+        })
+    }
+}
+
+/// How much of a fragment was rendered, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextFidelity {
+    /// `Absent`.
+    Absent,
+    /// `Pointer`.
+    Pointer,
+    /// `Gist`.
+    Gist,
+    /// `Compact`.
+    Compact,
+    /// `Relevant`.
+    Relevant,
+    /// `Full`.
+    Full,
+}
+
+impl TryFrom<oath_core::context::Fidelity> for ContextFidelity {
+    type Error = UnmappedValue;
+
+    fn try_from(value: oath_core::context::Fidelity) -> Result<Self, Self::Error> {
+        Ok(match value {
+            oath_core::context::Fidelity::Absent => Self::Absent,
+            oath_core::context::Fidelity::Pointer => Self::Pointer,
+            oath_core::context::Fidelity::Gist => Self::Gist,
+            oath_core::context::Fidelity::Compact => Self::Compact,
+            oath_core::context::Fidelity::Relevant => Self::Relevant,
+            oath_core::context::Fidelity::Full => Self::Full,
+            other => {
+                return Err(UnmappedValue {
+                    vocabulary: "ContextFidelity",
+                    value: format!("{other:?}"),
+                });
+            }
+        })
+    }
+}
+
+/// A fragment's context authority, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextStanding {
+    /// `ExternalEvidence`.
+    ExternalEvidence,
+    /// `SkillContribution`.
+    SkillContribution,
+    /// `RetrievedMemory`.
+    RetrievedMemory,
+    /// `ActiveTaskState`.
+    ActiveTaskState,
+    /// `TrustedProjectPolicy`.
+    TrustedProjectPolicy,
+    /// `CurrentUserInstruction`.
+    CurrentUserInstruction,
+    /// `AdminSystemPolicy`.
+    AdminSystemPolicy,
+}
+
+impl From<oath_core::context::ContextAuthority> for ContextStanding {
+    fn from(value: oath_core::context::ContextAuthority) -> Self {
+        match value {
+            oath_core::context::ContextAuthority::ExternalEvidence => Self::ExternalEvidence,
+            oath_core::context::ContextAuthority::SkillContribution => Self::SkillContribution,
+            oath_core::context::ContextAuthority::RetrievedMemory => Self::RetrievedMemory,
+            oath_core::context::ContextAuthority::ActiveTaskState => Self::ActiveTaskState,
+            oath_core::context::ContextAuthority::TrustedProjectPolicy => {
+                Self::TrustedProjectPolicy
+            }
+            oath_core::context::ContextAuthority::CurrentUserInstruction => {
+                Self::CurrentUserInstruction
+            }
+            oath_core::context::ContextAuthority::AdminSystemPolicy => Self::AdminSystemPolicy,
+        }
+    }
+}
+
+/// A fragment's priority class, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextClass {
+    /// `RecoverableDetail`.
+    RecoverableDetail,
+    /// `HistoricalContext`.
+    HistoricalContext,
+    /// `RecentTail`.
+    RecentTail,
+    /// `WorkingSet`.
+    WorkingSet,
+    /// `Anchors`.
+    Anchors,
+    /// `CurrentIntent`.
+    CurrentIntent,
+    /// `Policy`.
+    Policy,
+}
+
+impl From<oath_core::context::ContextPriority> for ContextClass {
+    fn from(value: oath_core::context::ContextPriority) -> Self {
+        match value {
+            oath_core::context::ContextPriority::RecoverableDetail => Self::RecoverableDetail,
+            oath_core::context::ContextPriority::HistoricalContext => Self::HistoricalContext,
+            oath_core::context::ContextPriority::RecentTail => Self::RecentTail,
+            oath_core::context::ContextPriority::WorkingSet => Self::WorkingSet,
+            oath_core::context::ContextPriority::Anchors => Self::Anchors,
+            oath_core::context::ContextPriority::CurrentIntent => Self::CurrentIntent,
+            oath_core::context::ContextPriority::Policy => Self::Policy,
+        }
+    }
+}
+
+/// Whether a manifest's excluded list is the whole of what was left out. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExclusionCoverage {
+    /// `Complete`.
+    Complete,
+    /// `Sampled`.
+    Sampled,
+    /// `Unknown`.
+    Unknown,
+}
+
+impl From<oath_core::context::CandidateCoverage> for ExclusionCoverage {
+    fn from(value: oath_core::context::CandidateCoverage) -> Self {
+        match value {
+            oath_core::context::CandidateCoverage::Complete => Self::Complete,
+            oath_core::context::CandidateCoverage::Sampled => Self::Sampled,
+            oath_core::context::CandidateCoverage::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// How a memory was recalled. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecallPathKind {
+    /// `Ambient`.
+    Ambient,
+    /// `Proactive`.
+    Proactive,
+    /// `Explicit`.
+    Explicit,
+}
+
+impl From<oath_core::event::RecallPath> for RecallPathKind {
+    fn from(value: oath_core::event::RecallPath) -> Self {
+        match value {
+            oath_core::event::RecallPath::Ambient => Self::Ambient,
+            oath_core::event::RecallPath::Proactive => Self::Proactive,
+            oath_core::event::RecallPath::Explicit => Self::Explicit,
+        }
+    }
+}
+
+/// A channel a recall ran. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecallChannelKind {
+    /// `Exact`.
+    Exact,
+    /// `Lexical`.
+    Lexical,
+    /// `Semantic`.
+    Semantic,
+}
+
+impl From<oath_core::event::RecallChannel> for RecallChannelKind {
+    fn from(value: oath_core::event::RecallChannel) -> Self {
+        match value {
+            oath_core::event::RecallChannel::Exact => Self::Exact,
+            oath_core::event::RecallChannel::Lexical => Self::Lexical,
+            oath_core::event::RecallChannel::Semantic => Self::Semantic,
+        }
+    }
+}
+
+/// Whether a memory is established, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryVeracity {
+    /// `Unverified`.
+    Unverified,
+    /// `Verified`.
+    Verified,
+    /// `Retracted`.
+    Retracted,
+}
+
+impl From<oath_core::memory::Veracity> for MemoryVeracity {
+    fn from(value: oath_core::memory::Veracity) -> Self {
+        match value {
+            oath_core::memory::Veracity::Unverified => Self::Unverified,
+            oath_core::memory::Veracity::Verified => Self::Verified,
+            oath_core::memory::Veracity::Retracted => Self::Retracted,
+        }
+    }
+}
+
+impl From<MemoryVeracity> for oath_core::memory::Veracity {
+    fn from(value: MemoryVeracity) -> Self {
+        match value {
+            MemoryVeracity::Unverified => Self::Unverified,
+            MemoryVeracity::Verified => Self::Verified,
+            MemoryVeracity::Retracted => Self::Retracted,
+        }
+    }
+}
+
+/// Whether a memory is current, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryCurrency {
+    /// `Active`.
+    Active,
+    /// `Superseded`.
+    Superseded,
+    /// `Expired`.
+    Expired,
+}
+
+impl From<oath_core::memory::Currency> for MemoryCurrency {
+    fn from(value: oath_core::memory::Currency) -> Self {
+        match value {
+            oath_core::memory::Currency::Active => Self::Active,
+            oath_core::memory::Currency::Superseded => Self::Superseded,
+            oath_core::memory::Currency::Expired => Self::Expired,
+        }
+    }
+}
+
+impl From<MemoryCurrency> for oath_core::memory::Currency {
+    fn from(value: MemoryCurrency) -> Self {
+        match value {
+            MemoryCurrency::Active => Self::Active,
+            MemoryCurrency::Superseded => Self::Superseded,
+            MemoryCurrency::Expired => Self::Expired,
+        }
+    }
+}
+
+/// A kind of scope binding, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryScopeKind {
+    /// `Global`.
+    Global,
+    /// `User`.
+    User,
+    /// `Project`.
+    Project,
+    /// `Task`.
+    Task,
+    /// `Session`.
+    Session,
+}
+
+impl From<oath_core::memory::ScopeKind> for MemoryScopeKind {
+    fn from(value: oath_core::memory::ScopeKind) -> Self {
+        match value {
+            oath_core::memory::ScopeKind::Global => Self::Global,
+            oath_core::memory::ScopeKind::User => Self::User,
+            oath_core::memory::ScopeKind::Project => Self::Project,
+            oath_core::memory::ScopeKind::Task => Self::Task,
+            oath_core::memory::ScopeKind::Session => Self::Session,
+        }
+    }
+}
+
+impl From<MemoryScopeKind> for oath_core::memory::ScopeKind {
+    fn from(value: MemoryScopeKind) -> Self {
+        match value {
+            MemoryScopeKind::Global => Self::Global,
+            MemoryScopeKind::User => Self::User,
+            MemoryScopeKind::Project => Self::Project,
+            MemoryScopeKind::Task => Self::Task,
+            MemoryScopeKind::Session => Self::Session,
+        }
+    }
+}
+
+/// Where a claim's support comes from, as the wire spells it. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceStanding {
+    /// `Speculation`.
+    Speculation,
+    /// `SubagentInference`.
+    SubagentInference,
+    /// `AgentInference`.
+    AgentInference,
+    /// `MultiAgentInference`.
+    MultiAgentInference,
+    /// `ExternalSource`.
+    ExternalSource,
+    /// `AuthoritativeExternal`.
+    AuthoritativeExternal,
+    /// `RepositoryDirect`.
+    RepositoryDirect,
+    /// `TestReproduced`.
+    TestReproduced,
+    /// `ToolDirectObservation`.
+    ToolDirectObservation,
+    /// `UserConfirmed`.
+    UserConfirmed,
+    /// `UserExplicit`.
+    UserExplicit,
+}
+
+impl From<oath_core::authority::EvidenceAuthority> for EvidenceStanding {
+    fn from(value: oath_core::authority::EvidenceAuthority) -> Self {
+        match value {
+            oath_core::authority::EvidenceAuthority::Speculation => Self::Speculation,
+            oath_core::authority::EvidenceAuthority::SubagentInference => Self::SubagentInference,
+            oath_core::authority::EvidenceAuthority::AgentInference => Self::AgentInference,
+            oath_core::authority::EvidenceAuthority::MultiAgentInference => {
+                Self::MultiAgentInference
+            }
+            oath_core::authority::EvidenceAuthority::ExternalSource => Self::ExternalSource,
+            oath_core::authority::EvidenceAuthority::AuthoritativeExternal => {
+                Self::AuthoritativeExternal
+            }
+            oath_core::authority::EvidenceAuthority::RepositoryDirect => Self::RepositoryDirect,
+            oath_core::authority::EvidenceAuthority::TestReproduced => Self::TestReproduced,
+            oath_core::authority::EvidenceAuthority::ToolDirectObservation => {
+                Self::ToolDirectObservation
+            }
+            oath_core::authority::EvidenceAuthority::UserConfirmed => Self::UserConfirmed,
+            oath_core::authority::EvidenceAuthority::UserExplicit => Self::UserExplicit,
+        }
+    }
+}
+
+/// How a piece of evidence bears on a memory. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceRelationKind {
+    /// `Supports`.
+    Supports,
+    /// `Contradicts`.
+    Contradicts,
+    /// `DerivedFrom`.
+    DerivedFrom,
+    /// `Verifies`.
+    Verifies,
+    /// `Invalidates`.
+    Invalidates,
+    /// `Contextualizes`.
+    Contextualizes,
+}
+
+impl From<oath_core::memory::EvidenceRelation> for EvidenceRelationKind {
+    fn from(value: oath_core::memory::EvidenceRelation) -> Self {
+        match value {
+            oath_core::memory::EvidenceRelation::Supports => Self::Supports,
+            oath_core::memory::EvidenceRelation::Contradicts => Self::Contradicts,
+            oath_core::memory::EvidenceRelation::DerivedFrom => Self::DerivedFrom,
+            oath_core::memory::EvidenceRelation::Verifies => Self::Verifies,
+            oath_core::memory::EvidenceRelation::Invalidates => Self::Invalidates,
+            oath_core::memory::EvidenceRelation::Contextualizes => Self::Contextualizes,
+        }
+    }
+}
+
+/// How two memories relate. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryLink {
+    /// `Supports`.
+    Supports,
+    /// `Contradicts`.
+    Contradicts,
+    /// `Supersedes`.
+    Supersedes,
+    /// `DerivedFrom`.
+    DerivedFrom,
+    /// `DependsOn`.
+    DependsOn,
+    /// `RelatesTo`.
+    RelatesTo,
+    /// `CausedBy`.
+    CausedBy,
+    /// `ResolvedBy`.
+    ResolvedBy,
+    /// `Implements`.
+    Implements,
+    /// `PartOf`.
+    PartOf,
+}
+
+impl From<oath_core::memory::MemoryRelationKind> for MemoryLink {
+    fn from(value: oath_core::memory::MemoryRelationKind) -> Self {
+        match value {
+            oath_core::memory::MemoryRelationKind::Supports => Self::Supports,
+            oath_core::memory::MemoryRelationKind::Contradicts => Self::Contradicts,
+            oath_core::memory::MemoryRelationKind::Supersedes => Self::Supersedes,
+            oath_core::memory::MemoryRelationKind::DerivedFrom => Self::DerivedFrom,
+            oath_core::memory::MemoryRelationKind::DependsOn => Self::DependsOn,
+            oath_core::memory::MemoryRelationKind::RelatesTo => Self::RelatesTo,
+            oath_core::memory::MemoryRelationKind::CausedBy => Self::CausedBy,
+            oath_core::memory::MemoryRelationKind::ResolvedBy => Self::ResolvedBy,
+            oath_core::memory::MemoryRelationKind::Implements => Self::Implements,
+            oath_core::memory::MemoryRelationKind::PartOf => Self::PartOf,
+        }
+    }
+}
+
+/// What a curation decided. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CurationDecision {
+    /// `Reject`.
+    Reject,
+    /// `KeepShadow`.
+    KeepShadow,
+    /// `Promote`.
+    Promote,
+    /// `Merge`.
+    Merge,
+    /// `Supersede`.
+    Supersede,
+}
+
+impl From<oath_core::memory::CurationAction> for CurationDecision {
+    fn from(value: oath_core::memory::CurationAction) -> Self {
+        match value {
+            oath_core::memory::CurationAction::Reject => Self::Reject,
+            oath_core::memory::CurationAction::KeepShadow => Self::KeepShadow,
+            oath_core::memory::CurationAction::Promote => Self::Promote,
+            oath_core::memory::CurationAction::Merge => Self::Merge,
+            oath_core::memory::CurationAction::Supersede => Self::Supersede,
+        }
+    }
+}
+
+/// Who decided a curation. A deliberate copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MemoryCurator {
+    /// `Rules`.
+    Rules,
+    /// `Model`.
+    Model,
+}
+
+impl From<oath_core::memory::CuratorKind> for MemoryCurator {
+    fn from(value: oath_core::memory::CuratorKind) -> Self {
+        match value {
+            oath_core::memory::CuratorKind::Rules => Self::Rules,
+            oath_core::memory::CuratorKind::Model => Self::Model,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // Every value of the fragment vocabularies the domain lists has a wire
+    // value, so one added there fails here until the protocol maps it.
+    #[test]
+    fn every_domain_value_has_a_wire_value() {
+        for kind in oath_core::context::FragmentKind::ALL {
+            ContextFragmentKind::try_from(*kind).unwrap();
+        }
+        for role in oath_core::context::SemanticRole::ALL {
+            ContextRole::try_from(*role).unwrap();
+        }
+        for fidelity in oath_core::context::Fidelity::ALL {
+            ContextFidelity::try_from(*fidelity).unwrap();
+        }
+        // These two are exhaustive across crates, so their conversion is a
+        // `From` the compiler checks; converting each is enough.
+        for authority in oath_core::context::ContextAuthority::ALL {
+            let _: ContextStanding = (*authority).into();
+        }
+        for priority in oath_core::context::ContextPriority::ALL {
+            let _: ContextClass = (*priority).into();
+        }
+    }
+
     use super::*;
     use oath_core::session::SessionLifecycle;
 
@@ -1184,4 +1796,36 @@ pub struct Vocabularies {
     pub memory_outcome: MemoryOutcome,
     /// See [`MemoryKind`].
     pub memory_kind: MemoryKind,
+    /// See [`ContextFragmentKind`]: `context.inspect`.
+    pub context_fragment_kind: ContextFragmentKind,
+    /// See [`ContextRole`].
+    pub context_role: ContextRole,
+    /// See [`ContextStanding`].
+    pub context_standing: ContextStanding,
+    /// See [`ContextClass`].
+    pub context_class: ContextClass,
+    /// See [`ContextFidelity`].
+    pub context_fidelity: ContextFidelity,
+    /// See [`ExclusionCoverage`].
+    pub exclusion_coverage: ExclusionCoverage,
+    /// See [`RecallPathKind`].
+    pub recall_path: RecallPathKind,
+    /// See [`RecallChannelKind`].
+    pub recall_channel: RecallChannelKind,
+    /// See [`MemoryVeracity`]: `memory.inspect`.
+    pub memory_veracity: MemoryVeracity,
+    /// See [`MemoryCurrency`].
+    pub memory_currency: MemoryCurrency,
+    /// See [`MemoryScopeKind`].
+    pub memory_scope_kind: MemoryScopeKind,
+    /// See [`EvidenceStanding`].
+    pub evidence_standing: EvidenceStanding,
+    /// See [`EvidenceRelationKind`].
+    pub evidence_relation: EvidenceRelationKind,
+    /// See [`MemoryLink`].
+    pub memory_link: MemoryLink,
+    /// See [`CurationDecision`].
+    pub curation_decision: CurationDecision,
+    /// See [`MemoryCurator`].
+    pub memory_curator: MemoryCurator,
 }

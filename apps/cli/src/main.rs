@@ -168,6 +168,109 @@ enum Command {
     /// Remember, correct, pin and forget what the agent knows of you.
     #[command(subcommand)]
     Memory(MemoryCommand),
+
+    /// Explain what a model was given, and why.
+    #[command(subcommand)]
+    Context(ContextCommand),
+}
+
+/// Which manifest to explain: the session's latest, a turn's last, or one.
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct ContextTarget {
+    /// The session.
+    session: SessionId,
+    /// Its last manifest in this turn.
+    #[arg(long, conflicts_with = "manifest")]
+    turn: Option<oath_core::ids::TurnId>,
+    /// This manifest.
+    #[arg(long)]
+    manifest: Option<oath_core::ids::ContextManifestId>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ContextCommand {
+    /// Every fragment a context kept and left out, with the reason for each.
+    Show {
+        #[command(flatten)]
+        target: ContextTarget,
+    },
+    /// Why one source was kept or left out; for a memory, why recall chose it.
+    Why {
+        /// The source, as `show` names it, for example `memory:memory_...`.
+        source: String,
+        #[command(flatten)]
+        target: ContextTarget,
+    },
+    /// How the window was divided, and what each class cost.
+    Budget {
+        #[command(flatten)]
+        target: ContextTarget,
+    },
+}
+
+impl ContextTarget {
+    fn request(self) -> Request {
+        Request::ContextInspect(oath_protocol::command::ContextInspectParams {
+            session_id: self.session,
+            turn_id: self.turn,
+            manifest_id: self.manifest,
+        })
+    }
+}
+
+/// The kinds a listing can be filtered to: every kind, episodes included.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum KindFilterArg {
+    Fact,
+    Decision,
+    Constraint,
+    Preference,
+    Observation,
+    Hypothesis,
+    KnownFailure,
+    Procedure,
+    Episode,
+    OpenQuestion,
+}
+
+impl From<KindFilterArg> for oath_protocol::dto::MemoryKind {
+    fn from(kind: KindFilterArg) -> Self {
+        match kind {
+            KindFilterArg::Fact => Self::Fact,
+            KindFilterArg::Decision => Self::Decision,
+            KindFilterArg::Constraint => Self::Constraint,
+            KindFilterArg::Preference => Self::Preference,
+            KindFilterArg::Observation => Self::Observation,
+            KindFilterArg::Hypothesis => Self::Hypothesis,
+            KindFilterArg::KnownFailure => Self::KnownFailure,
+            KindFilterArg::Procedure => Self::Procedure,
+            KindFilterArg::Episode => Self::Episode,
+            KindFilterArg::OpenQuestion => Self::OpenQuestion,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ScopeKindArg {
+    Global,
+    User,
+    Project,
+    Task,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum VeracityArg {
+    Unverified,
+    Verified,
+    Retracted,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CurrencyArg {
+    Active,
+    Superseded,
+    Expired,
 }
 
 /// Where a memory applies, as the person states it.
@@ -250,6 +353,39 @@ enum MemoryCommand {
         session: SessionId,
         #[command(flatten)]
         run: RunArgs,
+    },
+    /// List your memories, newest first.
+    List {
+        /// Only memories with a binding of this kind.
+        #[arg(long, value_enum)]
+        scope: Option<ScopeKindArg>,
+        /// Only memories of this kind.
+        #[arg(long = "type", value_enum)]
+        kind: Option<KindFilterArg>,
+        /// Only memories of this veracity.
+        #[arg(long, value_enum)]
+        veracity: Option<VeracityArg>,
+        /// Only memories of this currency.
+        #[arg(long, value_enum)]
+        currency: Option<CurrencyArg>,
+        /// Only pinned memories.
+        #[arg(long, conflicts_with = "unpinned")]
+        pinned: bool,
+        /// Only unpinned memories.
+        #[arg(long)]
+        unpinned: bool,
+        /// At most this many.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// The page after this memory.
+        #[arg(long)]
+        after: Option<oath_core::ids::MemoryId>,
+    },
+    /// Show one of your memories in full: its evidence, relations and
+    /// curations.
+    Show {
+        /// Which memory.
+        memory: oath_core::ids::MemoryId,
     },
     /// Download the local embedding model, checking every file's digest.
     InstallEmbedder,
@@ -857,6 +993,70 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     "no embedding source is configured; pass --embedding-endpoint or --local-embedder"
                 ),
             }
+            Ok(())
+        }
+
+        Command::Memory(MemoryCommand::List {
+            scope,
+            kind,
+            veracity,
+            currency,
+            pinned,
+            unpinned,
+            limit,
+            after,
+        }) => {
+            use oath_protocol::dto::{MemoryCurrency, MemoryScopeKind, MemoryVeracity};
+            let request = Request::MemoryInspect(oath_protocol::command::MemoryInspectParams {
+                memory_id: None,
+                scope: scope.map(|scope| match scope {
+                    ScopeKindArg::Global => MemoryScopeKind::Global,
+                    ScopeKindArg::User => MemoryScopeKind::User,
+                    ScopeKindArg::Project => MemoryScopeKind::Project,
+                    ScopeKindArg::Task => MemoryScopeKind::Task,
+                    ScopeKindArg::Session => MemoryScopeKind::Session,
+                }),
+                kind: kind.map(Into::into),
+                veracity: veracity.map(|veracity| match veracity {
+                    VeracityArg::Unverified => MemoryVeracity::Unverified,
+                    VeracityArg::Verified => MemoryVeracity::Verified,
+                    VeracityArg::Retracted => MemoryVeracity::Retracted,
+                }),
+                currency: currency.map(|currency| match currency {
+                    CurrencyArg::Active => MemoryCurrency::Active,
+                    CurrencyArg::Superseded => MemoryCurrency::Superseded,
+                    CurrencyArg::Expired => MemoryCurrency::Expired,
+                }),
+                pinned: if *pinned {
+                    Some(true)
+                } else if *unpinned {
+                    Some(false)
+                } else {
+                    None
+                },
+                limit: *limit,
+                after: *after,
+            });
+            print_inspection(&inspect(cli, &remote, request)?, None);
+            Ok(())
+        }
+
+        Command::Memory(MemoryCommand::Show { memory }) => {
+            let request = Request::MemoryInspect(oath_protocol::command::MemoryInspectParams {
+                memory_id: Some(*memory),
+                ..Default::default()
+            });
+            print_inspection(&inspect(cli, &remote, request)?, None);
+            Ok(())
+        }
+
+        Command::Context(command) => {
+            let (target, why) = match command {
+                ContextCommand::Show { target } => (target, ContextView::Show),
+                ContextCommand::Why { source, target } => (target, ContextView::Why(source)),
+                ContextCommand::Budget { target } => (target, ContextView::Budget),
+            };
+            print_inspection(&inspect(cli, &remote, target.request())?, Some(why));
             Ok(())
         }
 
@@ -1785,6 +1985,273 @@ fn block_on_multi<T>(
 }
 
 /// Connect, run one call, and close.
+/// An inspection, through the daemon when one is reached and in process
+/// otherwise, by the function the daemon answers with, as the local user.
+/// A read, so a serving daemon does not stop it being answered in process.
+fn inspect(cli: &Cli, remote: &Option<Endpoint>, request: Request) -> Result<Response, CliError> {
+    match remote {
+        Some(endpoint) => {
+            block_on_client(endpoint, |client| async move { client.call(request).await })
+        }
+        None => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let db = Arc::new(open_database(cli)?);
+            let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+            let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+                LocalCasArtifactStore::open(
+                    paths::artifact_root(&data_dir),
+                    Arc::clone(&db),
+                    clock,
+                )
+                .map_err(CliError::Store)?,
+            );
+            let events = SqliteEventStore::new(
+                Arc::clone(&db),
+                Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+            );
+            oath_daemon::inspect::answer_inspect_request(
+                &db,
+                &events,
+                &artifacts,
+                Some(oath_core::principal::LOCAL_USER),
+                request,
+            )
+            .map_err(CliError::Daemon)
+        }
+    }
+}
+
+/// Which part of a context explanation to print.
+enum ContextView<'a> {
+    Show,
+    Why(&'a str),
+    Budget,
+}
+
+fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
+    use oath_protocol::command::ContextInspectResult;
+    let word = |value: &dyn erased_serialize::Word| value.word();
+    match response {
+        Response::ContextInspect(result) => {
+            let result: &ContextInspectResult = result;
+            let budget = &result.budget;
+            match view.unwrap_or(ContextView::Show) {
+                ContextView::Budget => {
+                    println!("manifest  {}", result.manifest_id);
+                    println!("limit     {}", budget.context_limit);
+                    println!("input     {}", budget.input_budget);
+                    println!("reserve   {}", budget.output_reserve);
+                    match budget.optional_budget {
+                        Some(cap) => println!("optional  {cap}"),
+                        None => println!("optional  not recorded"),
+                    }
+                    println!("spent     {}", budget.spent);
+                    let mut classes: Vec<(String, u64, usize)> = Vec::new();
+                    for fragment in &result.selected {
+                        let class = fragment
+                            .class
+                            .map_or_else(|| "UNKNOWN".to_owned(), |c| word(&c));
+                        match classes.iter_mut().find(|(name, _, _)| *name == class) {
+                            Some(entry) => {
+                                entry.1 += fragment.token_cost;
+                                entry.2 += 1;
+                            }
+                            None => classes.push((class, fragment.token_cost, 1)),
+                        }
+                    }
+                    for (class, cost, count) in classes {
+                        println!("  {class:<20} {cost:>8} tokens in {count} fragment(s)");
+                    }
+                }
+                ContextView::Show => {
+                    println!(
+                        "manifest  {}{}",
+                        result.manifest_id,
+                        result
+                            .turn_id
+                            .map(|turn| format!(" (turn {turn})"))
+                            .unwrap_or_default()
+                    );
+                    println!(
+                        "budget    {} of {} input, {} reserved for output",
+                        budget.spent, budget.input_budget, budget.output_reserve
+                    );
+                    if let Some(checkpoint) = &result.checkpoint {
+                        println!(
+                            "checkpoint {} (#{}) through {}",
+                            checkpoint.checkpoint_id,
+                            checkpoint.sequence,
+                            checkpoint.covered_through_event_id
+                        );
+                    }
+                    for fragment in &result.selected {
+                        println!(
+                            "kept      {} {} {} {}",
+                            fragment
+                                .class
+                                .map_or_else(|| "UNKNOWN".to_owned(), |c| word(&c)),
+                            word(&fragment.fidelity),
+                            fragment.token_cost,
+                            fragment.source_ref
+                        );
+                        println!("          {}", fragment.reason);
+                    }
+                    for excluded in &result.excluded {
+                        println!(
+                            "left out  {}",
+                            excluded.source_ref.as_deref().unwrap_or("(unnamed)")
+                        );
+                        println!("          {}", excluded.reason);
+                    }
+                }
+                ContextView::Why(source) => {
+                    if let Some(fragment) = result.selected.iter().find(|f| f.source_ref == source)
+                    {
+                        println!("kept      {}", fragment.source_ref);
+                        println!("reason    {}", fragment.reason);
+                        if let Some(recall) = &fragment.recall {
+                            println!(
+                                "recalled  {}, through {}, rank {} of {}, score {:.3}",
+                                word(&recall.path),
+                                recall
+                                    .channels
+                                    .iter()
+                                    .map(|c| word(c))
+                                    .collect::<Vec<_>>()
+                                    .join(" and "),
+                                recall.rank,
+                                recall.of,
+                                recall.total
+                            );
+                            let c = &recall.components;
+                            println!(
+                                "          exact {:.2}, lexical {:.2}, semantic {:.2}, scope {:.2}, \
+                                 entities {:.2}, task {:.2}, authority {:.2}, confidence {:.2}, \
+                                 importance {:.2}, recency {:.2}",
+                                c.exact,
+                                c.lexical,
+                                c.semantic,
+                                c.scope_proximity,
+                                c.entity_overlap,
+                                c.task_applicability,
+                                c.authority,
+                                c.confidence,
+                                c.importance,
+                                c.recency
+                            );
+                            let p = &recall.penalties;
+                            println!(
+                                "          less contradiction {:.2}, stale {:.2}, shadow {:.2}, \
+                                 not current {:.2}",
+                                p.contradiction, p.stale, p.shadow, p.not_current
+                            );
+                        }
+                    } else if let Some(excluded) = result
+                        .excluded
+                        .iter()
+                        .find(|e| e.source_ref.as_deref() == Some(source))
+                    {
+                        println!("left out  {source}");
+                        println!("reason    {}", excluded.reason);
+                    } else {
+                        println!("{source} was not a candidate for this context");
+                    }
+                }
+            }
+        }
+        Response::MemoryInspect(result) => {
+            if let Some(detail) = &result.detail {
+                let memory = &detail.memory;
+                print_memory_line(memory);
+                println!("authority {}", word(&memory.authority));
+                println!(
+                    "standing  confidence {:.2}, importance {:.2}",
+                    memory.confidence, memory.importance
+                );
+                println!(
+                    "recalled  {} time(s){}",
+                    memory.access_count,
+                    memory
+                        .last_accessed_at
+                        .map(|at| format!(", last {}", at.to_rfc3339()))
+                        .unwrap_or_default()
+                );
+                for edge in &detail.evidence {
+                    println!(
+                        "evidence  {} {} {} ({})",
+                        word(&edge.relation),
+                        edge.evidence,
+                        word(&edge.authority),
+                        edge.family
+                    );
+                }
+                for relation in &detail.relations {
+                    println!(
+                        "relation  {} {} {}",
+                        relation.source_memory_id,
+                        word(&relation.link),
+                        relation.target_memory_id
+                    );
+                }
+                for curation in &detail.curations {
+                    println!(
+                        "curation  {} by {}: {}",
+                        word(&curation.action),
+                        word(&curation.curator),
+                        curation.reason
+                    );
+                }
+            } else if result.memories.is_empty() {
+                println!("no memory matches");
+            } else {
+                for memory in &result.memories {
+                    print_memory_line(memory);
+                }
+            }
+        }
+        other => println!("{other:?}"),
+    }
+}
+
+fn print_memory_line(memory: &oath_protocol::command::MemoryView) {
+    let word = |value: &dyn erased_serialize::Word| value.word();
+    let scope: Vec<String> = memory.scope.iter().map(|b| word(&b.kind)).collect();
+    let content = memory.content.as_deref().unwrap_or("(forgotten)");
+    let content: String = if content.chars().count() > 80 {
+        format!("{}…", content.chars().take(80).collect::<String>())
+    } else {
+        content.to_owned()
+    };
+    println!(
+        "{} {} {}/{}{} [{}] {}",
+        memory.memory_id,
+        word(&memory.kind),
+        word(&memory.veracity),
+        word(&memory.currency),
+        if memory.pinned { " PINNED" } else { "" },
+        scope.join("+"),
+        content
+    );
+}
+
+/// A wire vocabulary value as the wire spells it.
+mod erased_serialize {
+    /// Anything serializable to a string.
+    pub(crate) trait Word {
+        fn word(&self) -> String;
+    }
+
+    impl<T: serde::Serialize> Word for T {
+        fn word(&self) -> String {
+            serde_json::to_value(self)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        }
+    }
+}
+
 fn block_on_client<F, Fut>(endpoint: &Endpoint, call: F) -> Result<Response, CliError>
 where
     F: FnOnce(Arc<Client>) -> Fut,
@@ -1999,7 +2466,9 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
         }
         MemoryCommand::Consolidate { .. }
         | MemoryCommand::InstallEmbedder
-        | MemoryCommand::Reindex { .. } => {
+        | MemoryCommand::Reindex { .. }
+        | MemoryCommand::List { .. }
+        | MemoryCommand::Show { .. } => {
             unreachable!("these are routed before a request is built")
         }
     })

@@ -83,6 +83,70 @@
     "memory_kind": {
       "description": "See [`MemoryKind`].",
       "$ref": "#/$defs/MemoryKind"
+    },
+    "context_fragment_kind": {
+      "description": "See [`ContextFragmentKind`]: `context.inspect`.",
+      "$ref": "#/$defs/ContextFragmentKind"
+    },
+    "context_role": {
+      "description": "See [`ContextRole`].",
+      "$ref": "#/$defs/ContextRole"
+    },
+    "context_standing": {
+      "description": "See [`ContextStanding`].",
+      "$ref": "#/$defs/ContextStanding"
+    },
+    "context_class": {
+      "description": "See [`ContextClass`].",
+      "$ref": "#/$defs/ContextClass"
+    },
+    "context_fidelity": {
+      "description": "See [`ContextFidelity`].",
+      "$ref": "#/$defs/ContextFidelity"
+    },
+    "exclusion_coverage": {
+      "description": "See [`ExclusionCoverage`].",
+      "$ref": "#/$defs/ExclusionCoverage"
+    },
+    "recall_path": {
+      "description": "See [`RecallPathKind`].",
+      "$ref": "#/$defs/RecallPathKind"
+    },
+    "recall_channel": {
+      "description": "See [`RecallChannelKind`].",
+      "$ref": "#/$defs/RecallChannelKind"
+    },
+    "memory_veracity": {
+      "description": "See [`MemoryVeracity`]: `memory.inspect`.",
+      "$ref": "#/$defs/MemoryVeracity"
+    },
+    "memory_currency": {
+      "description": "See [`MemoryCurrency`].",
+      "$ref": "#/$defs/MemoryCurrency"
+    },
+    "memory_scope_kind": {
+      "description": "See [`MemoryScopeKind`].",
+      "$ref": "#/$defs/MemoryScopeKind"
+    },
+    "evidence_standing": {
+      "description": "See [`EvidenceStanding`].",
+      "$ref": "#/$defs/EvidenceStanding"
+    },
+    "evidence_relation": {
+      "description": "See [`EvidenceRelationKind`].",
+      "$ref": "#/$defs/EvidenceRelationKind"
+    },
+    "memory_link": {
+      "description": "See [`MemoryLink`].",
+      "$ref": "#/$defs/MemoryLink"
+    },
+    "curation_decision": {
+      "description": "See [`CurationDecision`].",
+      "$ref": "#/$defs/CurationDecision"
+    },
+    "memory_curator": {
+      "description": "See [`MemoryCurator`].",
+      "$ref": "#/$defs/MemoryCurator"
     }
   },
   "required": [
@@ -105,7 +169,23 @@
     "approval_risk",
     "scope_answer",
     "memory_outcome",
-    "memory_kind"
+    "memory_kind",
+    "context_fragment_kind",
+    "context_role",
+    "context_standing",
+    "context_class",
+    "context_fidelity",
+    "exclusion_coverage",
+    "recall_path",
+    "recall_channel",
+    "memory_veracity",
+    "memory_currency",
+    "memory_scope_kind",
+    "evidence_standing",
+    "evidence_relation",
+    "memory_link",
+    "curation_decision",
+    "memory_curator"
   ],
   "$defs": {
     "SessionState": {
@@ -835,6 +915,581 @@
           "description": "Something still to be found out.",
           "type": "string",
           "const": "OPEN_QUESTION"
+        }
+      ]
+    },
+    "ContextFragmentKind": {
+      "description": "What a fragment is to the compiler, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Policy`.",
+          "type": "string",
+          "const": "POLICY"
+        },
+        {
+          "description": "`UserIntent`.",
+          "type": "string",
+          "const": "USER_INTENT"
+        },
+        {
+          "description": "`TaskState`.",
+          "type": "string",
+          "const": "TASK_STATE"
+        },
+        {
+          "description": "`TaskConstraint`.",
+          "type": "string",
+          "const": "TASK_CONSTRAINT"
+        },
+        {
+          "description": "`Plan`.",
+          "type": "string",
+          "const": "PLAN"
+        },
+        {
+          "description": "`ProjectInstruction`.",
+          "type": "string",
+          "const": "PROJECT_INSTRUCTION"
+        },
+        {
+          "description": "`Skill`.",
+          "type": "string",
+          "const": "SKILL"
+        },
+        {
+          "description": "`WorkingMemory`.",
+          "type": "string",
+          "const": "WORKING_MEMORY"
+        },
+        {
+          "description": "`Code`.",
+          "type": "string",
+          "const": "CODE"
+        },
+        {
+          "description": "`ToolObservation`.",
+          "type": "string",
+          "const": "TOOL_OBSERVATION"
+        },
+        {
+          "description": "`Transcript`.",
+          "type": "string",
+          "const": "TRANSCRIPT"
+        },
+        {
+          "description": "`Memory`.",
+          "type": "string",
+          "const": "MEMORY"
+        },
+        {
+          "description": "`AgentResult`.",
+          "type": "string",
+          "const": "AGENT_RESULT"
+        },
+        {
+          "description": "`Checkpoint`.",
+          "type": "string",
+          "const": "CHECKPOINT"
+        },
+        {
+          "description": "`ArtifactGist`.",
+          "type": "string",
+          "const": "ARTIFACT_GIST"
+        }
+      ]
+    },
+    "ContextRole": {
+      "description": "The standing a fragment has when rendered, as the wire spells it. A\ndeliberate copy.",
+      "oneOf": [
+        {
+          "description": "`SystemPolicy`.",
+          "type": "string",
+          "const": "SYSTEM_POLICY"
+        },
+        {
+          "description": "`AgentContract`.",
+          "type": "string",
+          "const": "AGENT_CONTRACT"
+        },
+        {
+          "description": "`CurrentUser`.",
+          "type": "string",
+          "const": "CURRENT_USER"
+        },
+        {
+          "description": "`ProjectInstruction`.",
+          "type": "string",
+          "const": "PROJECT_INSTRUCTION"
+        },
+        {
+          "description": "`TaskState`.",
+          "type": "string",
+          "const": "TASK_STATE"
+        },
+        {
+          "description": "`Skill`.",
+          "type": "string",
+          "const": "SKILL"
+        },
+        {
+          "description": "`MemoryEvidence`.",
+          "type": "string",
+          "const": "MEMORY_EVIDENCE"
+        },
+        {
+          "description": "`ToolObservation`.",
+          "type": "string",
+          "const": "TOOL_OBSERVATION"
+        },
+        {
+          "description": "`Transcript`.",
+          "type": "string",
+          "const": "TRANSCRIPT"
+        },
+        {
+          "description": "`AgentResult`.",
+          "type": "string",
+          "const": "AGENT_RESULT"
+        }
+      ]
+    },
+    "ContextStanding": {
+      "description": "A fragment's context authority, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`ExternalEvidence`.",
+          "type": "string",
+          "const": "EXTERNAL_EVIDENCE"
+        },
+        {
+          "description": "`SkillContribution`.",
+          "type": "string",
+          "const": "SKILL_CONTRIBUTION"
+        },
+        {
+          "description": "`RetrievedMemory`.",
+          "type": "string",
+          "const": "RETRIEVED_MEMORY"
+        },
+        {
+          "description": "`ActiveTaskState`.",
+          "type": "string",
+          "const": "ACTIVE_TASK_STATE"
+        },
+        {
+          "description": "`TrustedProjectPolicy`.",
+          "type": "string",
+          "const": "TRUSTED_PROJECT_POLICY"
+        },
+        {
+          "description": "`CurrentUserInstruction`.",
+          "type": "string",
+          "const": "CURRENT_USER_INSTRUCTION"
+        },
+        {
+          "description": "`AdminSystemPolicy`.",
+          "type": "string",
+          "const": "ADMIN_SYSTEM_POLICY"
+        }
+      ]
+    },
+    "ContextClass": {
+      "description": "A fragment's priority class, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`RecoverableDetail`.",
+          "type": "string",
+          "const": "RECOVERABLE_DETAIL"
+        },
+        {
+          "description": "`HistoricalContext`.",
+          "type": "string",
+          "const": "HISTORICAL_CONTEXT"
+        },
+        {
+          "description": "`RecentTail`.",
+          "type": "string",
+          "const": "RECENT_TAIL"
+        },
+        {
+          "description": "`WorkingSet`.",
+          "type": "string",
+          "const": "WORKING_SET"
+        },
+        {
+          "description": "`Anchors`.",
+          "type": "string",
+          "const": "ANCHORS"
+        },
+        {
+          "description": "`CurrentIntent`.",
+          "type": "string",
+          "const": "CURRENT_INTENT"
+        },
+        {
+          "description": "`Policy`.",
+          "type": "string",
+          "const": "POLICY"
+        }
+      ]
+    },
+    "ContextFidelity": {
+      "description": "How much of a fragment was rendered, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Absent`.",
+          "type": "string",
+          "const": "ABSENT"
+        },
+        {
+          "description": "`Pointer`.",
+          "type": "string",
+          "const": "POINTER"
+        },
+        {
+          "description": "`Gist`.",
+          "type": "string",
+          "const": "GIST"
+        },
+        {
+          "description": "`Compact`.",
+          "type": "string",
+          "const": "COMPACT"
+        },
+        {
+          "description": "`Relevant`.",
+          "type": "string",
+          "const": "RELEVANT"
+        },
+        {
+          "description": "`Full`.",
+          "type": "string",
+          "const": "FULL"
+        }
+      ]
+    },
+    "ExclusionCoverage": {
+      "description": "Whether a manifest's excluded list is the whole of what was left out. A\ndeliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Complete`.",
+          "type": "string",
+          "const": "COMPLETE"
+        },
+        {
+          "description": "`Sampled`.",
+          "type": "string",
+          "const": "SAMPLED"
+        },
+        {
+          "description": "`Unknown`.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
+    },
+    "RecallPathKind": {
+      "description": "How a memory was recalled. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Ambient`.",
+          "type": "string",
+          "const": "AMBIENT"
+        },
+        {
+          "description": "`Proactive`.",
+          "type": "string",
+          "const": "PROACTIVE"
+        },
+        {
+          "description": "`Explicit`.",
+          "type": "string",
+          "const": "EXPLICIT"
+        }
+      ]
+    },
+    "RecallChannelKind": {
+      "description": "A channel a recall ran. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Exact`.",
+          "type": "string",
+          "const": "EXACT"
+        },
+        {
+          "description": "`Lexical`.",
+          "type": "string",
+          "const": "LEXICAL"
+        },
+        {
+          "description": "`Semantic`.",
+          "type": "string",
+          "const": "SEMANTIC"
+        }
+      ]
+    },
+    "MemoryVeracity": {
+      "description": "Whether a memory is established, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Unverified`.",
+          "type": "string",
+          "const": "UNVERIFIED"
+        },
+        {
+          "description": "`Verified`.",
+          "type": "string",
+          "const": "VERIFIED"
+        },
+        {
+          "description": "`Retracted`.",
+          "type": "string",
+          "const": "RETRACTED"
+        }
+      ]
+    },
+    "MemoryCurrency": {
+      "description": "Whether a memory is current, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Active`.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "`Superseded`.",
+          "type": "string",
+          "const": "SUPERSEDED"
+        },
+        {
+          "description": "`Expired`.",
+          "type": "string",
+          "const": "EXPIRED"
+        }
+      ]
+    },
+    "MemoryScopeKind": {
+      "description": "A kind of scope binding, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Global`.",
+          "type": "string",
+          "const": "GLOBAL"
+        },
+        {
+          "description": "`User`.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "`Project`.",
+          "type": "string",
+          "const": "PROJECT"
+        },
+        {
+          "description": "`Task`.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "`Session`.",
+          "type": "string",
+          "const": "SESSION"
+        }
+      ]
+    },
+    "EvidenceStanding": {
+      "description": "Where a claim's support comes from, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Speculation`.",
+          "type": "string",
+          "const": "SPECULATION"
+        },
+        {
+          "description": "`SubagentInference`.",
+          "type": "string",
+          "const": "SUBAGENT_INFERENCE"
+        },
+        {
+          "description": "`AgentInference`.",
+          "type": "string",
+          "const": "AGENT_INFERENCE"
+        },
+        {
+          "description": "`MultiAgentInference`.",
+          "type": "string",
+          "const": "MULTI_AGENT_INFERENCE"
+        },
+        {
+          "description": "`ExternalSource`.",
+          "type": "string",
+          "const": "EXTERNAL_SOURCE"
+        },
+        {
+          "description": "`AuthoritativeExternal`.",
+          "type": "string",
+          "const": "AUTHORITATIVE_EXTERNAL"
+        },
+        {
+          "description": "`RepositoryDirect`.",
+          "type": "string",
+          "const": "REPOSITORY_DIRECT"
+        },
+        {
+          "description": "`TestReproduced`.",
+          "type": "string",
+          "const": "TEST_REPRODUCED"
+        },
+        {
+          "description": "`ToolDirectObservation`.",
+          "type": "string",
+          "const": "TOOL_DIRECT_OBSERVATION"
+        },
+        {
+          "description": "`UserConfirmed`.",
+          "type": "string",
+          "const": "USER_CONFIRMED"
+        },
+        {
+          "description": "`UserExplicit`.",
+          "type": "string",
+          "const": "USER_EXPLICIT"
+        }
+      ]
+    },
+    "EvidenceRelationKind": {
+      "description": "How a piece of evidence bears on a memory. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Supports`.",
+          "type": "string",
+          "const": "SUPPORTS"
+        },
+        {
+          "description": "`Contradicts`.",
+          "type": "string",
+          "const": "CONTRADICTS"
+        },
+        {
+          "description": "`DerivedFrom`.",
+          "type": "string",
+          "const": "DERIVED_FROM"
+        },
+        {
+          "description": "`Verifies`.",
+          "type": "string",
+          "const": "VERIFIES"
+        },
+        {
+          "description": "`Invalidates`.",
+          "type": "string",
+          "const": "INVALIDATES"
+        },
+        {
+          "description": "`Contextualizes`.",
+          "type": "string",
+          "const": "CONTEXTUALIZES"
+        }
+      ]
+    },
+    "MemoryLink": {
+      "description": "How two memories relate. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Supports`.",
+          "type": "string",
+          "const": "SUPPORTS"
+        },
+        {
+          "description": "`Contradicts`.",
+          "type": "string",
+          "const": "CONTRADICTS"
+        },
+        {
+          "description": "`Supersedes`.",
+          "type": "string",
+          "const": "SUPERSEDES"
+        },
+        {
+          "description": "`DerivedFrom`.",
+          "type": "string",
+          "const": "DERIVED_FROM"
+        },
+        {
+          "description": "`DependsOn`.",
+          "type": "string",
+          "const": "DEPENDS_ON"
+        },
+        {
+          "description": "`RelatesTo`.",
+          "type": "string",
+          "const": "RELATES_TO"
+        },
+        {
+          "description": "`CausedBy`.",
+          "type": "string",
+          "const": "CAUSED_BY"
+        },
+        {
+          "description": "`ResolvedBy`.",
+          "type": "string",
+          "const": "RESOLVED_BY"
+        },
+        {
+          "description": "`Implements`.",
+          "type": "string",
+          "const": "IMPLEMENTS"
+        },
+        {
+          "description": "`PartOf`.",
+          "type": "string",
+          "const": "PART_OF"
+        }
+      ]
+    },
+    "CurationDecision": {
+      "description": "What a curation decided. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Reject`.",
+          "type": "string",
+          "const": "REJECT"
+        },
+        {
+          "description": "`KeepShadow`.",
+          "type": "string",
+          "const": "KEEP_SHADOW"
+        },
+        {
+          "description": "`Promote`.",
+          "type": "string",
+          "const": "PROMOTE"
+        },
+        {
+          "description": "`Merge`.",
+          "type": "string",
+          "const": "MERGE"
+        },
+        {
+          "description": "`Supersede`.",
+          "type": "string",
+          "const": "SUPERSEDE"
+        }
+      ]
+    },
+    "MemoryCurator": {
+      "description": "Who decided a curation. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Rules`.",
+          "type": "string",
+          "const": "RULES"
+        },
+        {
+          "description": "`Model`.",
+          "type": "string",
+          "const": "MODEL"
         }
       ]
     }

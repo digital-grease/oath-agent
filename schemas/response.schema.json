@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Response",
-  "description": "A typed response, matching [`Request`].",
+  "description": "A typed response, matching [`Request`].\n\n`PartialEq` only: an inspection's scores are numbers with fractions.",
   "oneOf": [
     {
       "description": "See [`HelloResult`].",
@@ -346,6 +346,40 @@
         },
         "result": {
           "$ref": "#/$defs/MemoryConsolidateResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ContextInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "context.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/ContextInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`MemoryInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "memory.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/MemoryInspectResult"
         }
       },
       "required": [
@@ -1559,6 +1593,1287 @@
         "proposals_decided",
         "duplicates_merged",
         "memories_expired"
+      ]
+    },
+    "ContextInspectResult": {
+      "description": "Result of [`Method::ContextInspect`]: one manifest, explained.",
+      "type": "object",
+      "properties": {
+        "manifest_id": {
+          "description": "The manifest.",
+          "$ref": "#/$defs/ContextManifestId"
+        },
+        "turn_id": {
+          "description": "Its turn, absent for a host workload's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "description": "When it was compiled.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "budget": {
+          "description": "The budget it was compiled under.",
+          "$ref": "#/$defs/ContextBudget"
+        },
+        "selected": {
+          "description": "What it kept, and why.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContextFragmentView"
+          }
+        },
+        "excluded": {
+          "description": "What it left out, and why.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContextExclusionView"
+          }
+        },
+        "excluded_coverage": {
+          "description": "Whether the excluded list is all of what was left out.",
+          "$ref": "#/$defs/ExclusionCoverage"
+        },
+        "checkpoint": {
+          "description": "The checkpoint it showed, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextCheckpointView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "manifest_id",
+        "created_at",
+        "budget",
+        "selected",
+        "excluded",
+        "excluded_coverage"
+      ]
+    },
+    "ContextManifestId": {
+      "description": "Opaque durable identifier of the form `manifest_<uuid>`.",
+      "type": "string",
+      "pattern": "^manifest_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ContextBudget": {
+      "description": "How a manifest's window was divided.",
+      "type": "object",
+      "properties": {
+        "context_limit": {
+          "description": "The route's whole window.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "input_budget": {
+          "description": "What was left for context.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_reserve": {
+          "description": "What was held back for the answer.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "spent": {
+          "description": "What the kept fragments cost together.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "optional_budget": {
+          "description": "The cap on optional fragments it was compiled under, absent for a manifest\nwritten.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "context_limit",
+        "input_budget",
+        "output_reserve",
+        "spent"
+      ]
+    },
+    "ContextFragmentView": {
+      "description": "One kept fragment.",
+      "type": "object",
+      "properties": {
+        "source_ref": {
+          "description": "Where it came from.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "What it is.",
+          "$ref": "#/$defs/ContextFragmentKind"
+        },
+        "role": {
+          "description": "Its standing when rendered.",
+          "$ref": "#/$defs/ContextRole"
+        },
+        "standing": {
+          "description": "Its context authority.",
+          "$ref": "#/$defs/ContextStanding"
+        },
+        "class": {
+          "description": "Its class, absent for a manifest written.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fidelity": {
+          "description": "How much of it was rendered.",
+          "$ref": "#/$defs/ContextFidelity"
+        },
+        "token_cost": {
+          "description": "What it cost.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Why it was kept, in the compiler's words.",
+          "type": "string"
+        },
+        "recall": {
+          "description": "Why recall chose it, for a memory or a shadow item.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecallExplanation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source_ref",
+        "kind",
+        "role",
+        "standing",
+        "fidelity",
+        "token_cost",
+        "reason"
+      ]
+    },
+    "ContextFragmentKind": {
+      "description": "What a fragment is to the compiler, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Policy`.",
+          "type": "string",
+          "const": "POLICY"
+        },
+        {
+          "description": "`UserIntent`.",
+          "type": "string",
+          "const": "USER_INTENT"
+        },
+        {
+          "description": "`TaskState`.",
+          "type": "string",
+          "const": "TASK_STATE"
+        },
+        {
+          "description": "`TaskConstraint`.",
+          "type": "string",
+          "const": "TASK_CONSTRAINT"
+        },
+        {
+          "description": "`Plan`.",
+          "type": "string",
+          "const": "PLAN"
+        },
+        {
+          "description": "`ProjectInstruction`.",
+          "type": "string",
+          "const": "PROJECT_INSTRUCTION"
+        },
+        {
+          "description": "`Skill`.",
+          "type": "string",
+          "const": "SKILL"
+        },
+        {
+          "description": "`WorkingMemory`.",
+          "type": "string",
+          "const": "WORKING_MEMORY"
+        },
+        {
+          "description": "`Code`.",
+          "type": "string",
+          "const": "CODE"
+        },
+        {
+          "description": "`ToolObservation`.",
+          "type": "string",
+          "const": "TOOL_OBSERVATION"
+        },
+        {
+          "description": "`Transcript`.",
+          "type": "string",
+          "const": "TRANSCRIPT"
+        },
+        {
+          "description": "`Memory`.",
+          "type": "string",
+          "const": "MEMORY"
+        },
+        {
+          "description": "`AgentResult`.",
+          "type": "string",
+          "const": "AGENT_RESULT"
+        },
+        {
+          "description": "`Checkpoint`.",
+          "type": "string",
+          "const": "CHECKPOINT"
+        },
+        {
+          "description": "`ArtifactGist`.",
+          "type": "string",
+          "const": "ARTIFACT_GIST"
+        }
+      ]
+    },
+    "ContextRole": {
+      "description": "The standing a fragment has when rendered, as the wire spells it. A\ndeliberate copy.",
+      "oneOf": [
+        {
+          "description": "`SystemPolicy`.",
+          "type": "string",
+          "const": "SYSTEM_POLICY"
+        },
+        {
+          "description": "`AgentContract`.",
+          "type": "string",
+          "const": "AGENT_CONTRACT"
+        },
+        {
+          "description": "`CurrentUser`.",
+          "type": "string",
+          "const": "CURRENT_USER"
+        },
+        {
+          "description": "`ProjectInstruction`.",
+          "type": "string",
+          "const": "PROJECT_INSTRUCTION"
+        },
+        {
+          "description": "`TaskState`.",
+          "type": "string",
+          "const": "TASK_STATE"
+        },
+        {
+          "description": "`Skill`.",
+          "type": "string",
+          "const": "SKILL"
+        },
+        {
+          "description": "`MemoryEvidence`.",
+          "type": "string",
+          "const": "MEMORY_EVIDENCE"
+        },
+        {
+          "description": "`ToolObservation`.",
+          "type": "string",
+          "const": "TOOL_OBSERVATION"
+        },
+        {
+          "description": "`Transcript`.",
+          "type": "string",
+          "const": "TRANSCRIPT"
+        },
+        {
+          "description": "`AgentResult`.",
+          "type": "string",
+          "const": "AGENT_RESULT"
+        }
+      ]
+    },
+    "ContextStanding": {
+      "description": "A fragment's context authority, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`ExternalEvidence`.",
+          "type": "string",
+          "const": "EXTERNAL_EVIDENCE"
+        },
+        {
+          "description": "`SkillContribution`.",
+          "type": "string",
+          "const": "SKILL_CONTRIBUTION"
+        },
+        {
+          "description": "`RetrievedMemory`.",
+          "type": "string",
+          "const": "RETRIEVED_MEMORY"
+        },
+        {
+          "description": "`ActiveTaskState`.",
+          "type": "string",
+          "const": "ACTIVE_TASK_STATE"
+        },
+        {
+          "description": "`TrustedProjectPolicy`.",
+          "type": "string",
+          "const": "TRUSTED_PROJECT_POLICY"
+        },
+        {
+          "description": "`CurrentUserInstruction`.",
+          "type": "string",
+          "const": "CURRENT_USER_INSTRUCTION"
+        },
+        {
+          "description": "`AdminSystemPolicy`.",
+          "type": "string",
+          "const": "ADMIN_SYSTEM_POLICY"
+        }
+      ]
+    },
+    "ContextClass": {
+      "description": "A fragment's priority class, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`RecoverableDetail`.",
+          "type": "string",
+          "const": "RECOVERABLE_DETAIL"
+        },
+        {
+          "description": "`HistoricalContext`.",
+          "type": "string",
+          "const": "HISTORICAL_CONTEXT"
+        },
+        {
+          "description": "`RecentTail`.",
+          "type": "string",
+          "const": "RECENT_TAIL"
+        },
+        {
+          "description": "`WorkingSet`.",
+          "type": "string",
+          "const": "WORKING_SET"
+        },
+        {
+          "description": "`Anchors`.",
+          "type": "string",
+          "const": "ANCHORS"
+        },
+        {
+          "description": "`CurrentIntent`.",
+          "type": "string",
+          "const": "CURRENT_INTENT"
+        },
+        {
+          "description": "`Policy`.",
+          "type": "string",
+          "const": "POLICY"
+        }
+      ]
+    },
+    "ContextFidelity": {
+      "description": "How much of a fragment was rendered, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Absent`.",
+          "type": "string",
+          "const": "ABSENT"
+        },
+        {
+          "description": "`Pointer`.",
+          "type": "string",
+          "const": "POINTER"
+        },
+        {
+          "description": "`Gist`.",
+          "type": "string",
+          "const": "GIST"
+        },
+        {
+          "description": "`Compact`.",
+          "type": "string",
+          "const": "COMPACT"
+        },
+        {
+          "description": "`Relevant`.",
+          "type": "string",
+          "const": "RELEVANT"
+        },
+        {
+          "description": "`Full`.",
+          "type": "string",
+          "const": "FULL"
+        }
+      ]
+    },
+    "RecallExplanation": {
+      "description": "Why recall chose a memory.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "How it was recalled.",
+          "$ref": "#/$defs/RecallPathKind"
+        },
+        "channels": {
+          "description": "The channels the recall ran.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecallChannelKind"
+          }
+        },
+        "rank": {
+          "description": "Its rank among the recall's candidates, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "of": {
+          "description": "How many candidates there were.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "total": {
+          "description": "Its score.",
+          "type": "number",
+          "format": "double"
+        },
+        "components": {
+          "description": "What the score was made of.",
+          "$ref": "#/$defs/RecallComponents"
+        },
+        "penalties": {
+          "description": "What it lost.",
+          "$ref": "#/$defs/RecallPenalties"
+        }
+      },
+      "required": [
+        "path",
+        "channels",
+        "rank",
+        "of",
+        "total",
+        "components",
+        "penalties"
+      ]
+    },
+    "RecallPathKind": {
+      "description": "How a memory was recalled. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Ambient`.",
+          "type": "string",
+          "const": "AMBIENT"
+        },
+        {
+          "description": "`Proactive`.",
+          "type": "string",
+          "const": "PROACTIVE"
+        },
+        {
+          "description": "`Explicit`.",
+          "type": "string",
+          "const": "EXPLICIT"
+        }
+      ]
+    },
+    "RecallChannelKind": {
+      "description": "A channel a recall ran. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Exact`.",
+          "type": "string",
+          "const": "EXACT"
+        },
+        {
+          "description": "`Lexical`.",
+          "type": "string",
+          "const": "LEXICAL"
+        },
+        {
+          "description": "`Semantic`.",
+          "type": "string",
+          "const": "SEMANTIC"
+        }
+      ]
+    },
+    "RecallComponents": {
+      "description": "A recall score's components (provisional).",
+      "type": "object",
+      "properties": {
+        "exact": {
+          "type": "number",
+          "format": "double"
+        },
+        "lexical": {
+          "type": "number",
+          "format": "double"
+        },
+        "semantic": {
+          "type": "number",
+          "format": "double"
+        },
+        "scope_proximity": {
+          "type": "number",
+          "format": "double"
+        },
+        "entity_overlap": {
+          "type": "number",
+          "format": "double"
+        },
+        "task_applicability": {
+          "type": "number",
+          "format": "double"
+        },
+        "authority": {
+          "type": "number",
+          "format": "double"
+        },
+        "confidence": {
+          "type": "number",
+          "format": "double"
+        },
+        "importance": {
+          "type": "number",
+          "format": "double"
+        },
+        "recency": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "exact",
+        "lexical",
+        "semantic",
+        "scope_proximity",
+        "entity_overlap",
+        "task_applicability",
+        "authority",
+        "confidence",
+        "importance",
+        "recency"
+      ]
+    },
+    "RecallPenalties": {
+      "description": "A recall score's penalties.",
+      "type": "object",
+      "properties": {
+        "contradiction": {
+          "type": "number",
+          "format": "double"
+        },
+        "stale": {
+          "type": "number",
+          "format": "double"
+        },
+        "shadow": {
+          "type": "number",
+          "format": "double"
+        },
+        "not_current": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "contradiction",
+        "stale",
+        "shadow",
+        "not_current"
+      ]
+    },
+    "ContextExclusionView": {
+      "description": "One left-out candidate.",
+      "type": "object",
+      "properties": {
+        "source_ref": {
+          "description": "Where it came from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why it was left out.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "ExclusionCoverage": {
+      "description": "Whether a manifest's excluded list is the whole of what was left out. A\ndeliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Complete`.",
+          "type": "string",
+          "const": "COMPLETE"
+        },
+        {
+          "description": "`Sampled`.",
+          "type": "string",
+          "const": "SAMPLED"
+        },
+        {
+          "description": "`Unknown`.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
+    },
+    "ContextCheckpointView": {
+      "description": "The checkpoint a manifest showed.",
+      "type": "object",
+      "properties": {
+        "checkpoint_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/ContextCheckpointId"
+        },
+        "sequence": {
+          "description": "Its place among the session's checkpoints, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "covered_through_event_id": {
+          "description": "The last event it covers.",
+          "$ref": "#/$defs/EventId"
+        }
+      },
+      "required": [
+        "checkpoint_id",
+        "sequence",
+        "covered_through_event_id"
+      ]
+    },
+    "ContextCheckpointId": {
+      "description": "Opaque durable identifier of the form `ccheckpoint_<uuid>`.",
+      "type": "string",
+      "pattern": "^ccheckpoint_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "EventId": {
+      "description": "Opaque durable identifier of the form `event_<uuid>`.",
+      "type": "string",
+      "pattern": "^event_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "MemoryInspectResult": {
+      "description": "Result of [`Method::MemoryInspect`].",
+      "type": "object",
+      "properties": {
+        "memories": {
+          "description": "The listing, newest first; one memory when one was asked for.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryView"
+          }
+        },
+        "detail": {
+          "description": "The memory asked for, in full.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryDetailView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "memories"
+      ]
+    },
+    "MemoryView": {
+      "description": "One memory, as a person sees it.",
+      "type": "object",
+      "properties": {
+        "memory_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/MemoryId"
+        },
+        "kind": {
+          "description": "What kind of knowledge it is.",
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "content": {
+          "description": "What it says; absent once forgotten.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Where it applies.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryScopeBinding"
+          }
+        },
+        "veracity": {
+          "description": "Whether it is established.",
+          "$ref": "#/$defs/MemoryVeracity"
+        },
+        "currency": {
+          "description": "Whether it is current.",
+          "$ref": "#/$defs/MemoryCurrency"
+        },
+        "pinned": {
+          "description": "Whether it is pinned.",
+          "type": "boolean"
+        },
+        "authority": {
+          "description": "The standing of the step that established it.",
+          "$ref": "#/$defs/EvidenceStanding"
+        },
+        "confidence": {
+          "description": "How sure the host is of it (provisional).",
+          "type": "number",
+          "format": "double"
+        },
+        "importance": {
+          "description": "How much it matters.",
+          "type": "number",
+          "format": "double"
+        },
+        "created_at": {
+          "description": "When it was made.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "description": "When it last changed.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "last_accessed_at": {
+          "description": "When it was last recalled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "access_count": {
+          "description": "How often it has been recalled.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "forgotten": {
+          "description": "Whether the person had it forgotten.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "memory_id",
+        "kind",
+        "scope",
+        "veracity",
+        "currency",
+        "pinned",
+        "authority",
+        "confidence",
+        "importance",
+        "created_at",
+        "updated_at",
+        "access_count",
+        "forgotten"
+      ]
+    },
+    "MemoryKind": {
+      "description": "What kind of knowledge a memory is, as the wire spells it. A deliberate\ncopy: a durable vocabulary crossing the boundary is converted, never passed\nthrough.",
+      "oneOf": [
+        {
+          "description": "Durable knowledge about the world or the work.",
+          "type": "string",
+          "const": "FACT"
+        },
+        {
+          "description": "A choice that was made.",
+          "type": "string",
+          "const": "DECISION"
+        },
+        {
+          "description": "Something that must or must not be done.",
+          "type": "string",
+          "const": "CONSTRAINT"
+        },
+        {
+          "description": "What someone wants.",
+          "type": "string",
+          "const": "PREFERENCE"
+        },
+        {
+          "description": "Something observed, as observed.",
+          "type": "string",
+          "const": "OBSERVATION"
+        },
+        {
+          "description": "A claim not yet established.",
+          "type": "string",
+          "const": "HYPOTHESIS"
+        },
+        {
+          "description": "An approach that failed, and how.",
+          "type": "string",
+          "const": "KNOWN_FAILURE"
+        },
+        {
+          "description": "How to do a recurring piece of work.",
+          "type": "string",
+          "const": "PROCEDURE"
+        },
+        {
+          "description": "A stretch of past work.",
+          "type": "string",
+          "const": "EPISODE"
+        },
+        {
+          "description": "Something still to be found out.",
+          "type": "string",
+          "const": "OPEN_QUESTION"
+        }
+      ]
+    },
+    "MemoryScopeBinding": {
+      "description": "One binding of a memory's scope.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Its kind.",
+          "$ref": "#/$defs/MemoryScopeKind"
+        },
+        "id": {
+          "description": "What it binds to, absent for `GLOBAL`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "MemoryScopeKind": {
+      "description": "A kind of scope binding, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Global`.",
+          "type": "string",
+          "const": "GLOBAL"
+        },
+        {
+          "description": "`User`.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "`Project`.",
+          "type": "string",
+          "const": "PROJECT"
+        },
+        {
+          "description": "`Task`.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "`Session`.",
+          "type": "string",
+          "const": "SESSION"
+        }
+      ]
+    },
+    "MemoryVeracity": {
+      "description": "Whether a memory is established, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Unverified`.",
+          "type": "string",
+          "const": "UNVERIFIED"
+        },
+        {
+          "description": "`Verified`.",
+          "type": "string",
+          "const": "VERIFIED"
+        },
+        {
+          "description": "`Retracted`.",
+          "type": "string",
+          "const": "RETRACTED"
+        }
+      ]
+    },
+    "MemoryCurrency": {
+      "description": "Whether a memory is current, as the wire spells it. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Active`.",
+          "type": "string",
+          "const": "ACTIVE"
+        },
+        {
+          "description": "`Superseded`.",
+          "type": "string",
+          "const": "SUPERSEDED"
+        },
+        {
+          "description": "`Expired`.",
+          "type": "string",
+          "const": "EXPIRED"
+        }
+      ]
+    },
+    "EvidenceStanding": {
+      "description": "Where a claim's support comes from, as the wire spells it. A deliberate\ncopy.",
+      "oneOf": [
+        {
+          "description": "`Speculation`.",
+          "type": "string",
+          "const": "SPECULATION"
+        },
+        {
+          "description": "`SubagentInference`.",
+          "type": "string",
+          "const": "SUBAGENT_INFERENCE"
+        },
+        {
+          "description": "`AgentInference`.",
+          "type": "string",
+          "const": "AGENT_INFERENCE"
+        },
+        {
+          "description": "`MultiAgentInference`.",
+          "type": "string",
+          "const": "MULTI_AGENT_INFERENCE"
+        },
+        {
+          "description": "`ExternalSource`.",
+          "type": "string",
+          "const": "EXTERNAL_SOURCE"
+        },
+        {
+          "description": "`AuthoritativeExternal`.",
+          "type": "string",
+          "const": "AUTHORITATIVE_EXTERNAL"
+        },
+        {
+          "description": "`RepositoryDirect`.",
+          "type": "string",
+          "const": "REPOSITORY_DIRECT"
+        },
+        {
+          "description": "`TestReproduced`.",
+          "type": "string",
+          "const": "TEST_REPRODUCED"
+        },
+        {
+          "description": "`ToolDirectObservation`.",
+          "type": "string",
+          "const": "TOOL_DIRECT_OBSERVATION"
+        },
+        {
+          "description": "`UserConfirmed`.",
+          "type": "string",
+          "const": "USER_CONFIRMED"
+        },
+        {
+          "description": "`UserExplicit`.",
+          "type": "string",
+          "const": "USER_EXPLICIT"
+        }
+      ]
+    },
+    "MemoryDetailView": {
+      "description": "A memory with what made it.",
+      "type": "object",
+      "properties": {
+        "memory": {
+          "description": "The memory.",
+          "$ref": "#/$defs/MemoryView"
+        },
+        "evidence": {
+          "description": "Its evidence.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryEvidenceView"
+          }
+        },
+        "relations": {
+          "description": "Its relations, either way.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryRelationView"
+          }
+        },
+        "curations": {
+          "description": "The curations that made it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryCurationView"
+          }
+        }
+      },
+      "required": [
+        "memory",
+        "evidence",
+        "relations",
+        "curations"
+      ]
+    },
+    "MemoryEvidenceView": {
+      "description": "One evidence edge.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "What it is: an event, an artifact or another memory, by identity.",
+          "type": "string"
+        },
+        "relation": {
+          "description": "How it bears on the memory.",
+          "$ref": "#/$defs/EvidenceRelationKind"
+        },
+        "authority": {
+          "description": "Where its support comes from.",
+          "$ref": "#/$defs/EvidenceStanding"
+        },
+        "family": {
+          "description": "Its independent family.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence",
+        "relation",
+        "authority",
+        "family"
+      ]
+    },
+    "EvidenceRelationKind": {
+      "description": "How a piece of evidence bears on a memory. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Supports`.",
+          "type": "string",
+          "const": "SUPPORTS"
+        },
+        {
+          "description": "`Contradicts`.",
+          "type": "string",
+          "const": "CONTRADICTS"
+        },
+        {
+          "description": "`DerivedFrom`.",
+          "type": "string",
+          "const": "DERIVED_FROM"
+        },
+        {
+          "description": "`Verifies`.",
+          "type": "string",
+          "const": "VERIFIES"
+        },
+        {
+          "description": "`Invalidates`.",
+          "type": "string",
+          "const": "INVALIDATES"
+        },
+        {
+          "description": "`Contextualizes`.",
+          "type": "string",
+          "const": "CONTEXTUALIZES"
+        }
+      ]
+    },
+    "MemoryRelationView": {
+      "description": "One relation.",
+      "type": "object",
+      "properties": {
+        "source_memory_id": {
+          "description": "From.",
+          "$ref": "#/$defs/MemoryId"
+        },
+        "link": {
+          "description": "How.",
+          "$ref": "#/$defs/MemoryLink"
+        },
+        "target_memory_id": {
+          "description": "To.",
+          "$ref": "#/$defs/MemoryId"
+        }
+      },
+      "required": [
+        "source_memory_id",
+        "link",
+        "target_memory_id"
+      ]
+    },
+    "MemoryLink": {
+      "description": "How two memories relate. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Supports`.",
+          "type": "string",
+          "const": "SUPPORTS"
+        },
+        {
+          "description": "`Contradicts`.",
+          "type": "string",
+          "const": "CONTRADICTS"
+        },
+        {
+          "description": "`Supersedes`.",
+          "type": "string",
+          "const": "SUPERSEDES"
+        },
+        {
+          "description": "`DerivedFrom`.",
+          "type": "string",
+          "const": "DERIVED_FROM"
+        },
+        {
+          "description": "`DependsOn`.",
+          "type": "string",
+          "const": "DEPENDS_ON"
+        },
+        {
+          "description": "`RelatesTo`.",
+          "type": "string",
+          "const": "RELATES_TO"
+        },
+        {
+          "description": "`CausedBy`.",
+          "type": "string",
+          "const": "CAUSED_BY"
+        },
+        {
+          "description": "`ResolvedBy`.",
+          "type": "string",
+          "const": "RESOLVED_BY"
+        },
+        {
+          "description": "`Implements`.",
+          "type": "string",
+          "const": "IMPLEMENTS"
+        },
+        {
+          "description": "`PartOf`.",
+          "type": "string",
+          "const": "PART_OF"
+        }
+      ]
+    },
+    "MemoryCurationView": {
+      "description": "One curation.",
+      "type": "object",
+      "properties": {
+        "curation_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/MemoryCurationId"
+        },
+        "proposal_id": {
+          "description": "The proposal it decided.",
+          "$ref": "#/$defs/MemoryProposalId"
+        },
+        "action": {
+          "description": "What it decided.",
+          "$ref": "#/$defs/CurationDecision"
+        },
+        "curator": {
+          "description": "Who decided.",
+          "$ref": "#/$defs/MemoryCurator"
+        },
+        "reason": {
+          "description": "Why, naming memories and evidence, never quoting content.",
+          "type": "string"
+        },
+        "decided_at": {
+          "description": "When.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "curation_id",
+        "proposal_id",
+        "action",
+        "curator",
+        "reason",
+        "decided_at"
+      ]
+    },
+    "MemoryCurationId": {
+      "description": "Opaque durable identifier of the form `mcuration_<uuid>`.",
+      "type": "string",
+      "pattern": "^mcuration_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "CurationDecision": {
+      "description": "What a curation decided. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Reject`.",
+          "type": "string",
+          "const": "REJECT"
+        },
+        {
+          "description": "`KeepShadow`.",
+          "type": "string",
+          "const": "KEEP_SHADOW"
+        },
+        {
+          "description": "`Promote`.",
+          "type": "string",
+          "const": "PROMOTE"
+        },
+        {
+          "description": "`Merge`.",
+          "type": "string",
+          "const": "MERGE"
+        },
+        {
+          "description": "`Supersede`.",
+          "type": "string",
+          "const": "SUPERSEDE"
+        }
+      ]
+    },
+    "MemoryCurator": {
+      "description": "Who decided a curation. A deliberate copy.",
+      "oneOf": [
+        {
+          "description": "`Rules`.",
+          "type": "string",
+          "const": "RULES"
+        },
+        {
+          "description": "`Model`.",
+          "type": "string",
+          "const": "MODEL"
+        }
       ]
     }
   }

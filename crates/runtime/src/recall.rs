@@ -163,33 +163,36 @@ impl Recalled {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// What a recall candidate was: a memory, or a shadow proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "SCREAMING_SNAKE_CASE")]
-enum CandidateKey {
+pub(crate) enum CandidateKey {
     Memory(MemoryId),
     Shadow(MemoryProposalId),
 }
 
 /// The recall's record: its plan and every candidate's score, in an artifact.
-/// Names and numbers only, never content.
-#[derive(Debug, Serialize)]
-struct RecallRecord {
-    path: RecallPath,
-    query_chars: usize,
-    channels: Vec<RecallChannel>,
-    limit: usize,
-    token_budget: Option<u64>,
-    include_history: bool,
-    candidates: Vec<CandidateRecord>,
+/// Names and numbers only, never content. Read back by `context.inspect` to
+/// explain a memory's selection.
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub(crate) struct RecallRecord {
+    pub(crate) path: RecallPath,
+    pub(crate) query_chars: usize,
+    pub(crate) channels: Vec<RecallChannel>,
+    pub(crate) limit: usize,
+    pub(crate) token_budget: Option<u64>,
+    pub(crate) include_history: bool,
+    pub(crate) candidates: Vec<CandidateRecord>,
 }
 
-#[derive(Debug, Serialize)]
-struct CandidateRecord {
+/// One candidate's score and fate, in a [`RecallRecord`].
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub(crate) struct CandidateRecord {
     #[serde(flatten)]
-    key: CandidateKey,
-    score: Score,
-    selected: bool,
-    suppressed_as_duplicate: bool,
+    pub(crate) key: CandidateKey,
+    pub(crate) score: Score,
+    pub(crate) selected: bool,
+    pub(crate) suppressed_as_duplicate: bool,
 }
 
 impl MemoryHost {

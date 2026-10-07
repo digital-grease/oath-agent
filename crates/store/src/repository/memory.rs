@@ -883,6 +883,24 @@ pub fn clear_vectors(db: &Database, space: EmbeddingSpaceId) -> StoreResult<u64>
 
 // ── Reads ──────────────────────────────────────────────────────────────────
 
+/// Every memory's identity, newest first: what a person's listing pages
+/// through. Whose each is, and what a filter keeps, are the caller's to decide.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn ids_newest_first(connection: &Connection) -> StoreResult<Vec<MemoryId>> {
+    let mut statement =
+        connection.prepare("SELECT id FROM memories ORDER BY created_at DESC, rowid DESC")?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = column(row, 0)?;
+        out.push(id_from_sql("memories", "id", &raw)?);
+    }
+    Ok(out)
+}
+
 /// One memory by identity.
 ///
 /// # Errors

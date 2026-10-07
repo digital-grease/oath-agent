@@ -1074,6 +1074,17 @@ impl Daemon {
                 ))
             }
 
+            inspection @ (Request::ContextInspect(_) | Request::MemoryInspect(_)) => Ok((
+                crate::inspect::answer_inspect_request(
+                    &self.db,
+                    self.events.as_ref(),
+                    &self.artifacts,
+                    connection.principal,
+                    inspection,
+                )?,
+                None,
+            )),
+
             authority @ (Request::ApprovalResolve(_)
             | Request::PolicyExplain(_)
             | Request::WorkspaceTrust(_)
@@ -1973,9 +1984,6 @@ fn explain(explanation: &oath_runtime::host_commands::PolicyExplanation) -> Poli
 const fn arrival(method: Method) -> &'static str {
     match method {
         Method::AgentInspect | Method::AgentCancel => "a later version",
-        // Deferred to sit beside `context.inspect`.
-        Method::MemoryInspect => "a later version",
-        Method::ContextInspect => "a later version",
         _ => "a later milestone",
     }
 }

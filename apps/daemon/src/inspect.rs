@@ -1,0 +1,257 @@
+//! `context.inspect` and `memory.inspect`: a person's reads of a context and
+//! of their memory.
+//!
+//! One function answers both, for the daemon and for the CLI in process, as
+//! [`crate::answer_memory_request`] does for the acts on memory. Both are
+//! reads and record nothing; both need a connection whose peer the host
+//! identified, because both disclose the person's memory.
+
+use std::sync::Arc;
+
+use oath_core::ids::PrincipalId;
+use oath_core::memory::{EvidenceRef, Memory, RetentionTier, ScopeBinding};
+use oath_protocol::command::{
+    ContextBudget, ContextCheckpointView, ContextExclusionView, ContextFragmentView,
+    ContextInspectParams, ContextInspectResult, MemoryCurationView, MemoryDetailView,
+    MemoryEvidenceView, MemoryInspectParams, MemoryInspectResult, MemoryRelationView,
+    MemoryScopeBinding, MemoryView, RecallComponents, RecallExplanation, RecallPenalties, Request,
+    Response,
+};
+use oath_protocol::dto::{
+    ContextFidelity, ContextFragmentKind, ContextRole, MemoryKind, UnmappedValue,
+};
+use oath_runtime::inspect::{self, ManifestChoice, MemoryFilter};
+use oath_store::artifact::ArtifactStore;
+use oath_store::{Database, EventStore};
+
+use crate::error::{DaemonError, DaemonResult};
+
+/// Answer a `context.inspect` or `memory.inspect` for `principal`.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::Unauthorized`] for a connection with no peer
+/// identity, [`DaemonError::InvalidParams`] for a turn and a manifest named
+/// together, the runtime's not-found for a context or memory not to be found,
+/// and the store's error otherwise.
+pub fn answer_inspect_request(
+    db: &Database,
+    events: &dyn EventStore,
+    artifacts: &Arc<dyn ArtifactStore>,
+    principal: Option<PrincipalId>,
+    request: Request,
+) -> DaemonResult<Response> {
+    let by = principal.ok_or_else(|| {
+        DaemonError::Unauthorized(
+            "this connection has no peer identity, and an inspection discloses a person's memory"
+                .to_owned(),
+        )
+    })?;
+    match request {
+        Request::ContextInspect(params) => Ok(Response::ContextInspect(Box::new(context(
+            db, events, artifacts, params,
+        )?))),
+        Request::MemoryInspect(params) => Ok(Response::MemoryInspect(memory(db, by, &params)?)),
+        other => Err(DaemonError::InvalidParams(format!(
+            "`{}` is not an inspection",
+            other.method().as_str()
+        ))),
+    }
+}
+
+fn context(
+    db: &Database,
+    events: &dyn EventStore,
+    artifacts: &Arc<dyn ArtifactStore>,
+    params: ContextInspectParams,
+) -> DaemonResult<ContextInspectResult> {
+    let choice = match (params.turn_id, params.manifest_id) {
+        (None, None) => ManifestChoice::Latest,
+        (Some(turn), None) => ManifestChoice::Turn(turn),
+        (None, Some(manifest)) => ManifestChoice::Manifest(manifest),
+        (Some(_), Some(_)) => {
+            return Err(DaemonError::InvalidParams(
+                "name a turn or a manifest, not both".to_owned(),
+            ));
+        }
+    };
+    let explained = inspect::explain_context(db, events, artifacts, params.session_id, choice)?;
+    let manifest = &explained.manifest;
+    let selected = manifest
+        .selected_fragments
+        .iter()
+        .map(|fragment| {
+            Ok(ContextFragmentView {
+                source_ref: fragment.source_ref.clone(),
+                kind: ContextFragmentKind::try_from(fragment.kind).map_err(unmapped)?,
+                role: ContextRole::try_from(fragment.semantic_role).map_err(unmapped)?,
+                standing: fragment.context_authority.into(),
+                class: fragment.priority.map(Into::into),
+                fidelity: ContextFidelity::try_from(fragment.fidelity).map_err(unmapped)?,
+                token_cost: fragment.token_cost,
+                reason: fragment.reason.clone(),
+                recall: explained
+                    .recalls
+                    .get(&fragment.source_ref)
+                    .map(|why| RecallExplanation {
+                        path: why.path.into(),
+                        channels: why.channels.iter().map(|c| (*c).into()).collect(),
+                        rank: u32::try_from(why.rank).unwrap_or(u32::MAX),
+                        of: u32::try_from(why.of).unwrap_or(u32::MAX),
+                        total: why.score.total,
+                        components: RecallComponents {
+                            exact: why.score.components.exact,
+                            lexical: why.score.components.lexical,
+                            semantic: why.score.components.semantic,
+                            scope_proximity: why.score.components.scope_proximity,
+                            entity_overlap: why.score.components.entity_overlap,
+                            task_applicability: why.score.components.task_applicability,
+                            authority: why.score.components.authority,
+                            confidence: why.score.components.confidence,
+                            importance: why.score.components.importance,
+                            recency: why.score.components.recency,
+                        },
+                        penalties: RecallPenalties {
+                            contradiction: why.score.penalties.contradiction,
+                            stale: why.score.penalties.stale,
+                            shadow: why.score.penalties.shadow,
+                            not_current: why.score.penalties.not_current,
+                        },
+                    }),
+            })
+        })
+        .collect::<DaemonResult<Vec<_>>>()?;
+    Ok(ContextInspectResult {
+        manifest_id: manifest.id,
+        turn_id: manifest.turn_id,
+        created_at: manifest.created_at,
+        budget: ContextBudget {
+            context_limit: manifest.context_limit,
+            input_budget: manifest.input_budget,
+            output_reserve: manifest.output_reserve,
+            spent: explained.spent,
+            optional_budget: manifest.optional_budget,
+        },
+        selected,
+        excluded: manifest
+            .excluded_candidates
+            .iter()
+            .map(|candidate| ContextExclusionView {
+                source_ref: candidate.source_ref.clone(),
+                reason: candidate.reason.clone(),
+            })
+            .collect(),
+        excluded_coverage: manifest.excluded_candidates_coverage.into(),
+        checkpoint: explained
+            .checkpoint
+            .as_ref()
+            .map(|c| ContextCheckpointView {
+                checkpoint_id: c.id,
+                sequence: c.sequence,
+                covered_through_event_id: c.covered_through.event_id,
+            }),
+    })
+}
+
+fn memory(
+    db: &Database,
+    by: PrincipalId,
+    params: &MemoryInspectParams,
+) -> DaemonResult<MemoryInspectResult> {
+    if let Some(memory_id) = params.memory_id {
+        let detail = inspect::memory_detail(db, by, memory_id)?;
+        let view = view(&detail.memory);
+        return Ok(MemoryInspectResult {
+            memories: vec![view.clone()],
+            detail: Some(MemoryDetailView {
+                memory: view,
+                evidence: detail
+                    .evidence
+                    .iter()
+                    .map(|edge| MemoryEvidenceView {
+                        evidence: match edge.evidence {
+                            EvidenceRef::Event(id) => id.to_string(),
+                            EvidenceRef::Artifact(id) => id.to_string(),
+                            EvidenceRef::Memory(id) => id.to_string(),
+                        },
+                        relation: edge.relation.into(),
+                        authority: edge.authority.into(),
+                        family: edge.independent_family_id.clone(),
+                    })
+                    .collect(),
+                relations: detail
+                    .relations
+                    .iter()
+                    .map(|relation| MemoryRelationView {
+                        source_memory_id: relation.source_memory_id,
+                        link: relation.relation.into(),
+                        target_memory_id: relation.target_memory_id,
+                    })
+                    .collect(),
+                curations: detail
+                    .curations
+                    .iter()
+                    .map(|curation| MemoryCurationView {
+                        curation_id: curation.id,
+                        proposal_id: curation.proposal_id,
+                        action: curation.action.into(),
+                        curator: curation.curator.into(),
+                        reason: curation.reason.clone(),
+                        decided_at: curation.decided_at,
+                    })
+                    .collect(),
+            }),
+        });
+    }
+    let filter = MemoryFilter {
+        scope: params.scope.map(Into::into),
+        kind: params.kind.map(Into::into),
+        veracity: params.veracity.map(Into::into),
+        currency: params.currency.map(Into::into),
+        pinned: params.pinned,
+    };
+    let limit = params
+        .limit
+        .map_or(inspect::MAX_LISTED, |limit| limit as usize);
+    let memories = inspect::list_memories(db, by, filter, limit, params.after)?;
+    Ok(MemoryInspectResult {
+        memories: memories.iter().map(view).collect(),
+        detail: None,
+    })
+}
+
+fn view(memory: &Memory) -> MemoryView {
+    let forgotten = memory.forgotten_at.is_some();
+    MemoryView {
+        memory_id: memory.id,
+        kind: MemoryKind::from(memory.r#type),
+        content: (!forgotten).then(|| memory.content.clone()),
+        scope: memory
+            .scope
+            .bindings()
+            .iter()
+            .map(|binding| MemoryScopeBinding {
+                kind: binding.kind().into(),
+                id: match binding {
+                    ScopeBinding::Global => None,
+                    other => other.id(),
+                },
+            })
+            .collect(),
+        veracity: memory.veracity.into(),
+        currency: memory.currency.into(),
+        pinned: memory.retention_tier == RetentionTier::Pinned,
+        authority: memory.authority.into(),
+        confidence: memory.confidence.get(),
+        importance: memory.importance.get(),
+        created_at: memory.created_at,
+        updated_at: memory.updated_at,
+        last_accessed_at: memory.last_accessed_at,
+        access_count: memory.access_count,
+        forgotten,
+    }
+}
+
+fn unmapped(error: UnmappedValue) -> DaemonError {
+    DaemonError::InvalidParams(error.to_string())
+}

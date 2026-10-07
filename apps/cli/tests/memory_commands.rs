@@ -184,3 +184,91 @@ fn a_session_closes_into_an_episode_and_takes_no_further_turn() {
     );
     assert_eq!(consolidated.trim(), "nothing new to consolidate");
 }
+
+// A person lists and shows their memory, and asks what a context held and why,
+// from the command line.
+#[test]
+fn memory_is_listed_and_shown_and_a_context_explained_from_the_command_line() {
+    let dir = setup();
+    let repo = dir.path().join("repo").display().to_string();
+    let script = dir.path().join("answer.json").display().to_string();
+    let remembered = succeed(
+        oath(
+            dir.path(),
+            &[
+                "memory",
+                "remember",
+                "deploys go out on Tuesdays",
+                "--type",
+                "decision",
+                "--everywhere",
+            ],
+        ),
+        "remember",
+    );
+    let memory = remembered.split_whitespace().nth(1).unwrap().to_owned();
+
+    let listed = succeed(oath(dir.path(), &["memory", "list"]), "list");
+    assert!(listed.starts_with(&memory), "{listed}");
+    assert!(
+        listed.contains("DECISION VERIFIED/ACTIVE [USER] deploys go out on Tuesdays"),
+        "{listed}"
+    );
+    let none = succeed(
+        oath(dir.path(), &["memory", "list", "--type", "episode"]),
+        "list episodes",
+    );
+    assert_eq!(none.trim(), "no memory matches");
+
+    let shown = succeed(oath(dir.path(), &["memory", "show", &memory]), "show");
+    assert!(shown.contains("curation  PROMOTE by RULES"), "{shown}");
+    assert!(shown.contains("evidence  DERIVED_FROM event_"), "{shown}");
+
+    let session = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "plan deploys",
+                "--workspace",
+                &repo,
+            ],
+        ),
+        "new",
+    )
+    .trim()
+    .to_owned();
+    succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "prompt",
+                &session,
+                "when do deploys go out?",
+                "--workspace",
+                &repo,
+                "--model-script",
+                &script,
+            ],
+        ),
+        "prompt",
+    );
+    let context = succeed(oath(dir.path(), &["context", "show", &session]), "show");
+    assert!(context.contains("kept      POLICY FULL"), "{context}");
+    assert!(context.contains(&format!("memory:{memory}")), "{context}");
+
+    let source = format!("memory:{memory}");
+    let why = succeed(
+        oath(dir.path(), &["context", "why", &source, &session]),
+        "why",
+    );
+    assert!(why.contains("recalled  "), "{why}");
+    assert!(why.contains("rank "), "{why}");
+
+    let budget = succeed(oath(dir.path(), &["context", "budget", &session]), "budget");
+    assert!(budget.contains("optional  "), "{budget}");
+    assert!(budget.contains("POLICY"), "{budget}");
+}

@@ -16,14 +16,20 @@
 use serde::{Deserialize, Serialize};
 
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, GrantId, MemoryId, MemoryProposalId,
-    MemoryScopeQuestionId, PolicyRuleId, PrincipalId, SessionId, TaskId, WorkspaceTrustId,
+    AgentId, ApprovalRequestId, ArtifactId, ContextCheckpointId, ContextManifestId, EventId,
+    GrantId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId, PolicyRuleId,
+    PrincipalId, SessionId, TaskId, TurnId, WorkspaceTrustId,
 };
+
+use oath_core::time::Timestamp;
 
 use crate::cursor::EventCursor;
 use crate::dto::{
-    ApprovalAnswer, ArtifactSummary, ConsideredRule, MemoryKind, MemoryOutcome,
-    PolicyVerdictSummary, ScopeAnswer, SessionSnapshot, SessionSummary, TaskSummary,
+    ApprovalAnswer, ArtifactSummary, ConsideredRule, ContextClass, ContextFidelity,
+    ContextFragmentKind, ContextRole, ContextStanding, CurationDecision, EvidenceRelationKind,
+    EvidenceStanding, ExclusionCoverage, MemoryCurator, MemoryCurrency, MemoryKind, MemoryLink,
+    MemoryOutcome, MemoryScopeKind, MemoryVeracity, PolicyVerdictSummary, RecallChannelKind,
+    RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, TaskSummary,
 };
 use crate::envelope::{Hello, HelloResult};
 
@@ -265,6 +271,8 @@ impl Method {
                 | Self::MemoryCorrect
                 | Self::MemoryAnswerScope
                 | Self::MemoryConsolidate
+                | Self::ContextInspect
+                | Self::MemoryInspect
         )
     }
 }
@@ -595,6 +603,272 @@ pub struct MemoryConsolidateResult {
     pub memories_expired: u32,
 }
 
+/// Parameters for [`Method::ContextInspect`]: a session, and at most one of a
+/// turn or a manifest. Neither means the session's latest manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextInspectParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Its last manifest in this turn.
+    pub turn_id: Option<TurnId>,
+    /// This manifest.
+    pub manifest_id: Option<ContextManifestId>,
+}
+
+/// Result of [`Method::ContextInspect`]: one manifest, explained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextInspectResult {
+    /// The manifest.
+    pub manifest_id: ContextManifestId,
+    /// Its turn, absent for a host workload's.
+    pub turn_id: Option<TurnId>,
+    /// When it was compiled.
+    pub created_at: Timestamp,
+    /// The budget it was compiled under.
+    pub budget: ContextBudget,
+    /// What it kept, and why.
+    pub selected: Vec<ContextFragmentView>,
+    /// What it left out, and why.
+    pub excluded: Vec<ContextExclusionView>,
+    /// Whether the excluded list is all of what was left out.
+    pub excluded_coverage: ExclusionCoverage,
+    /// The checkpoint it showed, if any.
+    pub checkpoint: Option<ContextCheckpointView>,
+}
+
+/// How a manifest's window was divided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextBudget {
+    /// The route's whole window.
+    pub context_limit: u64,
+    /// What was left for context.
+    pub input_budget: u64,
+    /// What was held back for the answer.
+    pub output_reserve: u64,
+    /// What the kept fragments cost together.
+    pub spent: u64,
+    /// The cap on optional fragments it was compiled under, absent for a
+    /// manifest written.
+    pub optional_budget: Option<u64>,
+}
+
+/// One kept fragment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextFragmentView {
+    /// Where it came from.
+    pub source_ref: String,
+    /// What it is.
+    pub kind: ContextFragmentKind,
+    /// Its standing when rendered.
+    pub role: ContextRole,
+    /// Its context authority.
+    pub standing: ContextStanding,
+    /// Its class, absent for a manifest written.
+    pub class: Option<ContextClass>,
+    /// How much of it was rendered.
+    pub fidelity: ContextFidelity,
+    /// What it cost.
+    pub token_cost: u64,
+    /// Why it was kept, in the compiler's words.
+    pub reason: String,
+    /// Why recall chose it, for a memory or a shadow item.
+    pub recall: Option<RecallExplanation>,
+}
+
+/// One left-out candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextExclusionView {
+    /// Where it came from.
+    pub source_ref: Option<String>,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+/// The checkpoint a manifest showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextCheckpointView {
+    /// Which.
+    pub checkpoint_id: ContextCheckpointId,
+    /// Its place among the session's checkpoints, from 1.
+    pub sequence: u32,
+    /// The last event it covers.
+    pub covered_through_event_id: EventId,
+}
+
+/// Why recall chose a memory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RecallExplanation {
+    /// How it was recalled.
+    pub path: RecallPathKind,
+    /// The channels the recall ran.
+    pub channels: Vec<RecallChannelKind>,
+    /// Its rank among the recall's candidates, from 1.
+    pub rank: u32,
+    /// How many candidates there were.
+    pub of: u32,
+    /// Its score.
+    pub total: f64,
+    /// What the score was made of.
+    pub components: RecallComponents,
+    /// What it lost.
+    pub penalties: RecallPenalties,
+}
+
+/// A recall score's components (provisional).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[allow(missing_docs)]
+pub struct RecallComponents {
+    pub exact: f64,
+    pub lexical: f64,
+    pub semantic: f64,
+    pub scope_proximity: f64,
+    pub entity_overlap: f64,
+    pub task_applicability: f64,
+    pub authority: f64,
+    pub confidence: f64,
+    pub importance: f64,
+    pub recency: f64,
+}
+
+/// A recall score's penalties.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[allow(missing_docs)]
+pub struct RecallPenalties {
+    pub contradiction: f64,
+    pub stale: f64,
+    pub shadow: f64,
+    pub not_current: f64,
+}
+
+/// Parameters for [`Method::MemoryInspect`]: a memory to show, or a listing's
+/// filters.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryInspectParams {
+    /// Show this memory in full; every other field is then ignored.
+    pub memory_id: Option<MemoryId>,
+    /// Only memories with a binding of this kind.
+    pub scope: Option<MemoryScopeKind>,
+    /// Only memories of this kind.
+    pub kind: Option<MemoryKind>,
+    /// Only memories of this veracity.
+    pub veracity: Option<MemoryVeracity>,
+    /// Only memories of this currency.
+    pub currency: Option<MemoryCurrency>,
+    /// Only pinned memories, or only unpinned ones.
+    pub pinned: Option<bool>,
+    /// At most this many.
+    pub limit: Option<u32>,
+    /// The page after this memory.
+    pub after: Option<MemoryId>,
+}
+
+/// Result of [`Method::MemoryInspect`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryInspectResult {
+    /// The listing, newest first; one memory when one was asked for.
+    pub memories: Vec<MemoryView>,
+    /// The memory asked for, in full.
+    pub detail: Option<MemoryDetailView>,
+}
+
+/// One memory, as a person sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryView {
+    /// Which.
+    pub memory_id: MemoryId,
+    /// What kind of knowledge it is.
+    pub kind: MemoryKind,
+    /// What it says; absent once forgotten.
+    pub content: Option<String>,
+    /// Where it applies.
+    pub scope: Vec<MemoryScopeBinding>,
+    /// Whether it is established.
+    pub veracity: MemoryVeracity,
+    /// Whether it is current.
+    pub currency: MemoryCurrency,
+    /// Whether it is pinned.
+    pub pinned: bool,
+    /// The standing of the step that established it.
+    pub authority: EvidenceStanding,
+    /// How sure the host is of it (provisional).
+    pub confidence: f64,
+    /// How much it matters.
+    pub importance: f64,
+    /// When it was made.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+    /// When it was last recalled.
+    pub last_accessed_at: Option<Timestamp>,
+    /// How often it has been recalled.
+    pub access_count: u64,
+    /// Whether the person had it forgotten.
+    pub forgotten: bool,
+}
+
+/// One binding of a memory's scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryScopeBinding {
+    /// Its kind.
+    pub kind: MemoryScopeKind,
+    /// What it binds to, absent for `GLOBAL`.
+    pub id: Option<String>,
+}
+
+/// A memory with what made it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryDetailView {
+    /// The memory.
+    pub memory: MemoryView,
+    /// Its evidence.
+    pub evidence: Vec<MemoryEvidenceView>,
+    /// Its relations, either way.
+    pub relations: Vec<MemoryRelationView>,
+    /// The curations that made it.
+    pub curations: Vec<MemoryCurationView>,
+}
+
+/// One evidence edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryEvidenceView {
+    /// What it is: an event, an artifact or another memory, by identity.
+    pub evidence: String,
+    /// How it bears on the memory.
+    pub relation: EvidenceRelationKind,
+    /// Where its support comes from.
+    pub authority: EvidenceStanding,
+    /// Its independent family.
+    pub family: String,
+}
+
+/// One relation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryRelationView {
+    /// From.
+    pub source_memory_id: MemoryId,
+    /// How.
+    pub link: MemoryLink,
+    /// To.
+    pub target_memory_id: MemoryId,
+}
+
+/// One curation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MemoryCurationView {
+    /// Which.
+    pub curation_id: MemoryCurationId,
+    /// The proposal it decided.
+    pub proposal_id: MemoryProposalId,
+    /// What it decided.
+    pub action: CurationDecision,
+    /// Who decided.
+    pub curator: MemoryCurator,
+    /// Why, naming memories and evidence, never quoting content.
+    pub reason: String,
+    /// When.
+    pub decided_at: Timestamp,
+}
+
 /// A typed request, for the methods that have a shape at this milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "method", content = "params")]
@@ -666,6 +940,12 @@ pub enum Request {
     /// See [`MemoryConsolidateParams`].
     #[serde(rename = "memory.consolidate")]
     MemoryConsolidate(MemoryConsolidateParams),
+    /// See [`ContextInspectParams`].
+    #[serde(rename = "context.inspect")]
+    ContextInspect(ContextInspectParams),
+    /// See [`MemoryInspectParams`].
+    #[serde(rename = "memory.inspect")]
+    MemoryInspect(MemoryInspectParams),
 }
 
 impl Request {
@@ -695,6 +975,8 @@ impl Request {
             Self::MemoryCorrect(_) => Method::MemoryCorrect,
             Self::MemoryAnswerScope(_) => Method::MemoryAnswerScope,
             Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
+            Self::ContextInspect(_) => Method::ContextInspect,
+            Self::MemoryInspect(_) => Method::MemoryInspect,
         }
     }
 
@@ -723,7 +1005,9 @@ impl Request {
 }
 
 /// A typed response, matching [`Request`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+///
+/// `PartialEq` only: an inspection's scores are numbers with fractions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "method", content = "result")]
 #[non_exhaustive]
 pub enum Response {
@@ -793,6 +1077,12 @@ pub enum Response {
     /// See [`MemoryConsolidateResult`].
     #[serde(rename = "memory.consolidate")]
     MemoryConsolidate(MemoryConsolidateResult),
+    /// See [`ContextInspectResult`].
+    #[serde(rename = "context.inspect")]
+    ContextInspect(Box<ContextInspectResult>),
+    /// See [`MemoryInspectResult`].
+    #[serde(rename = "memory.inspect")]
+    MemoryInspect(MemoryInspectResult),
 }
 
 impl Response {
@@ -822,6 +1112,8 @@ impl Response {
             Self::MemoryCorrect(_) => Method::MemoryCorrect,
             Self::MemoryAnswerScope(_) => Method::MemoryAnswerScope,
             Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
+            Self::ContextInspect(_) => Method::ContextInspect,
+            Self::MemoryInspect(_) => Method::MemoryInspect,
         }
     }
 }

@@ -304,3 +304,115 @@ fn consolidations(harness: &Harness, session_id: SessionId) -> usize {
         .filter(|e| e.event_type.as_str() == "memory.consolidation.completed")
         .count()
 }
+
+// A context is explained over the socket, the manifest the session's prompt
+// compiled, with its budget and every fragment's class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_context_is_explained_over_the_socket() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(&client, session_id, "look at the store").await;
+
+    let inspected = client
+        .call(Request::ContextInspect(
+            oath_protocol::command::ContextInspectParams {
+                session_id,
+                turn_id: None,
+                manifest_id: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let Response::ContextInspect(result) = inspected else {
+        panic!("{inspected:?}")
+    };
+    assert!(result.turn_id.is_some());
+    assert!(result.budget.optional_budget.is_some());
+    assert_eq!(
+        result.budget.spent,
+        result.selected.iter().map(|f| f.token_cost).sum::<u64>()
+    );
+    assert!(result.selected.iter().all(|f| f.class.is_some()));
+    assert!(
+        result
+            .selected
+            .iter()
+            .any(|f| f.kind == oath_protocol::dto::ContextFragmentKind::Policy)
+    );
+
+    // Another session's manifest is not found.
+    let other = create(&client).await;
+    let code = refusal(
+        client
+            .call(Request::ContextInspect(
+                oath_protocol::command::ContextInspectParams {
+                    session_id: other,
+                    turn_id: None,
+                    manifest_id: Some(result.manifest_id),
+                },
+            ))
+            .await,
+    );
+    assert_eq!(code, ProtocolErrorCode::NotFound);
+    harness.stop().await;
+}
+
+// A person lists their memories over the socket and shows one in full, with the
+// curation that made it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_lists_and_shows_their_memory_over_the_socket() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let remembered = client
+        .call(Request::MemoryRemember(MemoryRememberParams {
+            content: "use WAL mode".into(),
+            kind: MemoryKind::Decision,
+            scope: ScopeAnswer::Everywhere,
+            session_id: None,
+            path: None,
+        }))
+        .await
+        .unwrap();
+    let Response::MemoryRemember(act) = remembered else {
+        panic!("{remembered:?}")
+    };
+    let memory_id = act.memory_id.unwrap();
+
+    let listed = client
+        .call(Request::MemoryInspect(
+            oath_protocol::command::MemoryInspectParams::default(),
+        ))
+        .await
+        .unwrap();
+    let Response::MemoryInspect(listing) = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(listing.memories.len(), 1);
+    assert_eq!(listing.memories[0].memory_id, memory_id);
+    assert_eq!(listing.memories[0].content.as_deref(), Some("use WAL mode"));
+    assert!(listing.detail.is_none());
+
+    let shown = client
+        .call(Request::MemoryInspect(
+            oath_protocol::command::MemoryInspectParams {
+                memory_id: Some(memory_id),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    let Response::MemoryInspect(shown) = shown else {
+        panic!("{shown:?}")
+    };
+    let detail = shown.detail.expect("shown in full");
+    assert_eq!(detail.memory.memory_id, memory_id);
+    assert!(
+        detail
+            .curations
+            .iter()
+            .any(|c| c.action == oath_protocol::dto::CurationDecision::Promote)
+    );
+    assert!(!detail.evidence.is_empty());
+    harness.stop().await;
+}

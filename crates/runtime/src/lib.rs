@@ -75,6 +75,7 @@ pub mod error;
 pub mod eval;
 pub mod history_tools;
 pub mod host_commands;
+pub mod inspect;
 pub mod kernels;
 pub mod memory;
 pub mod memory_tools;
