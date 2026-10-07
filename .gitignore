@@ -16,3 +16,7 @@ __pycache__/
 
 # editors / OS
 .DS_Store
+.toolstate
+
+# the design suite is kept local
+/docs/
