@@ -30,6 +30,7 @@ use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimato
 use oath_cognition::task::{ProposalRejection, TaskStateProposal};
 use oath_core::artifact::{ArtifactRef, ArtifactRole};
 use oath_core::capability::PolicySetting;
+use oath_core::checkpoint::{CheckpointBody, ContextCheckpoint};
 use oath_core::context::ContextUnsatisfied;
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
 use oath_core::ids::{
@@ -52,7 +53,9 @@ use oath_inference::contract::InferenceRequest;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
 use oath_store::repository::constraint as constraint_repo;
-use oath_store::{EventStore, EventWriter, StateMutation};
+use oath_store::repository::context as context_repo;
+use oath_store::repository::memory as memory_repo;
+use oath_store::{EventQuery, EventStore, EventWriter, StateMutation};
 
 use crate::action::{HarnessAction, InterpretedOutput, interpret};
 use crate::budget::{BudgetExhausted, TurnBudget, TurnLimits};
@@ -751,6 +754,7 @@ impl TurnRunner<'_> {
             observations.extend(
                 self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
             );
+            observations.extend(self.recent_fragments(handle, turn_id, progress));
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
@@ -2287,6 +2291,158 @@ impl TurnRunner<'_> {
             .collect()
     }
 
+    /// The recent past: the transcript tail, the earlier turns' results
+    /// within it, and the checkpoint covering what came before, made first if
+    /// one is due.
+    ///
+    /// A ledger that cannot be read is not a reason to fail a turn: all of it
+    /// is P4 and P5 material the compiler drops first under pressure. Nor is a
+    /// checkpoint that cannot be made: compaction is navigation, and the
+    /// events it would cover stay where they are.
+    fn recent_fragments(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+    ) -> Vec<FragmentSource> {
+        let Ok(all) = self
+            .events
+            .read(&EventQuery::for_session(handle.session_id))
+        else {
+            return Vec::new();
+        };
+        let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id));
+        let mut fragments = Vec::new();
+        if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
+            fragments.push(fragment);
+        }
+        fragments.extend(
+            self.result_fragments(&recent.results, crate::observation::Standing::EarlierTurn),
+        );
+        match self.checkpoint(handle, turn_id, progress, &all, recent.tail_start) {
+            Ok(Some((checkpoint, body))) => {
+                fragments.push(crate::checkpoint::fragment(&checkpoint, &body, &all));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, session = %handle.session_id, "no context checkpoint");
+            }
+        }
+        fragments
+    }
+
+    /// The session's latest checkpoint and its body, after making a new one
+    /// if one is due before this compilation.
+    fn checkpoint(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        all: &[EventEnvelope],
+        tail_start: usize,
+    ) -> RuntimeResult<Option<(ContextCheckpoint, CheckpointBody)>> {
+        let reader = self.writer.database().reader()?;
+        let latest = context_repo::latest(&reader, handle.session_id)?;
+        let body_of = |checkpoint: &ContextCheckpoint| -> RuntimeResult<CheckpointBody> {
+            let bytes = self.artifacts.get(checkpoint.body_artifact_id)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| RuntimeError::Configuration(format!("a checkpoint body: {e}")))
+        };
+        let covered = latest.as_ref().map(|c| c.covered_through.global_seq);
+        let Some(last) = crate::checkpoint::due(all, tail_start, covered) else {
+            return latest
+                .map(|checkpoint| body_of(&checkpoint).map(|body| (checkpoint, body)))
+                .transpose();
+        };
+
+        let parent = latest.as_ref().map(body_of).transpose()?;
+        let range: Vec<EventEnvelope> = all[..=last]
+            .iter()
+            .filter(|event| covered.is_none_or(|seq| event.global_seq > seq))
+            .cloned()
+            .collect();
+        let decisions: Vec<oath_core::ids::MemoryId> = memory_repo::proposals_for_session(
+            &reader,
+            handle.session_id,
+            Some(oath_core::memory::ProposalStatus::Accepted),
+        )?
+        .into_iter()
+        .filter_map(|proposal| proposal.memory_id)
+        .filter(|memory| {
+            memory_repo::get(&reader, *memory)
+                .ok()
+                .flatten()
+                .is_some_and(|m| {
+                    m.r#type == oath_core::memory::MemoryType::Decision && m.forgotten_at.is_none()
+                })
+        })
+        .collect();
+        drop(reader);
+        let body = crate::checkpoint::assemble(
+            parent.as_ref(),
+            &range,
+            crate::checkpoint::Records {
+                task: &progress.task,
+                state: &progress.state,
+                constraints: &progress.constraints,
+                decisions: &decisions,
+            },
+        );
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| RuntimeError::Configuration(format!("a checkpoint body: {e}")))?;
+        let body_artifact_id = self
+            .artifacts
+            .put(
+                &bytes,
+                oath_store::artifact::PutRequest::new(
+                    oath_core::artifact::ArtifactKind::Blob,
+                    "application/json",
+                ),
+            )?
+            .id;
+        let through = &all[last];
+        let checkpoint = ContextCheckpoint {
+            id: self.writer.ids().next(),
+            session_id: handle.session_id,
+            task_id: Some(progress.task.id),
+            agent_id: Some(handle.agent_id),
+            turn_id: Some(turn_id),
+            sequence: latest.as_ref().map_or(1, |c| c.sequence + 1),
+            parent_checkpoint_id: latest.as_ref().map(|c| c.id),
+            covered_through: oath_core::checkpoint::LedgerCursor::new(
+                through.id,
+                through.global_seq,
+            ),
+            body_artifact_id,
+            created_at: self.clock.now(),
+        };
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(handle.session_id),
+                    self.clock.now(),
+                    DomainEvent::ContextCheckpointCreated(
+                        oath_core::event::ContextCheckpointCreated {
+                            checkpoint_id: checkpoint.id,
+                            sequence: checkpoint.sequence,
+                            covered_through_event_id: through.id,
+                            body_artifact_id,
+                        },
+                    ),
+                )
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::InsertContextCheckpoint(Box::new(
+                    checkpoint.clone(),
+                ))],
+            )?
+            .id;
+        Ok(Some((checkpoint, body)))
+    }
+
     /// Tool results as fragments, each checked against the files it was
     /// sourced from as they are now, and a pointer when one has changed.
     fn result_fragments(
@@ -2321,23 +2477,6 @@ impl TurnRunner<'_> {
             situation::state_fragment(state),
         ];
         fragments.extend(observations);
-        // The transcript tail, and the earlier turns' results within it. A
-        // ledger that cannot be read is not a reason to fail a turn: the tail
-        // is P4 material the compiler drops first.
-        if let Ok(recent) = situation::recent(
-            self.events,
-            handle.session_id,
-            Some(handle.trigger_event),
-            Some(turn_id),
-        ) {
-            if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
-                fragments.push(fragment);
-            }
-            fragments.extend(
-                self.result_fragments(&recent.results, crate::observation::Standing::EarlierTurn),
-            );
-        }
-
         Situation {
             session_id: handle.session_id,
             turn_id: Some(turn_id),

@@ -24,9 +24,12 @@
 //! recent transcript tail          built
 //! artifact tool digests           built — bounded observations
 //! ContextManifest                 built
-//! retrieved memory gists — there is no memory to retrieve
-//! simple checkpoints — compaction has no trigger yet
+//! retrieved memory gists          built
+//! simple checkpoints              built, assembled from records
+//!                                 by the runtime
 //! ```
+//!
+//! The design adds [`gist`], the one extractor every tool's output goes through.
 //!
 //! The design ends "Do not block initial implementation on sophisticated optimization",
 //! permits deterministic greedy selection. That is what [`compile`] does, and it is

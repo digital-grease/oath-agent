@@ -45,8 +45,9 @@
 //!
 //! # What is deliberately absent
 //!
-//! The context checkpoints and compaction that
-//! the design describes arrive leaves the optimization algorithm unresolved.
+//! Context checkpoints are assembled by the runtime, which holds the records
+//! they are made from (`oath_runtime::checkpoint`); this crate holds no
+//! storage. The design leaves the optimization algorithm unresolved.
 
 #![forbid(unsafe_code)]
 

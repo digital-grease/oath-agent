@@ -43,6 +43,14 @@
 //! workload of its own and never past the rules; the host embeds memory with the
 //! configured source and recalls by meaning within one embedding space.
 //!
+//! # The context compiler v2
+//!
+//! [`observation`] turns a tool's recorded result into a fragment in any later
+//! compilation, at four fidelities, kept as a pointer once a file it was read
+//! from has changed; [`checkpoint`] assembles what compaction leaves in place of
+//! the history that leaves the transcript tail, from records and never by a
+//! model.
+//!
 //! # What is deliberately absent
 //!
 //! * **Child agents.** Admission control delegation contract arrive.
@@ -60,6 +68,7 @@
 
 pub mod action;
 pub mod budget;
+pub mod checkpoint;
 pub mod config;
 pub mod curator;
 pub mod error;

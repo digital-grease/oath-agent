@@ -84,6 +84,10 @@ pub struct Recent {
     /// the tail's first message, in order. Results from before the tail are a
     /// checkpoint's to cover, and `history.*`'s to page back in.
     pub results: Vec<crate::observation::Observation>,
+    /// Where the tail begins among the events it was read from: the index of
+    /// its first message, or their count when there is none. What a checkpoint
+    /// covers is everything before it.
+    pub tail_start: usize,
 }
 
 /// Read the transcript tail and the earlier turns' results within it, in one
@@ -102,6 +106,16 @@ pub fn recent(
     current: Option<oath_core::ids::TurnId>,
 ) -> StoreResult<Recent> {
     let all = events.read(&EventQuery::for_session(session_id))?;
+    Ok(recent_from(&all, exclude, current))
+}
+
+/// As [`recent`], over a session's events already read, oldest first.
+#[must_use]
+pub fn recent_from(
+    all: &[oath_core::event::EventEnvelope],
+    exclude: Option<EventId>,
+    current: Option<oath_core::ids::TurnId>,
+) -> Recent {
     let mut messages: Vec<(usize, TranscriptEntry)> = Vec::new();
     for (index, envelope) in all.iter().enumerate() {
         if Some(envelope.id) == exclude {
@@ -174,10 +188,11 @@ pub fn recent(
             _ => {}
         }
     }
-    Ok(Recent {
+    Recent {
         tail: messages.into_iter().map(|(_, entry)| entry).collect(),
         results,
-    })
+        tail_start: from,
+    }
 }
 
 fn render_content(content: &ContentRef) -> String {
