@@ -62,6 +62,13 @@ pub struct FragmentSource {
     ///
     /// Must be non-empty; a fragment with nothing to render is not a candidate.
     pub renderings: Vec<Rendering>,
+    /// What the fragment says about why it offers what it offers, added to the
+    /// reason it was kept: that its source is stale, for one.
+    pub note: Option<String>,
+    /// Whether it changes little within a session: policy and the task
+    /// contract. The compiler to expose stable and dynamic fragments apart; the
+    /// demand fingerprints the stable ones.
+    pub stable: bool,
 }
 
 impl FragmentSource {
@@ -84,6 +91,8 @@ impl FragmentSource {
             source_ref: source_ref.into(),
             freshness: Freshness::Static,
             renderings: vec![Rendering::new(Fidelity::Full, text)],
+            note: None,
+            stable: false,
         }
     }
 
@@ -107,6 +116,27 @@ impl FragmentSource {
     pub fn with_source_hash(mut self, hash: impl Into<String>) -> Self {
         self.freshness = Freshness::SourceHash { hash: hash.into() };
         self
+    }
+
+    /// Say why the fragment offers what it offers, in the reason it is kept
+    /// with.
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// Mark the fragment as one that changes little within a session.
+    #[must_use]
+    pub const fn stable(mut self) -> Self {
+        self.stable = true;
+        self
+    }
+
+    /// What the fragment says about itself, if anything.
+    #[must_use]
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 
     /// The renderings, most expensive first.

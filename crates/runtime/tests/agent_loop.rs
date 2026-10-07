@@ -1991,6 +1991,19 @@ fn a_policy_denial_met_mid_turn_becomes_a_binding_constraint_the_next_compilatio
     let turn = session_repo::list_turns(&reader, session).unwrap()[0].id;
     let manifests = inference::list_manifests_for_turn(&reader, turn).unwrap();
     let last = manifests.last().expect("at least one compilation");
+    // A manifest records the optional cap it was compiled under and every kept
+    // fragment's class, and the constraints are kept as mandatory anchors.
+    assert!(
+        last.optional_budget
+            .is_some_and(|cap| cap <= last.input_budget)
+    );
+    assert!(last.selected_fragments.iter().all(|f| f.priority.is_some()));
+    assert!(
+        last.selected_fragments
+            .iter()
+            .filter(|f| f.source_ref.ends_with("/constraints"))
+            .all(|f| f.reason.starts_with("mandatory: P2 anchors"))
+    );
     assert!(
         last.selected_fragments
             .iter()

@@ -1859,6 +1859,7 @@ dependencies = [
 name = "oath-cognition"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "oath-core",
  "serde",
  "serde_json",

@@ -606,17 +606,13 @@ impl InProcessSessionRuntime {
                     writer.ids().as_ref(),
                     Arc::clone(&resolver),
                 )?);
-                let adapter = Arc::clone(
-                    &router
-                        .registry()
-                        .deployments()
-                        .first()
-                        .expect("a registry is never built empty")
-                        .adapter,
-                );
+                // The curator's demand is planned, as an agent's is, with the
+                // most conservative estimator its router holds; its
+                // compilation uses the selected route's.
+                let estimator = ConservativeEstimator::of(&router);
                 Ok::<_, RuntimeError>(Arc::new(crate::curator::ModelCurator::new(
                     router,
-                    Arc::new(AdapterEstimator { adapter }),
+                    Arc::new(estimator),
                     Arc::clone(&writer),
                     Arc::clone(&clock),
                 )))
@@ -904,23 +900,11 @@ impl InProcessSessionRuntime {
         &self.events
     }
 
-    /// The token estimator for the one registered deployment.
-    ///
-    /// The estimator comes from the selected route. With one deployment
-    /// registered the two are the same thing; when there are several, this
-    /// becomes a per-route lookup.
-    fn estimator(&self) -> AdapterEstimator {
-        AdapterEstimator {
-            adapter: Arc::clone(
-                &self
-                    .router
-                    .registry()
-                    .deployments()
-                    .first()
-                    .expect("a registry is never built empty")
-                    .adapter,
-            ),
-        }
+    /// The estimator a demand is planned with, before a route exists: the
+    /// most conservative of the registered deployments'. Final compilation
+    /// estimates with the selected deployment's own.
+    fn estimator(&self) -> ConservativeEstimator {
+        ConservativeEstimator::of(&self.router)
     }
 }
 
@@ -1684,6 +1668,46 @@ pub(crate) struct AdapterEstimator {
     adapter: Arc<dyn ProviderAdapter>,
 }
 
+impl AdapterEstimator {
+    /// The estimator of one deployment's adapter, the selected route's.
+    pub(crate) fn new(adapter: Arc<dyn ProviderAdapter>) -> Self {
+        Self { adapter }
+    }
+}
+
+/// The most conservative of several deployments' estimators: for any text,
+/// the most tokens any of them counts. What a demand is planned with before a
+/// route exists, for more headroom when estimation is uncertain, and before
+/// routing it is uncertain which estimator applies.
+#[derive(Debug)]
+pub(crate) struct ConservativeEstimator {
+    adapters: Vec<Arc<dyn ProviderAdapter>>,
+}
+
+impl ConservativeEstimator {
+    /// Over every deployment `router` holds.
+    pub(crate) fn of(router: &Router) -> Self {
+        Self {
+            adapters: router
+                .registry()
+                .deployments()
+                .iter()
+                .map(|entry| Arc::clone(&entry.adapter))
+                .collect(),
+        }
+    }
+}
+
+impl oath_cognition::context::TokenEstimator for ConservativeEstimator {
+    fn estimate(&self, text: &str) -> u64 {
+        self.adapters
+            .iter()
+            .map(|adapter| adapter.estimate_text_tokens(text))
+            .max()
+            .unwrap_or(text.len() as u64)
+    }
+}
+
 impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     fn estimate(&self, text: &str) -> u64 {
         self.adapter.estimate_text_tokens(text)
@@ -1795,4 +1819,28 @@ fn live_deployment(
         },
         adapter,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_cognition::context::TokenEstimator as _;
+    use oath_inference::scripted::ScriptedModel;
+
+    // Before a route exists a demand is planned with the estimator that counts
+    // the most, and a route compiles with its own.
+    #[test]
+    fn a_demand_estimates_with_the_most_conservative_deployment() {
+        let coarse: Arc<dyn ProviderAdapter> =
+            Arc::new(ScriptedModel::new(Vec::new()).with_chars_per_token(8));
+        let fine: Arc<dyn ProviderAdapter> =
+            Arc::new(ScriptedModel::new(Vec::new()).with_chars_per_token(2));
+        let conservative = ConservativeEstimator {
+            adapters: vec![Arc::clone(&coarse), Arc::clone(&fine)],
+        };
+        let text = "x".repeat(80);
+        assert_eq!(conservative.estimate(&text), 40);
+        assert_eq!(AdapterEstimator::new(coarse).estimate(&text), 10);
+        assert_eq!(AdapterEstimator::new(fine).estimate(&text), 40);
+    }
 }

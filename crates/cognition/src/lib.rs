@@ -36,6 +36,13 @@
 //!   curator, and ranking. The ranking and confidence numbers are provisional
 //!   stay open.
 //!
+//! # Scope
+//!
+//! * [`context`] — the compiler v2: mandatory fragments priced at their
+//!   cheapest rendering, optional ones spent from a recorded cap, reasons that
+//!   name the class, the rank and the limit, and a stable-prefix fingerprint
+//!   over the fragments marked stable.
+//!
 //! # What is deliberately absent
 //!
 //! The context checkpoints and compaction that

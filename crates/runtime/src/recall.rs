@@ -157,6 +157,8 @@ impl Recalled {
                 Rendering::new(Fidelity::Pointer, format!("{header} (see {source_ref})")),
                 Rendering::new(Fidelity::Full, format!("{header}\n{}", self.text())),
             ],
+            note: None,
+            stable: false,
         }
     }
 }

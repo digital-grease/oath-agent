@@ -98,6 +98,7 @@ pub fn policy_fragment(text: &str) -> FragmentSource {
         "policy:system",
         text,
     )
+    .stable()
 }
 
 /// The current user instruction (P1).
@@ -158,6 +159,7 @@ pub fn contract_fragment(task: &Task) -> FragmentSource {
         format!("task:{}/contract", task.id),
         text,
     )
+    .stable()
 }
 
 /// The task's execution state (P2).

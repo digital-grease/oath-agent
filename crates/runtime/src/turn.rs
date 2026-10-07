@@ -856,7 +856,10 @@ impl TurnRunner<'_> {
                     .id;
 
                 let manifest_id: ContextManifestId = self.writer.ids().next();
-                match Compiler::new(self.estimator)
+                // The selected route's own estimator.
+                let route_estimator =
+                    crate::session::AdapterEstimator::new(Arc::clone(&entry.adapter));
+                match Compiler::new(&route_estimator)
                     .with_ids(self.writer.ids().as_ref())
                     .compile(
                         manifest_id,

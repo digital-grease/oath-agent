@@ -4,10 +4,10 @@
 //! final fragment set or fidelity levels, so that routing can pick a model
 //! before final compilation happens against it.
 //!
-//! The estimate is deliberately an upper bound on the mandatory material and a
-//! separate figure for the desirable material. A router that is told one number
-//! cannot tell "this will not fit anywhere" from "this would be nicer with more
-//! room", and those call for different decisions.
+//! The estimate is two figures: what the mandatory material needs at the least,
+//! and what the desirable material would cost at its fullest. A router that is
+//! told one number cannot tell "this will not fit anywhere" from "this would be
+//! nicer with more room", and those call for different decisions.
 
 use oath_core::context::{ContextDemand, ContextPriority, SemanticRole};
 use oath_core::ids::ContextDemandId;
@@ -27,11 +27,11 @@ pub const DEFAULT_EXPECTED_OUTPUT_TOKENS: u64 = 2_048;
 
 /// Estimate what a continuation will require, before a route is chosen.
 ///
-/// The mandatory estimate covers P0 and P1 — policy and current intent — which
-/// the design says pressure must never silently evict. The desired estimate
-/// covers everything else, at its most expensive rendering, because an
-/// under-estimate here is what produces a route that cannot hold the context it
-/// is then asked to hold.
+/// The mandatory estimate covers P0 to P2, which the design says pressure must
+/// never silently evict, each at its cheapest rendering: what must fit, since
+/// the compiler reduces fidelity before it gives up. Priced them at their
+/// fullest, an upper bound that could refuse a route that fits. The desired
+/// estimate covers everything else at its fullest.
 #[must_use]
 pub fn plan_demand(
     id: ContextDemandId,
@@ -43,21 +43,32 @@ pub fn plan_demand(
     let mut desired = 0u64;
     let mut mandatory_roles: Vec<SemanticRole> = Vec::new();
 
+    let mut stable = blake3::Hasher::new();
+    let mut any_stable = false;
     for fragment in &situation.fragments {
-        // The most expensive rendering, because this is an upper bound: the
-        // compiler may later choose a cheaper one, and a route chosen against
-        // the cheap figure would have no room to choose otherwise.
-        let cost = fragment
-            .renderings
-            .last()
-            .map_or(0, |rendering| estimator.estimate(&rendering.text));
         if fragment.priority.is_mandatory() {
-            mandatory += cost;
+            // The cheapest rendering: what must fit.
+            mandatory += fragment
+                .renderings
+                .first()
+                .map_or(0, |rendering| estimator.estimate(&rendering.text));
             if !mandatory_roles.contains(&fragment.semantic_role) {
                 mandatory_roles.push(fragment.semantic_role);
             }
         } else {
-            desired += cost;
+            // The fullest: what the compiler would spend given room.
+            desired += fragment
+                .renderings
+                .last()
+                .map_or(0, |rendering| estimator.estimate(&rendering.text));
+        }
+        if fragment.stable {
+            any_stable = true;
+            for rendering in &fragment.renderings {
+                stable.update(rendering.text.as_bytes());
+                stable.update(&[0]);
+            }
+            stable.update(&[1]);
         }
     }
 
@@ -75,11 +86,11 @@ pub fn plan_demand(
         modality_requirements: vec![Modality::Text],
         tool_requirements: situation.tool_requirements.clone(),
         structured_output_required: situation.structured_output_required,
-        // The design makes cache affinity a routing input. Computing a
-        // stable-prefix fingerprint needs a stable prefix, recompiles every
-        // fragment on every invocation, so there is nothing yet whose stability
-        // could be claimed. Absent rather than fabricated.
-        stable_prefix_fingerprint: None,
+        // The design makes cache affinity a routing input. The stable
+        // fragments, policy and the task contract, are what change least within
+        // a session; absent when there are none.
+        stable_prefix_fingerprint: any_stable
+            .then(|| format!("blake3:{}", stable.finalize().to_hex())),
         cache_affinity_hint: None,
         created_at: now,
     }
@@ -201,29 +212,90 @@ mod tests {
         );
     }
 
+    // What is mandatory is priced at what must fit, its cheapest rendering,
+    // since the compiler reduces fidelity before it gives up; what is desired
+    // at its fullest, what the compiler would spend.
     #[test]
-    fn the_estimate_uses_the_most_expensive_rendering() {
-        // An estimate built from the cheap rendering would pick a route with no
-        // room for the compiler to choose the expensive one.
+    fn mandatory_is_priced_at_its_cheapest_and_desired_at_its_fullest() {
         let task = task();
         let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
-        let fragment = FragmentSource::full(
-            FragmentKind::UserIntent,
-            SemanticRole::CurrentUser,
-            ContextAuthority::CurrentUserInstruction,
-            ContextPriority::CurrentIntent,
-            "user",
+        let mandatory = FragmentSource::full(
+            FragmentKind::TaskState,
+            SemanticRole::TaskState,
+            ContextAuthority::ActiveTaskState,
+            ContextPriority::Anchors,
+            "state",
             "z".repeat(400),
         )
-        .with_rendering(Fidelity::Gist, "short");
+        .with_rendering(Fidelity::Gist, "x".repeat(8));
+        let desired = FragmentSource::full(
+            FragmentKind::ToolObservation,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "operation",
+            "y".repeat(400),
+        )
+        .with_rendering(Fidelity::Pointer, "x".repeat(8));
 
         let demand = plan_demand(
             ContextDemandId::generate(),
-            &situation(&task, &state, vec![fragment]),
+            &situation(&task, &state, vec![mandatory, desired]),
             &CharDivisorEstimator::new(4),
             Timestamp::UNIX_EPOCH,
         );
-        assert_eq!(demand.estimated_mandatory_tokens, 100);
+        assert_eq!(demand.estimated_mandatory_tokens, 2);
+        assert_eq!(demand.estimated_desired_tokens, 100);
+    }
+
+    // The fingerprint covers the stable fragments only, so it holds while the
+    // dynamic ones change and moves when a stable one does.
+    #[test]
+    fn the_stable_prefix_fingerprint_follows_the_stable_fragments_only() {
+        let task = task();
+        let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+        let policy = |text: &str| {
+            FragmentSource::full(
+                FragmentKind::Policy,
+                SemanticRole::SystemPolicy,
+                ContextAuthority::AdminSystemPolicy,
+                ContextPriority::Policy,
+                "policy",
+                text,
+            )
+            .stable()
+        };
+        let message = |text: &str| {
+            FragmentSource::full(
+                FragmentKind::UserIntent,
+                SemanticRole::CurrentUser,
+                ContextAuthority::CurrentUserInstruction,
+                ContextPriority::CurrentIntent,
+                "user",
+                text,
+            )
+        };
+        let fingerprint = |fragments| {
+            plan_demand(
+                ContextDemandId::generate(),
+                &situation(&task, &state, fragments),
+                &CharDivisorEstimator::new(4),
+                Timestamp::UNIX_EPOCH,
+            )
+            .stable_prefix_fingerprint
+        };
+
+        let first = fingerprint(vec![policy("be careful"), message("hello")]);
+        assert!(first.as_deref().is_some_and(|f| f.starts_with("blake3:")));
+        assert_eq!(
+            fingerprint(vec![policy("be careful"), message("something else")]),
+            first
+        );
+        assert_ne!(
+            fingerprint(vec![policy("be very careful"), message("hello")]),
+            first
+        );
+        assert_eq!(fingerprint(vec![message("hello")]), None);
     }
 
     #[test]

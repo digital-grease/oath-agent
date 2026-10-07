@@ -249,6 +249,14 @@ impl ScriptedModel {
         self
     }
 
+    /// Count tokens at `chars_per_token` characters each, so a test can give
+    /// two deployments different tokenizers.
+    #[must_use]
+    pub fn with_chars_per_token(mut self, chars_per_token: u64) -> Self {
+        self.chars_per_token = chars_per_token.max(1);
+        self
+    }
+
     /// Everything the model was asked, in order.
     #[must_use]
     pub fn invocations(&self) -> Vec<RecordedInvocation> {

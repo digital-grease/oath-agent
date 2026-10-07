@@ -46,6 +46,22 @@ pub const PROVIDER_OVERHEAD_TOKENS: u64 = 512;
 /// invocation immediately overflows.
 pub const TOOL_RESERVE_TOKENS: u64 = 2_048;
 
+/// The most optional fragments, P3 to P6, may cost, before
+/// [`OPTIONAL_SHARE_DIVISOR`] narrows it further.
+///
+/// **Provisional**. The design forbids optimizing to fill the advertised window,
+/// calls larger windows safety margin and burst capacity, not a target. 24,000
+/// tokens holds a working set of files, observations and memories with room left
+/// over, while a 200,000-token window is no longer filled merely because it
+/// exists. Mandatory fragments are never limited by it.
+pub const OPTIONAL_CAP_TOKENS: u64 = 24_000;
+
+/// Optional fragments may cost at most this fraction of the input budget, as
+/// `1 / divisor`, so a small window keeps half of itself for what is mandatory.
+///
+/// **Provisional**, with [`OPTIONAL_CAP_TOKENS`].
+pub const OPTIONAL_SHARE_DIVISOR: u64 = 2;
+
 /// How the compiler divided one route's window.
 ///
 /// ```text
@@ -67,6 +83,9 @@ pub struct TokenBudget {
     pub tool_reserve: u64,
     /// What is left for context.
     pub input_budget: u64,
+    /// The most optional fragments, P3 to P6, may cost within
+    /// [`Self::input_budget`] ('s `optional_budget`).
+    pub optional_budget: u64,
 }
 
 impl TokenBudget {
@@ -80,12 +99,14 @@ impl TokenBudget {
         let held = output_reserve
             .saturating_add(PROVIDER_OVERHEAD_TOKENS)
             .saturating_add(TOOL_RESERVE_TOKENS);
+        let input_budget = constraints.context_limit.saturating_sub(held);
         Self {
             context_limit: constraints.context_limit,
             output_reserve,
             provider_overhead: PROVIDER_OVERHEAD_TOKENS,
             tool_reserve: TOOL_RESERVE_TOKENS,
-            input_budget: constraints.context_limit.saturating_sub(held),
+            input_budget,
+            optional_budget: OPTIONAL_CAP_TOKENS.min(input_budget / OPTIONAL_SHARE_DIVISOR),
         }
     }
 }
@@ -152,26 +173,66 @@ impl<'a> Compiler<'a> {
             situation.fragments.iter().enumerate().collect();
         ordered.sort_by_key(|(index, fragment)| (std::cmp::Reverse(fragment.priority), *index));
 
+        // A fragment's rank within its class, and how many share the class,
+        // for the reasons below.
+        let class_size = |priority: ContextPriority| {
+            ordered
+                .iter()
+                .filter(|(_, f)| f.priority == priority)
+                .count()
+        };
+        let mut ranks: Vec<usize> = Vec::with_capacity(ordered.len());
+        for (position, (_, fragment)) in ordered.iter().enumerate() {
+            ranks.push(
+                ordered[..position]
+                    .iter()
+                    .filter(|(_, earlier)| earlier.priority == fragment.priority)
+                    .count()
+                    + 1,
+            );
+        }
+
         let mut spent = 0u64;
+        let mut optional_spent = 0u64;
         let mut selected: Vec<SelectedFragment> = Vec::new();
         let mut excluded: Vec<ExcludedCandidate> = Vec::new();
         let mut messages: Vec<SemanticMessage> = Vec::new();
         let mut unmet: Vec<String> = Vec::new();
 
-        for (index, fragment) in ordered {
+        for (position, (_, fragment)) in ordered.iter().enumerate() {
             let id: ContextFragmentId = self.ids.next();
             let mandatory = fragment.priority.is_mandatory();
+            let place = Place {
+                priority: fragment.priority,
+                rank: ranks[position],
+                of: class_size(fragment.priority),
+            };
+
+            // Which limit a rendering of `cost` would break, if any: the input
+            // budget for everything, and the optional cap for P3 to P6.
+            let limit = |cost: u64| {
+                if spent + cost > budget.input_budget {
+                    Some(Limit::Budget)
+                } else if !mandatory && optional_spent + cost > budget.optional_budget {
+                    Some(Limit::OptionalCap)
+                } else {
+                    None
+                }
+            };
 
             // The best rendering that still fits, then progressively cheaper
             // ones. Reduce fidelity before dropping content.
+            let fullest = fragment.by_descending_fidelity().next();
+            let first_limit =
+                fullest.and_then(|rendering| limit(self.estimator.estimate(&rendering.text)));
             let chosen = fragment.by_descending_fidelity().find_map(|rendering| {
                 let cost = self.estimator.estimate(&rendering.text);
-                (spent + cost <= budget.input_budget).then_some((rendering, cost))
+                limit(cost).is_none().then_some((rendering, cost))
             });
 
             let Some((rendering, cost)) = chosen else {
                 if mandatory {
-                    // P0 and P1 are never silently evicted. The whole
+                    // P0 to P2 are never silently evicted. The whole
                     // compilation fails so routing can reconsider.
                     unmet.push(format!(
                         "{:?} fragment {} does not fit",
@@ -182,15 +243,25 @@ impl<'a> Compiler<'a> {
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
                     source_ref: Some(fragment.source_ref.clone()),
-                    reason: format!(
-                        "no rendering fits the remaining {} tokens",
-                        budget.input_budget.saturating_sub(spent)
+                    reason: exclusion_reason(
+                        &place,
+                        first_limit.unwrap_or(Limit::Budget),
+                        &budget,
+                        spent,
+                        optional_spent,
                     ),
                 });
                 continue;
             };
 
             spent += cost;
+            if !mandatory {
+                optional_spent += cost;
+            }
+            let reduced_by = fullest
+                .is_some_and(|fullest| fullest.fidelity != rendering.fidelity)
+                .then_some(first_limit)
+                .flatten();
             selected.push(SelectedFragment {
                 fragment_id: id,
                 kind: fragment.kind,
@@ -198,7 +269,7 @@ impl<'a> Compiler<'a> {
                 source_ref: fragment.source_ref.clone(),
                 fidelity: rendering.fidelity,
                 token_cost: cost,
-                reason: selection_reason(fragment.priority, rendering.fidelity, index),
+                reason: selection_reason(&place, rendering.fidelity, reduced_by, fragment.note()),
                 context_authority: fragment.context_authority,
                 evidence_authority: fragment.evidence_authority,
                 freshness: fragment.freshness.clone(),
@@ -258,9 +329,9 @@ impl<'a> Compiler<'a> {
                 // Every candidate this loop leaves out is pushed above; nothing
                 // samples the list, so it is the whole of what was dropped.
                 excluded_candidates_coverage: CandidateCoverage::Complete,
-                // No cap on optional fragments yet; budgeting sets one and
-                // records it here.
-                optional_budget: None,
+                // The cap is provisional, so the manifest records the one it
+                // was compiled.
+                optional_budget: Some(budget.optional_budget),
                 created_at: now,
             },
             context: SemanticContext::new(manifest_id, messages),
@@ -268,17 +339,120 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// Where a fragment stood: its class, and its rank among the class's
+/// fragments in selection order.
+struct Place {
+    priority: ContextPriority,
+    rank: usize,
+    of: usize,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}, rank {} of {}",
+            class_label(self.priority),
+            class_name(self.priority),
+            self.rank,
+            self.of
+        )
+    }
+}
+
+/// The limit a fragment's fuller rendering would have broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// The route's input budget.
+    Budget,
+    /// The cap on optional fragments.
+    OptionalCap,
+}
+
 /// Why the compiler kept a fragment.
 ///
 /// Stated in terms of the actual policy, so that a manifest read six months from
-/// now says what the compiler was doing rather than "selected".
-fn selection_reason(priority: ContextPriority, fidelity: Fidelity, order: usize) -> String {
-    let class = if priority.is_mandatory() {
-        "mandatory class"
+/// now says what the compiler was doing rather than "selected": the class and
+/// rank, the fidelity, why it is below the fullest when it is, and anything the
+/// fragment itself says about why it offers what it offers (a stale source).
+fn selection_reason(
+    place: &Place,
+    fidelity: Fidelity,
+    reduced_by: Option<Limit>,
+    note: Option<&str>,
+) -> String {
+    let kept = if place.priority.is_mandatory() {
+        "mandatory"
     } else {
-        "fitted within budget"
+        "fitted"
     };
-    format!("{class}; {priority:?} at position {order}, rendered {fidelity:?}")
+    let mut reason = format!("{kept}: {place}; rendered {}", fidelity_name(fidelity));
+    match reduced_by {
+        Some(Limit::Budget) => reason.push_str(", reduced to fit the input budget"),
+        Some(Limit::OptionalCap) => reason.push_str(", reduced to fit the optional cap"),
+        None => {}
+    }
+    if let Some(note) = note {
+        reason.push_str("; ");
+        reason.push_str(note);
+    }
+    reason
+}
+
+/// Why the compiler left a fragment out: which limit no rendering fitted.
+fn exclusion_reason(
+    place: &Place,
+    limit: Limit,
+    budget: &TokenBudget,
+    spent: u64,
+    optional_spent: u64,
+) -> String {
+    match limit {
+        Limit::Budget => format!(
+            "excluded: {place}; no rendering fits the {} tokens left of the input budget",
+            budget.input_budget.saturating_sub(spent)
+        ),
+        Limit::OptionalCap => format!(
+            "excluded: {place}; no rendering fits the {} tokens left of the optional cap of {}",
+            budget.optional_budget.saturating_sub(optional_spent),
+            budget.optional_budget
+        ),
+    }
+}
+
+/// Label for a class.
+const fn class_label(priority: ContextPriority) -> &'static str {
+    match priority {
+        ContextPriority::Policy => "P0",
+        ContextPriority::CurrentIntent => "P1",
+        ContextPriority::Anchors => "P2",
+        ContextPriority::WorkingSet => "P3",
+        ContextPriority::RecentTail => "P4",
+        ContextPriority::HistoricalContext => "P5",
+        ContextPriority::RecoverableDetail => "P6",
+    }
+}
+
+/// A class's name.
+const fn class_name(priority: ContextPriority) -> &'static str {
+    match priority {
+        ContextPriority::Policy => "policy",
+        ContextPriority::CurrentIntent => "current intent",
+        ContextPriority::Anchors => "anchors",
+        ContextPriority::WorkingSet => "working set",
+        ContextPriority::RecentTail => "recent tail",
+        ContextPriority::HistoricalContext => "historical context",
+        ContextPriority::RecoverableDetail => "recoverable detail",
+    }
+}
+
+/// A fidelity vocabulary writes it: its serialized name, since the vocabulary
+/// is open and a value added later is named the same way.
+fn fidelity_name(fidelity: Fidelity) -> String {
+    serde_json::to_value(fidelity)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{fidelity:?}"))
 }
 
 /// The highest authority present in a compiled context, if any.
@@ -642,6 +816,160 @@ mod tests {
                 .selected_fragments
                 .iter()
                 .any(|f| f.semantic_role == SemanticRole::CurrentUser)
+        );
+    }
+
+    fn observation(source: &str, text: &str) -> FragmentSource {
+        FragmentSource::full(
+            FragmentKind::ToolObservation,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            source,
+            text,
+        )
+    }
+
+    // Optional fragments are spent from a cap, so a large window is not filled
+    // merely because it exists; the manifest records the cap it was compiled
+    // under.
+    #[test]
+    fn optional_fragments_are_capped_and_the_cap_is_recorded() {
+        let bench = Bench::new();
+        // Ten observations of 3,750 tokens each, in a 200,000-token window:
+        // 37,500 tokens would fit the input budget, not the cap. Six fit the cap
+        // at full fidelity, and the cap's remainder holds the rest as pointers.
+        let mut fragments = vec![policy("be careful"), intent("fix the bug")];
+        for i in 0..10 {
+            fragments.push(
+                observation(&format!("operation:{i}"), &"o".repeat(15_000))
+                    .with_rendering(Fidelity::Pointer, format!("operation {i}, see its output")),
+            );
+        }
+        let manifest = bench.compile(fragments, 200_000).unwrap().manifest;
+        assert_eq!(manifest.optional_budget, Some(OPTIONAL_CAP_TOKENS));
+        let optional: u64 = manifest
+            .selected_fragments
+            .iter()
+            .filter(|f| f.priority.is_some_and(|p| !p.is_mandatory()))
+            .map(|f| f.token_cost)
+            .sum();
+        assert!(optional <= OPTIONAL_CAP_TOKENS, "{optional}");
+        let full = manifest
+            .selected_fragments
+            .iter()
+            .filter(|f| f.kind == FragmentKind::ToolObservation && f.fidelity == Fidelity::Full)
+            .count();
+        assert_eq!(full, 6, "six fit at full fidelity");
+        assert_eq!(
+            manifest
+                .selected_fragments
+                .iter()
+                .filter(|f| f.fidelity == Fidelity::Pointer)
+                .count(),
+            4,
+            "and the other four as pointers"
+        );
+        let reduced = manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.fidelity == Fidelity::Pointer)
+            .unwrap();
+        assert!(
+            reduced.reason.contains("reduced to fit the optional cap"),
+            "{}",
+            reduced.reason
+        );
+    }
+
+    // The cap narrows to half of a small window's input budget, and never
+    // limits what is mandatory.
+    #[test]
+    fn a_small_window_caps_optional_material_at_half_and_mandatory_is_not_capped() {
+        let bench = Bench::new();
+        let limit = 16_000;
+        let input = limit - 2_048 - PROVIDER_OVERHEAD_TOKENS - TOOL_RESERVE_TOKENS;
+        let manifest = bench
+            .compile(
+                vec![
+                    policy(&"p".repeat(4 * (input as usize * 3 / 5))),
+                    intent("fix the bug"),
+                    observation("operation:1", &"o".repeat(4 * (input as usize / 4))),
+                ],
+                limit,
+            )
+            .unwrap()
+            .manifest;
+        assert_eq!(manifest.optional_budget, Some(input / 2));
+        assert!(
+            manifest
+                .selected_fragments
+                .iter()
+                .any(|f| f.kind == FragmentKind::Policy),
+            "mandatory material beyond the cap is still compiled"
+        );
+    }
+
+    // A reason names the class, the rank within it and the fidelity; an
+    // exclusion names the limit that left it out; a fragment's own note joins
+    // its reason.
+    #[test]
+    fn reasons_name_the_class_the_rank_and_the_limit() {
+        let bench = Bench::new();
+        let manifest = bench
+            .compile(
+                vec![
+                    policy("be careful"),
+                    intent("fix the bug"),
+                    observation("operation:a", "first result"),
+                    observation("operation:b", "second result")
+                        .with_note("stale: src/lib.rs changed since it was read"),
+                    transcript(&"t".repeat(200_000)),
+                ],
+                128_000,
+            )
+            .unwrap()
+            .manifest;
+        let reason = |source: &str| {
+            manifest
+                .selected_fragments
+                .iter()
+                .find(|f| f.source_ref == source)
+                .map(|f| f.reason.clone())
+                .unwrap()
+        };
+        assert_eq!(
+            reason("policy"),
+            "mandatory: P0 policy, rank 1 of 1; rendered FULL"
+        );
+        assert_eq!(
+            reason("operation:a"),
+            "fitted: P3 working set, rank 1 of 2; rendered FULL"
+        );
+        assert_eq!(
+            reason("operation:b"),
+            "fitted: P3 working set, rank 2 of 2; rendered FULL; stale: src/lib.rs changed since it was read"
+        );
+        let excluded = &manifest.excluded_candidates[0];
+        assert_eq!(excluded.source_ref.as_deref(), Some("transcript"));
+        assert!(
+            excluded
+                .reason
+                .starts_with("excluded: P4 recent tail, rank 1 of 1; no rendering fits"),
+            "{}",
+            excluded.reason
+        );
+        assert!(
+            excluded.reason.contains("optional cap"),
+            "{}",
+            excluded.reason
+        );
+        assert!(
+            manifest
+                .selected_fragments
+                .iter()
+                .all(|f| f.priority.is_some()),
+            "every selected fragment states its class"
         );
     }
 }

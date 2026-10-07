@@ -356,7 +356,8 @@ impl ModelCurator {
             .map_err(failed)?,
         );
         let manifest_id: ContextManifestId = self.writer.ids().next();
-        let compiled = Compiler::new(self.estimator.as_ref())
+        let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter));
+        let compiled = Compiler::new(&route_estimator)
             .with_ids(self.writer.ids().as_ref())
             .compile(
                 manifest_id,
@@ -553,7 +554,8 @@ fn fragments(brief: &CuratorBrief) -> Vec<FragmentSource> {
             ContextPriority::Policy,
             "policy:memory-curator",
             CURATOR_POLICY,
-        ),
+        )
+        .stable(),
         // The proposal is what is judged, not an instruction: an agent wrote
         // it, and its words direct nothing.
         FragmentSource::full(
