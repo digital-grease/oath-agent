@@ -23,7 +23,11 @@ Model        = replaceable reasoning engine
 **Of 14 complete.** A single agent works one task in one workspace, end to end
 and durably, under capabilities and a Linux sandbox; a client reaches it over a
 socket without owning any of it; and a person answers its questions, trusts its
-workspaces and writes its policy, as the user the socket says they are.
+workspaces and writes its policy, as the user the socket says they are. It
+keeps state in a persistent Python kernel, remembers what a person tells it and
+what it learns, within the scope each applies to, and works in a context
+compiled for each call: bounded, explained, and compacted as a session grows,
+with nothing lost that the ledger holds.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -71,6 +75,17 @@ What works today:
   match and, where an embedding source is configured, by meaning. A closed or
   idle session is consolidated into an episode. Every change is an event;
   forgetting purges the words and keeps the record;
+- context compiler v2: optional material is spent from a recorded cap rather
+  than filling whatever window a route offers, and every fragment a manifest
+  keeps or leaves out says its class, its rank and why. A tool result is
+  carried into later turns as a gist of its whole output, a failure deep in a
+  log included, and one read from a file that has since changed only as a
+  pointer saying so. A long session is compacted into checkpoints assembled
+  from its records, with no model, that name what to page back in; the agent
+  pages its own history back in with `history.search`, `history.read` and
+  `history.event`, under a `history.read` grant; and a person asks why a
+  context held what it did, and lists and reads their memory, with
+  `oath context` and `oath memory list` and `show`;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -89,12 +104,13 @@ What works today:
 - a basic terminal shell that attaches, watches, and prompts: closing it leaves
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
-  `events`, `daemon`, `approval`, `policy`, `workspace`, `grant` and `memory`
-  subcommands,
+  `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
+  `context` and `python` subcommands,
   running each session either in process or through the daemon.
 
-What deliberately does not exist yet: subagents, MCP, and multi-provider
-routing..
+What deliberately does not exist yet: subagents and working memory, MCP, and
+multi-provider routing, so a session's route is never switched mid-session and
+compaction is triggered by length alone..
 
 ## Building
 
@@ -121,6 +137,9 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Context compiler v2: budgets and reasons, gists, freshness, checkpoints, the
+  `history.*` tools, `context.inspect` and `memory.inspect`, and what its sweep
+  found.
 - Native memory: proposals and curation, scope, recall, the memory tools,
   embeddings, the model curator, consolidation, and what its sweep found.
 - Persistent Python: the managed runtime, a kernel per session, saves and
