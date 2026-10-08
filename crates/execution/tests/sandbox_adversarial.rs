@@ -678,7 +678,11 @@ fn a_fork_bomb_stops_at_the_process_limit_and_ends_with_the_timeout() {
             most
         })
     };
-    let outcome = lab.exec(READ, &["sh", "-c", &script], 4_000);
+    // bash, not `sh`: bash retries a fork the limit refuses and keeps the
+    // bomb going until the timeout, where `dash`, Ubuntu's `sh`, exits at the
+    // first refusal, which proves the limit but never reaches the timeout this
+    // test is about.
+    let outcome = lab.exec(READ, &["bash", "-c", &script], 4_000);
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let most = sampler.join().unwrap();
     let error = outcome.unwrap_err();
