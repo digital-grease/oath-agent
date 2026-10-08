@@ -576,8 +576,17 @@ fn no_privilege_can_be_gained() {
 
 #[test]
 fn only_the_standard_streams_are_inherited() {
-    // Child inheritance: no descriptor of the host's reaches the sandbox. `ls`
-    // itself holds one more while it reads the directory.
+    // Child inheritance: no descriptor the host opened reaches the sandbox.
+    // `ls` itself holds one more while it reads the directory.
+    //
+    // A descriptor the host process *inherited* without close-on-exec is the
+    // host's start to close, not this crate's (`apps/cli/src/descriptors.rs`,
+    // proved end to end by `apps/cli/tests/inherited_descriptors.rs`). This
+    // test may itself be started holding such descriptors, a CI runner's for
+    // one, so those are read from the kernel and set aside; everything else
+    // must be absent. Close-on-exec, as everything the host opens is, and
+    // numbered far above anything the sandbox opens for itself.
+    let opened = rustix::io::fcntl_dupfd_cloexec(tempfile::tempfile().unwrap(), 213).unwrap();
     let lab = Lab::new();
     let shell = lab.sh(READ, "ls /proc/self/fd");
     let fds: Vec<u32> = shell
@@ -585,10 +594,34 @@ fn only_the_standard_streams_are_inherited() {
         .split_whitespace()
         .map(|f| f.parse().unwrap())
         .collect();
+    let inherited = inherited_without_close_on_exec();
     assert!(
-        fds.iter().all(|fd| *fd <= 3),
-        "inherited descriptors: {fds:?}"
+        !fds.contains(&(std::os::fd::AsRawFd::as_raw_fd(&opened) as u32))
+            || inherited.contains(&(std::os::fd::AsRawFd::as_raw_fd(&opened) as u32)),
+        "a descriptor the host opened reached the sandbox: {fds:?}"
     );
+    assert!(
+        fds.iter().all(|fd| *fd <= 3 || inherited.contains(fd)),
+        "descriptors the host holds close-on-exec reached the sandbox: {fds:?}, \
+         inherited without close-on-exec: {inherited:?}"
+    );
+}
+
+/// This process's descriptors above the standard streams that are not
+/// close-on-exec, read from `/proc/self/fdinfo` (`O_CLOEXEC` is `0o2000000`
+/// in its octal `flags`).
+fn inherited_without_close_on_exec() -> Vec<u32> {
+    std::fs::read_dir("/proc/self/fdinfo")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let fd: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let info = std::fs::read_to_string(entry.path()).ok()?;
+            let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?.trim();
+            let flags = u32::from_str_radix(flags, 8).ok()?;
+            (fd > 2 && flags & 0o2_000_000 == 0).then_some(fd)
+        })
+        .collect()
 }
 
 #[test]

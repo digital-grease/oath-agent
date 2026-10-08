@@ -53,6 +53,8 @@
 // force every line through a wrapper that did the same thing.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod descriptors;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -806,6 +808,9 @@ enum StoreCommand {
 }
 
 fn main() -> ExitCode {
+    // First, while there is one thread: nothing this process inherited open
+    // may reach a process it starts, the sandbox's included.
+    descriptors::close_inherited_on_exec();
     let cli = Cli::parse();
     oath_telemetry::init_tracing(&cli.log);
 

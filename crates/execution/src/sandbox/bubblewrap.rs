@@ -29,6 +29,12 @@
 //!   [`SandboxBackend::stop`] waits for the init itself to have exited, which
 //!   the kernel allows only once every other process in the namespace is
 //!   gone.
+//! * **Descriptors:** a launch passes on only what the host process holds
+//!   without close-on-exec. Everything Rust opens is close-on-exec; what the
+//!   host *inherited* open is marked at its start, by the binary
+//!   (`apps/cli/src/descriptors.rs`), since this crate forbids the `unsafe`
+//!   code that touching an inherited descriptor takes. Another program that
+//!   drives this crate must do the same.
 //! * **Limits:** `prlimit` runs inside the sandbox and applies the spec's
 //!   rlimits before replacing itself with the command, so the limits bind the
 //!   command and everything it starts.

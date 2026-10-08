@@ -1849,6 +1849,7 @@ dependencies = [
  "oath-store",
  "oath-telemetry",
  "oath-tui",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

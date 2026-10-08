@@ -27,6 +27,7 @@ oath-telemetry = { workspace = true }
 oath-tui = { workspace = true }
 
 clap = { workspace = true }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
