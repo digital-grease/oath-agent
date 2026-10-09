@@ -421,6 +421,9 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
             id: TaskId::generate(),
             session_id: SessionId::generate(),
             parent_task_id: None,

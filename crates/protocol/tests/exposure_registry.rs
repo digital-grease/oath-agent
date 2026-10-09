@@ -64,6 +64,7 @@ fn samples() -> Vec<DomainEvent> {
             outcome: LoopOutcome::TurnComplete,
         }),
         DomainEvent::TurnWaiting(TurnWaiting {
+            agent_ids: Vec::new(),
             turn_id: TurnId::generate(),
             approval_ids: vec![oath_core::ids::ApprovalRequestId::generate()],
         }),
@@ -75,6 +76,20 @@ fn samples() -> Vec<DomainEvent> {
             sequence: 1,
             covered_through_event_id: oath_core::ids::EventId::generate(),
             body_artifact_id: oath_core::ids::ArtifactId::generate(),
+        }),
+        DomainEvent::AgentAdmitted(oath_core::event::AgentAdmitted {
+            agent_id: oath_core::ids::AgentId::generate(),
+            profile_id: oath_core::ids::AgentProfileId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            parent_agent_id: Some(oath_core::ids::AgentId::generate()),
+            root_agent_id: oath_core::ids::AgentId::generate(),
+            depth: 1,
+            budget_id: Some(oath_core::ids::BudgetId::generate()),
+            workspace_id: None,
+        }),
+        DomainEvent::AgentEnded(oath_core::event::AgentEnded {
+            agent_id: oath_core::ids::AgentId::generate(),
+            status: oath_core::agent::AgentResultStatus::Lost,
         }),
         DomainEvent::MemoryScopeQuestionRaised(oath_core::event::MemoryScopeQuestionRaised {
             question_id: oath_core::ids::MemoryScopeQuestionId::generate(),

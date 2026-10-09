@@ -1,0 +1,353 @@
+//! The records adds: budgets, agent results with their findings, working
+//! memory, a delegated task's contract fields, and the agent a turn belongs to.
+//! Each is written through the event writer and read back whole.
+
+mod common;
+
+use common::{Bootstrap, Harness};
+
+use oath_core::agent::{
+    AgentInstance, AgentLineage, AgentResult, AgentResultStatus, AgentStatus, AgentUsage,
+    EpistemicType, Finding,
+};
+use oath_core::artifact::ArtifactKind;
+use oath_core::budget::{Budget, BudgetOwner, ResourceLimits};
+use oath_core::ids::{ArtifactId, TaskConstraintId};
+use oath_core::memory::{
+    EvidenceRef, UnitInterval, WorkingMemoryItem, WorkingMemoryKind, WorkingMemoryStatus,
+};
+use oath_core::session::{Turn, TurnStatus};
+use oath_core::task::{ContextSpec, RequestedCapability, Task, WorkspaceSpec};
+use oath_core::workspace::WorkspaceMode;
+use oath_store::artifact::{ArtifactStore, PutRequest};
+use oath_store::repository::{agent, budget, session, task, working_memory};
+use oath_store::{StateMutation, StoreError};
+
+fn commit(h: &Harness, b: Bootstrap, mutations: Vec<StateMutation>) -> Result<(), StoreError> {
+    h.writer
+        .commit(h.user_message(b.session_id, "records"), mutations)
+        .map(|_| ())
+}
+
+fn artifact(h: &Harness, bytes: &[u8]) -> ArtifactId {
+    h.artifacts
+        .put(
+            bytes,
+            PutRequest::new(ArtifactKind::Blob, "application/json"),
+        )
+        .expect("store an artifact")
+        .id
+}
+
+fn child(h: &Harness, b: Bootstrap) -> AgentInstance {
+    let reader = h.db.reader().unwrap();
+    let root = agent::get_agent(&reader, b.agent_id).unwrap().unwrap();
+    AgentInstance {
+        id: h.world.next_id(),
+        profile_id: b.profile_id,
+        principal_id: b.principal_id,
+        session_id: b.session_id,
+        task_id: b.task_id,
+        lineage: AgentLineage::root(root.id).child_of(root.id),
+        status: AgentStatus::Admitted,
+        budget_id: None,
+        workspace_id: None,
+        created_at: h.now(),
+        completed_at: None,
+    }
+}
+
+// A budget holds limits only, every dimension and its owner survive storage,
+// and a child's names the budget it was carved from.
+#[test]
+fn a_budget_keeps_every_limit_its_owner_and_its_parent() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let parent = Budget {
+        id: h.world.next_id(),
+        owner: BudgetOwner::Agent(b.agent_id),
+        parent_budget_id: None,
+        limits: ResourceLimits {
+            max_cost_micros: Some(9),
+            max_input_tokens: Some(8),
+            max_output_tokens: Some(7),
+            max_calls: Some(6),
+            max_tool_calls: Some(5),
+            max_wall_time_ms: Some(4),
+            max_children: Some(3),
+            max_concurrency: Some(2),
+            max_external_calls: Some(1),
+        },
+        created_at: h.now(),
+    };
+    let child_budget = Budget {
+        id: h.world.next_id(),
+        owner: BudgetOwner::Task(b.task_id),
+        parent_budget_id: Some(parent.id),
+        limits: ResourceLimits {
+            max_calls: Some(2),
+            ..ResourceLimits::default()
+        },
+        created_at: h.now(),
+    };
+    commit(
+        &h,
+        b,
+        vec![
+            StateMutation::InsertBudget(Box::new(parent.clone())),
+            StateMutation::InsertBudget(Box::new(child_budget.clone())),
+        ],
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        budget::get(&reader, parent.id).unwrap(),
+        Some(parent.clone())
+    );
+    assert_eq!(
+        budget::children(&reader, parent.id).unwrap(),
+        vec![child_budget]
+    );
+}
+
+// A result keeps its base and its findings, in order, with what each cites and
+// how many of its references did not resolve.
+#[test]
+fn a_result_keeps_its_findings_in_order_with_their_evidence() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let instance = child(&h, b);
+    let stored = artifact(&h, b"{\"summary\":\"done\"}");
+    let cited = artifact(&h, b"evidence");
+    let result = AgentResult {
+        id: h.world.next_id(),
+        agent_id: instance.id,
+        task_id: b.task_id,
+        status: AgentResultStatus::Completed,
+        summary: "the parser drops trailing commas".into(),
+        findings: vec![
+            Finding {
+                id: h.world.next_id(),
+                claim: "trailing commas are dropped".into(),
+                epistemic_type: EpistemicType::Observation,
+                severity: Some("high".into()),
+                evidence_refs: vec![EvidenceRef::Artifact(cited)],
+                unresolved_evidence: 0,
+                scope: Some("src/parse.rs".into()),
+            },
+            Finding {
+                id: h.world.next_id(),
+                claim: "it began with the 2.0 rewrite".into(),
+                epistemic_type: EpistemicType::Hypothesis,
+                severity: None,
+                evidence_refs: Vec::new(),
+                unresolved_evidence: 2,
+                scope: None,
+            },
+        ],
+        evidence: vec![EvidenceRef::Artifact(cited)],
+        artifacts: vec![cited],
+        changesets: Vec::new(),
+        unresolved: vec!["is the lexer involved?".into()],
+        memory_proposals: Vec::new(),
+        usage: AgentUsage {
+            model_calls: 3,
+            tool_calls: 5,
+            input_tokens: 900,
+            output_tokens: 120,
+            cost_micros: 0,
+            wall_time_ms: 4_000,
+        },
+        artifact_id: stored,
+        created_at: h.now(),
+    };
+    commit(
+        &h,
+        b,
+        vec![
+            StateMutation::InsertAgent(Box::new(instance.clone())),
+            StateMutation::InsertAgentResult(Box::new(result.clone())),
+        ],
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        agent::result_for_agent(&reader, instance.id).unwrap(),
+        Some(result.clone())
+    );
+
+    // One result per agent.
+    let mut again = result;
+    again.id = h.world.next_id();
+    again.findings.clear();
+    assert!(matches!(
+        commit(
+            &h,
+            b,
+            vec![StateMutation::InsertAgentResult(Box::new(again))]
+        ),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+}
+
+fn note(
+    h: &Harness,
+    b: Bootstrap,
+    agent_id: oath_core::ids::AgentId,
+    priority: f64,
+) -> WorkingMemoryItem {
+    WorkingMemoryItem {
+        id: h.world.next_id(),
+        task_id: b.task_id,
+        agent_id,
+        kind: WorkingMemoryKind::TentativeHypothesis,
+        content: format!("maybe the cache, at {priority}"),
+        source_ref: None,
+        priority: UnitInterval::new(priority).unwrap(),
+        status: WorkingMemoryStatus::Active,
+        created_at: h.now(),
+        expires_at: None,
+    }
+}
+
+// An agent reads its own active items, most important first, and no other
+// agent's; expiry removes an item's words and keeps its identity; and the table
+// refuses an expired item that still holds words.
+#[test]
+fn working_memory_is_its_agents_own_and_expiry_removes_the_words() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let other = child(&h, b);
+    let words = artifact(&h, b"{\"content\":\"note\"}");
+    let low = note(&h, b, b.agent_id, 0.2);
+    let high = note(&h, b, b.agent_id, 0.9);
+    let theirs = note(&h, b, other.id, 1.0);
+    commit(
+        &h,
+        b,
+        vec![
+            StateMutation::InsertAgent(Box::new(other.clone())),
+            StateMutation::InsertWorkingMemoryItem {
+                item: Box::new(low.clone()),
+                content_artifact_id: words,
+            },
+            StateMutation::InsertWorkingMemoryItem {
+                item: Box::new(high.clone()),
+                content_artifact_id: words,
+            },
+            StateMutation::InsertWorkingMemoryItem {
+                item: Box::new(theirs.clone()),
+                content_artifact_id: words,
+            },
+        ],
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    let mine = working_memory::active_for_agent(&reader, b.agent_id, b.task_id).unwrap();
+    assert_eq!(
+        mine.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![high.id, low.id],
+        "its own, most important first"
+    );
+
+    commit(&h, b, vec![StateMutation::ExpireWorkingMemoryItem(high.id)]).unwrap();
+    let expired = working_memory::get(&reader, high.id).unwrap().unwrap();
+    assert_eq!(expired.status, WorkingMemoryStatus::Expired);
+    assert!(expired.content.is_empty(), "its words are gone");
+    assert_eq!(
+        working_memory::active_for_agent(&reader, b.agent_id, b.task_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut forged = note(&h, b, b.agent_id, 0.5);
+    forged.status = WorkingMemoryStatus::Expired;
+    assert!(
+        commit(
+            &h,
+            b,
+            vec![StateMutation::InsertWorkingMemoryItem {
+                item: Box::new(forged),
+                content_artifact_id: words,
+            }],
+        )
+        .is_err(),
+        "an expired item cannot keep its words"
+    );
+}
+
+// A delegated task's contract fields survive storage whole; a root task's read
+// back empty and live.
+#[test]
+fn a_delegated_tasks_contract_fields_survive_storage() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reader = h.db.reader().unwrap();
+    let root = task::get(&reader, b.task_id).unwrap().unwrap();
+    assert!(root.context_spec.is_empty());
+    assert!(root.capability_request.is_empty());
+    assert_eq!(root.workspace_spec.mode, WorkspaceMode::LiveRw);
+
+    let constraint: TaskConstraintId = h.world.next_id();
+    let delegated = Task {
+        id: h.world.next_id(),
+        session_id: b.session_id,
+        parent_task_id: Some(b.task_id),
+        assigned_agent_id: None,
+        objective: "find why the parser drops commas".into(),
+        deliverable: None,
+        success_criteria: vec!["the cause is named".into()],
+        initial_constraints: vec!["never push on a Friday".into()],
+        context_spec: ContextSpec {
+            files: vec!["src/parse.rs".into()],
+            artifacts: vec![artifact(&h, b"log")],
+            inherited_constraint_ids: vec![constraint],
+        },
+        capability_request: vec![RequestedCapability {
+            capability: "filesystem.read".parse().unwrap(),
+            resource_scope: None,
+        }],
+        workspace_spec: WorkspaceSpec {
+            mode: WorkspaceMode::SnapshotRo,
+        },
+        budget_id: None,
+        result_schema: None,
+        contract_version: 1,
+        created_at: h.now(),
+        amended_at: None,
+    };
+    commit(
+        &h,
+        b,
+        vec![StateMutation::InsertTask(Box::new(delegated.clone()))],
+    )
+    .unwrap();
+    assert_eq!(task::get(&reader, delegated.id).unwrap(), Some(delegated));
+}
+
+// A turn names the agent whose loop it is.
+#[test]
+fn a_turn_names_its_agent() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn = Turn {
+        id: h.world.next_id(),
+        session_id: b.session_id,
+        task_id: Some(b.task_id),
+        root_agent_id: b.agent_id,
+        agent_id: Some(b.agent_id),
+        status: TurnStatus::Running,
+        started_at: h.now(),
+        completed_at: None,
+        trigger_event_id: h.world.next_id(),
+    };
+    commit(
+        &h,
+        b,
+        vec![StateMutation::InsertTurn(Box::new(turn.clone()))],
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(session::get_turn(&reader, turn.id).unwrap(), Some(turn));
+}

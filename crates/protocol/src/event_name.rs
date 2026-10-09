@@ -109,6 +109,10 @@ pub enum PublicEvent {
     MemoryScopeQuestionWithdrawn,
     /// A session's context was compacted.
     ContextCheckpointCreated,
+    /// A child agent was admitted.
+    AgentAdmitted,
+    /// An agent ended.
+    AgentEnded,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -153,6 +157,8 @@ impl PublicEvent {
             Self::MemoryScopeQuestionAnswered => "memory.scope_question.answered",
             Self::MemoryScopeQuestionWithdrawn => "memory.scope_question.withdrawn",
             Self::ContextCheckpointCreated => "context.checkpoint.created",
+            Self::AgentAdmitted => "agent.admitted",
+            Self::AgentEnded => "agent.ended",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -188,6 +194,8 @@ impl PublicEvent {
         Self::MemoryScopeQuestionAnswered,
         Self::MemoryScopeQuestionWithdrawn,
         Self::ContextCheckpointCreated,
+        Self::AgentAdmitted,
+        Self::AgentEnded,
     ];
 }
 
@@ -381,6 +389,16 @@ pub const WITHHELD: &[&str] = &[
     "memory.recalled",
     "memory.embedding_space.created",
     "memory.index.rebuilt",
+    // Child agents: a child's task, first turn, result, budget and working
+    // memory are read through `agent.inspect` or not at all. Working memory is
+    // never sent to a client.
+    "task.created",
+    "agent.started",
+    "agent.result.recorded",
+    "budget.allocated",
+    "budget.released",
+    "working_memory.item.created",
+    "working_memory.item.expired",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -447,6 +465,8 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // The event names the checkpoint, its sequence and the event it covers
         // through; the body stays an artifact.
         DomainEvent::ContextCheckpointCreated(_) => Some(PublicEvent::ContextCheckpointCreated),
+        DomainEvent::AgentAdmitted(_) => Some(PublicEvent::AgentAdmitted),
+        DomainEvent::AgentEnded(_) => Some(PublicEvent::AgentEnded),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

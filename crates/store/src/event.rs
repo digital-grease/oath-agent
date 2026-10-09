@@ -202,6 +202,23 @@ pub enum StateMutation {
     InsertContextManifest(Box<oath_core::context::ContextManifest>),
     /// Record a context checkpoint. Commits with `context.checkpoint.created`.
     InsertContextCheckpoint(Box<oath_core::checkpoint::ContextCheckpoint>),
+    /// Record a budget. Commits with `budget.allocated`, or with the session
+    /// or agent it belongs.
+    InsertBudget(Box<oath_core::budget::Budget>),
+    /// Record a child's result and its findings. Commits with
+    /// `agent.result.recorded`.
+    InsertAgentResult(Box<oath_core::agent::AgentResult>),
+    /// Record a working-memory item and the artifact holding its words.
+    /// Commits with `working_memory.item.created`.
+    InsertWorkingMemoryItem {
+        /// The item.
+        item: Box<oath_core::memory::WorkingMemoryItem>,
+        /// The artifact holding its words.
+        content_artifact_id: oath_core::ids::ArtifactId,
+    },
+    /// Expire a working-memory item, removing its words. Commits with
+    /// `working_memory.item.expired`.
+    ExpireWorkingMemoryItem(oath_core::ids::WorkingMemoryItemId),
     /// Record a model invocation.
     InsertInferenceInvocation(Box<oath_core::inference::InferenceInvocation>),
     /// Close a model invocation.
@@ -799,9 +816,9 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, changeset, constraint, context, grant, inference, kernel, memory,
+        agent, approval, budget, changeset, constraint, context, grant, inference, kernel, memory,
         operation, policy, principal, process, projection, sandbox, session, task, trust,
-        workspace,
+        working_memory, workspace,
     };
 
     match mutation {
@@ -1067,6 +1084,13 @@ fn apply_mutation(
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,
         StateMutation::InsertContextCheckpoint(c) => context::insert(tx, c)?,
+        StateMutation::InsertBudget(b) => budget::insert(tx, b)?,
+        StateMutation::InsertAgentResult(r) => agent::insert_result(tx, r)?,
+        StateMutation::InsertWorkingMemoryItem {
+            item,
+            content_artifact_id,
+        } => working_memory::insert(tx, item, *content_artifact_id)?,
+        StateMutation::ExpireWorkingMemoryItem(id) => working_memory::expire(tx, *id)?,
         StateMutation::InsertInferenceInvocation(i) => inference::insert_invocation(tx, i)?,
         StateMutation::CompleteInferenceInvocation {
             invocation_id,

@@ -39,6 +39,9 @@ pub struct ResourceLimits {
     pub max_output_tokens: Option<u64>,
     /// Maximum model invocations.
     pub max_calls: Option<u64>,
+    /// Maximum tool calls.
+    #[serde(default)]
+    pub max_tool_calls: Option<u64>,
     /// Maximum wall time in milliseconds.
     pub max_wall_time_ms: Option<u64>,
     /// Maximum direct children.
@@ -71,6 +74,7 @@ impl ResourceLimits {
             max_input_tokens: tighter!(self.max_input_tokens, other.max_input_tokens),
             max_output_tokens: tighter!(self.max_output_tokens, other.max_output_tokens),
             max_calls: tighter!(self.max_calls, other.max_calls),
+            max_tool_calls: tighter!(self.max_tool_calls, other.max_tool_calls),
             max_wall_time_ms: tighter!(self.max_wall_time_ms, other.max_wall_time_ms),
             max_children: tighter!(self.max_children, other.max_children),
             max_concurrency: tighter!(self.max_concurrency, other.max_concurrency),

@@ -116,6 +116,9 @@ impl World {
                 version: 1,
             })),
             StateMutation::InsertTask(Box::new(Task {
+                capability_request: Vec::new(),
+                context_spec: Default::default(),
+                workspace_spec: Default::default(),
                 id: self.task_id,
                 session_id: self.session_id,
                 parent_task_id: None,
@@ -150,7 +153,6 @@ impl World {
                 task_id: self.task_id,
                 lineage: AgentLineage::root(self.agent_id),
                 status: AgentStatus::Running,
-                effective_grant_id: None,
                 budget_id: None,
                 workspace_id: Some(self.workspace_id),
                 created_at: now,

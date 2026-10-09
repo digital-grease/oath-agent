@@ -22,7 +22,7 @@ use rusqlite::{Connection, Transaction, params};
 use oath_core::Timestamp;
 use oath_core::agent::{AgentInstance, AgentLineage, AgentProfile, AgentStatus};
 use oath_core::ids::{
-    AgentId, AgentProfileId, BudgetId, GrantId, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, AgentProfileId, BudgetId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
 
 use super::{
@@ -183,7 +183,7 @@ const AGENT_TABLE: &str = "agents";
 const AGENT_ENTITY: &str = "agent";
 
 const AGENT_COLUMNS: &str = "id, profile_id, principal_id, session_id, task_id, root_agent_id, \
-                             parent_agent_id, depth, status, effective_grant_id, budget_id, \
+                             parent_agent_id, depth, status, budget_id, \
                              workspace_id, created_at, completed_at";
 
 /// Insert a new agent instance.
@@ -195,9 +195,9 @@ const AGENT_COLUMNS: &str = "id, profile_id, principal_id, session_id, task_id, 
 pub(crate) fn insert_agent(tx: &Transaction<'_>, agent: &AgentInstance) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO agents (id, profile_id, principal_id, session_id, task_id, root_agent_id,
-                             parent_agent_id, depth, status, effective_grant_id, budget_id,
+                             parent_agent_id, depth, status, budget_id,
                              workspace_id, created_at, completed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             agent.id.to_string(),
             agent.profile_id.to_string(),
@@ -212,7 +212,6 @@ pub(crate) fn insert_agent(tx: &Transaction<'_>, agent: &AgentInstance) -> Store
             agent.lineage.parent_agent_id.map(|id| id.to_string()),
             agent.lineage.depth,
             enum_to_sql(&agent.status)?,
-            agent.effective_grant_id.map(|id| id.to_string()),
             agent.budget_id.map(|id| id.to_string()),
             agent.workspace_id.map(|id| id.to_string()),
             agent.created_at.to_rfc3339(),
@@ -233,8 +232,8 @@ pub(crate) fn insert_agent(tx: &Transaction<'_>, agent: &AgentInstance) -> Store
 ///
 /// The table has no `updated_at` either, so `now` is not bookkeeping: it is the
 /// completion instant used when a caller moves an agent into a terminal state
-/// without naming one. [`AgentStatus::Lost`] is deliberately not terminal, so an
-/// agent whose fate is unknown never has a completion time invented for it.
+/// without naming one. [`AgentStatus::Lost`] is terminal: the instant recorded
+/// is when the host found it lost.
 ///
 /// # Errors
 ///
@@ -248,9 +247,9 @@ pub(crate) fn set_agent_status(
 ) -> StoreResult<()> {
     let completed_at = completed_at.or_else(|| status.is_terminal().then_some(now));
     let changed = tx.execute(
-        // `COALESCE` rather than a plain assignment: a later status change must
-        // not erase a completion instant that was already recorded.
-        "UPDATE agents SET status = ?1, completed_at = COALESCE(?2, completed_at) WHERE id = ?3",
+        // `COALESCE` with the recorded instant first: a later status change
+        // must neither erase nor move a completion instant already recorded.
+        "UPDATE agents SET status = ?1, completed_at = COALESCE(completed_at, ?2) WHERE id = ?3",
         params![
             enum_to_sql(&status)?,
             completed_at.map(|at| at.to_rfc3339()),
@@ -362,18 +361,164 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentInstance> {
         task_id: id_from_sql::<TaskId>(AGENT_TABLE, "task_id", &column::<String>(row, 4)?)?,
         lineage,
         status: enum_from_sql(AGENT_TABLE, "status", &column::<String>(row, 8)?)?,
-        effective_grant_id: opt_id_from_sql::<GrantId>(
-            AGENT_TABLE,
-            "effective_grant_id",
-            opt_text(row, 9)?,
-        )?,
-        budget_id: opt_id_from_sql::<BudgetId>(AGENT_TABLE, "budget_id", opt_text(row, 10)?)?,
+        budget_id: opt_id_from_sql::<BudgetId>(AGENT_TABLE, "budget_id", opt_text(row, 9)?)?,
         workspace_id: opt_id_from_sql::<WorkspaceId>(
             AGENT_TABLE,
             "workspace_id",
-            opt_text(row, 11)?,
+            opt_text(row, 10)?,
         )?,
-        created_at: timestamp_from_sql(AGENT_TABLE, "created_at", &column::<String>(row, 12)?)?,
-        completed_at: opt_timestamp_from_sql(AGENT_TABLE, "completed_at", opt_text(row, 13)?)?,
+        created_at: timestamp_from_sql(AGENT_TABLE, "created_at", &column::<String>(row, 11)?)?,
+        completed_at: opt_timestamp_from_sql(AGENT_TABLE, "completed_at", opt_text(row, 12)?)?,
+    })
+}
+
+// --------------------------------------------------------------------------------
+// Results
+// --------------------------------------------------------------------------------
+
+const RESULT_TABLE: &str = "agent_results";
+const RESULT_ENTITY: &str = "agent result";
+const FINDING_TABLE: &str = "agent_result_findings";
+
+const RESULT_COLUMNS: &str = "id, agent_id, task_id, status, summary, evidence, artifacts, \
+                              changesets, unresolved, memory_proposals, usage, artifact_id, \
+                              created_at";
+const FINDING_COLUMNS: &str =
+    "id, claim, epistemic_type, severity, evidence_refs, unresolved_evidence, scope";
+
+/// Record a child's result and its findings. Commits with
+/// `agent.result.recorded`.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::AlreadyExists`] if its agent already has one,
+/// and [`crate::StoreError::MissingReference`] if its agent, task or artifact
+/// is not recorded.
+pub(crate) fn insert_result(
+    tx: &Transaction<'_>,
+    result: &oath_core::agent::AgentResult,
+) -> StoreResult<()> {
+    let inserted = tx.execute(
+        &format!(
+            "INSERT INTO agent_results ({RESULT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        ),
+        params![
+            result.id.to_string(),
+            result.agent_id.to_string(),
+            result.task_id.to_string(),
+            enum_to_sql(&result.status)?,
+            result.summary,
+            json_to_sql(RESULT_TABLE, "evidence", &result.evidence)?,
+            json_to_sql(RESULT_TABLE, "artifacts", &result.artifacts)?,
+            json_to_sql(RESULT_TABLE, "changesets", &result.changesets)?,
+            json_to_sql(RESULT_TABLE, "unresolved", &result.unresolved)?,
+            json_to_sql(RESULT_TABLE, "memory_proposals", &result.memory_proposals)?,
+            json_to_sql(RESULT_TABLE, "usage", &result.usage)?,
+            result.artifact_id.to_string(),
+            result.created_at.to_rfc3339(),
+        ],
+    );
+    if let Err(e) = inserted {
+        return Err(classify_insert_error(
+            RESULT_ENTITY,
+            result.id.to_string(),
+            e,
+        ));
+    }
+    for (ordinal, finding) in result.findings.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO agent_result_findings (id, result_id, ordinal, claim, epistemic_type,
+                                                severity, evidence_refs, unresolved_evidence, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                finding.id.to_string(),
+                result.id.to_string(),
+                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                finding.claim,
+                enum_to_sql(&finding.epistemic_type)?,
+                finding.severity,
+                json_to_sql(FINDING_TABLE, "evidence_refs", &finding.evidence_refs)?,
+                finding.unresolved_evidence,
+                finding.scope,
+            ],
+        )
+        .map_err(|e| classify_insert_error("finding", finding.id.to_string(), e))?;
+    }
+    Ok(())
+}
+
+/// The result of `agent_id`, once it has one.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn result_for_agent(
+    connection: &Connection,
+    agent_id: AgentId,
+) -> StoreResult<Option<oath_core::agent::AgentResult>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {RESULT_COLUMNS} FROM agent_results WHERE agent_id = ?1"
+    ))?;
+    let mut rows = statement.query([agent_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut result = result_from_row(row)?;
+    result.findings = findings(connection, result.id)?;
+    Ok(Some(result))
+}
+
+fn findings(
+    connection: &Connection,
+    result_id: oath_core::ids::AgentResultId,
+) -> StoreResult<Vec<oath_core::agent::Finding>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {FINDING_COLUMNS} FROM agent_result_findings WHERE result_id = ?1 ORDER BY ordinal"
+    ))?;
+    let mut rows = statement.query([result_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(oath_core::agent::Finding {
+            id: id_from_sql(FINDING_TABLE, "id", &column::<String>(row, 0)?)?,
+            claim: column(row, 1)?,
+            epistemic_type: enum_from_sql(
+                FINDING_TABLE,
+                "epistemic_type",
+                &column::<String>(row, 2)?,
+            )?,
+            severity: opt_text(row, 3)?,
+            evidence_refs: json_from_sql(
+                FINDING_TABLE,
+                "evidence_refs",
+                &column::<String>(row, 4)?,
+            )?,
+            unresolved_evidence: column(row, 5)?,
+            scope: opt_text(row, 6)?,
+        });
+    }
+    Ok(out)
+}
+
+fn result_from_row(row: &rusqlite::Row<'_>) -> StoreResult<oath_core::agent::AgentResult> {
+    Ok(oath_core::agent::AgentResult {
+        id: id_from_sql(RESULT_TABLE, "id", &column::<String>(row, 0)?)?,
+        agent_id: id_from_sql(RESULT_TABLE, "agent_id", &column::<String>(row, 1)?)?,
+        task_id: id_from_sql(RESULT_TABLE, "task_id", &column::<String>(row, 2)?)?,
+        status: enum_from_sql(RESULT_TABLE, "status", &column::<String>(row, 3)?)?,
+        summary: column(row, 4)?,
+        findings: Vec::new(),
+        evidence: json_from_sql(RESULT_TABLE, "evidence", &column::<String>(row, 5)?)?,
+        artifacts: json_from_sql(RESULT_TABLE, "artifacts", &column::<String>(row, 6)?)?,
+        changesets: json_from_sql(RESULT_TABLE, "changesets", &column::<String>(row, 7)?)?,
+        unresolved: json_from_sql(RESULT_TABLE, "unresolved", &column::<String>(row, 8)?)?,
+        memory_proposals: json_from_sql(
+            RESULT_TABLE,
+            "memory_proposals",
+            &column::<String>(row, 9)?,
+        )?,
+        usage: json_from_sql(RESULT_TABLE, "usage", &column::<String>(row, 10)?)?,
+        artifact_id: id_from_sql(RESULT_TABLE, "artifact_id", &column::<String>(row, 11)?)?,
+        created_at: timestamp_from_sql(RESULT_TABLE, "created_at", &column::<String>(row, 12)?)?,
     })
 }

@@ -368,6 +368,9 @@ impl TurnRunner<'_> {
             .workspace(handle.workspace_id)
             .caused_by(trigger_event),
             vec![StateMutation::InsertTurn(Box::new(Turn {
+                // Every turn names the agent whose loop it is, the root's
+                // included.
+                agent_id: Some(handle.agent_id),
                 id: turn_id,
                 session_id: handle.session_id,
                 task_id: Some(task.id),
@@ -456,6 +459,7 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                        agent_ids: Vec::new(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
                     }),

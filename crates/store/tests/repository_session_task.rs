@@ -100,6 +100,7 @@ fn insert_session(h: &Harness, session: &Session) -> Result<(), StoreError> {
 /// A turn on `session_id`, started now and still running.
 fn plain_turn(h: &Harness, session_id: SessionId, root_agent_id: AgentId) -> Turn {
     Turn {
+        agent_id: None,
         id: h.world.next_id(),
         session_id,
         task_id: None,
@@ -140,6 +141,9 @@ fn insert_turn(h: &Harness, turn: &Turn) -> Result<(), StoreError> {
 /// reached lives in [`TaskState`].
 fn plain_task(h: &Harness, session_id: SessionId, objective: &str) -> Task {
     Task {
+        capability_request: Vec::new(),
+        context_spec: Default::default(),
+        workspace_spec: Default::default(),
         id: h.world.next_id(),
         session_id,
         parent_task_id: None,
@@ -883,6 +887,7 @@ fn a_turn_round_trips_every_field() {
     let completed_at = h.now();
 
     let turn = Turn {
+        agent_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,
         task_id: Some(b.task_id),
@@ -1091,6 +1096,9 @@ fn a_task_contract_round_trips_every_field() {
     let amended_at = h.now();
 
     let task = Task {
+        capability_request: Vec::new(),
+        context_spec: Default::default(),
+        workspace_spec: Default::default(),
         id: h.world.next_id(),
         session_id: b.session_id,
         parent_task_id: Some(b.task_id),

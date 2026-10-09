@@ -20,8 +20,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::authority::EvidenceAuthority;
+use crate::capability::{Capability, ResourceScope};
 use crate::ids::{AgentId, ArtifactId, BudgetId, EventId, SessionId, TaskConstraintId, TaskId};
 use crate::time::Timestamp;
+use crate::workspace::WorkspaceMode;
 
 /// A durable responsibility contract.
 ///
@@ -53,6 +55,18 @@ pub struct Task {
     /// capability denial adds a constraint, it does not rewrite the contract.
     pub initial_constraints: Vec<String>,
 
+    /// What the contract offers the context beyond the task itself. Empty for a
+    /// root task.
+    #[serde(default)]
+    pub context_spec: ContextSpec,
+    /// The authority the contract asked for. A record of the request, never
+    /// consulted to authorize.
+    #[serde(default)]
+    pub capability_request: Vec<RequestedCapability>,
+    /// How the task works against its workspace.
+    #[serde(default)]
+    pub workspace_spec: WorkspaceSpec,
+
     /// The resource allocation the contract carries.
     pub budget_id: Option<BudgetId>,
     /// The schema a deliverable must satisfy, as JSON Schema.
@@ -64,11 +78,67 @@ pub struct Task {
     pub created_at: Timestamp,
     /// When the contract was last amended.
     pub amended_at: Option<Timestamp>,
-    // Domain model also lists `context_spec`, `capability_request`, and
-    // `workspace_spec`. Those name types the suite does not yet define — there
-    // is no `ContextSpec`, `CapabilityRequest`, or `WorkspaceSpec` anywhere —
-    // so they are absent rather than stubbed with a guess. They arrive with the
-    // delegation contract.
+}
+
+/// What a delegation offers a child's context beyond its own task.
+///
+/// It offers; it does not authorize. A child reads an offered file only
+/// through a grant it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextSpec {
+    /// Workspace paths, offered as fragments read from the child's view.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Artifacts, offered as pointers.
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactId>,
+    /// The parent's constraints the child is bound by. Their words are copied
+    /// into the child's `initial_constraints`; these keep their identities.
+    #[serde(default)]
+    pub inherited_constraint_ids: Vec<TaskConstraintId>,
+}
+
+impl ContextSpec {
+    /// Whether it offers nothing, as a root task's does.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.artifacts.is_empty()
+            && self.inherited_constraint_ids.is_empty()
+    }
+}
+
+/// How a task works against its workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceSpec {
+    /// `LIVE_RW` for a root task, `SNAPSHOT_RO` for a delegated one in this
+    /// build.
+    pub mode: WorkspaceMode,
+}
+
+impl Default for WorkspaceSpec {
+    /// A root task's: the live workspace.
+    fn default() -> Self {
+        Self {
+            mode: WorkspaceMode::LiveRw,
+        }
+    }
+}
+
+/// One entry of a task's capability request.
+///
+/// What was asked, kept as part of the contract. In-flight capability request
+/// is a different thing and is not durable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RequestedCapability {
+    /// The capability asked for.
+    pub capability: Capability,
+    /// What it should apply to, when the request named it.
+    #[serde(default)]
+    pub resource_scope: Option<ResourceScope>,
 }
 
 impl Task {
@@ -461,6 +531,9 @@ mod tests {
 
     fn contract() -> Task {
         Task {
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
             id: TaskId::generate(),
             session_id: SessionId::generate(),
             parent_task_id: None,

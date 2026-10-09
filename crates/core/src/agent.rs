@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::{Capability, DelegationPolicy};
 use crate::ids::{
-    AgentId, AgentProfileId, BudgetId, GrantId, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, AgentProfileId, AgentResultId, ArtifactId, BudgetId, FindingId, MemoryProposalId,
+    PrincipalId, SessionId, TaskId, WorkspaceId,
 };
 use crate::inference::InferenceRequirements;
+use crate::memory::EvidenceRef;
 use crate::time::Timestamp;
 
 /// What information behaviour an agent is playing.
@@ -143,7 +145,12 @@ impl AgentStatus {
     /// Whether the agent has reached a state it will not leave on its own.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        // `LOST` is terminal: nothing moves a lost agent again, and a restart
+        // is a new instance.
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Lost
+        )
     }
 }
 
@@ -208,8 +215,6 @@ pub struct AgentInstance {
     pub lineage: AgentLineage,
     /// Lifecycle state.
     pub status: AgentStatus,
-    /// The grant it actually holds, after intersection.
-    pub effective_grant_id: Option<GrantId>,
     /// Its resource allocation.
     pub budget_id: Option<BudgetId>,
     /// The workspace view it operates against.
@@ -218,6 +223,139 @@ pub struct AgentInstance {
     pub created_at: Timestamp,
     /// When it finished, if it has.
     pub completed_at: Option<Timestamp>,
+}
+
+/// How a child agent ended, as its result records it. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AgentResultStatus {
+    /// Its task completed through a validated status change.
+    Completed,
+    /// Its loop ended any other way.
+    Failed,
+    /// It was cancelled.
+    Cancelled,
+    /// Its host died while its turn was in flight.
+    Lost,
+}
+
+impl AgentResultStatus {
+    /// Every status, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Completed, Self::Failed, Self::Cancelled, Self::Lost]
+    }
+
+    /// The instance status an agent ends with.
+    #[must_use]
+    pub const fn agent_status(self) -> AgentStatus {
+        match self {
+            Self::Completed => AgentStatus::Completed,
+            Self::Failed => AgentStatus::Failed,
+            Self::Cancelled => AgentStatus::Cancelled,
+            Self::Lost => AgentStatus::Lost,
+        }
+    }
+}
+
+/// The standing of a finding's claim. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EpistemicType {
+    /// Seen directly, in evidence it cites.
+    Observation,
+    /// Reasoned from evidence.
+    Inference,
+    /// Proposed, not yet supported.
+    Hypothesis,
+}
+
+impl EpistemicType {
+    /// Every type, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Observation, Self::Inference, Self::Hypothesis]
+    }
+}
+
+/// One claim in an agent result: a claim with its standing, never truth on its
+/// own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Finding {
+    /// Stable identity.
+    pub id: FindingId,
+    /// What it claims.
+    pub claim: String,
+    /// Its standing.
+    pub epistemic_type: EpistemicType,
+    /// How much it matters, in the child's words, where it said.
+    pub severity: Option<String>,
+    /// What it cites: events and artifacts that resolved in the session's
+    /// ledger.
+    pub evidence_refs: Vec<EvidenceRef>,
+    /// How many cited references did not resolve, and were dropped.
+    pub unresolved_evidence: u32,
+    /// What it applies to, where it said.
+    pub scope: Option<String>,
+}
+
+/// What a child spent, by budget dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentUsage {
+    /// Model invocations.
+    pub model_calls: u64,
+    /// Tool calls.
+    pub tool_calls: u64,
+    /// Input tokens.
+    pub input_tokens: u64,
+    /// Output tokens.
+    pub output_tokens: u64,
+    /// Reported cost, in micro-units.
+    pub cost_micros: u64,
+    /// Wall time, in milliseconds.
+    pub wall_time_ms: u64,
+}
+
+/// What a child agent hands back.
+///
+/// The child's model supplies `summary`, `findings` and `unresolved`; the host
+/// composes the rest from its own records, and stores the whole value as
+/// `artifact_id`, task-specific `details` included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentResult {
+    /// Stable identity.
+    pub id: AgentResultId,
+    /// The child.
+    pub agent_id: AgentId,
+    /// Its task.
+    pub task_id: TaskId,
+    /// How it ended.
+    pub status: AgentResultStatus,
+    /// What it reports, in its words, or the host's when it gave none.
+    pub summary: String,
+    /// Its claims.
+    pub findings: Vec<Finding>,
+    /// Everything its findings cite.
+    pub evidence: Vec<EvidenceRef>,
+    /// The artifacts it stored.
+    pub artifacts: Vec<ArtifactId>,
+    /// Its change sets: empty until write-isolated children.
+    pub changesets: Vec<crate::ids::ChangeSetId>,
+    /// What it left open.
+    pub unresolved: Vec<String>,
+    /// The memory proposals it made.
+    pub memory_proposals: Vec<MemoryProposalId>,
+    /// What it spent.
+    pub usage: AgentUsage,
+    /// The whole result, stored.
+    pub artifact_id: ArtifactId,
+    /// When it was recorded.
+    pub created_at: crate::time::Timestamp,
 }
 
 #[cfg(test)]

@@ -122,7 +122,6 @@ fn child_agent(h: &Harness, b: Bootstrap, parent: &AgentInstance) -> AgentInstan
         task_id: b.task_id,
         lineage: parent.lineage.child_of(parent.id),
         status: AgentStatus::Created,
-        effective_grant_id: None,
         budget_id: None,
         workspace_id: None,
         created_at: h.now(),
@@ -493,7 +492,6 @@ fn an_agent_instance_round_trips_every_field() {
 
     let mut written = child_agent(&h, b, &root);
     written.status = AgentStatus::Completed;
-    written.effective_grant_id = Some(h.world.next_id());
     written.budget_id = Some(h.world.next_id());
     written.workspace_id = Some(h.world.next_id());
     written.completed_at = Some(h.now());
@@ -518,7 +516,6 @@ fn an_agent_instance_round_trips_every_field() {
     assert_eq!(read_back.principal_id, b.principal_id);
     assert_eq!(read_back.session_id, b.session_id);
     assert_eq!(read_back.task_id, b.task_id);
-    assert_eq!(read_back.effective_grant_id, written.effective_grant_id);
     assert_eq!(read_back.budget_id, written.budget_id);
     assert_eq!(read_back.workspace_id, written.workspace_id);
     assert_eq!(read_back.created_at, written.created_at);
@@ -742,12 +739,11 @@ fn every_agent_status_survives_storage() {
 }
 
 #[test]
-fn an_agent_that_is_lost_is_never_given_a_completion_time() {
+fn a_lost_agent_is_terminal_and_records_when_it_was_found_lost() {
     // Domain model: `Lost` means the runtime can no longer confirm the worker's
-    // state after a crash or remote failure. It is deliberately not terminal —
-    // nothing is known, so nothing may be assumed. Inventing a completion
-    // instant would turn "we cannot tell" into "it finished", which is exactly
-    // the collapse the status exists to prevent.
+    // state after a crash. It is terminal: nothing moves a lost agent again,
+    // and a restart is a new instance. Its completion instant is when the host
+    // found it lost, not when it finished, and it stays distinct from `Failed`.
     let h = Harness::new();
     let b = h.bootstrap();
     let root = root_agent(&h, b);
@@ -779,12 +775,17 @@ fn an_agent_that_is_lost_is_never_given_a_completion_time() {
         .expect("the agent was just inserted");
     assert_eq!(stored_lost.status, AgentStatus::Lost);
     assert!(
-        !stored_lost.status.is_terminal(),
-        "Lost is not a state the agent has settled into"
+        stored_lost.status.is_terminal(),
+        "nothing moves a lost agent"
     );
-    assert_eq!(
-        stored_lost.completed_at, None,
-        "an agent whose fate is unknown must not carry a completion instant"
+    assert!(
+        stored_lost.completed_at.is_some(),
+        "the instant the host found it lost is recorded"
+    );
+    assert_ne!(
+        stored_lost.status,
+        AgentStatus::Failed,
+        "lost is not failed"
     );
 
     // The contrast is the point: a genuinely finished agent does get one.

@@ -27,7 +27,8 @@ const ENTITY: &str = "task";
 
 const COLUMNS: &str = "id, session_id, parent_task_id, assigned_agent_id, objective, \
                        deliverable, success_criteria, initial_constraints, budget_id, \
-                       result_schema, contract_version, created_at, amended_at";
+                       result_schema, contract_version, created_at, amended_at, \
+                       context_spec, capability_request, workspace_spec";
 
 // --------------------------------------------------------------------------------
 // The contract
@@ -43,8 +44,9 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &Task) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO tasks (id, session_id, parent_task_id, assigned_agent_id, objective,
                             deliverable, success_criteria, initial_constraints, budget_id,
-                            result_schema, contract_version, created_at, amended_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                            result_schema, contract_version, created_at, amended_at,
+                            context_spec, capability_request, workspace_spec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             task.id.to_string(),
             task.session_id.to_string(),
@@ -62,6 +64,10 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &Task) -> StoreResult<()> {
             u64_to_sql(TABLE, "contract_version", task.contract_version)?,
             task.created_at.to_rfc3339(),
             task.amended_at.map(|t| t.to_rfc3339()),
+            // Typed values, read and written whole with the contract.
+            json_to_sql(TABLE, "context_spec", &task.context_spec)?,
+            json_to_sql(TABLE, "capability_request", &task.capability_request)?,
+            json_to_sql(TABLE, "workspace_spec", &task.workspace_spec)?,
         ],
     );
     match result {
@@ -195,6 +201,13 @@ fn collect(mut rows: rusqlite::Rows<'_>) -> StoreResult<Vec<Task>> {
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Task> {
     Ok(Task {
+        context_spec: json_from_sql(TABLE, "context_spec", &column::<String>(row, 13)?)?,
+        capability_request: json_from_sql(
+            TABLE,
+            "capability_request",
+            &column::<String>(row, 14)?,
+        )?,
+        workspace_spec: json_from_sql(TABLE, "workspace_spec", &column::<String>(row, 15)?)?,
         id: id_from_sql::<TaskId>(TABLE, "id", &column::<String>(row, 0)?)?,
         session_id: id_from_sql::<SessionId>(TABLE, "session_id", &column::<String>(row, 1)?)?,
         parent_task_id: opt_id_from_sql::<TaskId>(TABLE, "parent_task_id", opt_text(row, 2)?)?,

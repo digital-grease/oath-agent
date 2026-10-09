@@ -1274,6 +1274,7 @@ fn a_session_closes_only_when_active_with_no_turn_in_flight() {
     activate(&h, &b);
 
     let turn = Turn {
+        agent_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,
         task_id: None,

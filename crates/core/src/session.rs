@@ -219,14 +219,18 @@ pub struct Turn {
     pub task_id: Option<TaskId>,
     /// The root agent driving this turn.
     pub root_agent_id: AgentId,
+    /// The agent whose loop this turn is: set on every turn written on, the
+    /// root's included, absent only on turns written before.
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
     /// Lifecycle state.
     pub status: TurnStatus,
-    /// The event that triggered the continuation.
-    pub trigger_event_id: EventId,
     /// When the turn began.
     pub started_at: Timestamp,
     /// When the turn ended, if it has.
     pub completed_at: Option<Timestamp>,
+    /// The event that triggered the continuation.
+    pub trigger_event_id: EventId,
 }
 
 #[cfg(test)]

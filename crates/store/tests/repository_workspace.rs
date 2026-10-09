@@ -675,6 +675,7 @@ fn only_a_waiting_turn_resumes() {
     let h = Harness::new();
     let b = h.bootstrap();
     let turn = Turn {
+        agent_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,
         task_id: Some(b.task_id),
@@ -722,6 +723,7 @@ fn only_a_waiting_turn_resumes() {
             &h,
             StreamRef::session(b.session_id),
             DomainEvent::TurnWaiting(TurnWaiting {
+                agent_ids: Vec::new(),
                 turn_id: turn.id,
                 approval_ids: Vec::new(),
             }),

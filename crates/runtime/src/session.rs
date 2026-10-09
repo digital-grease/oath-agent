@@ -1574,6 +1574,9 @@ impl InProcessSessionRuntime {
             version: 1,
         };
         let task = Task {
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
             id: task_id,
             session_id,
             parent_task_id: None,
@@ -1615,7 +1618,6 @@ impl InProcessSessionRuntime {
             // grant scope, not by implementation.
             lineage: AgentLineage::root(agent_id),
             status: AgentStatus::Running,
-            effective_grant_id: None,
             budget_id: None,
             // The root of the directory this session works in.
             workspace_id: Some(workspace_id),

@@ -125,6 +125,9 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::TurnWaiting(waiting) => Some(json!({
             "turn_id": waiting.turn_id,
             "approval_ids": waiting.approval_ids,
+            // The children a join waits for, read from the snapshot's `agents`
+            // as approvals are from its questions.
+            "agent_ids": waiting.agent_ids,
         })),
         DomainEvent::SessionClosed(closed) => Some(json!({
             "session_id": closed.session_id,
@@ -149,6 +152,19 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "checkpoint_id": created.checkpoint_id,
             "sequence": created.sequence,
             "covered_through_event_id": created.covered_through_event_id,
+        })),
+        // That a child started and where it sits; its contract and budget are
+        // read through `agent.inspect`.
+        DomainEvent::AgentAdmitted(admitted) => Some(json!({
+            "agent_id": admitted.agent_id,
+            "task_id": admitted.task_id,
+            "parent_agent_id": admitted.parent_agent_id,
+            "root_agent_id": admitted.root_agent_id,
+            "depth": admitted.depth,
+        })),
+        DomainEvent::AgentEnded(ended) => Some(json!({
+            "agent_id": ended.agent_id,
+            "status": crate::dto::AgentState::from(ended.status.agent_status()),
         })),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.

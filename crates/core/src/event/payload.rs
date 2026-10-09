@@ -240,6 +240,142 @@ pub struct ContextCompiled {
     pub output_reserve: u64,
 }
 
+/// A delegated task was created.
+///
+/// On the new task's stream. Its contract and initial state commit with it as
+/// rows; the event names them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskCreated {
+    /// The task.
+    pub task_id: crate::ids::TaskId,
+    /// The task it was delegated from.
+    pub parent_task_id: Option<crate::ids::TaskId>,
+    /// The agent responsible for it.
+    pub assigned_agent_id: Option<crate::ids::AgentId>,
+}
+
+/// An agent instance was admitted.
+///
+/// On the agent's stream; exposed to clients, so a client can show a child
+/// start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentAdmitted {
+    /// The instance.
+    pub agent_id: crate::ids::AgentId,
+    /// The profile version it was made from.
+    pub profile_id: crate::ids::AgentProfileId,
+    /// Its task.
+    pub task_id: crate::ids::TaskId,
+    /// Its parent, absent for a root.
+    pub parent_agent_id: Option<crate::ids::AgentId>,
+    /// The root of its tree.
+    pub root_agent_id: crate::ids::AgentId,
+    /// Its distance from the root.
+    pub depth: u32,
+    /// Its budget.
+    pub budget_id: Option<crate::ids::BudgetId>,
+    /// The workspace or view it works against.
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// An agent's first turn began. On the agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentStarted {
+    /// The agent.
+    pub agent_id: crate::ids::AgentId,
+    /// Its first turn.
+    pub turn_id: TurnId,
+}
+
+/// An agent ended.
+///
+/// On the agent's stream; exposed to clients, so a client can show a child
+/// finish. Commits with its budget's release, its grants' revocation and its
+/// view's end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentEnded {
+    /// The agent.
+    pub agent_id: crate::ids::AgentId,
+    /// How it ended.
+    pub status: crate::agent::AgentResultStatus,
+}
+
+/// A child's result was recorded.
+///
+/// On the agent's stream, caused by its `agent.ended`; a joined parent turn's
+/// `turn.resumed` is caused by this. The result itself is a row and an
+/// artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentResultRecorded {
+    /// The result.
+    pub result_id: crate::ids::AgentResultId,
+    /// The child.
+    pub agent_id: crate::ids::AgentId,
+    /// Its task.
+    pub task_id: crate::ids::TaskId,
+    /// How it ended.
+    pub status: crate::agent::AgentResultStatus,
+    /// The whole result, stored.
+    pub artifact_id: ArtifactId,
+}
+
+/// A child's budget was carved from its parent's. On the child agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BudgetAllocated {
+    /// The budget.
+    pub budget_id: crate::ids::BudgetId,
+    /// What it belongs to.
+    pub owner: crate::budget::BudgetOwner,
+    /// The budget it was carved from.
+    pub parent_budget_id: Option<crate::ids::BudgetId>,
+    /// Its ceilings.
+    pub limits: crate::budget::ResourceLimits,
+}
+
+/// A child's unspent allocation returned, with what it spent. On the child
+/// agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BudgetReleased {
+    /// The budget.
+    pub budget_id: crate::ids::BudgetId,
+    /// What its agent spent.
+    pub spent: crate::agent::AgentUsage,
+}
+
+/// A working-memory item was noted.
+///
+/// Names the artifact holding its words, never the words, so expiry can purge
+/// them without rewriting an event. On its agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkingMemoryItemCreated {
+    /// The item.
+    pub item_id: crate::ids::WorkingMemoryItemId,
+    /// Its agent.
+    pub agent_id: crate::ids::AgentId,
+    /// Its task.
+    pub task_id: crate::ids::TaskId,
+    /// What kind of note.
+    pub kind: crate::memory::WorkingMemoryKind,
+    /// The artifact holding its words: the note call's stored arguments.
+    pub content_artifact_id: ArtifactId,
+}
+
+/// A working-memory item expired, its words removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkingMemoryItemExpired {
+    /// The item.
+    pub item_id: crate::ids::WorkingMemoryItemId,
+}
+
 /// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
 /// in place of the history it paged out.
 ///
@@ -1108,6 +1244,10 @@ pub struct TurnWaiting {
     pub turn_id: TurnId,
     /// The approvals it waits for. It resumes once none is still pending.
     pub approval_ids: Vec<ApprovalRequestId>,
+    /// The child agents a join waits for. Additive: a wait for approvals has
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_ids: Vec<crate::ids::AgentId>,
 }
 
 /// A Python kernel announced itself and is `RUNNING`.
@@ -1526,6 +1666,33 @@ pub enum DomainEvent {
     /// See [`ContextCheckpointCreated`].
     #[serde(rename = "context.checkpoint.created")]
     ContextCheckpointCreated(ContextCheckpointCreated),
+    /// See [`TaskCreated`].
+    #[serde(rename = "task.created")]
+    TaskCreated(TaskCreated),
+    /// See [`AgentAdmitted`].
+    #[serde(rename = "agent.admitted")]
+    AgentAdmitted(AgentAdmitted),
+    /// See [`AgentStarted`].
+    #[serde(rename = "agent.started")]
+    AgentStarted(AgentStarted),
+    /// See [`AgentEnded`].
+    #[serde(rename = "agent.ended")]
+    AgentEnded(AgentEnded),
+    /// See [`AgentResultRecorded`].
+    #[serde(rename = "agent.result.recorded")]
+    AgentResultRecorded(AgentResultRecorded),
+    /// See [`BudgetAllocated`].
+    #[serde(rename = "budget.allocated")]
+    BudgetAllocated(BudgetAllocated),
+    /// See [`BudgetReleased`].
+    #[serde(rename = "budget.released")]
+    BudgetReleased(BudgetReleased),
+    /// See [`WorkingMemoryItemCreated`].
+    #[serde(rename = "working_memory.item.created")]
+    WorkingMemoryItemCreated(WorkingMemoryItemCreated),
+    /// See [`WorkingMemoryItemExpired`].
+    #[serde(rename = "working_memory.item.expired")]
+    WorkingMemoryItemExpired(WorkingMemoryItemExpired),
 }
 
 impl DomainEvent {
@@ -1616,6 +1783,15 @@ impl DomainEvent {
             Self::MemoryIndexRebuilt(_) => "memory.index.rebuilt",
             Self::SessionClosed(_) => "session.closed",
             Self::ContextCheckpointCreated(_) => "context.checkpoint.created",
+            Self::TaskCreated(_) => "task.created",
+            Self::AgentAdmitted(_) => "agent.admitted",
+            Self::AgentStarted(_) => "agent.started",
+            Self::AgentEnded(_) => "agent.ended",
+            Self::AgentResultRecorded(_) => "agent.result.recorded",
+            Self::BudgetAllocated(_) => "budget.allocated",
+            Self::BudgetReleased(_) => "budget.released",
+            Self::WorkingMemoryItemCreated(_) => "working_memory.item.created",
+            Self::WorkingMemoryItemExpired(_) => "working_memory.item.expired",
         }
     }
 
@@ -1655,6 +1831,8 @@ impl DomainEvent {
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryCreated(e) => return vec![e.body_artifact_id],
             Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
+            Self::AgentResultRecorded(e) => return vec![e.artifact_id],
+            Self::WorkingMemoryItemCreated(e) => return vec![e.content_artifact_id],
             Self::MemoryRecalled(e) => return e.candidates_artifact_id.into_iter().collect(),
             Self::ChangeSetCreated(e) => {
                 return std::iter::once(e.diff_artifact_id)
@@ -1965,6 +2143,7 @@ mod tests {
                 turn_id: TurnId::generate(),
             }),
             DomainEvent::TurnWaiting(TurnWaiting {
+                agent_ids: Vec::new(),
                 turn_id: TurnId::generate(),
                 approval_ids: vec![ApprovalRequestId::generate()],
             }),
@@ -2128,6 +2307,56 @@ mod tests {
                 covered_through_event_id: EventId::generate(),
                 body_artifact_id: ArtifactId::generate(),
             }),
+            DomainEvent::TaskCreated(TaskCreated {
+                task_id: crate::ids::TaskId::generate(),
+                parent_task_id: Some(crate::ids::TaskId::generate()),
+                assigned_agent_id: Some(crate::ids::AgentId::generate()),
+            }),
+            DomainEvent::AgentAdmitted(AgentAdmitted {
+                agent_id: crate::ids::AgentId::generate(),
+                profile_id: crate::ids::AgentProfileId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                parent_agent_id: Some(crate::ids::AgentId::generate()),
+                root_agent_id: crate::ids::AgentId::generate(),
+                depth: 1,
+                budget_id: Some(crate::ids::BudgetId::generate()),
+                workspace_id: Some(WorkspaceId::generate()),
+            }),
+            DomainEvent::AgentStarted(AgentStarted {
+                agent_id: crate::ids::AgentId::generate(),
+                turn_id: TurnId::generate(),
+            }),
+            DomainEvent::AgentEnded(AgentEnded {
+                agent_id: crate::ids::AgentId::generate(),
+                status: crate::agent::AgentResultStatus::Completed,
+            }),
+            DomainEvent::AgentResultRecorded(AgentResultRecorded {
+                result_id: crate::ids::AgentResultId::generate(),
+                agent_id: crate::ids::AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                status: crate::agent::AgentResultStatus::Failed,
+                artifact_id: ArtifactId::generate(),
+            }),
+            DomainEvent::BudgetAllocated(BudgetAllocated {
+                budget_id: crate::ids::BudgetId::generate(),
+                owner: crate::budget::BudgetOwner::Agent(crate::ids::AgentId::generate()),
+                parent_budget_id: Some(crate::ids::BudgetId::generate()),
+                limits: crate::budget::ResourceLimits::default(),
+            }),
+            DomainEvent::BudgetReleased(BudgetReleased {
+                budget_id: crate::ids::BudgetId::generate(),
+                spent: crate::agent::AgentUsage::default(),
+            }),
+            DomainEvent::WorkingMemoryItemCreated(WorkingMemoryItemCreated {
+                item_id: crate::ids::WorkingMemoryItemId::generate(),
+                agent_id: crate::ids::AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                kind: crate::memory::WorkingMemoryKind::TentativeHypothesis,
+                content_artifact_id: ArtifactId::generate(),
+            }),
+            DomainEvent::WorkingMemoryItemExpired(WorkingMemoryItemExpired {
+                item_id: crate::ids::WorkingMemoryItemId::generate(),
+            }),
         ]
     }
 
@@ -2232,11 +2461,20 @@ mod tests {
                 DomainEvent::MemoryIndexRebuilt(_) => 68,
                 DomainEvent::SessionClosed(_) => 69,
                 DomainEvent::ContextCheckpointCreated(_) => 70,
+                DomainEvent::TaskCreated(_) => 71,
+                DomainEvent::AgentAdmitted(_) => 72,
+                DomainEvent::AgentStarted(_) => 73,
+                DomainEvent::AgentEnded(_) => 74,
+                DomainEvent::AgentResultRecorded(_) => 75,
+                DomainEvent::BudgetAllocated(_) => 76,
+                DomainEvent::BudgetReleased(_) => 77,
+                DomainEvent::WorkingMemoryItemCreated(_) => 78,
+                DomainEvent::WorkingMemoryItemExpired(_) => 79,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 71);
+        assert_eq!(listed.len(), 80);
     }
 
     #[test]
@@ -2263,7 +2501,7 @@ mod tests {
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
         // kernel rows, the twenty-one memory and session-close rows context
         // checkpoint.
-        assert_eq!(all_variants().len(), 71);
+        assert_eq!(all_variants().len(), 80);
     }
 
     #[test]
@@ -2295,11 +2533,17 @@ mod tests {
         assert_eq!(
             names,
             [
+                "agent.admitted",
+                "agent.ended",
+                "agent.result.recorded",
+                "agent.started",
                 "approval.cancelled",
                 "approval.denied",
                 "approval.expired",
                 "approval.granted",
                 "approval.requested",
+                "budget.allocated",
+                "budget.released",
                 "capability.approval_required",
                 "capability.denied",
                 "capability.grant.consumed",
@@ -2355,6 +2599,7 @@ mod tests {
                 "session.closed",
                 "session.created",
                 "session.user_message.received",
+                "task.created",
                 "task.deliverable.produced",
                 "task.state.updated",
                 "tool.call.requested",
@@ -2362,6 +2607,8 @@ mod tests {
                 "turn.resumed",
                 "turn.started",
                 "turn.waiting",
+                "working_memory.item.created",
+                "working_memory.item.expired",
                 "workspace.created",
                 "workspace.ended",
                 "workspace.trust.granted",
@@ -2399,6 +2646,11 @@ mod tests {
                         | "sandbox"
                         | "kernel"
                         | "memory"
+                        // List is open, and names `agent.*`; budgets and
+                        // working memory are durable objects of their own.
+                        | "agent"
+                        | "budget"
+                        | "working_memory"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

@@ -104,6 +104,9 @@ impl Harness {
             version: 1,
         };
         let task = Task {
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
             id: task_id,
             session_id,
             parent_task_id: None,
@@ -138,7 +141,6 @@ impl Harness {
             task_id,
             lineage: AgentLineage::root(agent_id),
             status: AgentStatus::Created,
-            effective_grant_id: None,
             budget_id: None,
             workspace_id: None,
             created_at: now,

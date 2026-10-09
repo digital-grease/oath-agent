@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::authority::EvidenceAuthority;
 use crate::error::DomainError;
 use crate::ids::{
-    ArtifactId, EmbeddingSpaceId, EventId, MemoryCurationId, MemoryId, MemoryProposalId,
-    MemoryScopeQuestionId, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, ArtifactId, EmbeddingSpaceId, EventId, MemoryCurationId, MemoryId, MemoryProposalId,
+    MemoryScopeQuestionId, PrincipalId, SessionId, TaskId, WorkingMemoryItemId, WorkspaceId,
 };
 use crate::time::Timestamp;
 
@@ -979,6 +979,98 @@ impl EmbeddingSpace {
         }
         Ok(())
     }
+}
+
+/// What kind of note a working-memory item is. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkingMemoryKind {
+    /// A guess under test.
+    TentativeHypothesis,
+    /// A note to self.
+    PrivateNote,
+    /// Something to look for again.
+    RecallCue,
+    /// A file to keep in mind.
+    AttentionFile,
+    /// A symbol to keep in mind.
+    AttentionSymbol,
+    /// Something to do.
+    PrivateTodo,
+    /// Something that may be in the way.
+    TentativeBlocker,
+    /// A pointer at a `TaskState` entry.
+    TaskStateRef,
+}
+
+impl WorkingMemoryKind {
+    /// Every kind, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::TentativeHypothesis,
+            Self::PrivateNote,
+            Self::RecallCue,
+            Self::AttentionFile,
+            Self::AttentionSymbol,
+            Self::PrivateTodo,
+            Self::TentativeBlocker,
+            Self::TaskStateRef,
+        ]
+    }
+}
+
+/// Whether a working-memory item is in force. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkingMemoryStatus {
+    /// Shown to its agent.
+    Active,
+    /// Expired, its words removed.
+    Expired,
+}
+
+impl WorkingMemoryStatus {
+    /// Every status, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Active, Self::Expired]
+    }
+}
+
+/// The most a note may hold. **Provisional**: a note, not a document.
+pub const MAX_NOTE_BYTES: usize = 2_000;
+
+/// One note in an agent's working memory.
+///
+/// Stored and disposable: shown only to its agent, never authoritative, never
+/// evidence, and expired, its words removed, when its task ends. Its words
+/// live in the artifact the note's call stored, so expiry can remove them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkingMemoryItem {
+    /// Stable identity.
+    pub id: WorkingMemoryItemId,
+    /// The task it was noted for.
+    pub task_id: TaskId,
+    /// The agent whose note it is.
+    pub agent_id: AgentId,
+    /// What kind of note.
+    pub kind: WorkingMemoryKind,
+    /// Its words; empty once expired.
+    pub content: String,
+    /// What it points at, where it says.
+    pub source_ref: Option<String>,
+    /// How much it matters to its agent, 0 to 1.
+    pub priority: UnitInterval,
+    /// Whether it is in force.
+    pub status: WorkingMemoryStatus,
+    /// When it was noted.
+    pub created_at: Timestamp,
+    /// When it lapses, if it was given a time.
+    pub expires_at: Option<Timestamp>,
 }
 
 #[cfg(test)]

@@ -630,7 +630,9 @@
         "memory.scope_question.raised",
         "memory.scope_question.answered",
         "memory.scope_question.withdrawn",
-        "context.checkpoint.created"
+        "context.checkpoint.created",
+        "agent.admitted",
+        "agent.ended"
       ]
     },
     "ApprovalAnswer": {

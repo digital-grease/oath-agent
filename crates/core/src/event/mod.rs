@@ -22,8 +22,9 @@ pub use envelope::{
     SchemaVersion, StreamSeq,
 };
 pub use payload::{
-    ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
-    AssistantMessageCompleted, CapabilityApprovalRequired, CapabilityDenied,
+    AgentAdmitted, AgentEnded, AgentResultRecorded, AgentStarted, ApprovalCancelled,
+    ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested, AssistantMessageCompleted,
+    BudgetAllocated, BudgetReleased, CapabilityApprovalRequired, CapabilityDenied,
     CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetConflicted,
     ChangeSetCreated, ChangeSetPublishStarted, ChangeSetPublished, ChangeSetRejected, ContentRef,
     ContextCheckpointCreated, ContextCompilationStarted, ContextCompiled, ContextDemandPlanned,
@@ -31,9 +32,10 @@ pub use payload::{
     KernelEnded, KernelRestored, KernelSnapshotCreated, KernelStarted, MAX_INLINE_CONTENT_BYTES,
     OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
     PolicyRuleRevoked, ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated,
-    TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnResumed,
-    TurnStarted, TurnWaiting, UserMessageReceived, WorkspaceCreated, WorkspaceEnded,
-    WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    TaskCreated, TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted,
+    TurnResumed, TurnStarted, TurnWaiting, UserMessageReceived, WorkingMemoryItemCreated,
+    WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted,
+    WorkspaceTrustRevoked,
 };
 pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,

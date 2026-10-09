@@ -302,7 +302,7 @@ const TURN_TABLE: &str = "turns";
 const TURN_ENTITY: &str = "turn";
 
 const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trigger_event_id, \
-                            started_at, completed_at";
+                            started_at, completed_at, agent_id";
 
 /// Insert a new turn.
 ///
@@ -312,8 +312,8 @@ const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trig
 pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO turns (id, session_id, task_id, root_agent_id, status, trigger_event_id,
-                            started_at, completed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            started_at, completed_at, agent_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             turn.id.to_string(),
             turn.session_id.to_string(),
@@ -323,6 +323,7 @@ pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> 
             turn.trigger_event_id.to_string(),
             turn.started_at.to_rfc3339(),
             turn.completed_at.map(|t| t.to_rfc3339()),
+            turn.agent_id.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -511,6 +512,7 @@ pub fn list_turns(connection: &Connection, session_id: SessionId) -> StoreResult
 
 fn turn_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Turn> {
     Ok(Turn {
+        agent_id: opt_id_from_sql::<AgentId>(TURN_TABLE, "agent_id", opt_text(row, 8)?)?,
         id: id_from_sql::<TurnId>(TURN_TABLE, "id", &column::<String>(row, 0)?)?,
         session_id: id_from_sql::<SessionId>(TURN_TABLE, "session_id", &column::<String>(row, 1)?)?,
         task_id: opt_id_from_sql::<TaskId>(TURN_TABLE, "task_id", opt_text(row, 2)?)?,

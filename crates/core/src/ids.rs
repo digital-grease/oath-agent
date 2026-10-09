@@ -361,6 +361,14 @@ define_id!(
     ContextFragmentId => "fragment"
 );
 define_id!(
+    /// One claim in an agent result.
+    FindingId => "finding"
+);
+define_id!(
+    /// One note in an agent's working memory.
+    WorkingMemoryItemId => "wmitem"
+);
+define_id!(
     /// Why the runtime needs a model invocation.
     InferenceIntentId => "intent"
 );
