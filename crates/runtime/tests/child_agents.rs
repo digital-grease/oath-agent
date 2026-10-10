@@ -179,14 +179,6 @@ fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn structured(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "RESPOND",
-        "finish_reason": "STOP",
-        "items": [{ "kind": "STRUCTURED_OUTPUT", "value": value }]
-    })
-}
-
 fn explore() -> serde_json::Value {
     call(
         "agents.delegate",
@@ -196,17 +188,26 @@ fn explore() -> serde_json::Value {
     )
 }
 
-/// A child's two closing answers: completing its task, at the version its
-/// first turn starts it at, then delivering its result.
+/// A child's two closing answers: delivering its result and, in the same
+/// answer, completing its task at the version it saw, then a closing word.
 fn complete(task_id: TaskId, result: serde_json::Value) -> [serde_json::Value; 2] {
     [
-        call(
-            "task.update",
-            serde_json::json!({ "task_id": task_id.to_string(),
-                                "expected_task_state_version": 2,
-                                "status": "COMPLETED" }),
-        ),
-        structured(result),
+        serde_json::json!({
+            "kind": "RESPOND",
+            "finish_reason": "TOOL_CALL",
+            "items": [
+                { "kind": "STRUCTURED_OUTPUT", "value": result },
+                { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+                  "arguments": serde_json::json!({ "task_id": task_id.to_string(),
+                                                   "expected_task_state_version": 2,
+                                                   "status": "COMPLETED" }).to_string() }
+            ]
+        }),
+        serde_json::json!({
+            "kind": "RESPOND",
+            "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "done" }]
+        }),
     ]
 }
 
@@ -489,4 +490,55 @@ async fn a_child_that_does_not_complete_ends_failed_and_its_parent_hears_so() {
     );
     let seen = lab.observation(session_id, lab.root(session_id), "agents.join");
     assert!(seen.contains("FAILED"), "{seen}");
+}
+
+// A task with a result schema completes only with its result delivered.
+// Proposing COMPLETED before delivering is refused and says why; delivering and
+// proposing in the same answer, at the version the answer saw, completes it,
+// since the answer's own delivery is not what makes a proposal stale.
+#[tokio::test]
+async fn a_schema_task_completes_only_with_its_result_delivered() {
+    for (deliver, completes) in [(false, false), (true, true)] {
+        let lab = Lab::new();
+        let opener = lab.host(&[]);
+        let session_id = opener
+            .create_session_with(
+                None,
+                oath_runtime::InitialTask::new("name the file")
+                    .with_result_schema(oath_runtime::agents::result_schema(None)),
+            )
+            .await
+            .unwrap();
+        let task_id = session::get(&lab.db.reader().unwrap(), session_id)
+            .unwrap()
+            .unwrap()
+            .current_task_id
+            .unwrap();
+        let first = if deliver {
+            complete(task_id, found())[0].clone()
+        } else {
+            call(
+                "task.update",
+                serde_json::json!({ "task_id": task_id.to_string(),
+                                    "expected_task_state_version": 2,
+                                    "status": "COMPLETED" }),
+            )
+        };
+        let host = lab.host(&[first, answer("done")]);
+        let outcome = host
+            .prompt(session_id, "name it", Cancellation::new())
+            .await
+            .unwrap();
+        let status = task::get_state(&lab.db.reader().unwrap(), task_id)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(status == TaskStatus::Completed, completes, "{outcome:?}");
+        if !deliver {
+            // Refused, so the turn ended without a deliverable, which a
+            // schema-bearing turn may not (`MISSING`).
+            let failure = outcome.failure.expect("the turn failed");
+            assert!(failure.contains("structured value"), "{failure}");
+        }
+    }
 }

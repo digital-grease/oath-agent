@@ -318,24 +318,30 @@ fn read() -> serde_json::Value {
     call("inspect.file", serde_json::json!({ "path": "src/lib.rs" }))
 }
 
-/// A child's two closing answers: completing its task, at the version its
-/// first turn starts it at, then delivering its result.
+/// A child's two closing answers: delivering its result and, in the same
+/// answer, completing its task at the version it saw, then a closing word.
 fn complete(task_id: TaskId) -> [serde_json::Value; 2] {
+    let result = serde_json::json!({
+        "summary": "add is defined in src/lib.rs",
+        "findings": [],
+        "unresolved": []
+    });
     [
-        call(
-            "task.update",
-            serde_json::json!({ "task_id": task_id.to_string(),
-                                "expected_task_state_version": 2,
-                                "status": "COMPLETED" }),
-        ),
+        serde_json::json!({
+            "kind": "RESPOND",
+            "finish_reason": "TOOL_CALL",
+            "items": [
+                { "kind": "STRUCTURED_OUTPUT", "value": result },
+                { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+                  "arguments": serde_json::json!({ "task_id": task_id.to_string(),
+                                                   "expected_task_state_version": 2,
+                                                   "status": "COMPLETED" }).to_string() }
+            ]
+        }),
         serde_json::json!({
             "kind": "RESPOND",
             "finish_reason": "STOP",
-            "items": [{ "kind": "STRUCTURED_OUTPUT", "value": {
-                "summary": "add is defined in src/lib.rs",
-                "findings": [],
-                "unresolved": []
-            } }]
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "done" }]
         }),
     ]
 }

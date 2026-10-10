@@ -1444,10 +1444,10 @@ pub fn render_contract(task: &Task) -> String {
         text.push_str(&format!("artifacts offered: {}\n", names.join(", ")));
     }
     text.push_str(
-        "When you are done, first mark your task COMPLETED with task.update, then give your \
-         result as structured output, which ends your turn: a summary, your findings (each an \
-         OBSERVATION, INFERENCE or HYPOTHESIS citing the events or artifacts it rests on), and \
-         what you left unresolved.",
+        "When you are done, give your result as structured output, and in the same answer mark \
+         your task COMPLETED with task.update: a summary, your findings (each an OBSERVATION, \
+         INFERENCE or HYPOTHESIS citing the events or artifacts it rests on), and what you left \
+         unresolved. Your task completes only with its result delivered.",
     );
     text
 }

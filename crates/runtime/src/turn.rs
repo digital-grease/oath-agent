@@ -260,6 +260,10 @@ struct TurnProgress {
     held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
     /// Joins held until their children end, with the children each waits for.
     held_joins: Vec<(OperationId, Vec<oath_core::ids::AgentId>)>,
+    /// The state's version just before this answer delivered a value, when
+    /// it did: a `task.update` in the same answer proposed against it is not
+    /// stale for the delivery alone.
+    delivered_from: Option<u64>,
     /// What ambient recall showed this turn, recalled once at its start.
     ambient: Option<Vec<FragmentSource>>,
     /// What proactive recall showed, and the query it answered: recalled
@@ -431,6 +435,7 @@ impl TurnRunner<'_> {
             delivered: false,
             held: Vec::new(),
             held_joins: Vec::new(),
+            delivered_from: None,
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
@@ -727,6 +732,7 @@ impl TurnRunner<'_> {
             delivered: history.delivered,
             held: Vec::new(),
             held_joins: Vec::new(),
+            delivered_from: None,
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
@@ -888,6 +894,8 @@ impl TurnRunner<'_> {
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
             }
+            // Each answer is its own: a delivery excuses only its own update.
+            progress.delivered_from = None;
 
             let task = progress.task.clone();
             let state = progress.state.clone();
@@ -2229,13 +2237,21 @@ impl TurnRunner<'_> {
             ));
         };
 
-        let proposal = match TaskStateProposal::parse(&call.arguments) {
+        let mut proposal = match TaskStateProposal::parse(&call.arguments) {
             Ok(proposal) => proposal,
             Err(rejection) => {
                 rejected(progress, &rejection);
                 return Ok(true);
             }
         };
+        // An answer that delivers its result and proposes in the same breath
+        // saw the state as it was before its own delivery; that delivery,
+        // and nothing else, is not a reason to call the proposal stale.
+        if progress.delivered_from == Some(proposal.expected_task_state_version)
+            && progress.state.version == proposal.expected_task_state_version + 1
+        {
+            proposal.expected_task_state_version = progress.state.version;
+        }
         let next = match proposal.apply(&progress.state, progress.last_event, self.clock.now()) {
             Ok(next) => next,
             Err(rejection) => {
@@ -2243,6 +2259,21 @@ impl TurnRunner<'_> {
                 return Ok(true);
             }
         };
+        // A task with a result schema completes only with its result
+        // delivered: saying so is not doing it.
+        if next.status == TaskStatus::Completed
+            && progress.state.status != TaskStatus::Completed
+            && progress.task.result_schema.is_some()
+            && next.deliverable_ref.is_none()
+        {
+            progress.observations.push(situation::observation_fragment(
+                "task.update",
+                "the task-state proposal was rejected: this task has a result schema, so it \
+                 completes only once its result is delivered as structured output; deliver it, \
+                 and propose COMPLETED in the same answer",
+            ));
+            return Ok(true);
+        }
         let changed = progress.state.changed_fields(&next);
         if changed.is_empty() {
             progress.observations.push(situation::observation_fragment(
@@ -2946,6 +2977,7 @@ impl TurnRunner<'_> {
                 }],
             )?
             .id;
+        progress.delivered_from = Some(progress.state.version);
         progress.state = next;
         progress.delivered = true;
         Ok(())
