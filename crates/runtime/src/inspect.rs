@@ -292,3 +292,129 @@ fn kept(memory: &Memory, filter: MemoryFilter) -> bool {
             .pinned
             .is_none_or(|pinned| (memory.retention_tier == RetentionTier::Pinned) == pinned)
 }
+
+// ── Agents ────────────────────────────────────────
+
+/// An agent, as `agent.inspect` answers: its instance and lineage, its
+/// profile, its task's contract and state, its budget and spend, and its
+/// result once it has one. Never its working memory.
+#[derive(Debug, Clone)]
+pub struct AgentInspection {
+    /// The instance, with its lineage.
+    pub instance: oath_core::agent::AgentInstance,
+    /// Its profile, as `name@version`.
+    pub profile: String,
+    /// Its task's contract.
+    pub task: oath_core::task::Task,
+    /// Its task's state.
+    pub state: oath_core::task::TaskState,
+    /// Its budget, where it has one of its own.
+    pub budget: Option<oath_core::budget::Budget>,
+    /// What it has spent, counted from the ledger.
+    pub spent: crate::budget::TurnSpend,
+    /// Its result, once it has one.
+    pub result: Option<oath_core::agent::AgentResult>,
+}
+
+/// Inspect one of `session_id`'s agents. `None` for an agent that is not the
+/// session's, so another session's agent is not disclosed.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn agent(
+    db: &Database,
+    events: &dyn EventStore,
+    session_id: SessionId,
+    agent_id: oath_core::ids::AgentId,
+) -> RuntimeResult<Option<AgentInspection>> {
+    use oath_store::repository::{agent as agent_repo, budget as budget_repo, task as task_repo};
+    let reader = db.reader()?;
+    let Some(instance) =
+        agent_repo::get_agent(&reader, agent_id)?.filter(|a| a.session_id == session_id)
+    else {
+        return Ok(None);
+    };
+    let profile = agent_repo::get_profile(&reader, instance.profile_id)?.map_or_else(
+        || instance.profile_id.to_string(),
+        |p| format!("{}@{}", p.name, p.version),
+    );
+    let task = task_repo::get(&reader, instance.task_id)?
+        .ok_or(RuntimeError::TaskNotFound(instance.task_id))?;
+    let state = task_repo::get_state(&reader, instance.task_id)?
+        .ok_or(RuntimeError::TaskNotFound(instance.task_id))?;
+    let budget = match instance.budget_id {
+        Some(budget_id) => budget_repo::get(&reader, budget_id)?,
+        None => None,
+    };
+    let result = agent_repo::result_for_agent(&reader, agent_id)?;
+    drop(reader);
+    let all = events.read(&EventQuery::for_session(session_id))?;
+    let spent = crate::agents::spend_of(all.iter().filter(|e| e.agent_id == Some(agent_id)));
+    Ok(Some(AgentInspection {
+        instance,
+        profile,
+        task,
+        state,
+        budget,
+        spent,
+        result,
+    }))
+}
+
+/// The results of `session_id`'s children no turn has joined yet, oldest
+/// first: a result is read once a join's observation has shown it.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn unread_results(
+    db: &Database,
+    events: &dyn EventStore,
+    session_id: SessionId,
+) -> RuntimeResult<Vec<oath_core::agent::AgentResult>> {
+    use oath_core::event::ContentRef;
+    use oath_store::repository::agent as agent_repo;
+    let reader = db.reader()?;
+    let mut results = Vec::new();
+    for agent in agent_repo::list_for_session(&reader, session_id)? {
+        if agent.lineage.depth == 0 {
+            continue;
+        }
+        if let Some(result) = agent_repo::result_for_agent(&reader, agent.id)? {
+            results.push(result);
+        }
+    }
+    drop(reader);
+    if results.is_empty() {
+        return Ok(results);
+    }
+    let all = events.read(&EventQuery::for_session(session_id))?;
+    let joins: Vec<oath_core::ids::OperationId> = all
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "agents.join" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .collect();
+    let shown: Vec<String> = all
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(c) if joins.contains(&c.operation_id) => {
+                Some(match &c.observation {
+                    ContentRef::Inline { text, .. } => text.clone(),
+                    ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    results.retain(|result| {
+        let named = result.agent_id.to_string();
+        !shown.iter().any(|text| text.contains(&named))
+    });
+    results.sort_by_key(|result| result.created_at);
+    Ok(results)
+}

@@ -146,7 +146,10 @@ impl Harness {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
-        .expect("runtime config");
+        .expect("runtime config")
+        // As `oath daemon run` configures it: views for child agents live
+        // beside the host's other state.
+        .with_state_dir(&data_dir);
 
         let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
         config.live_buffer = live_buffer;

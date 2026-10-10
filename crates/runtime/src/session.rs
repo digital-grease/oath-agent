@@ -339,6 +339,25 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// Returns [`RuntimeError::Store`] if the store fails.
     fn expire_lapsed_approvals(&self) -> RuntimeResult<Vec<oath_core::ids::ApprovalRequestId>>;
 
+    /// Cancel one child agent at a person's request (`agent.cancel`): `by` must
+    /// be the session's person, and the root is refused, since it ends with its
+    /// session. A child running in this process is asked to stop and ends
+    /// `CANCELLED` as its turn does; one waiting on an approval, or admitted
+    /// and not yet run, ends `CANCELLED` now, its questions withdrawn. A child
+    /// has no children of its own at depth one, so its subtree is itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for another person's session, an agent not
+    /// the session's, the root, or a child running in another host.
+    async fn cancel_agent(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        agent_id: AgentId,
+    ) -> RuntimeResult<AgentCancellation>;
+
     /// The sessions whose latest turn is waiting with none of its questions
     /// still pending: what a host resumes when it starts.
     ///
@@ -346,6 +365,18 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`RuntimeError::Store`] if the store fails.
     fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>>;
+}
+
+/// What became of a person's request to cancel a child agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentCancellation {
+    /// It ended now, with this result.
+    Cancelled(oath_core::agent::AgentResultStatus),
+    /// It was running here and has been asked to stop; its result is
+    /// recorded when its turn ends.
+    Cancelling,
+    /// It had already ended, so.
+    AlreadyEnded(oath_core::agent::AgentResultStatus),
 }
 
 /// A session runtime hosted in this process.
@@ -372,6 +403,30 @@ pub struct InProcessSessionRuntime {
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
+    /// The children running in this process, each with what a person's
+    /// `agent.cancel` raises to stop it alone.
+    running_children: RunningChildren,
+}
+
+/// The children a host is running now, by agent.
+type RunningChildren = Arc<std::sync::Mutex<std::collections::HashMap<AgentId, Cancellation>>>;
+
+/// A child entered in [`InProcessSessionRuntime::running_children`] for as
+/// long as its turn runs, however that turn ends.
+struct RunningChild {
+    registry: RunningChildren,
+    agent_id: AgentId,
+    /// Raised when a person asks for this child alone to stop.
+    asked: Cancellation,
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.agent_id);
+    }
 }
 
 impl InProcessSessionRuntime {
@@ -675,6 +730,10 @@ impl InProcessSessionRuntime {
                 RuntimeError::Refused(format!("child {} was never admitted", child.id))
             })?;
         let scope = self.child_scope(identity, child, admitted)?;
+        // Stopped by its parent's cancellation, or by a person's for it alone.
+        let running = self.running_child(child.id);
+        let parent = &either(parent, &running.asked);
+        let _unlink = Unlink(parent.clone());
         let (cancellation, out_of_time) = child_cancellation(parent, scope.wall_time);
         let timer = cancellation.clone();
         let estimator = self.estimator();
@@ -745,6 +804,20 @@ impl InProcessSessionRuntime {
         };
         host.end_child(child_id, how, failure.as_deref())?;
         Ok(())
+    }
+
+    /// Enter `agent_id` as running here until the returned guard drops.
+    fn running_child(&self, agent_id: AgentId) -> RunningChild {
+        let asked = Cancellation::new();
+        self.running_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id, asked.clone());
+        RunningChild {
+            registry: Arc::clone(&self.running_children),
+            agent_id,
+            asked,
+        }
     }
 
     /// End a child whose turn did not stop within [`CHILD_STOP_GRACE`] of
@@ -996,6 +1069,9 @@ impl InProcessSessionRuntime {
         let child = agent_repo::get_agent(&reader, agent)?
             .ok_or_else(|| RuntimeError::Refused(format!("no agent {agent}")))?;
         let scope = self.child_scope(identity, &child, turn.trigger_event_id)?;
+        let running = self.running_child(child.id);
+        let cancellation = &either(cancellation, &running.asked);
+        let _unlink = Unlink(cancellation.clone());
         let (child_cancel, out_of_time) = child_cancellation(cancellation, scope.wall_time);
         let timer = child_cancel.clone();
         let runner = TurnRunner {
@@ -1117,6 +1193,35 @@ async fn within_grace<T>(
         () = cancellation.cancelled() => {}
     }
     tokio::time::timeout(grace, work).await.ok()
+}
+
+/// Raises a linked cancellation when dropped, which ends the task that links
+/// it: for a cancellation whose work is over, after its ending was read.
+struct Unlink(Cancellation);
+
+impl Drop for Unlink {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// A cancellation raised when either `a` or `b` is.
+fn either(a: &Cancellation, b: &Cancellation) -> Cancellation {
+    let both = Cancellation::new();
+    if a.is_cancelled() || b.is_cancelled() {
+        both.cancel();
+        return both;
+    }
+    let (a, b, linked) = (a.clone(), b.clone(), both.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            () = a.cancelled() => {}
+            () = b.cancelled() => {}
+            () = linked.cancelled() => return,
+        }
+        linked.cancel();
+    });
+    both
 }
 
 /// A child's cancellation: cancelled with its parent's, or when its wall
@@ -1338,6 +1443,7 @@ impl InProcessSessionRuntime {
             workspaces,
             config,
             policy_warnings,
+            running_children: RunningChildren::default(),
         };
         built.python = built.python_host();
         Ok(built)
@@ -1685,6 +1791,65 @@ impl SessionRuntime for InProcessSessionRuntime {
                 oath_execution::ApprovalError::Store(error) => RuntimeError::Store(error),
                 other => RuntimeError::Refused(other.to_string()),
             })
+    }
+
+    async fn cancel_agent(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        agent_id: AgentId,
+    ) -> RuntimeResult<AgentCancellation> {
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's".to_owned(),
+            ));
+        }
+        let agent = agent_repo::get_agent(&reader, agent_id)?
+            .filter(|agent| agent.session_id == session_id)
+            .ok_or_else(|| RuntimeError::Refused(format!("no agent {agent_id} in this session")))?;
+        if agent.lineage.depth == 0 {
+            return Err(RuntimeError::Refused(
+                "the root agent ends with its session: cancel the session's turn, or close it"
+                    .to_owned(),
+            ));
+        }
+        if let Some(result) = agent_repo::result_for_agent(&reader, agent_id)? {
+            return Ok(AgentCancellation::AlreadyEnded(result.status));
+        }
+        let waiting = session_repo::list_turns(&reader, session_id)?
+            .into_iter()
+            .rfind(|turn| turn.agent_id == Some(agent_id) && turn.status == TurnStatus::Waiting);
+        drop(reader);
+        let running = self
+            .running_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&agent_id)
+            .cloned();
+        if let Some(asked) = running {
+            asked.cancel();
+            return Ok(AgentCancellation::Cancelling);
+        }
+        match waiting {
+            Some(turn) => {
+                let identity = self.identity(session_id)?;
+                self.end_waiting_turn(&identity, &turn)?;
+            }
+            None if agent.status == AgentStatus::Admitted => {}
+            None => {
+                return Err(RuntimeError::Refused(format!(
+                    "agent {agent_id} is running in another host, which alone can stop it"
+                )));
+            }
+        }
+        let host = self.agent_host().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
+        })?;
+        let result = host.end_child(agent_id, crate::agents::ChildEnd::Cancelled, None)?;
+        Ok(AgentCancellation::Cancelled(result.status))
     }
 
     fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {
@@ -2643,6 +2808,48 @@ mod tests {
         )
         .await;
         assert_eq!(given_up, None);
+    }
+
+    // A child stops for its parent's cancellation or for a person's request for
+    // it alone, whichever comes, and a cause already raised is seen at once
+    // rather than when a linking task first runs.
+    #[tokio::test]
+    async fn a_childs_cause_is_raised_by_its_parent_or_by_a_request_for_it_alone() {
+        let (parent, asked) = (Cancellation::new(), Cancellation::new());
+        let cause = either(&parent, &asked);
+        assert!(!cause.is_cancelled());
+        asked.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), cause.cancelled())
+            .await
+            .expect("a request for the child alone reaches it");
+        assert!(!parent.is_cancelled(), "and leaves its parent running");
+
+        let parent = Cancellation::new();
+        parent.cancel();
+        assert!(
+            either(&parent, &Cancellation::new()).is_cancelled(),
+            "a parent already cancelled is seen synchronously"
+        );
+    }
+
+    // A child is listed as running here for exactly as long as its run, however
+    // the run ends, so a person's `agent.cancel` reaches only a child that is
+    // running.
+    #[test]
+    fn a_running_child_is_listed_only_while_it_runs() {
+        let registry = RunningChildren::default();
+        let agent_id = AgentId::generate();
+        let asked = Cancellation::new();
+        registry.lock().unwrap().insert(agent_id, asked.clone());
+        {
+            let _running = RunningChild {
+                registry: Arc::clone(&registry),
+                agent_id,
+                asked,
+            };
+            assert!(registry.lock().unwrap().contains_key(&agent_id));
+        }
+        assert!(!registry.lock().unwrap().contains_key(&agent_id));
     }
 
     // And work that stops when asked is waited for, not abandoned; work never

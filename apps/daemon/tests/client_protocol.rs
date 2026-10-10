@@ -756,15 +756,19 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_method_not_yet_served_says_which_milestone_it_arrives_in() {
+async fn a_method_not_yet_served_says_when_it_arrives() {
     // A method the protocol declares and this build does not serve is answered
-    // as such, naming the milestone, rather than with a pretence of serving.
-    // Agents arrive.
+    // as such, saying when it arrives, rather than with a pretence of serving.
+    // Forking has no milestone named yet.
     let harness = Harness::start().await;
-    let response = harness.raw_call("agent.inspect", 1).await;
+    let response = harness.raw_call("session.fork", 1).await;
     let error = response.error.expect("an unserved method is an error");
     assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
-    assert!(error.message.contains("a later version"), "{}", error.message);
+    assert!(
+        error.message.contains("later milestone"),
+        "{}",
+        error.message
+    );
     harness.stop().await;
 }
 

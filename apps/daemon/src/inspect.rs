@@ -11,14 +11,15 @@ use std::sync::Arc;
 use oath_core::ids::PrincipalId;
 use oath_core::memory::{EvidenceRef, Memory, RetentionTier, ScopeBinding};
 use oath_protocol::command::{
-    ContextBudget, ContextCheckpointView, ContextExclusionView, ContextFragmentView,
-    ContextInspectParams, ContextInspectResult, MemoryCurationView, MemoryDetailView,
-    MemoryEvidenceView, MemoryInspectParams, MemoryInspectResult, MemoryRelationView,
-    MemoryScopeBinding, MemoryView, RecallComponents, RecallExplanation, RecallPenalties, Request,
-    Response,
+    AgentInspectParams, AgentInspectResult, ContextBudget, ContextCheckpointView,
+    ContextExclusionView, ContextFragmentView, ContextInspectParams, ContextInspectResult,
+    MemoryCurationView, MemoryDetailView, MemoryEvidenceView, MemoryInspectParams,
+    MemoryInspectResult, MemoryRelationView, MemoryScopeBinding, MemoryView, RecallComponents,
+    RecallExplanation, RecallPenalties, Request, Response,
 };
 use oath_protocol::dto::{
-    ContextFidelity, ContextFragmentKind, ContextRole, MemoryKind, UnmappedValue,
+    AgentResultSummary, AgentSummary, BudgetSummary, ContextFidelity, ContextFragmentKind,
+    ContextRole, MemoryKind, SpendSummary, TaskSummary, UnmappedValue,
 };
 use oath_runtime::inspect::{self, ManifestChoice, MemoryFilter};
 use oath_store::artifact::ArtifactStore;
@@ -52,11 +53,56 @@ pub fn answer_inspect_request(
             db, events, artifacts, params,
         )?))),
         Request::MemoryInspect(params) => Ok(Response::MemoryInspect(memory(db, by, &params)?)),
+        Request::AgentInspect(params) => Ok(Response::AgentInspect(Box::new(agent(
+            db, events, by, &params,
+        )?))),
         other => Err(DaemonError::InvalidParams(format!(
             "`{}` is not an inspection",
             other.method().as_str()
         ))),
     }
+}
+
+/// `agent.inspect`: one of the person's session's agents, its task, budget,
+/// spend and result. Never its working memory.
+fn agent(
+    db: &Database,
+    events: &dyn EventStore,
+    by: PrincipalId,
+    params: &AgentInspectParams,
+) -> DaemonResult<AgentInspectResult> {
+    let session = oath_store::repository::session::get(&db.reader()?, params.session_id)?
+        .ok_or(DaemonError::SessionNotFound(params.session_id))?;
+    if session.principal_id != by {
+        return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+            "the session is another principal's".to_owned(),
+        )));
+    }
+    let Some(found) = inspect::agent(db, events, params.session_id, params.agent_id)? else {
+        return Err(DaemonError::Store(oath_store::StoreError::NotFound {
+            entity: "agent",
+            id: params.agent_id.to_string(),
+        }));
+    };
+    Ok(AgentInspectResult {
+        agent: AgentSummary::from_domain(&found.instance),
+        profile: found.profile,
+        task: TaskSummary::from_domain(&found.task, &found.state),
+        deliverable: found.task.deliverable.clone(),
+        success_criteria: found.task.success_criteria.clone(),
+        budget: found
+            .budget
+            .as_ref()
+            .map(|budget| BudgetSummary::from_domain(&budget.limits)),
+        spent: SpendSummary {
+            model_calls: found.spent.model_calls,
+            tool_calls: found.spent.tool_calls,
+            input_tokens: found.spent.input_tokens,
+            output_tokens: found.spent.output_tokens,
+            cost_micros: found.spent.cost_micros,
+        },
+        result: found.result.as_ref().map(AgentResultSummary::from_domain),
+    })
 }
 
 fn context(

@@ -162,6 +162,40 @@
       ]
     },
     {
+      "description": "See [`AgentInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "agent.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/AgentInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`AgentCancelResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "agent.cancel"
+        },
+        "result": {
+          "$ref": "#/$defs/AgentCancelResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`ApprovalResolveResult`].",
       "type": "object",
       "properties": {
@@ -777,6 +811,14 @@
           },
           "default": []
         },
+        "unread_results": {
+          "description": "The results of children no turn has joined yet, oldest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentResultSummary"
+          },
+          "default": []
+        },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
           "$ref": "#/$defs/EventCursor"
@@ -1053,6 +1095,152 @@
       "type": "string",
       "pattern": "^mquestion_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
+    "AgentResultSummary": {
+      "description": "A child agent's result, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "result_id": {
+          "description": "The result.",
+          "$ref": "#/$defs/AgentResultId"
+        },
+        "agent_id": {
+          "description": "The child.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "task_id": {
+          "description": "Its task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "status": {
+          "description": "How it ended.",
+          "$ref": "#/$defs/AgentResultState"
+        },
+        "summary": {
+          "description": "What it said.",
+          "type": "string"
+        },
+        "findings": {
+          "description": "What it found.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FindingSummary"
+          }
+        },
+        "unresolved": {
+          "description": "What it left open.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "artifact_id": {
+          "description": "The whole result.",
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "created_at": {
+          "description": "When it was recorded.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "result_id",
+        "agent_id",
+        "task_id",
+        "status",
+        "summary",
+        "findings",
+        "unresolved",
+        "artifact_id",
+        "created_at"
+      ]
+    },
+    "AgentResultId": {
+      "description": "Opaque durable identifier of the form `result_<uuid>`.",
+      "type": "string",
+      "pattern": "^result_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "AgentResultState": {
+      "description": "How a child agent ended, as its result records it (converted status).",
+      "oneOf": [
+        {
+          "description": "Its task completed.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "It ended without completing its task.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "It was cancelled.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Its host stopped while it was working.",
+          "type": "string",
+          "const": "LOST"
+        }
+      ]
+    },
+    "FindingSummary": {
+      "description": "One finding of a child's result, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "claim": {
+          "description": "What it claims.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "What standing it claims.",
+          "$ref": "#/$defs/FindingKind"
+        },
+        "evidence": {
+          "description": "How many of its citations resolved.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unresolved_evidence": {
+          "description": "How many did not.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "claim",
+        "kind",
+        "evidence",
+        "unresolved_evidence"
+      ]
+    },
+    "FindingKind": {
+      "description": "What a finding claims to be (converted).",
+      "oneOf": [
+        {
+          "description": "Seen directly.",
+          "type": "string",
+          "const": "OBSERVATION"
+        },
+        {
+          "description": "Reasoned from what was seen.",
+          "type": "string",
+          "const": "INFERENCE"
+        },
+        {
+          "description": "A guess not yet tested.",
+          "type": "string",
+          "const": "HYPOTHESIS"
+        }
+      ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
       "type": "string",
@@ -1154,10 +1342,235 @@
         "preview"
       ]
     },
-    "ArtifactId": {
-      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
-      "type": "string",
-      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    "AgentInspectResult": {
+      "description": "Result of [`Method::AgentInspect`]: the agent's instance and lineage, its\ntask's contract and state, its budget and spend, and its result once it has\none. Its working memory is never part of it.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The agent.",
+          "$ref": "#/$defs/AgentSummary"
+        },
+        "profile": {
+          "description": "The profile it was made from, by name and version.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Its task: the contract and its state.",
+          "$ref": "#/$defs/TaskSummary"
+        },
+        "deliverable": {
+          "description": "What the task must deliver, when it says.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "success_criteria": {
+          "description": "What counts as done.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "budget": {
+          "description": "Its budget's bounds, where it has a budget of its own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "spent": {
+          "description": "What it has spent.",
+          "$ref": "#/$defs/SpendSummary"
+        },
+        "result": {
+          "description": "Its result, once it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentResultSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "profile",
+        "task",
+        "success_criteria",
+        "spent"
+      ]
+    },
+    "BudgetSummary": {
+      "description": "An agent's budget, as a client is shown it: each bound that is set.",
+      "type": "object",
+      "properties": {
+        "max_calls": {
+          "description": "Model calls.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_tool_calls": {
+          "description": "Tool calls.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_input_tokens": {
+          "description": "Input tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "description": "Output tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_cost_micros": {
+          "description": "Cost, in micro-units.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_wall_time_ms": {
+          "description": "Wall time, in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_children": {
+          "description": "Children it may have.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_concurrency": {
+          "description": "Children it may have running at once.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
+    "SpendSummary": {
+      "description": "What an agent has spent, counted from the ledger.",
+      "type": "object",
+      "properties": {
+        "model_calls": {
+          "description": "Model calls.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tool_calls": {
+          "description": "Tool calls.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "input_tokens": {
+          "description": "Input tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "description": "Output tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cost_micros": {
+          "description": "Cost, in micro-units.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "model_calls",
+        "tool_calls",
+        "input_tokens",
+        "output_tokens",
+        "cost_micros"
+      ]
+    },
+    "AgentCancelResult": {
+      "description": "Result of [`Method::AgentCancel`].",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "description": "What became of it.",
+          "$ref": "#/$defs/AgentCancelOutcome"
+        },
+        "status": {
+          "description": "How it ended, when it has.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentResultState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "outcome"
+      ]
+    },
+    "AgentCancelOutcome": {
+      "description": "What became of `agent.cancel`.",
+      "oneOf": [
+        {
+          "description": "It ended `CANCELLED` now, with its result.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "It was running here and has been asked to stop; its result follows\nas events.",
+          "type": "string",
+          "const": "CANCELLING"
+        },
+        {
+          "description": "It had already ended.",
+          "type": "string",
+          "const": "ALREADY_ENDED"
+        }
+      ]
     },
     "ApprovalResolveResult": {
       "description": "Result of [`Method::ApprovalResolve`]: what the answer minted.",

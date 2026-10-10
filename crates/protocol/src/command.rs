@@ -25,11 +25,12 @@ use oath_core::time::Timestamp;
 
 use crate::cursor::EventCursor;
 use crate::dto::{
-    ApprovalAnswer, ArtifactSummary, ConsideredRule, ContextClass, ContextFidelity,
+    AgentCancelOutcome, AgentResultState, AgentResultSummary, AgentSummary, ApprovalAnswer,
+    ArtifactSummary, BudgetSummary, ConsideredRule, ContextClass, ContextFidelity,
     ContextFragmentKind, ContextRole, ContextStanding, CurationDecision, EvidenceRelationKind,
     EvidenceStanding, ExclusionCoverage, MemoryCurator, MemoryCurrency, MemoryKind, MemoryLink,
     MemoryOutcome, MemoryScopeKind, MemoryVeracity, PolicyVerdictSummary, RecallChannelKind,
-    RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, TaskSummary,
+    RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
 use crate::envelope::{Hello, HelloResult};
 
@@ -258,6 +259,8 @@ impl Method {
                 | Self::SessionCancel
                 | Self::SessionResume
                 | Self::TaskInspect
+                | Self::AgentInspect
+                | Self::AgentCancel
                 | Self::ArtifactGet
                 | Self::ApprovalResolve
                 | Self::PolicyExplain
@@ -404,6 +407,56 @@ pub struct TaskInspectResult {
     pub children: Vec<TaskSummary>,
     /// The agent working it, if any.
     pub assigned_agent_id: Option<AgentId>,
+}
+
+/// Parameters for [`Method::AgentInspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentInspectParams {
+    /// The session the agent works in.
+    pub session_id: SessionId,
+    /// Which agent.
+    pub agent_id: AgentId,
+}
+
+/// Result of [`Method::AgentInspect`]: the agent's instance and lineage, its
+/// task's contract and state, its budget and spend, and its result once it
+/// has one. Its working memory is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentInspectResult {
+    /// The agent.
+    pub agent: AgentSummary,
+    /// The profile it was made from, by name and version.
+    pub profile: String,
+    /// Its task: the contract and its state.
+    pub task: TaskSummary,
+    /// What the task must deliver, when it says.
+    pub deliverable: Option<String>,
+    /// What counts as done.
+    pub success_criteria: Vec<String>,
+    /// Its budget's bounds, where it has a budget of its own.
+    pub budget: Option<BudgetSummary>,
+    /// What it has spent.
+    pub spent: SpendSummary,
+    /// Its result, once it has one.
+    pub result: Option<AgentResultSummary>,
+}
+
+/// Parameters for [`Method::AgentCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentCancelParams {
+    /// The session the child works in.
+    pub session_id: SessionId,
+    /// Which child. The root is refused: it ends with its session.
+    pub agent_id: AgentId,
+}
+
+/// Result of [`Method::AgentCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentCancelResult {
+    /// What became of it.
+    pub outcome: AgentCancelOutcome,
+    /// How it ended, when it has.
+    pub status: Option<AgentResultState>,
 }
 
 /// Parameters for [`Method::ArtifactGet`].
@@ -904,6 +957,12 @@ pub enum Request {
     /// See [`ArtifactGetParams`].
     #[serde(rename = "artifact.get")]
     ArtifactGet(ArtifactGetParams),
+    /// See [`AgentInspectParams`].
+    #[serde(rename = "agent.inspect")]
+    AgentInspect(AgentInspectParams),
+    /// See [`AgentCancelParams`].
+    #[serde(rename = "agent.cancel")]
+    AgentCancel(AgentCancelParams),
     /// See [`ApprovalResolveParams`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveParams),
@@ -963,6 +1022,8 @@ impl Request {
             Self::SessionResume(_) => Method::SessionResume,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
+            Self::AgentInspect(_) => Method::AgentInspect,
+            Self::AgentCancel(_) => Method::AgentCancel,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
@@ -1041,6 +1102,12 @@ pub enum Response {
     /// See [`ArtifactGetResult`].
     #[serde(rename = "artifact.get")]
     ArtifactGet(ArtifactGetResult),
+    /// See [`AgentInspectResult`].
+    #[serde(rename = "agent.inspect")]
+    AgentInspect(Box<AgentInspectResult>),
+    /// See [`AgentCancelResult`].
+    #[serde(rename = "agent.cancel")]
+    AgentCancel(AgentCancelResult),
     /// See [`ApprovalResolveResult`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveResult),
@@ -1100,6 +1167,8 @@ impl Response {
             Self::SessionResume => Method::SessionResume,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
+            Self::AgentInspect(_) => Method::AgentInspect,
+            Self::AgentCancel(_) => Method::AgentCancel,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
@@ -1210,6 +1279,14 @@ mod tests {
             }),
             Request::TaskInspect(TaskInspectParams {
                 task_id: TaskId::generate(),
+            }),
+            Request::AgentInspect(AgentInspectParams {
+                session_id: SessionId::generate(),
+                agent_id: AgentId::generate(),
+            }),
+            Request::AgentCancel(AgentCancelParams {
+                session_id: SessionId::generate(),
+                agent_id: AgentId::generate(),
             }),
             Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: ArtifactId::generate(),

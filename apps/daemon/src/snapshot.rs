@@ -32,14 +32,13 @@ use crate::error::{DaemonError, DaemonResult};
 
 /// Build the attach projection for one session.
 ///
-/// List ten things a snapshot carries. This builds the seven that have
-/// something behind them: the session, its root task, the tasks in flight, its
-/// agents, usage, its pending approvals, and the cursor. The other three wait
-/// for what produces them, and the wait is recorded rather than assumed:
-/// processes with the process registry a client may see (they are withheld
-/// today), unread child results with child agents, and the current model route
-/// with the model catalog that would let it be named as anything other than an
-/// opaque id. Pending approvals waited for the approval path, which built.
+/// List ten things a snapshot carries. This builds the eight that have something behind them: the
+/// session, its root task, the tasks in flight, its agents, usage, its pending approvals, the
+/// results of children no turn has joined yet, and the cursor. The other two wait for what produces
+/// them, and the wait is recorded rather than assumed: processes with the process registry a client
+/// may see (they are withheld today), and the current model route with the model catalog that would
+/// let it be named as anything other than an opaque id. Pending approvals waited for the approval
+/// path, which built.
 ///
 /// # Errors
 ///
@@ -78,8 +77,8 @@ pub fn build(
         }
     }
 
-    // Both list the session's agents. The design has one per session, and the
-    // shape is the one child agents will fill.
+    // Both list the session's agents: the root and its children, ended ones
+    // included, with their status and lineage.
     let agents = agent_repo::list_for_session(&reader, session_id)?
         .iter()
         .map(AgentSummary::from_domain)
@@ -111,6 +110,10 @@ pub fn build(
         .map(PendingApproval::from_domain)
         .collect(),
         pending_memory_questions: pending_memory_questions(db, session_id)?,
+        unread_results: oath_runtime::inspect::unread_results(db, events, session_id)?
+            .iter()
+            .map(oath_protocol::dto::AgentResultSummary::from_domain)
+            .collect(),
         cursor,
     })
 }

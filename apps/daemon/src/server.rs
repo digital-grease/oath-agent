@@ -53,7 +53,8 @@ use oath_protocol::command::{
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
-    ArtifactSummary, ConsideredRule, PolicyVerdictSummary, RuleStanding, SessionSummary,
+    AgentCancelOutcome, ArtifactSummary, ConsideredRule, PolicyVerdictSummary, RuleStanding,
+    SessionSummary,
 };
 use oath_protocol::envelope::{
     ClientCapability, EventFrame, HelloResult, ProtocolVersion, ResponseEnvelope, ServerCapability,
@@ -1028,6 +1029,52 @@ impl Daemon {
                 ))
             }
 
+            Request::AgentCancel(params) => {
+                // The person's act, recorded with the principal the host
+                // identified.
+                let by = identified(connection.principal)?;
+                let session_id = params.session_id;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                let runtime = Arc::clone(&self.runtime);
+                // A child running now runs in its session's worker, so the
+                // request reaches it directly; otherwise through the worker,
+                // so it cannot race a resumption of the child it ends.
+                let cancelled = if self.registry.running(session_id).is_some() {
+                    runtime.cancel_agent(by, session_id, params.agent_id).await
+                } else {
+                    let worker = self.registry.worker_for(session_id);
+                    let cancelled = worker
+                        .run_turn(Cancellation::new(), |_| async move {
+                            runtime.cancel_agent(by, session_id, params.agent_id).await
+                        })
+                        .await;
+                    self.registry.release(session_id);
+                    cancelled
+                }?;
+                let (outcome, status) = match cancelled {
+                    oath_runtime::AgentCancellation::Cancelled(status) => {
+                        // The turn waiting on it may move now.
+                        self.resume_in_background(session_id);
+                        (AgentCancelOutcome::Cancelled, Some(status.into()))
+                    }
+                    oath_runtime::AgentCancellation::Cancelling => {
+                        (AgentCancelOutcome::Cancelling, None)
+                    }
+                    oath_runtime::AgentCancellation::AlreadyEnded(status) => {
+                        (AgentCancelOutcome::AlreadyEnded, Some(status.into()))
+                    }
+                };
+                Ok((
+                    Response::AgentCancel(oath_protocol::command::AgentCancelResult {
+                        outcome,
+                        status,
+                    }),
+                    None,
+                ))
+            }
+
             Request::SessionClose(SessionCloseParams { session_id }) => {
                 let by = identified(connection.principal)?;
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
@@ -1089,7 +1136,9 @@ impl Daemon {
                 ))
             }
 
-            inspection @ (Request::ContextInspect(_) | Request::MemoryInspect(_)) => Ok((
+            inspection @ (Request::ContextInspect(_)
+            | Request::MemoryInspect(_)
+            | Request::AgentInspect(_)) => Ok((
                 crate::inspect::answer_inspect_request(
                     &self.db,
                     self.events.as_ref(),
@@ -1996,9 +2045,9 @@ fn explain(explanation: &oath_runtime::host_commands::PolicyExplanation) -> Poli
     }
 }
 
-const fn arrival(method: Method) -> &'static str {
-    match method {
-        Method::AgentInspect | Method::AgentCancel => "a later version",
-        _ => "a later milestone",
-    }
+/// When a declared method this build does not serve arrives. None has a
+/// milestone named yet: served the last that did, `agent.inspect` and
+/// `agent.cancel`.
+const fn arrival(_method: Method) -> &'static str {
+    "a later milestone"
 }

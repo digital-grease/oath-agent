@@ -730,7 +730,7 @@ fn carve(
 }
 
 /// What `events` spent, counted from the ledger.
-pub(crate) fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> TurnSpend {
+pub fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> TurnSpend {
     let mut spend = TurnSpend::default();
     for event in events {
         match &event.payload {

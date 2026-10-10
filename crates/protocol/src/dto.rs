@@ -206,6 +206,186 @@ impl AgentSummary {
     }
 }
 
+/// How a child agent ended, as its result records it (converted status).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AgentResultState {
+    /// Its task completed.
+    Completed,
+    /// It ended without completing its task.
+    Failed,
+    /// It was cancelled.
+    Cancelled,
+    /// Its host stopped while it was working.
+    Lost,
+}
+
+impl From<oath_core::agent::AgentResultStatus> for AgentResultState {
+    fn from(status: oath_core::agent::AgentResultStatus) -> Self {
+        use oath_core::agent::AgentResultStatus as S;
+        match status {
+            S::Completed => Self::Completed,
+            S::Failed => Self::Failed,
+            S::Cancelled => Self::Cancelled,
+            S::Lost => Self::Lost,
+        }
+    }
+}
+
+/// What a finding claims to be (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FindingKind {
+    /// Seen directly.
+    Observation,
+    /// Reasoned from what was seen.
+    Inference,
+    /// A guess not yet tested.
+    Hypothesis,
+}
+
+impl From<oath_core::agent::EpistemicType> for FindingKind {
+    fn from(kind: oath_core::agent::EpistemicType) -> Self {
+        use oath_core::agent::EpistemicType as E;
+        match kind {
+            E::Observation => Self::Observation,
+            E::Inference => Self::Inference,
+            E::Hypothesis => Self::Hypothesis,
+        }
+    }
+}
+
+/// One finding of a child's result, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FindingSummary {
+    /// What it claims.
+    pub claim: String,
+    /// What standing it claims.
+    pub kind: FindingKind,
+    /// How many of its citations resolved.
+    pub evidence: u32,
+    /// How many did not.
+    pub unresolved_evidence: u32,
+}
+
+/// A child agent's result, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentResultSummary {
+    /// The result.
+    pub result_id: oath_core::ids::AgentResultId,
+    /// The child.
+    pub agent_id: AgentId,
+    /// Its task.
+    pub task_id: TaskId,
+    /// How it ended.
+    pub status: AgentResultState,
+    /// What it said.
+    pub summary: String,
+    /// What it found.
+    pub findings: Vec<FindingSummary>,
+    /// What it left open.
+    pub unresolved: Vec<String>,
+    /// The whole result.
+    pub artifact_id: oath_core::ids::ArtifactId,
+    /// When it was recorded.
+    pub created_at: Timestamp,
+}
+
+impl AgentResultSummary {
+    /// Project a domain result for a client.
+    #[must_use]
+    pub fn from_domain(result: &oath_core::agent::AgentResult) -> Self {
+        Self {
+            result_id: result.id,
+            agent_id: result.agent_id,
+            task_id: result.task_id,
+            status: result.status.into(),
+            summary: result.summary.clone(),
+            findings: result
+                .findings
+                .iter()
+                .map(|finding| FindingSummary {
+                    claim: finding.claim.clone(),
+                    kind: finding.epistemic_type.into(),
+                    evidence: u32::try_from(finding.evidence_refs.len()).unwrap_or(u32::MAX),
+                    unresolved_evidence: finding.unresolved_evidence,
+                })
+                .collect(),
+            unresolved: result.unresolved.clone(),
+            artifact_id: result.artifact_id,
+            created_at: result.created_at,
+        }
+    }
+}
+
+/// An agent's budget, as a client is shown it: each bound that is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BudgetSummary {
+    /// Model calls.
+    pub max_calls: Option<u64>,
+    /// Tool calls.
+    pub max_tool_calls: Option<u64>,
+    /// Input tokens.
+    pub max_input_tokens: Option<u64>,
+    /// Output tokens.
+    pub max_output_tokens: Option<u64>,
+    /// Cost, in micro-units.
+    pub max_cost_micros: Option<u64>,
+    /// Wall time, in milliseconds.
+    pub max_wall_time_ms: Option<u64>,
+    /// Children it may have.
+    pub max_children: Option<u32>,
+    /// Children it may have running at once.
+    pub max_concurrency: Option<u32>,
+}
+
+impl BudgetSummary {
+    /// Project a domain budget's limits for a client.
+    #[must_use]
+    pub const fn from_domain(limits: &oath_core::budget::ResourceLimits) -> Self {
+        Self {
+            max_calls: limits.max_calls,
+            max_tool_calls: limits.max_tool_calls,
+            max_input_tokens: limits.max_input_tokens,
+            max_output_tokens: limits.max_output_tokens,
+            max_cost_micros: limits.max_cost_micros,
+            max_wall_time_ms: limits.max_wall_time_ms,
+            max_children: limits.max_children,
+            max_concurrency: limits.max_concurrency,
+        }
+    }
+}
+
+/// What an agent has spent, counted from the ledger.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct SpendSummary {
+    /// Model calls.
+    pub model_calls: u64,
+    /// Tool calls.
+    pub tool_calls: u64,
+    /// Input tokens.
+    pub input_tokens: u64,
+    /// Output tokens.
+    pub output_tokens: u64,
+    /// Cost, in micro-units.
+    pub cost_micros: u64,
+}
+
+/// What became of `agent.cancel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AgentCancelOutcome {
+    /// It ended `CANCELLED` now, with its result.
+    Cancelled,
+    /// It was running here and has been asked to stop; its result follows
+    /// as events.
+    Cancelling,
+    /// It had already ended.
+    AlreadyEnded,
+}
+
 /// A session as a client sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionSummary {
@@ -340,6 +520,9 @@ pub struct SessionSnapshot {
     /// first: what a client answers with `memory.answer_scope`.
     #[serde(default)]
     pub pending_memory_questions: Vec<PendingMemoryQuestion>,
+    /// The results of children no turn has joined yet, oldest first.
+    #[serde(default)]
+    pub unread_results: Vec<AgentResultSummary>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -1174,6 +1357,7 @@ mod tests {
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();

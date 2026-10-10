@@ -174,6 +174,36 @@ enum Command {
     /// Explain what a model was given, and why.
     #[command(subcommand)]
     Context(ContextCommand),
+
+    /// Inspect a session's agents, and cancel a child.
+    #[command(subcommand)]
+    Agent(AgentCommand),
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum AgentCommand {
+    /// An agent's task, budget, what it has spent, and its result.
+    Show {
+        /// The session it works in.
+        session: SessionId,
+        /// The agent.
+        agent: oath_core::ids::AgentId,
+    },
+    /// Cancel a child agent. The root ends with its session.
+    ///
+    /// A child waiting on an approval, or not yet run, ends now, and the
+    /// turn that waits on it can be resumed; through a daemon, one running
+    /// is asked to stop, and its parent resumes on its own.
+    Cancel {
+        /// The session it works in.
+        session: SessionId,
+        /// The child.
+        agent: oath_core::ids::AgentId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
 }
 
 /// Which manifest to explain: the session's latest, a turn's last, or one.
@@ -1055,6 +1085,74 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Agent(AgentCommand::Show { session, agent }) => {
+            let request = Request::AgentInspect(oath_protocol::command::AgentInspectParams {
+                session_id: *session,
+                agent_id: *agent,
+            });
+            print_inspection(&inspect(cli, &remote, request)?, None);
+            Ok(())
+        }
+
+        Command::Agent(AgentCommand::Cancel {
+            session,
+            agent,
+            run,
+        }) => {
+            let (session_id, agent_id) = (*session, *agent);
+            let word = |value: &dyn erased_serialize::Word| value.word();
+            let (outcome, status) = match &remote {
+                Some(endpoint) => {
+                    match block_on_client(endpoint, |client| async move {
+                        client
+                            .call(Request::AgentCancel(
+                                oath_protocol::command::AgentCancelParams {
+                                    session_id,
+                                    agent_id,
+                                },
+                            ))
+                            .await
+                    })? {
+                        Response::AgentCancel(result) => {
+                            (word(&result.outcome), result.status.map(|s| word(&s)))
+                        }
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let runtime = build_runtime(cli, run)?;
+                    match block_on(runtime.cancel_agent(
+                        oath_core::principal::LOCAL_USER,
+                        session_id,
+                        agent_id,
+                    ))? {
+                        oath_runtime::AgentCancellation::Cancelled(s) => {
+                            ("CANCELLED".to_owned(), Some(word(&s)))
+                        }
+                        oath_runtime::AgentCancellation::Cancelling => {
+                            ("CANCELLING".to_owned(), None)
+                        }
+                        oath_runtime::AgentCancellation::AlreadyEnded(s) => {
+                            ("ALREADY_ENDED".to_owned(), Some(word(&s)))
+                        }
+                    }
+                }
+            };
+            match status {
+                Some(status) => println!("{outcome}: agent {agent_id} ended {status}"),
+                None => println!("{outcome}: agent {agent_id} has been asked to stop"),
+            }
+            if outcome == "CANCELLED" && remote.is_none() {
+                println!("resume its parent with: oath session resume {session_id}");
+            }
+            Ok(())
+        }
+
         Command::Context(command) => {
             let (target, why) = match command {
                 ContextCommand::Show { target } => (target, ContextView::Show),
@@ -1397,6 +1495,32 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             for request in &pending {
                 print_pending(&oath_protocol::dto::PendingApproval::from_domain(request));
             }
+            // Its children, and what they returned that no turn has read.
+            let reader = db.reader().map_err(CliError::Store)?;
+            for agent in oath_store::repository::agent::list_for_session(&reader, *session)
+                .map_err(CliError::Store)?
+                .iter()
+                .filter(|agent| agent.lineage.depth > 0)
+            {
+                println!(
+                    "child     {} {}",
+                    agent.id,
+                    erased_serialize::Word::word(&agent.status)
+                );
+            }
+            drop(reader);
+            let events = SqliteEventStore::new(
+                Arc::clone(&db),
+                Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+            );
+            for unread in oath_runtime::inspect::unread_results(&db, &events, *session)
+                .map_err(CliError::Runtime)?
+            {
+                println!("unread    agent {}", unread.agent_id);
+                print_agent_result(&oath_protocol::dto::AgentResultSummary::from_domain(
+                    &unread,
+                ));
+            }
             Ok(())
         }
 
@@ -1598,6 +1722,10 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     for pending in &snapshot.pending_approvals {
         print_pending(pending);
+    }
+    for unread in &snapshot.unread_results {
+        println!("unread    agent {}", unread.agent_id);
+        print_agent_result(unread);
     }
     println!(
         "usage     {} in / {} out over {} invocation(s){}",
@@ -2222,8 +2350,69 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
                 }
             }
         }
+        Response::AgentInspect(result) => {
+            let agent = &result.agent;
+            println!("agent     {}", agent.agent_id);
+            println!("profile   {}", result.profile);
+            println!("status    {}", word(&agent.status));
+            match agent.parent_agent_id {
+                Some(parent) => println!("parent    {parent} (depth {})", agent.depth),
+                None => println!("parent    none (the root)"),
+            }
+            println!("task      {}", result.task.task_id);
+            println!("objective {}", result.task.objective);
+            println!("progress  {}", word(&result.task.status));
+            if let Some(deliverable) = &result.deliverable {
+                println!("deliver   {deliverable}");
+            }
+            for criterion in &result.success_criteria {
+                println!("criterion {criterion}");
+            }
+            if let Some(budget) = &result.budget {
+                let bound = |b: Option<u64>| b.map_or_else(|| "-".to_owned(), |b| b.to_string());
+                println!(
+                    "budget    {} call(s), {} tool call(s), {} ms",
+                    bound(budget.max_calls),
+                    bound(budget.max_tool_calls),
+                    bound(budget.max_wall_time_ms)
+                );
+            }
+            let spent = &result.spent;
+            println!(
+                "spent     {} call(s), {} tool call(s), {} in / {} out",
+                spent.model_calls, spent.tool_calls, spent.input_tokens, spent.output_tokens
+            );
+            match &result.result {
+                Some(ended) => print_agent_result(ended),
+                None => println!("result    none yet"),
+            }
+        }
         other => println!("{other:?}"),
     }
+}
+
+/// A child's result, as `agent show` and `session show` print it.
+fn print_agent_result(result: &oath_protocol::dto::AgentResultSummary) {
+    let word = |value: &dyn erased_serialize::Word| value.word();
+    println!(
+        "result    {} {}: {}",
+        result.result_id,
+        word(&result.status),
+        result.summary
+    );
+    for finding in &result.findings {
+        println!(
+            "finding   {}: {} ({} cited, {} unresolved)",
+            word(&finding.kind),
+            finding.claim,
+            finding.evidence,
+            finding.unresolved_evidence
+        );
+    }
+    for open in &result.unresolved {
+        println!("open      {open}");
+    }
+    println!("whole     artifact {}", result.artifact_id);
 }
 
 fn print_memory_line(memory: &oath_protocol::command::MemoryView) {

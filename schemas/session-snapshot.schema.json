@@ -64,6 +64,14 @@
       },
       "default": []
     },
+    "unread_results": {
+      "description": "The results of children no turn has joined yet, oldest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AgentResultSummary"
+      },
+      "default": []
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -548,6 +556,152 @@
       "description": "Opaque durable identifier of the form `mquestion_<uuid>`.",
       "type": "string",
       "pattern": "^mquestion_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "AgentResultSummary": {
+      "description": "A child agent's result, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "result_id": {
+          "description": "The result.",
+          "$ref": "#/$defs/AgentResultId"
+        },
+        "agent_id": {
+          "description": "The child.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "task_id": {
+          "description": "Its task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "status": {
+          "description": "How it ended.",
+          "$ref": "#/$defs/AgentResultState"
+        },
+        "summary": {
+          "description": "What it said.",
+          "type": "string"
+        },
+        "findings": {
+          "description": "What it found.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FindingSummary"
+          }
+        },
+        "unresolved": {
+          "description": "What it left open.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "artifact_id": {
+          "description": "The whole result.",
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "created_at": {
+          "description": "When it was recorded.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "result_id",
+        "agent_id",
+        "task_id",
+        "status",
+        "summary",
+        "findings",
+        "unresolved",
+        "artifact_id",
+        "created_at"
+      ]
+    },
+    "AgentResultId": {
+      "description": "Opaque durable identifier of the form `result_<uuid>`.",
+      "type": "string",
+      "pattern": "^result_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "AgentResultState": {
+      "description": "How a child agent ended, as its result records it (converted status).",
+      "oneOf": [
+        {
+          "description": "Its task completed.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "It ended without completing its task.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "It was cancelled.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Its host stopped while it was working.",
+          "type": "string",
+          "const": "LOST"
+        }
+      ]
+    },
+    "FindingSummary": {
+      "description": "One finding of a child's result, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "claim": {
+          "description": "What it claims.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "What standing it claims.",
+          "$ref": "#/$defs/FindingKind"
+        },
+        "evidence": {
+          "description": "How many of its citations resolved.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unresolved_evidence": {
+          "description": "How many did not.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "claim",
+        "kind",
+        "evidence",
+        "unresolved_evidence"
+      ]
+    },
+    "FindingKind": {
+      "description": "What a finding claims to be (converted).",
+      "oneOf": [
+        {
+          "description": "Seen directly.",
+          "type": "string",
+          "const": "OBSERVATION"
+        },
+        {
+          "description": "Reasoned from what was seen.",
+          "type": "string",
+          "const": "INFERENCE"
+        },
+        {
+          "description": "A guess not yet tested.",
+          "type": "string",
+          "const": "HYPOTHESIS"
+        }
+      ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
