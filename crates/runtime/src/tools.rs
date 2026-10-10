@@ -144,6 +144,12 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
         crate::memory::MemoryHost,
     )>,
+    /// Delegation's authority and the host that admits children, when this
+    /// agent may have them.
+    agents: Option<(
+        Arc<dyn oath_execution::capability::agents::AgentsCapability>,
+        crate::agents::AgentHost,
+    )>,
 }
 
 impl ToolCatalog {
@@ -161,7 +167,67 @@ impl ToolCatalog {
             output: None,
             history: None,
             memory: None,
+            agents: None,
         }
+    }
+
+    /// The same catalogue, with `agents.delegate`, authorized by `capability`
+    /// and admitted by `host`.
+    #[must_use]
+    pub fn with_agents(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::agents::AgentsCapability>,
+        host: crate::agents::AgentHost,
+    ) -> Self {
+        self.agents = Some((capability, host));
+        self
+    }
+
+    /// Whether this catalogue offers delegation.
+    #[must_use]
+    pub const fn offers_agents(&self) -> bool {
+        self.agents.is_some()
+    }
+
+    /// `agents.delegate`'s descriptor.
+    #[must_use]
+    pub fn agent_descriptors() -> Vec<ToolDescriptor> {
+        vec![ToolDescriptor {
+            name: "agents.delegate".into(),
+            description: "Hand a typed task to a child agent that works in a read-only snapshot \
+                          of the workspace with its own context and budget, and reports a \
+                          structured result. Returns the child's id at once; wait for its result \
+                          with agents.join."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object", "required": ["profile", "objective"], "additionalProperties": false,
+                "properties": {
+                    "profile": { "type": "string", "enum": [crate::agents::EXPLORER] },
+                    "objective": { "type": "string" },
+                    "deliverable": { "type": "string" },
+                    "success_criteria": { "type": "array", "items": { "type": "string" } },
+                    "constraints": { "type": "array", "items": { "type": "string" },
+                                     "description": "Ids of this task's active constraints to bind the child by." },
+                    "files": { "type": "array", "items": { "type": "string" },
+                               "description": "Workspace paths to offer the child." },
+                    "artifacts": { "type": "array", "items": { "type": "string" } },
+                    "capabilities": { "type": "array", "items": { "type": "string" },
+                                      "description": "Defaults to the profile's ceiling." },
+                    "budget": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "max_calls": { "type": "integer", "minimum": 1 },
+                            "max_tool_calls": { "type": "integer", "minimum": 0 },
+                            "max_input_tokens": { "type": "integer", "minimum": 0 },
+                            "max_output_tokens": { "type": "integer", "minimum": 0 },
+                            "max_wall_time_ms": { "type": "integer", "minimum": 1 }
+                        }
+                    },
+                    "result_schema": { "type": "object",
+                                       "description": "JSON Schema for task-specific fields the child returns under `details`." }
+                }
+            }),
+        }]
     }
 
     /// The same catalogue, with the `history.*` tools, authorized by
@@ -641,104 +707,118 @@ impl ToolCatalog {
         context: &CapabilityContext,
         call: &ToolCall,
     ) -> Result<PreparedCall, Box<ToolOutcome>> {
-        let decided: Result<(Authorization, PreparedRequest), CapabilityError> =
-            match call.name.as_str() {
-                "inspect.file" => parse(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.filesystem.authorize_read(context)?,
-                        PreparedRequest::Read(request),
-                    ))
-                }),
-                "inspect.search" => parse(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.filesystem.authorize_read(context)?,
-                        PreparedRequest::Search(request),
-                    ))
-                }),
-                "patch" => parse::<PatchRequest>(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.filesystem.authorize_patch(context, &request)?,
-                        PreparedRequest::Patch(request),
-                    ))
-                }),
-                "exec" => parse(&call.arguments).and_then(|request| {
+        let decided: Result<(Authorization, PreparedRequest), CapabilityError> = match call
+            .name
+            .as_str()
+        {
+            "inspect.file" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.filesystem.authorize_read(context)?,
+                    PreparedRequest::Read(request),
+                ))
+            }),
+            "inspect.search" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.filesystem.authorize_read(context)?,
+                    PreparedRequest::Search(request),
+                ))
+            }),
+            "patch" => parse::<PatchRequest>(&call.arguments).and_then(|request| {
+                Ok((
+                    self.filesystem.authorize_patch(context, &request)?,
+                    PreparedRequest::Patch(request),
+                ))
+            }),
+            "exec" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.process.authorize_exec(context)?,
+                    PreparedRequest::Exec(request),
+                ))
+            }),
+            "process.start" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.process.authorize_start(context)?,
+                    PreparedRequest::Start(request),
+                ))
+            }),
+            "process.read" | "process.stdin" | "process.signal" | "process.stop"
+            | "process.status" => control(&call.name, &call.arguments).and_then(|control| {
+                Ok((
+                    self.process.authorize_control(context, &control)?,
+                    PreparedRequest::Control(control),
+                ))
+            }),
+            "artifact.read" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.artifacts.authorize_read(context)?,
+                    PreparedRequest::ArtifactRead(request),
+                ))
+            }),
+            "artifact.search" => parse(&call.arguments).and_then(|request| {
+                Ok((
+                    self.artifacts.authorize_read(context)?,
+                    PreparedRequest::ArtifactSearch(request),
+                ))
+            }),
+            // Running Python is running a process.
+            "python.execute" => parse::<PythonRequest>(&call.arguments)
+                .and_then(PythonRequest::checked)
+                .and_then(|request| {
                     Ok((
                         self.process.authorize_exec(context)?,
-                        PreparedRequest::Exec(request),
+                        PreparedRequest::Python(request),
                     ))
                 }),
-                "process.start" => parse(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.process.authorize_start(context)?,
-                        PreparedRequest::Start(request),
-                    ))
-                }),
-                "process.read" | "process.stdin" | "process.signal" | "process.stop"
-                | "process.status" => control(&call.name, &call.arguments).and_then(|control| {
-                    Ok((
-                        self.process.authorize_control(context, &control)?,
-                        PreparedRequest::Control(control),
-                    ))
-                }),
-                "artifact.read" => parse(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.artifacts.authorize_read(context)?,
-                        PreparedRequest::ArtifactRead(request),
-                    ))
-                }),
-                "artifact.search" => parse(&call.arguments).and_then(|request| {
-                    Ok((
-                        self.artifacts.authorize_read(context)?,
-                        PreparedRequest::ArtifactSearch(request),
-                    ))
-                }),
-                // Running Python is running a process.
-                "python.execute" => parse::<PythonRequest>(&call.arguments)
-                    .and_then(PythonRequest::checked)
+            "agents.delegate" => match &self.agents {
+                Some((capability, _)) => parse::<crate::agents::DelegateRequest>(&call.arguments)
                     .and_then(|request| {
                         Ok((
-                            self.process.authorize_exec(context)?,
-                            PreparedRequest::Python(request),
+                            capability.authorize_spawn(context)?,
+                            PreparedRequest::Delegate(Box::new(request)),
                         ))
                     }),
-                name if name.starts_with("history.") => {
-                    match (
-                        &self.history,
-                        crate::history_tools::HistoryToolRequest::parse(name, &call.arguments),
-                    ) {
-                        (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
-                            Ok((
-                                capability.authorize_read(context)?,
-                                PreparedRequest::History(request),
-                            ))
-                        }),
-                        _ => Err(CapabilityError::UnsupportedOperation {
-                            detail: format!("`{name}` is not a tool this host offers"),
-                        }),
-                    }
-                }
-                name if name.starts_with("memory.") => {
-                    match (
-                        &self.memory,
-                        crate::memory_tools::MemoryToolRequest::parse(name, &call.arguments),
-                    ) {
-                        (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
-                            let authorization = if request.proposes() {
-                                capability.authorize_propose(context)?
-                            } else {
-                                capability.authorize_read(context)?
-                            };
-                            Ok((authorization, PreparedRequest::Memory(request)))
-                        }),
-                        _ => Err(CapabilityError::UnsupportedOperation {
-                            detail: format!("`{name}` is not a tool this host offers"),
-                        }),
-                    }
-                }
-                other => Err(CapabilityError::UnsupportedOperation {
-                    detail: format!("`{other}` is not a tool this build offers"),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent cannot delegate".to_owned(),
                 }),
-            };
+            },
+            name if name.starts_with("history.") => {
+                match (
+                    &self.history,
+                    crate::history_tools::HistoryToolRequest::parse(name, &call.arguments),
+                ) {
+                    (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
+                        Ok((
+                            capability.authorize_read(context)?,
+                            PreparedRequest::History(request),
+                        ))
+                    }),
+                    _ => Err(CapabilityError::UnsupportedOperation {
+                        detail: format!("`{name}` is not a tool this host offers"),
+                    }),
+                }
+            }
+            name if name.starts_with("memory.") => {
+                match (
+                    &self.memory,
+                    crate::memory_tools::MemoryToolRequest::parse(name, &call.arguments),
+                ) {
+                    (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
+                        let authorization = if request.proposes() {
+                            capability.authorize_propose(context)?
+                        } else {
+                            capability.authorize_read(context)?
+                        };
+                        Ok((authorization, PreparedRequest::Memory(request)))
+                    }),
+                    _ => Err(CapabilityError::UnsupportedOperation {
+                        detail: format!("`{name}` is not a tool this host offers"),
+                    }),
+                }
+            }
+            other => Err(CapabilityError::UnsupportedOperation {
+                detail: format!("`{other}` is not a tool this build offers"),
+            }),
+        };
         match decided {
             Ok((authorization, request)) => Ok(PreparedCall {
                 operation_id,
@@ -1014,6 +1094,23 @@ impl ToolCatalog {
                     detail: "this host keeps no memory".to_owned(),
                 }),
             },
+            PreparedRequest::Delegate(request) => match &self.agents {
+                Some((_, host)) => {
+                    let admitted = host.delegate(&authorization, &request)?;
+                    Ok(Success::text(format!(
+                        "admitted child agent {} for task {}; it works in a read-only snapshot \
+                         and reports a structured result. Wait for it with agents.join.",
+                        admitted.agent_id, admitted.task_id
+                    ))
+                    .with_value(&serde_json::json!({
+                        "agent_id": admitted.agent_id,
+                        "task_id": admitted.task_id,
+                    })))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent cannot delegate".to_owned(),
+                }),
+            },
             PreparedRequest::History(request) => match &self.history {
                 Some((_, history)) => history
                     .run_tool(&authorization, &request)
@@ -1230,6 +1327,7 @@ enum PreparedRequest {
     Python(PythonRequest),
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
+    Delegate(Box<crate::agents::DelegateRequest>),
 }
 
 /// The outcome of a call that could not complete.

@@ -1,0 +1,94 @@
+//! Delegation's authority.
+//!
+//! `agents.spawn` authorizes the model's `agents.delegate` and `agents.join`,
+//! and `agents.cancel` authorizes `agents.cancel`; each reaches only the
+//! caller's own children. What a child may hold is decided apart from this,
+//! by deriving its grants from its parent's ([`crate::delegation`]): holding
+//! `agents.spawn` lets an agent ask for a child, never gives the child
+//! anything. The work of admitting, running and joining is the runtime's; the
+//! authority is decided here, through the broker every other capability goes
+//! through.
+
+use std::sync::Arc;
+
+use oath_core::capability::Capability;
+
+use super::{Authorization, CapabilityContext};
+use crate::broker::CapabilityBroker;
+use crate::error::CapabilityResult;
+
+/// The capability that delegates to a child and joins it.
+#[must_use]
+pub fn spawn_capability() -> Capability {
+    "agents.spawn"
+        .parse()
+        .expect("agents.spawn is a valid capability")
+}
+
+/// The capability that cancels a child.
+#[must_use]
+pub fn cancel_capability() -> Capability {
+    "agents.cancel"
+        .parse()
+        .expect("agents.cancel is a valid capability")
+}
+
+/// Deciding delegation's authority, behind the broker.
+pub trait AgentsCapability: Send + Sync + std::fmt::Debug {
+    /// Authorize delegating to, or joining, a child (`agents.spawn`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_spawn(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize cancelling a child (`agents.cancel`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+}
+
+/// Refuse unless `authorization` covers delegating: what the runtime checks
+/// again before it admits a child.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_spawn(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[spawn_capability()])
+}
+
+/// Refuse unless `authorization` covers cancelling a child.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_cancel(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[cancel_capability()])
+}
+
+/// The broker's decision, and nothing else: the agents are the runtime's.
+#[derive(Debug)]
+pub struct BrokeredAgents {
+    broker: Arc<dyn CapabilityBroker>,
+}
+
+impl BrokeredAgents {
+    /// Deciding through `broker`.
+    #[must_use]
+    pub fn new(broker: Arc<dyn CapabilityBroker>) -> Self {
+        Self { broker }
+    }
+}
+
+impl AgentsCapability for BrokeredAgents {
+    fn authorize_spawn(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[spawn_capability()])
+    }
+
+    fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[cancel_capability()])
+    }
+}

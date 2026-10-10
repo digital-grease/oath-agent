@@ -96,6 +96,9 @@ impl SupportedCapabilities {
             "memory.propose",
             // Paging a session's own history in.
             "history.read",
+            // Delegating to, joining and cancelling a child agent.
+            "agents.spawn",
+            "agents.cancel",
         ])
     }
 

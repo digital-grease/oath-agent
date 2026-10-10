@@ -94,12 +94,16 @@ impl HarnessAction {
     /// runs Python is the host's to say, and the loop says it.
     #[must_use]
     pub const fn is_available(&self) -> bool {
+        // Every action is available in this build; whether a host offers
+        // Python, memory or delegation is the host's to say, and the loop says
+        // it.
         matches!(
             self,
             Self::DirectToolCall(_)
                 | Self::PythonExecutionRequest(_)
                 | Self::TaskStateProposal(_)
                 | Self::MemoryProposal(_)
+                | Self::AgentDelegationRequest(_)
         )
     }
 
@@ -110,8 +114,8 @@ impl HarnessAction {
             Self::DirectToolCall(_)
             | Self::PythonExecutionRequest(_)
             | Self::TaskStateProposal(_)
-            | Self::MemoryProposal(_) => None,
-            Self::AgentDelegationRequest(_) => Some("a later version, child agents"),
+            | Self::MemoryProposal(_)
+            | Self::AgentDelegationRequest(_) => None,
         }
     }
 }
@@ -356,18 +360,14 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_actions_are_interpreted_rather_than_ignored() {
-        // The interpretation layer is; the subsystems are not. A model calling
-        // `agents.delegate` gets told the tool is unavailable, which is a
-        // different thing from having its call misread.
+    fn every_harness_action_is_interpreted_and_available_in_this_build() {
+        // The interpretation layer is. Delivered child agents:
+        // `agents.delegate` is its own action and available; whether a host
+        // offers it is the host's to say.
         let delegate = interpret_call(&call("agents.delegate"));
-        assert!(!delegate.is_available());
-        assert!(
-            delegate
-                .awaited_milestone()
-                .unwrap()
-                .contains("child agents")
-        );
+        assert!(matches!(delegate, HarnessAction::AgentDelegationRequest(_)));
+        assert!(delegate.is_available());
+        assert!(delegate.awaited_milestone().is_none());
 
         // Delivered native memory: `memory.propose` is its own action, and
         // available.

@@ -93,6 +93,10 @@ pub struct RuntimeConfig {
     /// directory. `None` for a runtime that runs no Python: a `python.execute`
     /// then fails, saying so.
     pub python_data_dir: Option<PathBuf>,
+    /// Where workspace views are made, the host's state directory. `None` for a
+    /// runtime that makes none: an agent then cannot delegate, since a child
+    /// works in a snapshot view.
+    pub state_dir: Option<PathBuf>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -140,6 +144,7 @@ impl RuntimeConfig {
             limits: TurnLimits::default(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             python_data_dir: None,
+            state_dir: None,
             embedding: None,
             curator: None,
         }
@@ -156,6 +161,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_embedding(mut self, source: EmbeddingConfig) -> Self {
         self.embedding = Some(source);
+        self
+    }
+
+    /// Make workspace views under `state_dir`, so an agent can delegate.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
         self
     }
 
@@ -243,6 +255,9 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         "memory.read",
         "memory.propose",
         "history.read",
+        // Delegating to, joining and cancelling a child agent.
+        "agents.spawn",
+        "agents.cancel",
     ]
 }
 
@@ -298,9 +313,9 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 12);
-        // Every namespace the tools reach, and nothing else: no network, no
-        // secrets, no agents.
+        assert_eq!(config.granted_capabilities.len(), 14);
+        // Every namespace the tools reach, and nothing else: no network and
+        // no secrets. Agents, to delegate, join and cancel.
         for capability in &config.granted_capabilities {
             assert!(matches!(
                 capability.namespace(),
@@ -309,6 +324,7 @@ mod tests {
                     | oath_core::capability::CapabilityNamespace::Artifact
                     | oath_core::capability::CapabilityNamespace::Memory
                     | oath_core::capability::CapabilityNamespace::History
+                    | oath_core::capability::CapabilityNamespace::Agents
             ));
         }
         // Of memory, only reading and proposing: curating, pinning, deleting

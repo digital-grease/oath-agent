@@ -1315,11 +1315,14 @@ impl TurnRunner<'_> {
                 HarnessAction::DirectToolCall(call)
                 | HarnessAction::PythonExecutionRequest(call)
                 | HarnessAction::MemoryProposal(call)
+                | HarnessAction::AgentDelegationRequest(call)
                     if matches!(action, HarnessAction::DirectToolCall(_))
                         || (matches!(action, HarnessAction::PythonExecutionRequest(_))
                             && self.python.is_some())
                         || (matches!(action, HarnessAction::MemoryProposal(_))
-                            && self.memory.is_some()) =>
+                            && self.memory.is_some())
+                        || (matches!(action, HarnessAction::AgentDelegationRequest(_))
+                            && self.catalog.offers_agents()) =>
                 {
                     // A Python execution is one tool call against the budget,
                     // whatever host calls it makes. **Provisional**: its host
@@ -1373,6 +1376,12 @@ impl TurnRunner<'_> {
                         None if matches!(unavailable, HarnessAction::MemoryProposal(_)) => {
                             format!(
                                 "`{}` is not available: this host keeps no memory",
+                                call.name
+                            )
+                        }
+                        None if matches!(unavailable, HarnessAction::AgentDelegationRequest(_)) => {
+                            format!(
+                                "`{}` is not available: this agent cannot delegate",
                                 call.name
                             )
                         }
@@ -1605,6 +1614,9 @@ impl TurnRunner<'_> {
         }
         if self.catalog.offers_history() {
             tools.extend(crate::history_tools::descriptors());
+        }
+        if self.catalog.offers_agents() {
+            tools.extend(ToolCatalog::agent_descriptors());
         }
         tools
     }

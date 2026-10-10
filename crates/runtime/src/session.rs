@@ -366,6 +366,8 @@ pub struct InProcessSessionRuntime {
     python: Option<crate::kernels::PythonHost>,
     /// Native memory's host side.
     memory: crate::memory::MemoryHost,
+    /// Where a child's snapshot view is made, when the host makes views.
+    workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
 }
@@ -642,6 +644,21 @@ impl InProcessSessionRuntime {
         if let Some(curator) = curator {
             memory = memory.with_curator(curator);
         }
+        let workspaces = config
+            .state_dir
+            .as_ref()
+            .map(|dir| {
+                oath_execution::isolation::WorkspaceService::new(
+                    Arc::clone(&db),
+                    Arc::clone(&writer),
+                    Arc::clone(&artifacts),
+                    Arc::clone(&clock),
+                    dir,
+                )
+                .map(Arc::new)
+                .map_err(oath_execution::isolation::WorkspaceError::from)
+            })
+            .transpose()?;
         let mut built = Self {
             db,
             writer,
@@ -653,6 +670,7 @@ impl InProcessSessionRuntime {
             supervisor,
             python: None,
             memory,
+            workspaces,
             config,
             policy_warnings,
         };
@@ -855,7 +873,7 @@ impl InProcessSessionRuntime {
             Vec::new(),
             SupportedCapabilities::this_build(),
         ));
-        Ok(ToolCatalog::new(
+        let catalog = ToolCatalog::new(
             Arc::new(LocalFilesystem::new(
                 self.workspace_root.clone(),
                 broker.clone(),
@@ -883,10 +901,33 @@ impl InProcessSessionRuntime {
         )
         .with_memory(
             Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
-                broker,
+                broker.clone(),
             )),
             self.memory.clone(),
-        ))
+        );
+        // An agent may delegate where the host makes views.
+        Ok(match &self.workspaces {
+            Some(workspaces) => catalog.with_agents(
+                Arc::new(oath_execution::capability::agents::BrokeredAgents::new(
+                    broker,
+                )),
+                crate::agents::AgentHost::new(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.writer),
+                    Arc::new(SqliteEventStore::from_writer(&self.writer)),
+                    Arc::clone(&self.clock),
+                    Arc::clone(workspaces),
+                    self.router
+                        .registry()
+                        .deployments()
+                        .iter()
+                        .map(|entry| Arc::clone(&entry.adapter))
+                        .collect(),
+                    self.config.limits.root_budget(),
+                ),
+            ),
+            None => catalog,
+        })
     }
 
     /// The ledger reader this runtime uses.

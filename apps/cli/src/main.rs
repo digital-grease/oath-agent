@@ -1453,8 +1453,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => default_endpoint(cli)?,
             };
             // Python's runtime lives beside the host's other state.
+            // Views for child agents live under the same directory, which
+            // workspace recovery reads at start.
             let mut runtime = runtime_config(&run.workspace, required_model(run)?, &run.allow)?
-                .with_python(&data_dir);
+                .with_python(&data_dir)
+                .with_state_dir(&data_dir);
             if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
                 runtime = runtime.with_embedding(embedding);
             }
@@ -1872,7 +1875,9 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     let model = model_source(run)?.unwrap_or(ModelSource::Scripted {
         script: "{\"turns\":[]}".to_owned(),
     });
-    let mut config = runtime_config(&run.workspace, model, &run.allow)?.with_python(&data_dir);
+    let mut config = runtime_config(&run.workspace, model, &run.allow)?
+        .with_python(&data_dir)
+        .with_state_dir(&data_dir);
     if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
         config = config.with_embedding(embedding);
     }
