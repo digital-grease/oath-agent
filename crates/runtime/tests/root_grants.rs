@@ -95,8 +95,8 @@ fn names(grants: &[CapabilityGrant]) -> Vec<String> {
 
 // From the session's start the root's grants are records, one per configured
 // capability, issued by the host's configuration with the session lifetime and
-// its workspace as scope; the read capabilities, with `memory.propose`, are
-// delegable one level down, and nothing else is.
+// its workspace as scope; the read capabilities, with `memory.propose` and
+// `memory.note`, are delegable one level down, and nothing else is.
 #[tokio::test]
 async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
     let lab = Lab::new();
@@ -121,7 +121,12 @@ async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
         assert!(matches!(g.resource_scope, ResourceScope::Workspace { .. }));
         let read = matches!(
             g.capability.to_string().as_str(),
-            "filesystem.read" | "artifact.read" | "memory.read" | "history.read" | "memory.propose"
+            "filesystem.read"
+                | "artifact.read"
+                | "memory.read"
+                | "history.read"
+                | "memory.propose"
+                | "memory.note"
         );
         assert_eq!(
             g.delegation_policy,

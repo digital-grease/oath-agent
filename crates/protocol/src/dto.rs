@@ -540,6 +540,8 @@ pub enum ContextRole {
     Transcript,
     /// `AgentResult`.
     AgentResult,
+    /// `WorkingMemory`.
+    WorkingMemory,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -557,6 +559,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::ToolObservation => Self::ToolObservation,
             oath_core::context::SemanticRole::Transcript => Self::Transcript,
             oath_core::context::SemanticRole::AgentResult => Self::AgentResult,
+            oath_core::context::SemanticRole::WorkingMemory => Self::WorkingMemory,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",

@@ -494,6 +494,19 @@ impl MemoryHost {
             });
         }
         let reader = self.db().reader()?;
+        // A working-memory note is never evidence: an agent's own tentative
+        // words cannot become the support for a memory.
+        for cited in &propose.cites {
+            let note = oath_store::repository::operation::get(&reader, *cited)?
+                .is_some_and(|operation| operation.kind == "memory.note");
+            if note {
+                return Err(CapabilityError::InvalidArguments {
+                    detail: format!(
+                        "operation {cited} wrote a working-memory note, which is never evidence"
+                    ),
+                });
+            }
+        }
         // What it rests on: the person's latest message, and the results of
         // the operations it names. Each edge keeps its own authority; the
         // proposal is the agent's inference whatever it cites.

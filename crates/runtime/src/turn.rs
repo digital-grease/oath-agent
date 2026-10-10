@@ -534,6 +534,23 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::CompleteTurn { turn_id, status }],
             )?;
+            // A task that has ended takes its agent's notes with it; a child's
+            // are expired again, harmlessly, when the host ends it, which
+            // covers a child whose task did not end here.
+            if progress.state.status.is_terminal() {
+                crate::working_memory::expire_all(
+                    self.writer.database(),
+                    self.writer,
+                    self.artifacts.as_ref(),
+                    self.clock.now(),
+                    crate::working_memory::NoteOwner {
+                        principal_id: handle.principal_id,
+                        session_id: handle.session_id,
+                        agent_id: handle.agent_id,
+                        task_id: progress.task.id,
+                    },
+                )?;
+            }
         }
 
         Ok(TurnOutcome {
@@ -1571,12 +1588,17 @@ impl TurnRunner<'_> {
         caused_by: EventId,
     ) -> Result<OperationId, StopReason> {
         let operation_id: OperationId = self.writer.ids().next();
-        let arguments = externalize(
-            self.artifacts,
-            &call.arguments,
-            oath_core::artifact::ArtifactKind::Blob,
-        )
-        .map_err(StopReason::Host)?;
+        let (arguments, input_ref) = if call.name == "memory.note" {
+            note_arguments(self.artifacts, &call.arguments).map_err(StopReason::Host)?
+        } else {
+            let arguments = externalize(
+                self.artifacts,
+                &call.arguments,
+                oath_core::artifact::ArtifactKind::Blob,
+            )
+            .map_err(StopReason::Host)?;
+            (arguments, None)
+        };
 
         progress.last_event = self
             .commit(
@@ -1605,7 +1627,7 @@ impl TurnRunner<'_> {
                     status: OperationStatus::Requested,
                     idempotency_key: None,
                     recovery_strategy: crate::tools::recovery_for(&call.name),
-                    input_ref: None,
+                    input_ref,
                     output_ref: None,
                     requested_at: self.clock.now(),
                     started_at: None,
@@ -1771,6 +1793,9 @@ impl TurnRunner<'_> {
         }
         if self.catalog.offers_history() {
             tools.extend(crate::history_tools::descriptors());
+        }
+        if self.catalog.offers_notes() {
+            tools.push(ToolCatalog::note_descriptor());
         }
         if self.catalog.offers_agents() {
             tools.extend(ToolCatalog::agent_descriptors());
@@ -2689,6 +2714,17 @@ impl TurnRunner<'_> {
             situation::contract_fragment(task),
             situation::state_fragment(state),
         ];
+        // Its own working memory, and only its own: read for this agent and
+        // task, below the task's records. A store that cannot be read costs the
+        // turn its notes, never the turn.
+        if self.catalog.offers_notes() {
+            match crate::working_memory::fragment(self.writer.database(), handle.agent_id, task.id)
+            {
+                Ok(Some(notes)) => fragments.push(notes),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "working memory could not be read"),
+            }
+        }
         fragments.extend(observations);
         Situation {
             session_id: handle.session_id,
@@ -3508,6 +3544,36 @@ fn narrowed(
     let mut narrowed = constraints.clone();
     narrowed.context_limit = constraints.context_limit >> halvings.min(16);
     narrowed
+}
+
+/// How a `memory.note` call's arguments are recorded: screened by the secret
+/// gate before anything is written, and then either withheld, for a note the
+/// gate refuses, which the tool then refuses in turn, or always held apart in
+/// an artifact, whatever their size, which the operation names as its input so
+/// expiry can purge it. The reference's description quotes nothing of the note.
+fn note_arguments(
+    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+    text: &str,
+) -> RuntimeResult<(ContentRef, Option<oath_core::ids::ArtifactId>)> {
+    if let Some(reason) = crate::working_memory::screen(text) {
+        return Ok((
+            ContentRef::inline(format!(
+                "withheld: the note holds {reason}, so its words were not recorded"
+            ))?,
+            None,
+        ));
+    }
+    let artifact = artifacts.put(
+        text.as_bytes(),
+        oath_store::artifact::PutRequest::new(
+            oath_core::artifact::ArtifactKind::Blob,
+            "application/json",
+        ),
+    )?;
+    Ok((
+        ContentRef::artifact(artifact.id, crate::working_memory::ARGUMENTS_DESCRIPTION)?,
+        Some(artifact.id),
+    ))
 }
 
 /// A content reference for `text`, storing it when it is too large to inline.

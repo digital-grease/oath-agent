@@ -548,6 +548,12 @@ impl InProcessSessionRuntime {
                 broker.clone(),
             )),
             self.memory.clone(),
+        )
+        .with_notes(
+            Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
+                broker.clone(),
+            )),
+            self.working_memory(),
         );
         match self.agent_host() {
             Some(host) if delegates => catalog.with_agents(
@@ -558,6 +564,16 @@ impl InProcessSessionRuntime {
             ),
             _ => catalog,
         }
+    }
+
+    /// Working memory's host side.
+    fn working_memory(&self) -> crate::working_memory::WorkingMemory {
+        crate::working_memory::WorkingMemory::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+        )
     }
 
     /// The host that admits and ends children, where this host makes views.
@@ -903,6 +919,7 @@ impl InProcessSessionRuntime {
         let mut lost = Vec::new();
         for child in children {
             if child.status.is_terminal() {
+                host.expire_notes(&child)?;
                 host.discard_view(&child);
                 continue;
             }
@@ -1389,6 +1406,18 @@ impl InProcessSessionRuntime {
         self.memory
             .curate_with_model(session_id, cancellation)
             .await?;
+        // The root's working memory ends with the session, whether or not its
+        // task had: before the consolidation, so its expiry is inside the range
+        // consolidated rather than after the close.
+        if let (Some(root), Some(task_id)) = (session.root_agent_id, session.current_task_id) {
+            self.working_memory()
+                .expire_all(crate::working_memory::NoteOwner {
+                    principal_id: session.principal_id,
+                    session_id,
+                    agent_id: root,
+                    task_id,
+                })?;
+        }
         let consolidation = self.memory.consolidate(session_id)?;
         // The root agent ends with its session, caused by its close: its
         // children have all ended, since no turn is left running or waiting.

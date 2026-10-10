@@ -168,3 +168,94 @@ fn reading_an_artifact_needs_artifact_read() {
     let tool = lab.tool(&["filesystem.read"]);
     assert!(tool.authorize_read(&lab.context).unwrap_err().is_denial());
 }
+
+// A working-memory note's words are held in the artifact its call stored, and
+// shown only to its own agent through its compilation. Referenced by the
+// session though it is, that artifact is not readable or searchable as an
+// artifact, by any agent.
+#[test]
+fn a_working_memory_notes_words_are_not_readable_as_an_artifact() {
+    use oath_core::ids::OperationId;
+    use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
+    use oath_store::StateMutation;
+
+    let lab = Lab::new();
+    let words = lab.put("{\"kind\":\"PRIVATE_NOTE\",\"content\":\"zebra quartz\"}\n");
+    let operation_id: OperationId = lab.world.ids.next_id();
+    lab.world
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::operation(operation_id),
+                lab.world.now(),
+                DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+                    operation_id,
+                    tool_name: "memory.note".into(),
+                    arguments: oath_core::event::ContentRef::artifact(words, "a note's arguments")
+                        .unwrap(),
+                }),
+            )
+            .session(lab.world.session_id)
+            .build(),
+            vec![StateMutation::InsertOperation(Box::new(Operation {
+                id: operation_id,
+                kind: "memory.note".into(),
+                principal_id: lab.world.principal_id,
+                agent_id: Some(lab.world.agent_id),
+                task_id: Some(lab.world.task_id),
+                status: OperationStatus::Requested,
+                idempotency_key: None,
+                recovery_strategy: RecoveryStrategy::NonIdempotentAmbiguous,
+                input_ref: Some(words),
+                output_ref: None,
+                requested_at: lab.world.now(),
+                started_at: None,
+                finished_at: None,
+                error: None,
+            }))],
+        )
+        .unwrap();
+    let tool = lab.tool(&["artifact.read"]);
+
+    let read = tool
+        .read_authorized(
+            tool.authorize_read(&lab.context).unwrap(),
+            &ArtifactReadRequest {
+                artifact_id: words,
+                first_line: None,
+                last_line: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(read, CapabilityError::InvalidArguments { .. }),
+        "{read}"
+    );
+    assert!(!read.to_string().contains("zebra"));
+    let search = tool
+        .search_authorized(
+            tool.authorize_read(&lab.context).unwrap(),
+            &ArtifactSearchRequest {
+                artifact_id: words,
+                query: "zebra".into(),
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(!search.to_string().contains("zebra"));
+
+    // While another artifact the same session references stays readable.
+    let log = lab.put("an ordinary log\n");
+    lab.reference(log);
+    assert!(
+        tool.read_authorized(
+            tool.authorize_read(&lab.context).unwrap(),
+            &ArtifactReadRequest {
+                artifact_id: log,
+                first_line: None,
+                last_line: None,
+            },
+        )
+        .is_ok()
+    );
+}

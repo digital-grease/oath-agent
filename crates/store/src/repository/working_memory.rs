@@ -5,7 +5,7 @@
 //! expired, its words removed, when its task ends. Nothing else in the host
 //! reads this table.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::ids::{AgentId, ArtifactId, TaskId, WorkingMemoryItemId};
 use oath_core::memory::{UnitInterval, WorkingMemoryItem, WorkingMemoryStatus};
@@ -122,6 +122,58 @@ pub fn active_with_artifacts(
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// Whether `artifact_id` holds a working-memory note's words: an item's, or
+/// the arguments of a `memory.note` call that never became one, refused or
+/// never run. What every reader of artifacts refuses, so a note is shown only
+/// to its own agent, and only through its compilation.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::Sqlite`] if a table cannot be read.
+pub fn holds_note(connection: &Connection, artifact_id: ArtifactId) -> StoreResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM working_memory WHERE content_artifact_id = ?1
+             UNION ALL
+             SELECT 1 FROM operations WHERE kind = 'memory.note' AND input_ref = ?1
+             LIMIT 1",
+            [artifact_id.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// The artifacts holding the words of every `memory.note` call `agent_id`
+/// made for `task_id`, whether or not it became an item: what expiry at the
+/// task's end purges.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn note_artifacts(
+    connection: &Connection,
+    agent_id: AgentId,
+    task_id: TaskId,
+) -> StoreResult<Vec<ArtifactId>> {
+    let mut statement = connection.prepare(
+        "SELECT input_ref FROM operations
+         WHERE kind = 'memory.note' AND agent_id = ?1 AND task_id = ?2 AND input_ref IS NOT NULL
+         UNION
+         SELECT content_artifact_id FROM working_memory WHERE agent_id = ?1 AND task_id = ?2",
+    )?;
+    let mut rows = statement.query([agent_id.to_string(), task_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(id_from_sql::<ArtifactId>(
+            "operations",
+            "input_ref",
+            &column::<String>(row, 0)?,
+        )?);
     }
     Ok(out)
 }

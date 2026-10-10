@@ -125,6 +125,8 @@ impl LocalArtifacts {
 
     /// Refuse an artifact this session's events do not reference. Not found
     /// rather than refused, so another session's artifact is not disclosed.
+    /// A working-memory note's words are refused likewise: they are shown
+    /// only to their own agent, through its compilation.
     fn readable(
         &self,
         context: &CapabilityContext,
@@ -132,7 +134,8 @@ impl LocalArtifacts {
     ) -> CapabilityResult<()> {
         let reader = self.db.reader()?;
         let referenced =
-            oath_store::artifact::referenced_in_session(&reader, artifact_id, context.session_id)?;
+            oath_store::artifact::referenced_in_session(&reader, artifact_id, context.session_id)?
+                && !oath_store::repository::working_memory::holds_note(&reader, artifact_id)?;
         if referenced {
             Ok(())
         } else {

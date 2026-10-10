@@ -296,6 +296,7 @@ fn role_label(role: SemanticRole) -> &'static str {
         SemanticRole::ToolObservation => "tool_observation",
         SemanticRole::Transcript => "transcript",
         SemanticRole::AgentResult => "agent_result",
+        SemanticRole::WorkingMemory => "working_memory",
         // A role added after this renderer still reaches the user message and
         // never the system content, which only the two roles above can.
         _ => "context",

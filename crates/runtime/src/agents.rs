@@ -1040,6 +1040,28 @@ impl AgentHost {
             .deliverable_ref
             .and_then(|artifact| self.artifacts.get(artifact).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // A working-memory note is never evidence: its call, its operation's
+        // events and its own records do not resolve.
+        let note_calls: Vec<oath_core::ids::OperationId> = all
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == "memory.note" => {
+                    Some(r.operation_id)
+                }
+                _ => None,
+            })
+            .collect();
+        let of_a_note = |e: &EventEnvelope| match &e.payload {
+            DomainEvent::ToolCallRequested(r) => note_calls.contains(&r.operation_id),
+            DomainEvent::OperationAuthorized(o) => note_calls.contains(&o.operation_id),
+            DomainEvent::OperationStarted(o) => note_calls.contains(&o.operation_id),
+            DomainEvent::OperationCompleted(o) => note_calls.contains(&o.operation_id),
+            DomainEvent::OperationFailed(o) => note_calls.contains(&o.operation_id),
+            DomainEvent::WorkingMemoryItemCreated(_) | DomainEvent::WorkingMemoryItemExpired(_) => {
+                true
+            }
+            _ => false,
+        };
         let resolves = |kind: &str, id: &str| -> Option<EvidenceRef> {
             match kind {
                 "EVENT" => id
@@ -1047,13 +1069,24 @@ impl AgentHost {
                     .ok()
                     .and_then(|event_id: oath_core::ids::EventId| {
                         all.iter()
-                            .any(|e| e.id == event_id)
+                            .any(|e| e.id == event_id && !of_a_note(e))
                             .then_some(EvidenceRef::Event(event_id))
                     }),
                 "ARTIFACT" => id.parse().ok().and_then(|artifact_id: ArtifactId| {
-                    all.iter()
-                        .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id))
-                        .then_some(EvidenceRef::Artifact(artifact_id))
+                    let note = self
+                        .db
+                        .reader()
+                        .ok()
+                        .and_then(|r| {
+                            oath_store::repository::working_memory::holds_note(&r, artifact_id).ok()
+                        })
+                        // A store that cannot say is taken to say yes.
+                        .unwrap_or(true);
+                    (!note
+                        && all
+                            .iter()
+                            .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id)))
+                    .then_some(EvidenceRef::Artifact(artifact_id))
                 }),
                 _ => None,
             }
@@ -1137,8 +1170,9 @@ impl AgentHost {
             )
             .unwrap_or(u64::MAX),
         };
+        // What it produced, its notes' words excepted.
         let mut artifacts: Vec<ArtifactId> = Vec::new();
-        for event in &mine {
+        for event in mine.iter().filter(|e| !of_a_note(e)) {
             for reference in &event.artifact_refs {
                 if !artifacts.contains(&reference.artifact_id) {
                     artifacts.push(reference.artifact_id);
@@ -1303,8 +1337,31 @@ impl AgentHost {
         ));
         self.writer.commit_all(batch)?;
 
+        self.expire_notes(&child)?;
         self.discard_view(&child);
         Ok(result)
+    }
+
+    /// Expire an ended child's working memory and purge its notes' words: after
+    /// its end commits, and again at host start for one a host stopped before
+    /// finishing. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn expire_notes(&self, child: &AgentInstance) -> crate::error::RuntimeResult<usize> {
+        crate::working_memory::expire_all(
+            &self.db,
+            &self.writer,
+            self.artifacts.as_ref(),
+            self.clock.now(),
+            crate::working_memory::NoteOwner {
+                principal_id: child.principal_id,
+                session_id: child.session_id,
+                agent_id: child.id,
+                task_id: child.task_id,
+            },
+        )
     }
 
     /// Discard an ended child's view, if it is still live: after its end

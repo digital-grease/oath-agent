@@ -247,6 +247,7 @@ async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
             "artifact.read",
             "filesystem.read",
             "history.read",
+            "memory.note",
             "memory.propose",
             "memory.read"
         ]

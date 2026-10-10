@@ -254,6 +254,8 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         "artifact.read",
         "memory.read",
         "memory.propose",
+        // The agent's own working memory.
+        "memory.note",
         "history.read",
         // Delegating to, joining and cancelling a child agent.
         "agents.spawn",
@@ -313,7 +315,7 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 14);
+        assert_eq!(config.granted_capabilities.len(), 15);
         // Every namespace the tools reach, and nothing else: no network and
         // no secrets. Agents, to delegate, join and cancel.
         for capability in &config.granted_capabilities {
@@ -327,15 +329,15 @@ mod tests {
                     | oath_core::capability::CapabilityNamespace::Agents
             ));
         }
-        // Of memory, only reading and proposing: curating, pinning, deleting
-        // and administering are not an agent's.
+        // Of memory, only reading, proposing and its own notes: curating,
+        // pinning, deleting and administering are not an agent's.
         let memory: Vec<String> = config
             .granted_capabilities
             .iter()
             .filter(|c| c.namespace() == oath_core::capability::CapabilityNamespace::Memory)
             .map(ToString::to_string)
             .collect();
-        assert_eq!(memory, vec!["memory.read", "memory.propose"]);
+        assert_eq!(memory, vec!["memory.read", "memory.propose", "memory.note"]);
     }
 
     #[test]

@@ -416,3 +416,52 @@ async fn a_person_lists_and_shows_their_memory_over_the_socket() {
     assert!(!detail.evidence.is_empty());
     harness.stop().await;
 }
+
+// A working-memory note is never shown to a client. The artifact holding its
+// words is refused by `artifact.get` as if there were none, though the call
+// that stored it is in the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_cannot_read_a_working_memory_notes_words() {
+    let script = serde_json::json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "memory.note",
+                      "arguments": serde_json::json!({ "kind": "PRIVATE_NOTE",
+                                                       "content": "zebra quartz hunch" }).to_string() }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "noted" }] }
+    ] })
+    .to_string();
+    let harness = Harness::start_with(&script).await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client).await;
+    prompt(&client, session_id, "think").await;
+
+    let words = {
+        use oath_store::{EventQuery, EventStore as _};
+        oath_store::SqliteEventStore::new(open_store(&harness), std::sync::Arc::default())
+            .read(&EventQuery::for_session(session_id))
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.payload {
+                oath_core::event::DomainEvent::WorkingMemoryItemCreated(created) => {
+                    Some(created.content_artifact_id)
+                }
+                _ => None,
+            })
+            .expect("the note was kept")
+    };
+    let asked = client
+        .call(Request::ArtifactGet(
+            oath_protocol::command::ArtifactGetParams {
+                artifact_id: words,
+                line_range: Some((1, 5)),
+            },
+        ))
+        .await;
+    assert!(
+        !format!("{asked:?}").contains("zebra"),
+        "nothing of it reaches the client"
+    );
+    assert_eq!(refusal(asked), ProtocolErrorCode::NotFound);
+    harness.stop().await;
+}

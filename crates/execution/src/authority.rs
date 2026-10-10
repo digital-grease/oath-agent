@@ -94,6 +94,8 @@ impl SupportedCapabilities {
             // The memory tools and proposing.
             "memory.read",
             "memory.propose",
+            // The agent's own working memory.
+            "memory.note",
             // Paging a session's own history in.
             "history.read",
             // Delegating to, joining and cancelling a child agent.

@@ -91,6 +91,7 @@ pub mod session;
 pub mod situation;
 pub mod tools;
 pub mod turn;
+pub mod working_memory;
 pub mod workspaces;
 
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};

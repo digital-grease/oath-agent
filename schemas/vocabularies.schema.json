@@ -1052,6 +1052,11 @@
           "description": "`AgentResult`.",
           "type": "string",
           "const": "AGENT_RESULT"
+        },
+        {
+          "description": "`WorkingMemory`.",
+          "type": "string",
+          "const": "WORKING_MEMORY"
         }
       ]
     },

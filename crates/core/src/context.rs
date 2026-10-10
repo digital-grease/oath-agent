@@ -95,6 +95,9 @@ pub enum SemanticRole {
     Transcript,
     /// A child agent's structured result.
     AgentResult,
+    /// The agent's own working memory: tentative, private notes, never
+    /// authority.
+    WorkingMemory,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -603,6 +606,7 @@ impl SemanticRole {
         Self::ToolObservation,
         Self::Transcript,
         Self::AgentResult,
+        Self::WorkingMemory,
     ];
 }
 
@@ -688,10 +692,11 @@ mod every_value_is_listed {
             SemanticRole::ToolObservation => 7,
             SemanticRole::Transcript => 8,
             SemanticRole::AgentResult => 9,
+            SemanticRole::WorkingMemory => 10,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 10);
+        assert_eq!(listed.len(), 11);
     }
 
     #[test]

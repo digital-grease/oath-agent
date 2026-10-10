@@ -977,7 +977,18 @@ impl Daemon {
             // `Request` is `#[non_exhaustive]`: a shape added to the protocol
             // and not served here is capability information, not a defect.
             Request::ArtifactGet(params) => {
-                let Some(artifact) = self.catalog.get(params.artifact_id)? else {
+                // A working-memory note's words are never a client's to read;
+                // asked for, it is as if there were none.
+                let note = oath_store::repository::working_memory::holds_note(
+                    &self.db.reader()?,
+                    params.artifact_id,
+                )?;
+                let found = if note {
+                    None
+                } else {
+                    self.catalog.get(params.artifact_id)?
+                };
+                let Some(artifact) = found else {
                     return Err(DaemonError::Store(oath_store::StoreError::NotFound {
                         entity: "artifact",
                         id: params.artifact_id.to_string(),

@@ -32,6 +32,14 @@ pub fn propose_capability() -> Capability {
         .expect("memory.propose is a valid capability")
 }
 
+/// The capability that writes the agent's own working memory.
+#[must_use]
+pub fn note_capability() -> Capability {
+    "memory.note"
+        .parse()
+        .expect("memory.note is a valid capability")
+}
+
 /// Deciding memory's authority, behind the broker.
 pub trait MemoryCapability: Send + Sync + std::fmt::Debug {
     /// Authorize reading memory (`memory.read`).
@@ -47,6 +55,13 @@ pub trait MemoryCapability: Send + Sync + std::fmt::Debug {
     ///
     /// As [`MemoryCapability::authorize_read`].
     fn authorize_propose(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize noting in the agent's own working memory (`memory.note`).
+    ///
+    /// # Errors
+    ///
+    /// As [`MemoryCapability::authorize_read`].
+    fn authorize_note(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 }
 
 /// Refuse unless `authorization` covers reading memory: what the runtime's
@@ -66,6 +81,15 @@ pub fn require_read(authorization: &Authorization) -> CapabilityResult<()> {
 /// As [`require_read`].
 pub fn require_propose(authorization: &Authorization) -> CapabilityResult<()> {
     authorization.require(&[propose_capability()])
+}
+
+/// Refuse unless `authorization` covers noting in working memory.
+///
+/// # Errors
+///
+/// As [`require_read`].
+pub fn require_note(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[note_capability()])
 }
 
 /// The broker's decision, and nothing else: memory is the runtime's to read.
@@ -89,5 +113,9 @@ impl MemoryCapability for BrokeredMemory {
 
     fn authorize_propose(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[propose_capability()])
+    }
+
+    fn authorize_note(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[note_capability()])
     }
 }

@@ -144,6 +144,11 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
         crate::memory::MemoryHost,
     )>,
+    /// Working memory's authority and its host.
+    notes: Option<(
+        Arc<dyn oath_execution::capability::memory::MemoryCapability>,
+        crate::working_memory::WorkingMemory,
+    )>,
     /// Delegation's authority and the host that admits children, when this
     /// agent may have them.
     agents: Option<(
@@ -167,7 +172,54 @@ impl ToolCatalog {
             output: None,
             history: None,
             memory: None,
+            notes: None,
             agents: None,
+        }
+    }
+
+    /// The same catalogue, with `memory.note`, authorized by `capability` and
+    /// kept by `notes`.
+    #[must_use]
+    pub fn with_notes(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::memory::MemoryCapability>,
+        notes: crate::working_memory::WorkingMemory,
+    ) -> Self {
+        self.notes = Some((capability, notes));
+        self
+    }
+
+    /// Whether this catalogue offers `memory.note`.
+    #[must_use]
+    pub const fn offers_notes(&self) -> bool {
+        self.notes.is_some()
+    }
+
+    /// `memory.note`'s descriptor.
+    #[must_use]
+    pub fn note_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "memory.note".into(),
+            description: "Keep a tentative, private note in your own working memory: a \
+                          hypothesis, a cue, a file or symbol to keep in mind, a to-do, a \
+                          possible blocker. You see your notes in every later context while your \
+                          task lasts; no one else does, nothing treats them as true, and they \
+                          end with your task. Pass `expire` with a note's id to drop it. What \
+                          others must rely on belongs in task.update or memory.propose."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "kind": { "type": "string", "enum": [
+                        "TENTATIVE_HYPOTHESIS", "PRIVATE_NOTE", "RECALL_CUE", "ATTENTION_FILE",
+                        "ATTENTION_SYMBOL", "PRIVATE_TODO", "TENTATIVE_BLOCKER", "TASK_STATE_REF"
+                    ] },
+                    "content": { "type": "string", "maxLength": oath_core::memory::MAX_NOTE_BYTES },
+                    "priority": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "source_ref": { "type": "string" },
+                    "expire": { "type": "string", "description": "A note of yours to drop." }
+                }
+            }),
         }
     }
 
@@ -856,6 +908,28 @@ impl ToolCatalog {
                     detail: "this agent has no children to cancel".to_owned(),
                 }),
             },
+            "memory.note" => match &self.notes {
+                // A parser's message can quote the value it choked on, and a
+                // note's words are kept out of the record: the refusal names
+                // only what the tool takes.
+                Some((capability, _)) => {
+                    serde_json::from_str::<crate::working_memory::NoteRequest>(&call.arguments)
+                        .map_err(|_| CapabilityError::InvalidArguments {
+                            detail: "memory.note takes a kind and content, with priority and \
+                                     source_ref if wanted, or expire alone"
+                                .to_owned(),
+                        })
+                        .and_then(|request| {
+                            Ok((
+                                capability.authorize_note(context)?,
+                                PreparedRequest::Note(request),
+                            ))
+                        })
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host keeps no working memory".to_owned(),
+                }),
+            },
             name if name.starts_with("history.") => {
                 match (
                     &self.history,
@@ -1196,6 +1270,15 @@ impl ToolCatalog {
                     detail: "this agent has no children to join".to_owned(),
                 }),
             },
+            PreparedRequest::Note(request) => match &self.notes {
+                Some((_, notes)) => {
+                    let (text, value) = notes.note(&authorization, &request)?;
+                    Ok(Success::text(text).with_value(&value))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host keeps no working memory".to_owned(),
+                }),
+            },
             PreparedRequest::CancelChild(child) => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_cancel(&authorization)?;
@@ -1435,6 +1518,8 @@ enum PreparedRequest {
     Join(Vec<oath_core::ids::AgentId>),
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
+    /// `memory.note`, in the caller's own working memory.
+    Note(crate::working_memory::NoteRequest),
 }
 
 /// The outcome of a call that could not complete.
