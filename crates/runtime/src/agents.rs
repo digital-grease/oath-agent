@@ -225,6 +225,7 @@ pub struct AgentHost {
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     events: Arc<dyn EventStore>,
+    artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
     clock: Arc<dyn Clock>,
     workspaces: Arc<WorkspaceService>,
     adapters: Vec<Arc<dyn ProviderAdapter>>,
@@ -238,14 +239,16 @@ impl std::fmt::Debug for AgentHost {
 }
 
 impl AgentHost {
-    /// A host over these stores, making views with `workspaces`, checking
-    /// routes against `adapters`, and using `default_limits` for a root whose
-    /// session predates stored budgets.
+    /// A host over these stores, storing results in `artifacts`, making views
+    /// with `workspaces`, checking routes against `adapters`, and using
+    /// `default_limits` for a root whose session predates stored budgets.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<Database>,
         writer: Arc<EventWriter>,
         events: Arc<dyn EventStore>,
+        artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
         clock: Arc<dyn Clock>,
         workspaces: Arc<WorkspaceService>,
         adapters: Vec<Arc<dyn ProviderAdapter>>,
@@ -255,6 +258,7 @@ impl AgentHost {
             db,
             writer,
             events,
+            artifacts,
             clock,
             workspaces,
             adapters,
@@ -741,4 +745,532 @@ pub(crate) fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> T
         }
     }
     spend
+}
+
+/// What `agents.join` asks for: the children named, or the caller's running
+/// children when none are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinRequest {
+    /// The children to wait for.
+    #[serde(default)]
+    pub agent_ids: Vec<AgentId>,
+}
+
+/// The most of one child's summary a join shows before pointing at its
+/// result's artifact. **Provisional**: enough to say what was found.
+pub const SUMMARY_CHARS: usize = 400;
+
+/// How a child ended, before its result is composed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildEnd {
+    /// Its loop ended; its task's state says whether it completed.
+    Ran,
+    /// It was cancelled.
+    Cancelled,
+    /// Its host died while its turn was in flight.
+    Lost,
+}
+
+impl AgentHost {
+    /// The children a join waits for: the named ones, each of which must be
+    /// the caller's own, or the caller's running children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for a named agent that is
+    /// not the caller's child, and the store's error otherwise.
+    pub fn join_targets(
+        &self,
+        caller: AgentId,
+        named: &[AgentId],
+    ) -> Result<Vec<AgentId>, CapabilityError> {
+        let reader = self.db.reader()?;
+        let children = agent_repo::list_children(&reader, caller)?;
+        if named.is_empty() {
+            return Ok(children
+                .iter()
+                .filter(|child| !child.status.is_terminal())
+                .map(|child| child.id)
+                .collect());
+        }
+        for id in named {
+            if !children.iter().any(|child| child.id == *id) {
+                return Err(refused(format!("agent {id} is not a child of this agent")));
+            }
+        }
+        Ok(named.to_vec())
+    }
+
+    /// Of `targets`, those whose result is not yet recorded: what a join
+    /// still waits for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn pending(&self, targets: &[AgentId]) -> Result<Vec<AgentId>, CapabilityError> {
+        let reader = self.db.reader()?;
+        let mut out = Vec::new();
+        for id in targets {
+            if agent_repo::result_for_agent(&reader, *id)?.is_none() {
+                out.push(*id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `targets`' results, as a join shows them: each child's status, the
+    /// opening of its summary, its findings with their standing, what it left
+    /// open, and the artifact holding the whole result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn render_results(
+        &self,
+        targets: &[AgentId],
+    ) -> Result<(String, serde_json::Value), CapabilityError> {
+        let reader = self.db.reader()?;
+        if targets.is_empty() {
+            return Ok((
+                "no child is running, so there is nothing to wait for".to_owned(),
+                serde_json::json!([]),
+            ));
+        }
+        let mut text = String::new();
+        let mut values = Vec::new();
+        for id in targets {
+            let Some(result) = agent_repo::result_for_agent(&reader, *id)? else {
+                continue;
+            };
+            let summary: String = result.summary.chars().take(SUMMARY_CHARS).collect();
+            text.push_str(&format!(
+                "child agent {} ended {}: {summary}\n",
+                result.agent_id,
+                serde_json::to_value(result.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ));
+            for finding in &result.findings {
+                text.push_str(&format!(
+                    "  - {}: {} ({} cited{})\n",
+                    serde_json::to_value(finding.epistemic_type)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    finding.claim,
+                    finding.evidence_refs.len(),
+                    if finding.unresolved_evidence > 0 {
+                        format!(", {} could not be found", finding.unresolved_evidence)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            for open in &result.unresolved {
+                text.push_str(&format!("  unresolved: {open}\n"));
+            }
+            text.push_str(&format!(
+                "  whole result: artifact {}; read it with artifact.read\n",
+                result.artifact_id
+            ));
+            values.push(serde_json::json!({
+                "agent_id": result.agent_id,
+                "result_id": result.id,
+                "status": result.status,
+                "artifact_id": result.artifact_id,
+            }));
+        }
+        Ok((text, serde_json::Value::Array(values)))
+    }
+}
+
+impl AgentHost {
+    /// End `child` and record its result.
+    ///
+    /// The host composes the result: the child's model supplied its summary,
+    /// findings and unresolved items through its deliverable; status, usage,
+    /// artifacts and memory proposals come from the host's records, and each
+    /// finding keeps only the evidence that resolves in the session's ledger.
+    /// `agent.ended`, the budget's release, the grants' revocation, the task's
+    /// final state and `agent.result.recorded` commit together; the child's
+    /// view is discarded after, by the workspace service.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    #[allow(clippy::too_many_lines)]
+    pub fn end_child(
+        &self,
+        child_id: AgentId,
+        how: ChildEnd,
+        failure: Option<&str>,
+    ) -> crate::error::RuntimeResult<oath_core::agent::AgentResult> {
+        use oath_core::agent::{
+            AgentResult, AgentResultStatus, AgentUsage, EpistemicType, Finding,
+        };
+        use oath_core::event::{
+            AgentEnded, AgentResultRecorded, BudgetReleased, CapabilityGrantRevoked,
+            TaskStateUpdated,
+        };
+        use oath_core::memory::EvidenceRef;
+        use oath_core::task::{TaskStateField, TaskStatus};
+
+        let reader = self.db.reader()?;
+        let child = agent_repo::get_agent(&reader, child_id)?
+            .ok_or_else(|| crate::error::RuntimeError::Refused(format!("no agent {child_id}")))?;
+        if let Some(result) = agent_repo::result_for_agent(&reader, child_id)? {
+            return Ok(result);
+        }
+        let state = task_repo::get_state(&reader, child.task_id)?
+            .ok_or(crate::error::RuntimeError::TaskNotFound(child.task_id))?;
+        let status = match how {
+            ChildEnd::Cancelled => AgentResultStatus::Cancelled,
+            ChildEnd::Lost => AgentResultStatus::Lost,
+            ChildEnd::Ran if state.status == TaskStatus::Completed => AgentResultStatus::Completed,
+            ChildEnd::Ran => AgentResultStatus::Failed,
+        };
+        let now = self.clock.now();
+        let all = self
+            .events
+            .read(&EventQuery::for_session(child.session_id))?;
+        let mine: Vec<&EventEnvelope> = all
+            .iter()
+            .filter(|e| e.agent_id == Some(child_id))
+            .collect();
+
+        // What the child's model supplied, if it delivered.
+        let delivered: Option<serde_json::Value> = state
+            .deliverable_ref
+            .and_then(|artifact| self.artifacts.get(artifact).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let resolves = |kind: &str, id: &str| -> Option<EvidenceRef> {
+            match kind {
+                "EVENT" => id
+                    .parse()
+                    .ok()
+                    .and_then(|event_id: oath_core::ids::EventId| {
+                        all.iter()
+                            .any(|e| e.id == event_id)
+                            .then_some(EvidenceRef::Event(event_id))
+                    }),
+                "ARTIFACT" => id.parse().ok().and_then(|artifact_id: ArtifactId| {
+                    all.iter()
+                        .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id))
+                        .then_some(EvidenceRef::Artifact(artifact_id))
+                }),
+                _ => None,
+            }
+        };
+        let mut findings = Vec::new();
+        let mut evidence: Vec<EvidenceRef> = Vec::new();
+        let mut unresolved: Vec<String> = Vec::new();
+        let mut summary = String::new();
+        if let Some(value) = &delivered {
+            summary = value["summary"].as_str().unwrap_or_default().to_owned();
+            unresolved = value["unresolved"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|i| i.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for item in value["findings"].as_array().into_iter().flatten() {
+                let epistemic_type = match item["epistemic_type"].as_str() {
+                    Some("OBSERVATION") => EpistemicType::Observation,
+                    Some("INFERENCE") => EpistemicType::Inference,
+                    _ => EpistemicType::Hypothesis,
+                };
+                let cited = item["evidence"].as_array().cloned().unwrap_or_default();
+                let mut refs = Vec::new();
+                let mut lost = 0u32;
+                for reference in &cited {
+                    match resolves(
+                        reference["kind"].as_str().unwrap_or_default(),
+                        reference["id"].as_str().unwrap_or_default(),
+                    ) {
+                        Some(found) => {
+                            if !evidence.contains(&found) {
+                                evidence.push(found);
+                            }
+                            refs.push(found);
+                        }
+                        None => lost += 1,
+                    }
+                }
+                findings.push(Finding {
+                    id: self.writer.ids().next(),
+                    claim: item["claim"].as_str().unwrap_or_default().to_owned(),
+                    epistemic_type,
+                    severity: item["severity"].as_str().map(str::to_owned),
+                    evidence_refs: refs,
+                    unresolved_evidence: lost,
+                    scope: item["scope"].as_str().map(str::to_owned),
+                });
+            }
+        }
+        if summary.is_empty() || status != AgentResultStatus::Completed {
+            let why = match status {
+                AgentResultStatus::Completed => "it completed without a summary".to_owned(),
+                AgentResultStatus::Failed => format!(
+                    "it ended without completing its task{}",
+                    failure.map(|f| format!(": {f}")).unwrap_or_default()
+                ),
+                AgentResultStatus::Cancelled => "it was cancelled".to_owned(),
+                AgentResultStatus::Lost => "its host stopped while it was working".to_owned(),
+            };
+            summary = if summary.is_empty() {
+                why
+            } else {
+                format!("{why}. It had reported: {summary}")
+            };
+        }
+
+        // What the host knows of it.
+        let spend = spend_of(mine.iter().copied());
+        let usage = AgentUsage {
+            model_calls: spend.model_calls,
+            tool_calls: spend.tool_calls,
+            input_tokens: spend.input_tokens,
+            output_tokens: spend.output_tokens,
+            cost_micros: spend.cost_micros,
+            wall_time_ms: u64::try_from(
+                (now.unix_nanos() - child.created_at.unix_nanos()).max(0) / 1_000_000,
+            )
+            .unwrap_or(u64::MAX),
+        };
+        let mut artifacts: Vec<ArtifactId> = Vec::new();
+        for event in &mine {
+            for reference in &event.artifact_refs {
+                if !artifacts.contains(&reference.artifact_id) {
+                    artifacts.push(reference.artifact_id);
+                }
+            }
+        }
+        let memory_proposals = mine
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::MemoryProposalCreated(created) => Some(created.proposal_id),
+                _ => None,
+            })
+            .collect();
+
+        let result_id: oath_core::ids::AgentResultId = self.writer.ids().next();
+        let mut whole = serde_json::json!({
+            "id": result_id,
+            "agent_id": child_id,
+            "task_id": child.task_id,
+            "status": status,
+            "summary": summary,
+            "findings": findings,
+            "evidence": evidence,
+            "artifacts": artifacts,
+            "unresolved": unresolved,
+            "memory_proposals": memory_proposals,
+            "usage": usage,
+        });
+        if let Some(details) = delivered.as_ref().and_then(|v| v.get("details")) {
+            whole["details"] = details.clone();
+        }
+        let stored = self
+            .artifacts
+            .put(
+                whole.to_string().as_bytes(),
+                oath_store::artifact::PutRequest::new(
+                    oath_core::artifact::ArtifactKind::Report,
+                    "application/json",
+                ),
+            )?
+            .id;
+        let result = AgentResult {
+            id: result_id,
+            agent_id: child_id,
+            task_id: child.task_id,
+            status,
+            summary,
+            findings,
+            evidence,
+            artifacts,
+            changesets: Vec::new(),
+            unresolved,
+            memory_proposals,
+            usage,
+            artifact_id: stored,
+            created_at: now,
+        };
+
+        // One commit: its end, its budget, its grants, its task, its result.
+        let ended_id: oath_core::ids::EventId = self.writer.ids().next();
+        let event =
+            |stream: StreamRef, payload: DomainEvent, cause: Option<oath_core::ids::EventId>| {
+                let mut builder = NewEvent::builder(stream, now, payload)
+                    .principal(child.principal_id)
+                    .session(child.session_id)
+                    .task(child.task_id)
+                    .agent(child_id);
+                if let Some(cause) = cause {
+                    builder = builder.caused_by(cause);
+                }
+                builder
+            };
+        let mut ended = vec![StateMutation::SetAgentStatus {
+            agent_id: child_id,
+            status: status.agent_status(),
+        }];
+        let mut batch = Vec::new();
+        if status != AgentResultStatus::Completed && !state.status.is_terminal() {
+            let final_status = if status == AgentResultStatus::Cancelled {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Failed
+            };
+            ended.push(StateMutation::SetTaskStatus {
+                task_id: child.task_id,
+                status: final_status,
+                expected_version: state.version,
+            });
+            batch.push((
+                event(
+                    StreamRef::task(child.task_id),
+                    DomainEvent::TaskStateUpdated(TaskStateUpdated {
+                        task_id: child.task_id,
+                        status: final_status,
+                        version: state.version + 1,
+                        changed: vec![TaskStateField::Status],
+                    }),
+                    None,
+                )
+                .build(),
+                Vec::new(),
+            ));
+        }
+        batch.insert(
+            0,
+            (
+                event(
+                    StreamRef::agent(child_id),
+                    DomainEvent::AgentEnded(AgentEnded {
+                        agent_id: child_id,
+                        status,
+                    }),
+                    None,
+                )
+                .id(ended_id)
+                .build(),
+                ended,
+            ),
+        );
+        if let Some(budget_id) = child.budget_id {
+            batch.push((
+                event(
+                    StreamRef::agent(child_id),
+                    DomainEvent::BudgetReleased(BudgetReleased {
+                        budget_id,
+                        spent: usage,
+                    }),
+                    Some(ended_id),
+                )
+                .build(),
+                Vec::new(),
+            ));
+        }
+        for grant in grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(child_id))? {
+            batch.push((
+                event(
+                    StreamRef::capability(grant.id),
+                    DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                        grant_id: grant.id,
+                        reason: "its agent ended".to_owned(),
+                    }),
+                    Some(ended_id),
+                )
+                .build(),
+                vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+            ));
+        }
+        batch.push((
+            event(
+                StreamRef::agent(child_id),
+                DomainEvent::AgentResultRecorded(AgentResultRecorded {
+                    result_id,
+                    agent_id: child_id,
+                    task_id: child.task_id,
+                    status,
+                    artifact_id: stored,
+                }),
+                Some(ended_id),
+            )
+            .build(),
+            vec![StateMutation::InsertAgentResult(Box::new(result.clone()))],
+        ));
+        self.writer.commit_all(batch)?;
+
+        if let Some(view) = child.workspace_id {
+            let by = Attribution {
+                principal_id: child.principal_id,
+                session_id: Some(child.session_id),
+                task_id: Some(child.task_id),
+                agent_id: Some(child_id),
+            };
+            if let Err(error) = self.workspaces.discard(view, "its agent ended", &by) {
+                tracing::warn!(%error, %view, "a child's view could not be discarded");
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// A child's task contract, rendered as its current intent.
+///
+/// What a person would have typed is, for a child, its contract: what it is
+/// for, what counts as done, what binds it, what it was offered, and how to
+/// hand back its result. Its words are the parent model's, so they are
+/// rendered as the contract they are and never as a person's instruction.
+#[must_use]
+pub fn render_contract(task: &Task) -> String {
+    let mut text = format!(
+        "You are a child agent working one delegated task in a read-only snapshot of the \
+         workspace.\nobjective: {}\n",
+        task.objective
+    );
+    if let Some(deliverable) = &task.deliverable {
+        text.push_str(&format!("deliverable: {deliverable}\n"));
+    }
+    if !task.success_criteria.is_empty() {
+        text.push_str("success criteria:\n");
+        for criterion in &task.success_criteria {
+            text.push_str(&format!("  - {criterion}\n"));
+        }
+    }
+    if !task.initial_constraints.is_empty() {
+        text.push_str("constraints that bind you:\n");
+        for constraint in &task.initial_constraints {
+            text.push_str(&format!("  - {constraint}\n"));
+        }
+    }
+    if !task.context_spec.files.is_empty() {
+        text.push_str(&format!(
+            "files offered: {}\n",
+            task.context_spec.files.join(", ")
+        ));
+    }
+    if !task.context_spec.artifacts.is_empty() {
+        let names: Vec<String> = task
+            .context_spec
+            .artifacts
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        text.push_str(&format!("artifacts offered: {}\n", names.join(", ")));
+    }
+    text.push_str(
+        "When you are done, first mark your task COMPLETED with task.update, then give your \
+         result as structured output, which ends your turn: a summary, your findings (each an \
+         OBSERVATION, INFERENCE or HYPOTHESIS citing the events or artifacts it rests on), and \
+         what you left unresolved.",
+    );
+    text
 }

@@ -55,7 +55,7 @@ use oath_core::event::{
 };
 use oath_core::ids::{ApprovalRequestId, EventId, GrantId, PolicyRuleId};
 use oath_core::time::Clock;
-use oath_store::repository::{approval, grant as grant_repo, policy, task};
+use oath_store::repository::{agent, approval, grant as grant_repo, policy, task};
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
 
 use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
@@ -331,25 +331,31 @@ impl PolicyBroker {
         Ok(false)
     }
 
-    /// A task grant lives while the task it was approved for does.
+    /// A task grant lives while the task it was issued for does.
     ///
     /// "Task cancellation/completion invalidates it." a grant no task field, so
-    /// the binding is read from the approval that minted it
-    /// (`ApprovalRequest.task_id` is required). A task grant with no approval
-    /// behind it names no task, and is refused.
+    /// the binding is read from what minted it: the approval that answered a
+    /// task's request (`ApprovalRequest.task_id` is required), or, for a grant
+    /// delegated to a child, the task the child was admitted for. A task grant
+    /// with neither behind it names no task, and is refused.
     fn task_grant_is_live(
         &self,
         grant: &CapabilityGrant,
         request: &CapabilityRequest,
     ) -> Result<GrantId, Refusal> {
-        let GrantIssuer::Approval { approval_id } = grant.issued_by else {
-            return Err(Refusal::Specific(DenialReason::unenforceable("lifetime")));
-        };
         let reader = self.db.reader().map_err(|_| Refusal::Store)?;
-        let approved_for = approval::get(&reader, approval_id)
-            .map_err(|_| Refusal::Store)?
-            .map(|a| a.task_id);
-        if approved_for != Some(request.task_id) {
+        let issued_for = match (grant.issued_by, grant.subject) {
+            (GrantIssuer::Approval { approval_id }, _) => approval::get(&reader, approval_id)
+                .map_err(|_| Refusal::Store)?
+                .map(|a| a.task_id),
+            (GrantIssuer::Delegation { .. }, GrantSubject::Agent(holder)) => {
+                agent::get_agent(&reader, holder)
+                    .map_err(|_| Refusal::Store)?
+                    .map(|instance| instance.task_id)
+            }
+            _ => return Err(Refusal::Specific(DenialReason::unenforceable("lifetime"))),
+        };
+        if issued_for != Some(request.task_id) {
             return Err(Refusal::NotApplicable);
         }
         let live = task::get_state(&reader, request.task_id)

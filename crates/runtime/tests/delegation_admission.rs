@@ -9,10 +9,9 @@
 use std::sync::Arc;
 
 use oath_core::agent::AgentStatus;
-use oath_core::capability::{GrantIssuer, GrantLifetime, GrantSubject};
+use oath_core::capability::{GrantIssuer, GrantLifetime, GrantStatus, GrantSubject};
 use oath_core::event::{DomainEvent, EventEnvelope};
 use oath_core::ids::SessionId;
-use oath_core::task::TaskStatus;
 use oath_core::time::{FixedClock, Timestamp};
 use oath_core::workspace::{WorkspaceMode, WorkspaceStatus};
 use oath_runtime::{
@@ -157,11 +156,22 @@ fn explore() -> serde_json::Value {
 }
 
 // An admitted child is its task, its instance at `ADMITTED`, its budget, its
-// grants and its view, committed together, all under its parent.
+// grants and its view, committed together, all under its parent. The child then
+// runs, when the host joins it for its parent, and gives up; what admission
+// made is read back from the records that outlive it.
 #[tokio::test]
 async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
     let lab = Lab::new();
-    let host = lab.host(&[delegate(explore()), answer("delegated")], true, true);
+    let host = lab.host(
+        &[
+            delegate(explore()),
+            answer("delegated"),
+            answer("I give up"),
+            answer("it gave up"),
+        ],
+        true,
+        true,
+    );
     let session_id = host.create_session("understand add").await.unwrap();
     host.prompt(session_id, "delegate the search", Cancellation::new())
         .await
@@ -175,7 +185,17 @@ async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
     let children = agent::list_children(&reader, root).unwrap();
     assert_eq!(children.len(), 1);
     let child = &children[0];
-    assert_eq!(child.status, AgentStatus::Admitted);
+    let admitted = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::AgentAdmitted(a) if a.agent_id == child.id => Some(a),
+            _ => None,
+        })
+        .expect("admitted");
+    assert_eq!(admitted.parent_agent_id, Some(root));
+    assert_eq!(admitted.depth, 1);
+    assert_eq!(child.status, AgentStatus::Failed, "and later gave up");
     assert_eq!(child.lineage.depth, 1);
     assert_eq!(child.lineage.root_agent_id, root);
     assert!(said.contains(&child.id.to_string()), "{said}");
@@ -186,13 +206,6 @@ async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
     assert_eq!(contract.objective, "find where add is defined");
     assert_eq!(contract.workspace_spec.mode, WorkspaceMode::SnapshotRo);
     assert!(contract.result_schema.is_some(), "the base result schema");
-    assert_eq!(
-        task::get_state(&reader, child.task_id)
-            .unwrap()
-            .unwrap()
-            .status,
-        TaskStatus::Created
-    );
 
     // Its budget, carved from its parent's.
     let carved = budget::get(&reader, child.budget_id.unwrap())
@@ -214,7 +227,18 @@ async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
 
     // Its grants: derived from its parent's, its own, for its task, and only
     // what the explorer's ceiling and its parent's delegable grants allow.
-    let grants = grant::list_active_for_subject(&reader, GrantSubject::Agent(child.id)).unwrap();
+    let grants: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::CapabilityGrantIssued(issued)
+                if issued.subject == GrantSubject::Agent(child.id) =>
+            {
+                grant::get(&reader, issued.grant_id).unwrap()
+            }
+            _ => None,
+        })
+        .collect();
     let mut names: Vec<String> = grants.iter().map(|g| g.capability.to_string()).collect();
     names.sort();
     assert_eq!(
@@ -232,14 +256,15 @@ async fn an_admitted_child_has_its_own_task_budget_grants_and_read_only_view() {
         assert!(matches!(g.issued_by, GrantIssuer::Delegation { .. }));
         assert!(g.parent_grant_id.is_some());
         assert!(!g.delegation_policy.allowed, "a child passes nothing on");
+        assert_eq!(g.status, GrantStatus::Revoked, "revoked when it ended");
     }
 
-    // Its view: a read-only snapshot, recorded and live.
+    // Its view: a read-only snapshot, recorded, and discarded when it ended.
     let view = workspace::get(&reader, child.workspace_id.unwrap())
         .unwrap()
         .unwrap();
     assert_eq!(view.mode, WorkspaceMode::SnapshotRo);
-    assert_eq!(view.status, WorkspaceStatus::Ready);
+    assert_eq!(view.status, WorkspaceStatus::Discarded);
     assert_eq!(view.owner_agent_id, Some(child.id));
 
     // And the admission's events, committed together.

@@ -235,6 +235,24 @@ pub fn instruction_fragment(text: &str) -> FragmentSource {
     )
 }
 
+/// A child agent's current intent (P1): its task contract, rendered.
+///
+/// Never a person's instruction: a parent model's words are rendered with the
+/// semantic role `AGENT_CONTRACT` and the context authority
+/// `ACTIVE_TASK_STATE`, below `CURRENT_USER_INSTRUCTION`. It is current intent,
+/// so it keeps P1.
+#[must_use]
+pub fn contract_intent_fragment(text: &str) -> FragmentSource {
+    FragmentSource::full(
+        FragmentKind::TaskState,
+        SemanticRole::AgentContract,
+        ContextAuthority::ActiveTaskState,
+        ContextPriority::CurrentIntent,
+        "turn:contract",
+        text,
+    )
+}
+
 /// The task's responsibility contract (P2).
 ///
 /// A separate fragment from [`state_fragment`], because the contract and the
@@ -363,6 +381,49 @@ pub fn observation_fragment(source_ref: impl Into<String>, text: &str) -> Fragme
         text,
     )
     .with_evidence(oath_core::authority::EvidenceAuthority::ToolDirectObservation)
+}
+
+/// The children a session's ledger records admitting: every agent with a
+/// parent.
+#[must_use]
+pub fn children_in(
+    all: &[oath_core::event::EventEnvelope],
+) -> std::collections::HashSet<oath_core::ids::AgentId> {
+    all.iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::AgentAdmitted(admitted) if admitted.parent_agent_id.is_some() => {
+                Some(admitted.agent_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The part of a session's ledger that is `agent`'s own past, the part its
+/// context is compiled: a child's own events and nothing else, so it never
+/// reads its parent's transcript; and for the root, every event no child wrote,
+/// since what a child did reaches its parent only as the result it returns.
+#[must_use]
+pub fn own_events(
+    all: &[oath_core::event::EventEnvelope],
+    agent: oath_core::ids::AgentId,
+) -> Vec<oath_core::event::EventEnvelope> {
+    let children = children_in(all);
+    if children.contains(&agent) {
+        all.iter()
+            .filter(|event| event.agent_id == Some(agent))
+            .cloned()
+            .collect()
+    } else {
+        all.iter()
+            .filter(|event| {
+                event
+                    .agent_id
+                    .is_none_or(|writer| !children.contains(&writer))
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// The recent conversational tail (P4).

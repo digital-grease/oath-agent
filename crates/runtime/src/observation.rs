@@ -221,15 +221,32 @@ impl Observation {
     }
 
     fn base(&self, priority: ContextPriority, fidelity: Fidelity, text: String) -> FragmentSource {
+        // A join's result is its children's: an `AGENT_RESULT`, with the
+        // standing of other model-produced evidence, and a child's inference
+        // as its evidence. It reaches the parent this once, carried into later
+        // turns as any earlier result is.
+        let (kind, role, evidence) = if self.tool == "agents.join" {
+            (
+                FragmentKind::AgentResult,
+                SemanticRole::AgentResult,
+                EvidenceAuthority::SubagentInference,
+            )
+        } else {
+            (
+                FragmentKind::ToolObservation,
+                SemanticRole::ToolObservation,
+                EvidenceAuthority::ToolDirectObservation,
+            )
+        };
         let mut fragment = FragmentSource::full(
-            FragmentKind::ToolObservation,
-            SemanticRole::ToolObservation,
+            kind,
+            role,
             ContextAuthority::ExternalEvidence,
             priority,
             self.source_ref(),
             String::new(),
         )
-        .with_evidence(EvidenceAuthority::ToolDirectObservation);
+        .with_evidence(evidence);
         fragment.renderings = vec![Rendering::new(fidelity, text)];
         fragment
     }

@@ -374,6 +374,53 @@ fn an_allow_for_the_session_survives_the_task() {
     );
 }
 
+// A grant delegated to a child lives for the child's task, read from the
+// child's own record, and answers only that task's requests while it is live.
+#[test]
+fn a_delegated_task_grant_answers_its_holders_task_only_while_it_is_live() {
+    use oath_core::capability::{GrantSubject, ResourceScope};
+    let w = World::new();
+    let parent = w.host_grant("filesystem.read");
+    w.store_grant(&parent);
+    let child = w.child_of(w.agent_id);
+    let mut delegated = w.grant(
+        "filesystem.read",
+        GrantLifetime::Task,
+        GrantIssuer::Delegation {
+            parent_grant_id: parent.id,
+        },
+    );
+    delegated.subject = GrantSubject::Agent(child);
+    delegated.parent_grant_id = Some(parent.id);
+    delegated.resource_scope = ResourceScope::Workspace {
+        workspace_id: w.workspace_id,
+    };
+    w.store_grant(&delegated);
+    let broker = w.broker(Vec::new());
+    let mut request = w.request("filesystem.read");
+    request.agent_id = child;
+    assert_eq!(authorized(&broker.authorize(&request)), delegated.id);
+
+    let mut elsewhere = request.clone();
+    elsewhere.task_id = TaskId::generate();
+    assert!(
+        !matches!(
+            broker.authorize(&elsewhere),
+            AuthorizationDecision::Authorized { .. }
+        ),
+        "not under another task"
+    );
+
+    w.finish_task();
+    assert!(
+        !matches!(
+            broker.authorize(&request),
+            AuthorizationDecision::Authorized { .. }
+        ),
+        "and not once its task has ended"
+    );
+}
+
 // ── Failing closed ─────────────────────────────────────────────────────────
 
 #[test]

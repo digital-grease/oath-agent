@@ -97,8 +97,10 @@ pub struct SessionHandle {
     pub session_id: SessionId,
     /// Whose authority it exercises.
     pub principal_id: PrincipalId,
-    /// The root agent.
+    /// The agent whose loop this is: the root, or a child.
     pub agent_id: AgentId,
+    /// The root of its tree, the agent itself for the root.
+    pub root_agent_id: AgentId,
     /// The workspace view.
     pub workspace_id: WorkspaceId,
     /// The event that triggered the continuation.
@@ -461,6 +463,7 @@ impl InProcessSessionRuntime {
             session_id,
             principal_id: identity.principal_id,
             agent_id: identity.agent_id,
+            root_agent_id: identity.agent_id,
             workspace_id: identity.workspace_id,
             trigger_event: trigger.id,
         };
@@ -484,13 +487,423 @@ impl InProcessSessionRuntime {
             approvals: &approvals,
             python: self.python.as_ref(),
             memory: Some(&self.memory),
+            starts_agent: false,
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger.id)
-            .await;
+            .await?;
+        // A turn that stopped to join its children: run them, then resume it.
+        // What the person sees is the root's last word.
+        let outcome = if outcome.waiting_on_agents.is_empty() {
+            outcome
+        } else {
+            self.advance(session_id, after.clone())
+                .await?
+                .0
+                .unwrap_or(outcome)
+        };
         self.curate_after_turn(session_id, &after).await;
-        outcome
+        Ok(outcome)
     }
+
+    /// The catalogue an agent's tools run in, rooted at `root`: the session's
+    /// workspace for the root, a child's snapshot view for a child, which may
+    /// not delegate in turn and runs no Python.
+    fn catalog_rooted(&self, root: WorkspaceRoot, delegates: bool) -> ToolCatalog {
+        let broker = Arc::new(PolicyBroker::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Vec::new(),
+            SupportedCapabilities::this_build(),
+        ));
+        let catalog = ToolCatalog::new(
+            Arc::new(LocalFilesystem::new(
+                root.clone(),
+                broker.clone(),
+                Arc::clone(&self.artifacts),
+            )),
+            Arc::new(LocalProcess::new(
+                root,
+                broker.clone(),
+                Arc::clone(&self.supervisor),
+            )),
+            Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.artifacts),
+                broker.clone(),
+            )),
+        )
+        .with_output_store(Arc::clone(&self.artifacts))
+        .with_history(
+            Arc::new(oath_execution::capability::history::BrokeredHistory::new(
+                broker.clone(),
+            )),
+            crate::history_tools::History::new(Arc::new(SqliteEventStore::from_writer(
+                &self.writer,
+            ))),
+        )
+        .with_memory(
+            Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
+                broker.clone(),
+            )),
+            self.memory.clone(),
+        );
+        match self.agent_host() {
+            Some(host) if delegates => catalog.with_agents(
+                Arc::new(oath_execution::capability::agents::BrokeredAgents::new(
+                    broker,
+                )),
+                host,
+            ),
+            _ => catalog,
+        }
+    }
+
+    /// The host that admits and ends children, where this host makes views.
+    fn agent_host(&self) -> Option<crate::agents::AgentHost> {
+        let workspaces = self.workspaces.as_ref()?;
+        Some(crate::agents::AgentHost::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::new(SqliteEventStore::from_writer(&self.writer)),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+            Arc::clone(workspaces),
+            self.router
+                .registry()
+                .deployments()
+                .iter()
+                .map(|entry| Arc::clone(&entry.adapter))
+                .collect(),
+            self.config.limits.root_budget(),
+        ))
+    }
+
+    /// What a child's turn runs with: its handle, its catalogue rooted at its
+    /// view, its budget's limits, its task, and its contract as its intent.
+    fn child_scope(
+        &self,
+        identity: &SessionIdentity,
+        child: &AgentInstance,
+        trigger_event: EventId,
+    ) -> RuntimeResult<ChildScope> {
+        let reader = self.db.reader()?;
+        let task = task_repo::get(&reader, child.task_id)?
+            .ok_or(RuntimeError::TaskNotFound(child.task_id))?;
+        let state = task_repo::get_state(&reader, child.task_id)?
+            .ok_or(RuntimeError::TaskNotFound(child.task_id))?;
+        let limits = match child.budget_id {
+            Some(id) => oath_store::repository::budget::get(&reader, id)?.map(|b| b.limits),
+            None => None,
+        }
+        .unwrap_or_default();
+        let workspaces = self.workspaces.as_ref().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
+        })?;
+        let view = child
+            .workspace_id
+            .and_then(|id| {
+                oath_store::repository::workspace::get(&reader, id)
+                    .ok()
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                RuntimeError::Configuration(format!("child {} has no view", child.id))
+            })?;
+        let root = WorkspaceRoot::open(workspaces.directory(&view))?;
+        Ok(ChildScope {
+            handle: SessionHandle {
+                session_id: identity.session_id,
+                principal_id: child.principal_id,
+                agent_id: child.id,
+                root_agent_id: child.lineage.root_agent_id,
+                // The session's workspace, which its grants are scoped to;
+                // its tools are rooted at its view.
+                workspace_id: identity.workspace_id,
+                trigger_event,
+            },
+            catalog: self.catalog_rooted(root, false),
+            limits: crate::budget::TurnLimits {
+                resources: limits,
+                max_tool_calls: limits.max_tool_calls,
+                ..self.config.limits
+            },
+            wall_time: limits
+                .max_wall_time_ms
+                .map(std::time::Duration::from_millis),
+            instruction: crate::agents::render_contract(&task),
+            task,
+            state,
+        })
+    }
+
+    /// Run a child's first turn, ending it unless it waits.
+    async fn run_child(
+        &self,
+        identity: &SessionIdentity,
+        child: &AgentInstance,
+        parent: &Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        use oath_store::EventStore as _;
+        let admitted = self
+            .events
+            .read(&oath_store::EventQuery::for_session(identity.session_id))?
+            .into_iter()
+            .find(|event| {
+                matches!(&event.payload,
+                    oath_core::event::DomainEvent::AgentAdmitted(a) if a.agent_id == child.id)
+            })
+            .map(|event| event.id)
+            .ok_or_else(|| {
+                RuntimeError::Refused(format!("child {} was never admitted", child.id))
+            })?;
+        let scope = self.child_scope(identity, child, admitted)?;
+        let (cancellation, out_of_time) = child_cancellation(parent, scope.wall_time);
+        let timer = cancellation.clone();
+        let estimator = self.estimator();
+        let approvals = self.approval_desk();
+        let runner = TurnRunner {
+            writer: &self.writer,
+            events: &self.events,
+            artifacts: &self.artifacts,
+            router: &self.router,
+            catalog: &scope.catalog,
+            clock: self.clock.as_ref(),
+            estimator: &estimator,
+            system_policy: &self.config.system_policy,
+            limits: scope.limits,
+            cancellation,
+            approvals: &approvals,
+            python: None,
+            memory: Some(&self.memory),
+            starts_agent: true,
+        };
+        let outcome = runner
+            .run(
+                &scope.handle,
+                scope.task,
+                scope.state,
+                &scope.instruction,
+                admitted,
+            )
+            .await;
+        // Its turn is over: the wall-time timer has nothing left to stop.
+        timer.cancel();
+        let outcome = outcome?;
+        self.end_child_after(child.id, &outcome, &out_of_time, parent)?;
+        Ok(outcome)
+    }
+
+    /// End a child whose turn did not stop to wait, recording its result.
+    fn end_child_after(
+        &self,
+        child_id: AgentId,
+        outcome: &TurnOutcome,
+        out_of_time: &std::sync::atomic::AtomicBool,
+        parent: &Cancellation,
+    ) -> RuntimeResult<()> {
+        if outcome.outcome == LoopOutcome::Waiting {
+            return Ok(());
+        }
+        let host = self.agent_host().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
+        })?;
+        let timed_out = out_of_time.load(std::sync::atomic::Ordering::SeqCst);
+        let how =
+            if outcome.outcome == LoopOutcome::Cancelled && !timed_out && parent.is_cancelled() {
+                crate::agents::ChildEnd::Cancelled
+            } else {
+                crate::agents::ChildEnd::Ran
+            };
+        let failure = if timed_out {
+            Some("its wall time ran out".to_owned())
+        } else {
+            outcome.failure.clone()
+        };
+        host.end_child(child_id, how, failure.as_deref())?;
+        Ok(())
+    }
+
+    /// Resume one waiting turn of any agent, if its wait is over: its
+    /// approvals answered, or its children's results recorded.
+    async fn resume_turn(
+        &self,
+        identity: &SessionIdentity,
+        turn: &oath_core::session::Turn,
+        cancellation: &Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        let agent = turn.agent_id.unwrap_or(identity.agent_id);
+        let is_root = agent == identity.agent_id;
+        if is_root && self.withdrew_a_question(turn)? {
+            return self.end_waiting_turn(identity, turn);
+        }
+        let reader = self.db.reader()?;
+        let task_id = turn
+            .task_id
+            .ok_or(RuntimeError::NoCurrentTask(identity.session_id))?;
+        let task = task_repo::get(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
+        let state =
+            task_repo::get_state(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
+        let resumption = self.resumption(identity.session_id, turn, task, state)?;
+        let estimator = self.estimator();
+        let approvals = self.approval_desk();
+        if is_root {
+            let handle = SessionHandle {
+                session_id: identity.session_id,
+                principal_id: identity.principal_id,
+                agent_id: identity.agent_id,
+                root_agent_id: identity.agent_id,
+                workspace_id: identity.workspace_id,
+                trigger_event: turn.trigger_event_id,
+            };
+            let catalog = self.catalog_for(identity)?;
+            let runner = TurnRunner {
+                writer: &self.writer,
+                events: &self.events,
+                artifacts: &self.artifacts,
+                router: &self.router,
+                catalog: &catalog,
+                clock: self.clock.as_ref(),
+                estimator: &estimator,
+                system_policy: &self.config.system_policy,
+                limits: self.config.limits,
+                cancellation: cancellation.clone(),
+                approvals: &approvals,
+                python: self.python.as_ref(),
+                memory: Some(&self.memory),
+                starts_agent: false,
+            };
+            return runner.resume(&handle, resumption).await;
+        }
+        let child = agent_repo::get_agent(&reader, agent)?
+            .ok_or_else(|| RuntimeError::Refused(format!("no agent {agent}")))?;
+        let scope = self.child_scope(identity, &child, turn.trigger_event_id)?;
+        let (child_cancel, out_of_time) = child_cancellation(cancellation, scope.wall_time);
+        let timer = child_cancel.clone();
+        let runner = TurnRunner {
+            writer: &self.writer,
+            events: &self.events,
+            artifacts: &self.artifacts,
+            router: &self.router,
+            catalog: &scope.catalog,
+            clock: self.clock.as_ref(),
+            estimator: &estimator,
+            system_policy: &self.config.system_policy,
+            limits: scope.limits,
+            cancellation: child_cancel,
+            approvals: &approvals,
+            python: None,
+            memory: Some(&self.memory),
+            starts_agent: false,
+        };
+        let outcome = runner.resume(&scope.handle, resumption).await;
+        timer.cancel();
+        let outcome = outcome?;
+        self.end_child_after(child.id, &outcome, &out_of_time, cancellation)?;
+        Ok(outcome)
+    }
+
+    /// Move a session's agents as far as they can go: run each admitted
+    /// child, and resume each waiting turn whose wait is over, until nothing
+    /// more can move.
+    ///
+    /// A session runs one continuation at a time, so a child runs while its
+    /// parent waits; with one child running at a time, that changes nothing a
+    /// result depends on. Returns the root's last outcome, if it moved, and
+    /// why the last turn that could not move could not.
+    async fn advance(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<(Option<TurnOutcome>, Option<String>)> {
+        let identity = self.identity(session_id)?;
+        let mut root_outcome = None;
+        let mut refusal = None;
+        // A cancelled continuation still moves each turn once: a waiting
+        // turn resumed under a cancellation ends cancelled, and so does a
+        // child run under one, so the loop ends when nothing is left waiting.
+        loop {
+            let mut moved = false;
+            let admitted: Vec<AgentInstance> =
+                agent_repo::list_for_session(&self.db.reader()?, session_id)?
+                    .into_iter()
+                    .filter(|agent| {
+                        agent.lineage.depth > 0 && agent.status == AgentStatus::Admitted
+                    })
+                    .collect();
+            for child in &admitted {
+                self.run_child(&identity, child, &cancellation).await?;
+                moved = true;
+            }
+            let waiting: Vec<oath_core::session::Turn> =
+                session_repo::list_turns(&self.db.reader()?, session_id)?
+                    .into_iter()
+                    .filter(|turn| turn.status == TurnStatus::Waiting)
+                    .collect();
+            for turn in &waiting {
+                match self.resume_turn(&identity, turn, &cancellation).await {
+                    Ok(outcome) => {
+                        if turn.agent_id.is_none_or(|agent| agent == identity.agent_id) {
+                            root_outcome = Some(outcome);
+                        }
+                        moved = true;
+                        refusal = None;
+                        break;
+                    }
+                    Err(RuntimeError::Refused(why)) => refusal = Some(why),
+                    Err(other) => return Err(other),
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        Ok((root_outcome, refusal))
+    }
+}
+
+/// What a child's turn runs.
+struct ChildScope {
+    handle: SessionHandle,
+    catalog: ToolCatalog,
+    limits: crate::budget::TurnLimits,
+    wall_time: Option<std::time::Duration>,
+    instruction: String,
+    task: Task,
+    state: TaskState,
+}
+
+/// A child's cancellation: cancelled with its parent's, or when its wall
+/// time runs out, which the returned flag records.
+fn child_cancellation(
+    parent: &Cancellation,
+    wall_time: Option<std::time::Duration>,
+) -> (Cancellation, Arc<std::sync::atomic::AtomicBool>) {
+    let child = Cancellation::new();
+    let out_of_time = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (linked, parent, flag) = (child.clone(), parent.clone(), Arc::clone(&out_of_time));
+    tokio::spawn(async move {
+        match wall_time {
+            Some(limit) => {
+                tokio::select! {
+                    () = parent.cancelled() => {}
+                    () = tokio::time::sleep(limit) => {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    () = linked.cancelled() => return,
+                }
+            }
+            None => {
+                tokio::select! {
+                    () = parent.cancelled() => {}
+                    () = linked.cancelled() => return,
+                }
+            }
+        }
+        linked.cancel();
+    });
+    (child, out_of_time)
 }
 
 /// The embedding source a configuration names. A configured one that cannot be
@@ -866,68 +1279,7 @@ impl InProcessSessionRuntime {
     /// store, so it is given none to hold.
     fn catalog_for(&self, identity: &SessionIdentity) -> RuntimeResult<ToolCatalog> {
         self.root_grants(identity)?;
-        let broker = Arc::new(PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
-        ));
-        let catalog = ToolCatalog::new(
-            Arc::new(LocalFilesystem::new(
-                self.workspace_root.clone(),
-                broker.clone(),
-                Arc::clone(&self.artifacts),
-            )),
-            Arc::new(LocalProcess::new(
-                self.workspace_root.clone(),
-                broker.clone(),
-                Arc::clone(&self.supervisor),
-            )),
-            Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
-                Arc::clone(&self.db),
-                Arc::clone(&self.artifacts),
-                broker.clone(),
-            )),
-        )
-        .with_output_store(Arc::clone(&self.artifacts))
-        .with_history(
-            Arc::new(oath_execution::capability::history::BrokeredHistory::new(
-                broker.clone(),
-            )),
-            crate::history_tools::History::new(Arc::new(SqliteEventStore::from_writer(
-                &self.writer,
-            ))),
-        )
-        .with_memory(
-            Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
-                broker.clone(),
-            )),
-            self.memory.clone(),
-        );
-        // An agent may delegate where the host makes views.
-        Ok(match &self.workspaces {
-            Some(workspaces) => catalog.with_agents(
-                Arc::new(oath_execution::capability::agents::BrokeredAgents::new(
-                    broker,
-                )),
-                crate::agents::AgentHost::new(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.writer),
-                    Arc::new(SqliteEventStore::from_writer(&self.writer)),
-                    Arc::clone(&self.clock),
-                    Arc::clone(workspaces),
-                    self.router
-                        .registry()
-                        .deployments()
-                        .iter()
-                        .map(|entry| Arc::clone(&entry.adapter))
-                        .collect(),
-                    self.config.limits.root_budget(),
-                ),
-            ),
-            None => catalog,
-        })
+        Ok(self.catalog_rooted(self.workspace_root.clone(), true))
     }
 
     /// The ledger reader this runtime uses.
@@ -1003,55 +1355,22 @@ impl SessionRuntime for InProcessSessionRuntime {
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
-        let identity = self.identity(session_id)?;
-        // A question past its time is expired before the turn is judged
+        // A question past its time is expired before a turn is judged
         // resumable: an expiry is an end, and resumes the turn.
         self.expire_lapsed_approvals()?;
-        let turn = self.waiting_turn(session_id)?.ok_or_else(|| {
-            RuntimeError::Refused("no turn of this session is waiting".to_owned())
-        })?;
-        // A withdrawn question ends the turn, never resumes it. Reached when a
-        // cancellation stopped part way, after withdrawing a question and
-        // before ending the turn: finishing it is what was asked.
-        if self.withdrew_a_question(&turn)? {
-            return self.end_waiting_turn(&identity, &turn);
-        }
-        let snapshot = self.snapshot(session_id).await?;
-        let task = snapshot
-            .task
-            .ok_or(RuntimeError::NoCurrentTask(session_id))?;
-        let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
-        let resumption = self.resumption(session_id, &turn, task, state)?;
-        let handle = SessionHandle {
-            session_id,
-            principal_id: identity.principal_id,
-            agent_id: identity.agent_id,
-            workspace_id: identity.workspace_id,
-            trigger_event: turn.trigger_event_id,
-        };
-        let estimator = self.estimator();
-        let catalog = self.catalog_for(&identity)?;
-        let approvals = self.approval_desk();
-        // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
-        let runner = TurnRunner {
-            writer: &self.writer,
-            events: &self.events,
-            artifacts: &self.artifacts,
-            router: &self.router,
-            catalog: &catalog,
-            clock: self.clock.as_ref(),
-            estimator: &estimator,
-            system_policy: &self.config.system_policy,
-            limits: self.config.limits,
-            cancellation,
-            approvals: &approvals,
-            python: self.python.as_ref(),
-            memory: Some(&self.memory),
-        };
-        let outcome = runner.resume(&handle, resumption).await;
+        // Every agent's waiting turn whose wait is over moves, children
+        // before the parent that waits on them.
+        let (outcome, refusal) = self.advance(session_id, cancellation).await?;
         self.curate_after_turn(session_id, &after).await;
-        outcome
+        match outcome {
+            Some(outcome) => Ok(outcome),
+            None => {
+                Err(RuntimeError::Refused(refusal.unwrap_or_else(|| {
+                    "no turn of this session is waiting".to_owned()
+                })))
+            }
+        }
     }
 
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
@@ -1299,6 +1618,7 @@ impl InProcessSessionRuntime {
             tool_calls: requested.len() as u64,
             task_status,
             waiting_on: Vec::new(),
+            waiting_on_agents: Vec::new(),
         })
     }
 
@@ -1338,10 +1658,15 @@ impl InProcessSessionRuntime {
         &self,
         session_id: SessionId,
     ) -> RuntimeResult<Option<oath_core::session::Turn>> {
+        // The root's turns only: a child's turns are the child's, and a
+        // session waits on its root.
         let turns = session_repo::list_turns(&self.db.reader()?, session_id)?;
         Ok(turns
             .into_iter()
-            .last()
+            .rfind(|turn| {
+                turn.agent_id
+                    .is_none_or(|agent| agent == turn.root_agent_id)
+            })
             .filter(|turn| turn.status == oath_core::session::TurnStatus::Waiting))
     }
 
@@ -1358,9 +1683,23 @@ impl InProcessSessionRuntime {
         use oath_core::event::DomainEvent as E;
         use oath_store::EventStore as _;
 
-        let events: Vec<_> = self
+        let all = self
             .events
-            .read(&oath_store::EventQuery::for_session(session_id))?
+            .read(&oath_store::EventQuery::for_session(session_id))?;
+        // The children its last wait named: what a held join runs against.
+        // Read by the payload's turn, since `turn.waiting` is written on the
+        // turn's stream rather than tagged with it.
+        let waited_for: Vec<oath_core::ids::AgentId> = all
+            .iter()
+            .rev()
+            .find_map(|event| match &event.payload {
+                E::TurnWaiting(waiting) if waiting.turn_id == turn.id => {
+                    Some(waiting.agent_ids.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let events: Vec<_> = all
             .into_iter()
             .filter(|event| event.turn_id == Some(turn.id))
             .collect();
@@ -1370,6 +1709,7 @@ impl InProcessSessionRuntime {
         let mut history = crate::turn::TurnHistory::default();
         let mut names = std::collections::HashMap::new();
         let mut held = Vec::new();
+        let mut held_joins = Vec::new();
         let mut answers = Vec::new();
         for event in &events {
             match &event.payload {
@@ -1381,6 +1721,27 @@ impl InProcessSessionRuntime {
                     let still_requested = operation.is_some_and(|op| {
                         op.status == oath_core::operation::OperationStatus::Requested
                     });
+                    // A join held for children: resumable once each has a
+                    // recorded result, and run against exactly those.
+                    if requested.tool_name == "agents.join" && still_requested {
+                        for agent in &waited_for {
+                            if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
+                                return Err(RuntimeError::Refused(format!(
+                                    "the turn is still waiting on child agent {agent}"
+                                )));
+                            }
+                        }
+                        held_joins.push((
+                            requested.operation_id,
+                            oath_inference::contract::ToolCall {
+                                call_id: requested.operation_id.to_string(),
+                                name: requested.tool_name.clone(),
+                                arguments: serde_json::json!({ "agent_ids": waited_for })
+                                    .to_string(),
+                            },
+                        ));
+                        continue;
+                    }
                     let Some(approval) = approvals
                         .iter()
                         .filter(|a| a.operation_id == Some(requested.operation_id))
@@ -1451,7 +1812,7 @@ impl InProcessSessionRuntime {
                 _ => {}
             }
         }
-        if held.is_empty() {
+        if held.is_empty() && held_joins.is_empty() {
             return Err(RuntimeError::Refused(
                 "the waiting turn holds no call to resume".to_owned(),
             ));
@@ -1474,12 +1835,32 @@ impl InProcessSessionRuntime {
             })
             .map(|event| event.id)
             .next_back()
+            // Or by the last awaited child's recorded result.
+            .or_else(|| {
+                self.events
+                    .read(&oath_store::EventQuery::for_session(session_id))
+                    .ok()?
+                    .into_iter()
+                    .filter(|event| {
+                        matches!(&event.payload,
+                            E::AgentResultRecorded(r) if waited_for.contains(&r.agent_id))
+                    })
+                    .map(|event| event.id)
+                    .next_back()
+            })
             .or_else(|| events.last().map(|event| event.id))
             .ok_or_else(|| RuntimeError::Refused("the waiting turn has no events".to_owned()))?;
 
         let trigger = self.events.read_one(turn.trigger_event_id)?;
         let instruction = match trigger.map(|event| event.payload) {
             Some(E::UserMessageReceived(message)) => self.content_text(&message.content)?,
+            // A child's intent is its contract.
+            _ if turn
+                .agent_id
+                .is_some_and(|agent| agent != turn.root_agent_id) =>
+            {
+                crate::agents::render_contract(&task)
+            }
             _ => String::new(),
         };
         Ok(crate::turn::Resumption {
@@ -1489,6 +1870,7 @@ impl InProcessSessionRuntime {
             instruction,
             history,
             held,
+            held_joins,
             caused_by,
         })
     }

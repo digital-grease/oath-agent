@@ -96,6 +96,8 @@ pub struct TurnOutcome {
     /// it resume. Empty unless [`TurnOutcome::outcome`] is
     /// [`LoopOutcome::Waiting`].
     pub waiting_on: Vec<oath_core::ids::ApprovalRequestId>,
+    /// The child agents it waits for, when it stopped to join them.
+    pub waiting_on_agents: Vec<oath_core::ids::AgentId>,
 }
 
 /// A cooperative cancellation signal.
@@ -220,6 +222,9 @@ pub(crate) struct TurnRunner<'a> {
     /// Native memory, when the host keeps it: what each model call is shown
     /// of what was remembered.
     pub(crate) memory: Option<&'a crate::memory::MemoryHost>,
+    /// Whether this is a child's first turn, which records that the child
+    /// started (`agent.started`).
+    pub(crate) starts_agent: bool,
 }
 
 /// State carried between iterations of one turn.
@@ -253,6 +258,8 @@ struct TurnProgress {
     /// the operation each holds: what `turn.waiting` names, and what is
     /// withdrawn if the turn ends instead.
     held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
+    /// Joins held until their children end, with the children each waits for.
+    held_joins: Vec<(OperationId, Vec<oath_core::ids::AgentId>)>,
     /// What ambient recall showed this turn, recalled once at its start.
     ambient: Option<Vec<FragmentSource>>,
     /// What proactive recall showed, and the query it answered: recalled
@@ -352,7 +359,7 @@ impl TurnRunner<'_> {
         let turn_id: TurnId = self.writer.ids().next();
         let mut budget = TurnBudget::new(self.limits);
 
-        let started = self.commit(
+        let started_event = (
             NewEvent::builder(
                 StreamRef::turn(turn_id),
                 self.clock.now(),
@@ -366,7 +373,8 @@ impl TurnRunner<'_> {
             .task(task.id)
             .agent(handle.agent_id)
             .workspace(handle.workspace_id)
-            .caused_by(trigger_event),
+            .caused_by(trigger_event)
+            .build(),
             vec![StateMutation::InsertTurn(Box::new(Turn {
                 // Every turn names the agent whose loop it is, the root's
                 // included.
@@ -374,13 +382,40 @@ impl TurnRunner<'_> {
                 id: turn_id,
                 session_id: handle.session_id,
                 task_id: Some(task.id),
-                root_agent_id: handle.agent_id,
+                root_agent_id: handle.root_agent_id,
                 status: TurnStatus::Running,
                 trigger_event_id: trigger_event,
                 started_at: self.clock.now(),
                 completed_at: None,
             }))],
-        )?;
+        );
+        let mut batch = vec![started_event];
+        // A child's first turn is when it starts: recorded with the turn's own
+        // start, and the instance moves to `RUNNING`.
+        if self.starts_agent {
+            batch.push((
+                NewEvent::builder(
+                    StreamRef::agent(handle.agent_id),
+                    self.clock.now(),
+                    DomainEvent::AgentStarted(oath_core::event::AgentStarted {
+                        agent_id: handle.agent_id,
+                        turn_id,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(task.id)
+                .agent(handle.agent_id)
+                .caused_by(trigger_event)
+                .build(),
+                vec![StateMutation::SetAgentStatus {
+                    agent_id: handle.agent_id,
+                    status: oath_core::agent::AgentStatus::Running,
+                }],
+            ));
+        }
+        let started = self.writer.commit_all(batch)?.remove(0);
 
         let mut progress = TurnProgress {
             task,
@@ -395,6 +430,7 @@ impl TurnRunner<'_> {
             output_contract: None,
             delivered: false,
             held: Vec::new(),
+            held_joins: Vec::new(),
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
@@ -451,6 +487,14 @@ impl TurnRunner<'_> {
             .iter()
             .map(|(approval, _)| *approval)
             .collect();
+        let mut waiting_on_agents: Vec<oath_core::ids::AgentId> = Vec::new();
+        for (_, agents) in &progress.held_joins {
+            for agent in agents {
+                if !waiting_on_agents.contains(agent) {
+                    waiting_on_agents.push(*agent);
+                }
+            }
+        }
         if outcome == LoopOutcome::Waiting {
             // Not an ending: `turn.waiting` names what the turn waits for, and
             // `turn.completed` waits for the real end.
@@ -459,7 +503,7 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
-                        agent_ids: Vec::new(),
+                        agent_ids: waiting_on_agents.clone(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
                     }),
@@ -506,7 +550,27 @@ impl TurnRunner<'_> {
             } else {
                 Vec::new()
             },
+            waiting_on_agents: if outcome == LoopOutcome::Waiting {
+                waiting_on_agents
+            } else {
+                Vec::new()
+            },
         })
+    }
+
+    /// The children of this turn's agent still running, if any, which the
+    /// loop joins before it ends.
+    fn running_children(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Option<Vec<oath_core::ids::AgentId>>, StopReason> {
+        let Some(host) = self.catalog.agent_host() else {
+            return Ok(None);
+        };
+        let running = host
+            .join_targets(handle.agent_id, &[])
+            .map_err(|e| StopReason::Failed(e.to_string()))?;
+        Ok((!running.is_empty()).then_some(running))
     }
 
     /// Withdraw every question this turn still waits on, and record the call
@@ -518,6 +582,35 @@ impl TurnRunner<'_> {
         turn_id: TurnId,
         progress: &mut TurnProgress,
     ) -> RuntimeResult<()> {
+        // A join held for children the turn no longer waits for ends with it.
+        for (operation_id, _) in std::mem::take(&mut progress.held_joins) {
+            let why = "the turn ended before the children it waited for did".to_owned();
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::operation(operation_id),
+                        self.clock.now(),
+                        DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                            operation_id,
+                            status: OperationStatus::Cancelled,
+                            error: why.clone(),
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .workspace(handle.workspace_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::SetOperationStatus {
+                        operation_id,
+                        status: OperationStatus::Cancelled,
+                        error: Some(why),
+                    }],
+                )?
+                .id;
+        }
         for (approval_id, operation_id) in std::mem::take(&mut progress.held) {
             match self.approvals.cancel(approval_id) {
                 // Answered, expired or withdrawn by someone else meanwhile:
@@ -585,6 +678,7 @@ impl TurnRunner<'_> {
             instruction,
             history,
             held,
+            held_joins,
             caused_by,
         } = resumption;
         let resumed = self.commit(
@@ -615,6 +709,7 @@ impl TurnRunner<'_> {
             output_contract: None,
             delivered: history.delivered,
             held: Vec::new(),
+            held_joins: Vec::new(),
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
@@ -700,6 +795,29 @@ impl TurnRunner<'_> {
                 {
                     stop = Some(Err(reason));
                     break;
+                }
+            }
+        }
+        // The joins it held run now, against the children they waited for.
+        if stop.is_none() {
+            for (operation_id, call) in held_joins {
+                if self.cancellation.is_cancelled() {
+                    stop = Some(Ok(LoopOutcome::Cancelled));
+                    break;
+                }
+                match self
+                    .authorize_and_run(handle, turn_id, &mut progress, operation_id, &call)
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        stop = Some(Ok(LoopOutcome::Waiting));
+                        break;
+                    }
+                    Err(reason) => {
+                        stop = Some(Err(reason));
+                        break;
+                    }
                 }
             }
         }
@@ -1257,6 +1375,25 @@ impl TurnRunner<'_> {
             // iterations that *continue* without moving, and a turn that answers
             // and stops has not failed to make progress — it has finished.
             if !interpreted.has_actions() {
+                // A turn does not end while a child it delegated runs: the
+                // host joins them first, and the turn resumes with their
+                // results.
+                if let Some(running) = self.running_children(handle)? {
+                    let call = oath_inference::contract::ToolCall {
+                        call_id: "host-join".to_owned(),
+                        name: "agents.join".to_owned(),
+                        arguments: serde_json::json!({ "agent_ids": running }).to_string(),
+                    };
+                    budget.charge_tool_call().map_err(StopReason::Budget)?;
+                    if self
+                        .run_tool(handle, turn_id, progress, &call)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(LoopOutcome::Waiting);
+                    }
+                    continue;
+                }
                 // Decided 2026-09-30: a schema-bearing turn that finishes must
                 // have delivered a value that validated.
                 if progress.output_contract.is_some() && !progress.delivered {
@@ -1520,6 +1657,20 @@ impl TurnRunner<'_> {
                 return Ok(Some(*refused));
             }
         };
+
+        // A join whose children have not all ended is held, as a call that
+        // needs an answer is: the turn waits for them, holding nothing, and
+        // runs the join when they have.
+        if let Some(targets) = prepared.join_targets() {
+            let pending = self
+                .catalog
+                .pending_children(targets)
+                .map_err(|e| StopReason::Failed(e.to_string()))?;
+            if !pending.is_empty() {
+                progress.held_joins.push((operation_id, targets.to_vec()));
+                return Ok(None);
+            }
+        }
 
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
 
@@ -2330,6 +2481,7 @@ impl TurnRunner<'_> {
         else {
             return Vec::new();
         };
+        let all = situation::own_events(&all, handle.agent_id);
         let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id));
         let mut fragments = Vec::new();
         if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
@@ -2360,6 +2512,12 @@ impl TurnRunner<'_> {
         all: &[EventEnvelope],
         tail_start: usize,
     ) -> RuntimeResult<Option<(ContextCheckpoint, CheckpointBody)>> {
+        // A child's context is never compacted: it lives for one task, whose
+        // own results reach it through the turn rather than the transcript,
+        // and the session's checkpoint chain is the root's.
+        if handle.agent_id != handle.root_agent_id {
+            return Ok(None);
+        }
         let reader = self.writer.database().reader()?;
         let latest = context_repo::latest(&reader, handle.session_id)?;
         let body_of = |checkpoint: &ContextCheckpoint| -> RuntimeResult<CheckpointBody> {
@@ -2517,7 +2675,11 @@ impl TurnRunner<'_> {
     ) -> Situation<'s> {
         let mut fragments = vec![
             situation::policy_fragment(self.system_policy),
-            situation::instruction_fragment(instruction),
+            if handle.agent_id == handle.root_agent_id {
+                situation::instruction_fragment(instruction)
+            } else {
+                situation::contract_intent_fragment(instruction)
+            },
             situation::contract_fragment(task),
             situation::state_fragment(state),
         ];
@@ -3249,7 +3411,11 @@ pub(crate) struct Resumption {
     pub(crate) history: TurnHistory,
     /// The calls it held, in the order it held them.
     pub(crate) held: Vec<HeldCall>,
-    /// The event that let it resume: the last answer to its questions.
+    /// The joins it held, each with the children it waited for, which it now
+    /// runs against exactly those.
+    pub(crate) held_joins: Vec<(OperationId, oath_inference::contract::ToolCall)>,
+    /// The event that let it resume: the last answer to its questions, or the
+    /// last awaited child's recorded result.
     pub(crate) caused_by: EventId,
 }
 

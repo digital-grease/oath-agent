@@ -183,6 +183,31 @@ impl ToolCatalog {
         self
     }
 
+    /// Of `targets`, the children whose result is not yet recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error, or [`CapabilityError::UnsupportedOperation`]
+    /// where the catalogue offers no delegation.
+    pub fn pending_children(
+        &self,
+        targets: &[oath_core::ids::AgentId],
+    ) -> Result<Vec<oath_core::ids::AgentId>, CapabilityError> {
+        match &self.agents {
+            Some((_, host)) => host.pending(targets),
+            None => Err(CapabilityError::UnsupportedOperation {
+                detail: "this agent has no children to join".to_owned(),
+            }),
+        }
+    }
+
+    /// The host that admits and ends this agent's children, if it may have
+    /// any.
+    #[must_use]
+    pub fn agent_host(&self) -> Option<&crate::agents::AgentHost> {
+        self.agents.as_ref().map(|(_, host)| host)
+    }
+
     /// Whether this catalogue offers delegation.
     #[must_use]
     pub const fn offers_agents(&self) -> bool {
@@ -192,42 +217,58 @@ impl ToolCatalog {
     /// `agents.delegate`'s descriptor.
     #[must_use]
     pub fn agent_descriptors() -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor {
-            name: "agents.delegate".into(),
-            description: "Hand a typed task to a child agent that works in a read-only snapshot \
+        vec![
+            ToolDescriptor {
+                name: "agents.delegate".into(),
+                description:
+                    "Hand a typed task to a child agent that works in a read-only snapshot \
                           of the workspace with its own context and budget, and reports a \
                           structured result. Returns the child's id at once; wait for its result \
                           with agents.join."
-                .into(),
-            input_schema: serde_json::json!({
-                "type": "object", "required": ["profile", "objective"], "additionalProperties": false,
-                "properties": {
-                    "profile": { "type": "string", "enum": [crate::agents::EXPLORER] },
-                    "objective": { "type": "string" },
-                    "deliverable": { "type": "string" },
-                    "success_criteria": { "type": "array", "items": { "type": "string" } },
-                    "constraints": { "type": "array", "items": { "type": "string" },
-                                     "description": "Ids of this task's active constraints to bind the child by." },
-                    "files": { "type": "array", "items": { "type": "string" },
-                               "description": "Workspace paths to offer the child." },
-                    "artifacts": { "type": "array", "items": { "type": "string" } },
-                    "capabilities": { "type": "array", "items": { "type": "string" },
-                                      "description": "Defaults to the profile's ceiling." },
-                    "budget": {
-                        "type": "object", "additionalProperties": false,
-                        "properties": {
-                            "max_calls": { "type": "integer", "minimum": 1 },
-                            "max_tool_calls": { "type": "integer", "minimum": 0 },
-                            "max_input_tokens": { "type": "integer", "minimum": 0 },
-                            "max_output_tokens": { "type": "integer", "minimum": 0 },
-                            "max_wall_time_ms": { "type": "integer", "minimum": 1 }
-                        }
-                    },
-                    "result_schema": { "type": "object",
-                                       "description": "JSON Schema for task-specific fields the child returns under `details`." }
-                }
-            }),
-        }]
+                        .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["profile", "objective"], "additionalProperties": false,
+                    "properties": {
+                        "profile": { "type": "string", "enum": [crate::agents::EXPLORER] },
+                        "objective": { "type": "string" },
+                        "deliverable": { "type": "string" },
+                        "success_criteria": { "type": "array", "items": { "type": "string" } },
+                        "constraints": { "type": "array", "items": { "type": "string" },
+                                         "description": "Ids of this task's active constraints to bind the child by." },
+                        "files": { "type": "array", "items": { "type": "string" },
+                                   "description": "Workspace paths to offer the child." },
+                        "artifacts": { "type": "array", "items": { "type": "string" } },
+                        "capabilities": { "type": "array", "items": { "type": "string" },
+                                          "description": "Defaults to the profile's ceiling." },
+                        "budget": {
+                            "type": "object", "additionalProperties": false,
+                            "properties": {
+                                "max_calls": { "type": "integer", "minimum": 1 },
+                                "max_tool_calls": { "type": "integer", "minimum": 0 },
+                                "max_input_tokens": { "type": "integer", "minimum": 0 },
+                                "max_output_tokens": { "type": "integer", "minimum": 0 },
+                                "max_wall_time_ms": { "type": "integer", "minimum": 1 }
+                            }
+                        },
+                        "result_schema": { "type": "object",
+                                           "description": "JSON Schema for task-specific fields the child returns under `details`." }
+                    }
+                }),
+            },
+            ToolDescriptor {
+                name: "agents.join".into(),
+                description: "Wait for children to end and read their results: the named ones, or \
+                          every child still running when none are named. The turn waits, \
+                          holding nothing, until they end."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                        "agent_ids": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            },
+        ]
     }
 
     /// The same catalogue, with the `history.*` tools, authorized by
@@ -781,6 +822,19 @@ impl ToolCatalog {
                     detail: "this agent cannot delegate".to_owned(),
                 }),
             },
+            // Its targets are resolved once, when it is authorized: the named
+            // children, or the caller's running ones.
+            "agents.join" => match &self.agents {
+                Some((capability, host)) => parse::<crate::agents::JoinRequest>(&call.arguments)
+                    .and_then(|request| {
+                        let authorization = capability.authorize_spawn(context)?;
+                        let targets = host.join_targets(context.agent_id, &request.agent_ids)?;
+                        Ok((authorization, PreparedRequest::Join(targets)))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to join".to_owned(),
+                }),
+            },
             name if name.starts_with("history.") => {
                 match (
                     &self.history,
@@ -1111,6 +1165,16 @@ impl ToolCatalog {
                     detail: "this agent cannot delegate".to_owned(),
                 }),
             },
+            PreparedRequest::Join(targets) => match &self.agents {
+                Some((_, host)) => {
+                    oath_execution::capability::agents::require_spawn(&authorization)?;
+                    let (text, value) = host.render_results(&targets)?;
+                    Ok(Success::text(text).with_value(&value))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to join".to_owned(),
+                }),
+            },
             PreparedRequest::History(request) => match &self.history {
                 Some((_, history)) => history
                     .run_tool(&authorization, &request)
@@ -1262,6 +1326,15 @@ impl PreparedCall {
         &self.authorization
     }
 
+    /// The children a join waits for, when the call is `agents.join`.
+    #[must_use]
+    pub fn join_targets(&self) -> Option<&[oath_core::ids::AgentId]> {
+        match &self.request {
+            PreparedRequest::Join(targets) => Some(targets),
+            _ => None,
+        }
+    }
+
     /// The code to run, when the call is `python.execute`.
     #[must_use]
     pub const fn python(&self) -> Option<&PythonRequest> {
@@ -1328,6 +1401,7 @@ enum PreparedRequest {
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
     Delegate(Box<crate::agents::DelegateRequest>),
+    Join(Vec<oath_core::ids::AgentId>),
 }
 
 /// The outcome of a call that could not complete.
@@ -1414,7 +1488,7 @@ const fn outcome_status(error: &CapabilityError) -> OperationStatus {
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A read has no side effect at all.
-        "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search"
+        "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search" | "agents.join"
         | "process.read" | "process.status" | "memory.search" | "memory.get" | "memory.related"
         | "memory.history" | "memory.as_of" | "memory.why" | "history.search" | "history.read"
         | "history.event" => RecoveryStrategy::SafeRetry,
