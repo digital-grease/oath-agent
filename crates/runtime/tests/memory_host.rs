@@ -670,6 +670,36 @@ async fn consolidation_is_idempotent_by_range_and_a_later_episode_supersedes_the
     assert_eq!(lab.of_type("memory.consolidation.completed").len(), 2);
 }
 
+// A session that has only been created has done no work, though its creation
+// stored its root's grants; it is neither consolidated nor counted idle, so an
+// idle sweep cannot make it an empty episode before its first prompt and
+// another after.
+#[tokio::test]
+async fn a_session_with_only_its_setup_has_no_work_to_consolidate() {
+    let lab = Lab::new();
+    let rt = lab.runtime(1);
+    let (session, _) = session(&rt).await;
+    assert!(
+        !lab.of_type("capability.grant.issued").is_empty(),
+        "its root's grants were stored"
+    );
+    let host = lab.host();
+    assert!(host.consolidate(session).unwrap().is_none());
+    assert!(
+        host.idle_sessions(std::time::Duration::ZERO)
+            .unwrap()
+            .is_empty(),
+        "not idle, since it has done nothing"
+    );
+
+    say(&rt, session, "first").await;
+    assert_eq!(
+        host.idle_sessions(std::time::Duration::ZERO).unwrap(),
+        vec![session]
+    );
+    assert!(host.consolidate(session).unwrap().is_some());
+}
+
 #[tokio::test]
 async fn consolidation_expires_what_has_lapsed() {
     let lab = Lab::new();

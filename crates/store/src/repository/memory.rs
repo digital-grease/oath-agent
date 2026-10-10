@@ -1599,10 +1599,13 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
 }
 
 /// The first and last events of a session's own work, for consolidation:
-/// memory's own events, the session's close, and a host workload's model
-/// calls (a curator's, with no turn) are left out, so that consolidating,
-/// recalling, curating or closing does not lengthen the range a later
-/// consolidation sees.
+/// memory's own events, the session's close with what it causes (its root
+/// agent's end), and a host workload's model calls (a curator's, with no turn)
+/// are left out, so that consolidating, recalling, curating or closing does not
+/// lengthen the range a later consolidation sees. So is its setup: its
+/// creation, and the grants the host's configuration issues and revokes for its
+/// root, uncaused and outside any turn, so a session that has done nothing yet
+/// has no work to consolidate.
 ///
 /// # Errors
 ///
@@ -1618,6 +1621,10 @@ pub fn work_range(
                     "SELECT id FROM events
                      WHERE session_id = ?1 AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
                        AND NOT (turn_id IS NULL AND (type LIKE 'context.%' OR type LIKE 'inference.%'))
+                       AND NOT (causation_id IS NOT NULL AND causation_id IN
+                                (SELECT id FROM events WHERE session_id = ?1 AND type = 'session.closed'))
+                       AND type <> 'session.created'
+                       AND NOT (turn_id IS NULL AND causation_id IS NULL AND type LIKE 'capability.grant.%')
                      ORDER BY global_seq {order} LIMIT 1"
                 ),
                 [session.to_string()],
@@ -1782,6 +1789,12 @@ pub fn last_work(connection: &Connection) -> StoreResult<Vec<(SessionId, Timesta
                          AND NOT (e.turn_id IS NULL
                                   AND (e.type LIKE 'context.%' OR e.type LIKE 'inference.%'))
                          AND e.type <> 'session.closed'
+                         AND e.type <> 'session.created'
+                         AND NOT (e.turn_id IS NULL AND e.causation_id IS NULL
+                                  AND e.type LIKE 'capability.grant.%')
+                         AND NOT (e.causation_id IS NOT NULL AND e.causation_id IN
+                                  (SELECT c.id FROM events c
+                                   WHERE c.session_id = s.id AND c.type = 'session.closed'))
                        ORDER BY e.global_seq DESC LIMIT 1)
          FROM sessions s WHERE s.status = 'ACTIVE' ORDER BY s.id",
     )?;
