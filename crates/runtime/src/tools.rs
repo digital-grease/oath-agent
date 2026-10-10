@@ -256,6 +256,16 @@ impl ToolCatalog {
                 }),
             },
             ToolDescriptor {
+                name: "agents.cancel".into(),
+                description: "Cancel one of your children that has not run yet. It ends with a \
+                          CANCELLED result, which agents.join returns."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["agent_id"], "additionalProperties": false,
+                    "properties": { "agent_id": { "type": "string" } }
+                }),
+            },
+            ToolDescriptor {
                 name: "agents.join".into(),
                 description: "Wait for children to end and read their results: the named ones, or \
                           every child still running when none are named. The turn waits, \
@@ -835,6 +845,17 @@ impl ToolCatalog {
                     detail: "this agent has no children to join".to_owned(),
                 }),
             },
+            "agents.cancel" => match &self.agents {
+                Some((capability, host)) => parse::<crate::agents::CancelRequest>(&call.arguments)
+                    .and_then(|request| {
+                        let authorization = capability.authorize_cancel(context)?;
+                        let target = host.cancel_target(context.agent_id, request.agent_id)?;
+                        Ok((authorization, PreparedRequest::CancelChild(target)))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to cancel".to_owned(),
+                }),
+            },
             name if name.starts_with("history.") => {
                 match (
                     &self.history,
@@ -1175,6 +1196,16 @@ impl ToolCatalog {
                     detail: "this agent has no children to join".to_owned(),
                 }),
             },
+            PreparedRequest::CancelChild(child) => match &self.agents {
+                Some((_, host)) => {
+                    oath_execution::capability::agents::require_cancel(&authorization)?;
+                    let (text, value) = host.cancel_child(child)?;
+                    Ok(Success::text(text).with_value(&value))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to cancel".to_owned(),
+                }),
+            },
             PreparedRequest::History(request) => match &self.history {
                 Some((_, history)) => history
                     .run_tool(&authorization, &request)
@@ -1402,6 +1433,8 @@ enum PreparedRequest {
     History(crate::history_tools::HistoryToolRequest),
     Delegate(Box<crate::agents::DelegateRequest>),
     Join(Vec<oath_core::ids::AgentId>),
+    /// `agents.cancel`, against the caller's own child.
+    CancelChild(oath_core::ids::AgentId),
 }
 
 /// The outcome of a call that could not complete.
@@ -1492,6 +1525,9 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "process.read" | "process.status" | "memory.search" | "memory.get" | "memory.related"
         | "memory.history" | "memory.as_of" | "memory.why" | "history.search" | "history.read"
         | "history.event" => RecoveryStrategy::SafeRetry,
+        // Ending a child is settled by reading the agent registry: a child
+        // with a result has ended, and cancelling it again changes nothing.
+        "agents.cancel" => RecoveryStrategy::ReconcileAgentRegistry,
         // A staged local mutation with content hashes to reconcile against,
         // which is precisely what this strategy names.
         "patch" => RecoveryStrategy::JournalReconcile,

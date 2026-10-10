@@ -261,6 +261,10 @@ impl Daemon {
             Arc::clone(&clock),
             config.runtime.clone(),
         )?;
+        // And a child a predecessor left in flight is LOST, so the parent
+        // that waits on it resumes with a structured failure. Before the
+        // resumptions `resume_what_waited` starts.
+        runtime.recover_children()?;
         let authority =
             HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
                 config.runtime.workspace_root.clone(),

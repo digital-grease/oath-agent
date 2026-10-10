@@ -799,9 +799,11 @@ impl TurnRunner<'_> {
             }
         }
         // The joins it held run now, against the children they waited for.
+        let mut joins = held_joins.into_iter();
         if stop.is_none() {
-            for (operation_id, call) in held_joins {
+            for (operation_id, call) in joins.by_ref() {
                 if self.cancellation.is_cancelled() {
+                    progress.held_joins.push((operation_id, Vec::new()));
                     stop = Some(Ok(LoopOutcome::Cancelled));
                     break;
                 }
@@ -828,6 +830,10 @@ impl TurnRunner<'_> {
             progress
                 .held
                 .extend(held.map(|call| (call.approval_id, call.operation_id)));
+            // And the joins not reached likewise.
+            progress
+                .held_joins
+                .extend(joins.map(|(operation_id, _)| (operation_id, Vec::new())));
         }
         let stop = match stop {
             Some(stop) => stop,

@@ -324,6 +324,25 @@ pub fn list_children(
     Ok(out)
 }
 
+/// Every child agent in the store, whatever its session, oldest first: what
+/// a host reads at start to find the children its predecessor left running.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_all_children(connection: &Connection) -> StoreResult<Vec<AgentInstance>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {AGENT_COLUMNS} FROM agents WHERE parent_agent_id IS NOT NULL
+         ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(agent_from_row(row)?);
+    }
+    Ok(out)
+}
+
 fn agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentInstance> {
     // The three lineage columns are reassembled into the domain's single
     // [`AgentLineage`], so the flattening stays an indexing decision and never

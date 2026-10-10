@@ -679,17 +679,23 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: true,
         };
-        let outcome = runner
-            .run(
+        let outcome = within_grace(
+            runner.run(
                 &scope.handle,
                 scope.task,
                 scope.state,
                 &scope.instruction,
                 admitted,
-            )
-            .await;
+            ),
+            &timer,
+            CHILD_STOP_GRACE,
+        )
+        .await;
         // Its turn is over: the wall-time timer has nothing left to stop.
         timer.cancel();
+        let Some(outcome) = outcome else {
+            return self.abandon_child(identity, child.id, &out_of_time, parent);
+        };
         let outcome = outcome?;
         self.end_child_after(child.id, &outcome, &out_of_time, parent)?;
         Ok(outcome)
@@ -725,6 +731,196 @@ impl InProcessSessionRuntime {
         Ok(())
     }
 
+    /// End a child whose turn did not stop within [`CHILD_STOP_GRACE`] of
+    /// being asked: its turn is ended `CANCELLED` and the child with it, as
+    /// cancelled, or as failed when its wall time ran out.
+    fn abandon_child(
+        &self,
+        identity: &SessionIdentity,
+        child_id: AgentId,
+        out_of_time: &std::sync::atomic::AtomicBool,
+        parent: &Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        tracing::warn!(child = %child_id, "a child did not stop when asked; the host ended it");
+        let outcome = self
+            .end_running_turns(
+                identity,
+                child_id,
+                TurnStatus::Cancelled,
+                LoopOutcome::Cancelled,
+            )?
+            .unwrap_or_else(|| TurnOutcome {
+                turn_id: oath_core::ids::TurnId::generate(),
+                outcome: LoopOutcome::Cancelled,
+                status: TurnStatus::Cancelled,
+                assistant_message: None,
+                failure: None,
+                model_calls: 0,
+                tool_calls: 0,
+                task_status: TaskStatus::Cancelled,
+                waiting_on: Vec::new(),
+                waiting_on_agents: Vec::new(),
+            });
+        let host = self.agent_host().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
+        })?;
+        let timed_out = out_of_time.load(std::sync::atomic::Ordering::SeqCst);
+        if parent.is_cancelled() && !timed_out {
+            host.end_child(child_id, crate::agents::ChildEnd::Cancelled, None)?;
+        } else {
+            host.end_child(
+                child_id,
+                crate::agents::ChildEnd::Ran,
+                Some("its wall time ran out, and it did not stop when asked"),
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    /// End every turn of `agent` still marked running, with `status` and
+    /// `outcome`: a turn whose loop is gone, abandoned or lost with its host.
+    /// Returns the last one ended.
+    fn end_running_turns(
+        &self,
+        identity: &SessionIdentity,
+        agent: AgentId,
+        status: TurnStatus,
+        outcome: LoopOutcome,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        let reader = self.db.reader()?;
+        let running: Vec<oath_core::session::Turn> =
+            session_repo::list_turns(&reader, identity.session_id)?
+                .into_iter()
+                .filter(|turn| turn.agent_id == Some(agent) && turn.status == TurnStatus::Running)
+                .collect();
+        drop(reader);
+        let mut last = None;
+        for turn in running {
+            let mut event = NewEvent::builder(
+                StreamRef::turn(turn.id),
+                self.clock.now(),
+                DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
+                    turn_id: turn.id,
+                    status,
+                    outcome,
+                }),
+            )
+            .principal(identity.principal_id)
+            .session(identity.session_id)
+            .agent(agent);
+            if let Some(task_id) = turn.task_id {
+                event = event.task(task_id);
+            }
+            self.writer.commit(
+                event.build(),
+                vec![StateMutation::CompleteTurn {
+                    turn_id: turn.id,
+                    status,
+                }],
+            )?;
+            let task_status = match turn.task_id {
+                Some(task_id) => task_repo::get_state(&self.db.reader()?, task_id)?
+                    .map_or(TaskStatus::Created, |state| state.status),
+                None => TaskStatus::Created,
+            };
+            last = Some(TurnOutcome {
+                turn_id: turn.id,
+                outcome,
+                status,
+                assistant_message: None,
+                failure: None,
+                model_calls: 0,
+                tool_calls: 0,
+                task_status,
+                waiting_on: Vec::new(),
+                waiting_on_agents: Vec::new(),
+            });
+        }
+        Ok(last)
+    }
+
+    /// End a child as cancelled, recording its result.
+    fn end_child_cancelled(&self, child_id: AgentId) -> RuntimeResult<()> {
+        let host = self.agent_host().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
+        })?;
+        host.end_child(child_id, crate::agents::ChildEnd::Cancelled, None)?;
+        Ok(())
+    }
+
+    /// Cancel every child of a session that is not running here: a child
+    /// waiting on an approval has its turn ended as a root's would be, its
+    /// questions withdrawn; one admitted and not yet run just ends. Each ends
+    /// `CANCELLED`, with its result. A child running in this process is reached
+    /// through its cancellation instead, which is linked to its parent's.
+    fn cancel_children(&self, identity: &SessionIdentity) -> RuntimeResult<Vec<AgentId>> {
+        let reader = self.db.reader()?;
+        let mut children: Vec<AgentInstance> =
+            agent_repo::list_for_session(&reader, identity.session_id)?
+                .into_iter()
+                .filter(|agent| agent.lineage.depth > 0 && !agent.status.is_terminal())
+                .collect();
+        // The deepest first, so no agent ends before what it waits on.
+        children.sort_by_key(|agent| std::cmp::Reverse(agent.lineage.depth));
+        let turns = session_repo::list_turns(&reader, identity.session_id)?;
+        drop(reader);
+        let mut cancelled = Vec::new();
+        for child in children {
+            let waiting = turns.iter().rfind(|turn| {
+                turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting
+            });
+            match waiting {
+                Some(turn) => {
+                    self.end_waiting_turn(identity, turn)?;
+                }
+                None if child.status == AgentStatus::Admitted => {}
+                None => continue,
+            }
+            self.end_child_cancelled(child.id)?;
+            cancelled.push(child.id);
+        }
+        Ok(cancelled)
+    }
+
+    /// At host start: every child its predecessor left in flight, or admitted
+    /// and never begun, is `LOST`, its turn ended and its result recorded, so a
+    /// parent waiting on it resumes with a structured failure. A child waiting
+    /// on an approval is not lost: its wait is in the records, and it resumes
+    /// as a root turn does. And an ended child whose view its host stopped
+    /// before discarding has it discarded now.
+    ///
+    /// Run before any session does, as the other recoveries are; a host
+    /// running a session's children is the only one that may.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store fails.
+    pub fn recover_children(&self) -> RuntimeResult<Vec<AgentId>> {
+        let Some(host) = self.agent_host() else {
+            return Ok(Vec::new());
+        };
+        let children = agent_repo::list_all_children(&self.db.reader()?)?;
+        let mut lost = Vec::new();
+        for child in children {
+            if child.status.is_terminal() {
+                host.discard_view(&child);
+                continue;
+            }
+            let identity = self.identity(child.session_id)?;
+            let waits = session_repo::list_turns(&self.db.reader()?, child.session_id)?
+                .iter()
+                .any(|turn| turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting);
+            if waits {
+                continue;
+            }
+            self.end_running_turns(&identity, child.id, TurnStatus::Failed, LoopOutcome::Failed)?;
+            host.end_child(child.id, crate::agents::ChildEnd::Lost, None)?;
+            tracing::warn!(child = %child.id, "a child its host stopped running is LOST");
+            lost.push(child.id);
+        }
+        Ok(lost)
+    }
+
     /// Resume one waiting turn of any agent, if its wait is over: its
     /// approvals answered, or its children's results recorded.
     async fn resume_turn(
@@ -735,8 +931,12 @@ impl InProcessSessionRuntime {
     ) -> RuntimeResult<TurnOutcome> {
         let agent = turn.agent_id.unwrap_or(identity.agent_id);
         let is_root = agent == identity.agent_id;
-        if is_root && self.withdrew_a_question(turn)? {
-            return self.end_waiting_turn(identity, turn);
+        if self.withdrew_a_question(turn)? {
+            let outcome = self.end_waiting_turn(identity, turn)?;
+            if !is_root {
+                self.end_child_cancelled(agent)?;
+            }
+            return Ok(outcome);
         }
         let reader = self.db.reader()?;
         let task_id = turn
@@ -797,8 +997,16 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: false,
         };
-        let outcome = runner.resume(&scope.handle, resumption).await;
+        let outcome = within_grace(
+            runner.resume(&scope.handle, resumption),
+            &timer,
+            CHILD_STOP_GRACE,
+        )
+        .await;
         timer.cancel();
+        let Some(outcome) = outcome else {
+            return self.abandon_child(identity, child.id, &out_of_time, cancellation);
+        };
         let outcome = outcome?;
         self.end_child_after(child.id, &outcome, &out_of_time, cancellation)?;
         Ok(outcome)
@@ -874,6 +1082,26 @@ struct ChildScope {
     state: TaskState,
 }
 
+/// How long a child is given to stop once asked, before its host ends it.
+/// **Provisional**: enough to finish a write to the ledger, short enough that a
+/// person is not left waiting.
+pub const CHILD_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `work` to its end, unless `cancellation` is raised and `work` then
+/// takes longer than `grace` to stop: `None` when it was given up on.
+async fn within_grace<T>(
+    work: impl std::future::Future<Output = T>,
+    cancellation: &Cancellation,
+    grace: std::time::Duration,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        out = &mut work => return Some(out),
+        () = cancellation.cancelled() => {}
+    }
+    tokio::time::timeout(grace, work).await.ok()
+}
+
 /// A child's cancellation: cancelled with its parent's, or when its wall
 /// time runs out, which the returned flag records.
 fn child_cancellation(
@@ -882,6 +1110,13 @@ fn child_cancellation(
 ) -> (Cancellation, Arc<std::sync::atomic::AtomicBool>) {
     let child = Cancellation::new();
     let out_of_time = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A parent already cancelled cancels the child before it starts, rather
+    // than when the task that links them is first scheduled, which may be
+    // after the child's turn has run.
+    if parent.is_cancelled() {
+        child.cancel();
+        return (child, out_of_time);
+    }
     let (linked, parent, flag) = (child.clone(), parent.clone(), Arc::clone(&out_of_time));
     tokio::spawn(async move {
         match wall_time {
@@ -1155,17 +1390,47 @@ impl InProcessSessionRuntime {
             .curate_with_model(session_id, cancellation)
             .await?;
         let consolidation = self.memory.consolidate(session_id)?;
-        self.writer.commit(
+        // The root agent ends with its session, caused by its close: its
+        // children have all ended, since no turn is left running or waiting.
+        let closed: oath_core::ids::EventId = self.writer.ids().next();
+        let mut batch = vec![(
             NewEvent::builder(
                 StreamRef::session(session_id),
                 self.clock.now(),
                 DomainEvent::SessionClosed(oath_core::event::SessionClosed { session_id }),
             )
+            .id(closed)
             .principal(by)
             .session(session_id)
             .build(),
             vec![StateMutation::CloseSession { session_id }],
-        )?;
+        )];
+        if let Some(root) = session.root_agent_id {
+            let running = agent_repo::get_agent(&self.db.reader()?, root)?
+                .is_some_and(|agent| !agent.status.is_terminal());
+            if running {
+                batch.push((
+                    NewEvent::builder(
+                        StreamRef::agent(root),
+                        self.clock.now(),
+                        DomainEvent::AgentEnded(oath_core::event::AgentEnded {
+                            agent_id: root,
+                            status: oath_core::agent::AgentResultStatus::Completed,
+                        }),
+                    )
+                    .principal(by)
+                    .session(session_id)
+                    .agent(root)
+                    .caused_by(closed)
+                    .build(),
+                    vec![StateMutation::SetAgentStatus {
+                        agent_id: root,
+                        status: AgentStatus::Completed,
+                    }],
+                ));
+            }
+        }
+        self.writer.commit_all(batch)?;
         Ok(consolidation)
     }
 
@@ -1375,6 +1640,9 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
         let identity = self.identity(session_id)?;
+        // Its children first, so the turn that waits on them ends last: each
+        // ends `CANCELLED`, with its result.
+        self.cancel_children(&identity)?;
         let Some(turn) = self.waiting_turn(session_id)? else {
             return Ok(None);
         };
@@ -1394,15 +1662,20 @@ impl SessionRuntime for InProcessSessionRuntime {
         let reader = self.db.reader()?;
         let mut out = Vec::new();
         for turn in session_repo::list_turns_with_status(&reader, TurnStatus::Waiting)? {
-            let latest = session_repo::list_turns(&reader, turn.session_id)?
-                .into_iter()
-                .last()
-                .is_some_and(|last| last.id == turn.id);
+            if out.contains(&turn.session_id) {
+                continue;
+            }
+            // A session waits through its root's latest turn; a child's
+            // waiting turn is reached through it, since resuming a session
+            // moves every turn whose wait is over.
+            if self.waiting_turn(turn.session_id)?.is_none() {
+                continue;
+            }
             let waiting = oath_store::repository::approval::list_pending_for_session(
                 &reader,
                 turn.session_id,
             )?;
-            if latest && waiting.is_empty() && !out.contains(&turn.session_id) {
+            if waiting.is_empty() {
                 out.push(turn.session_id);
             }
         }
@@ -1502,10 +1775,21 @@ impl InProcessSessionRuntime {
             .map(|event| event.id)
             .ok_or_else(|| RuntimeError::Refused("the waiting turn has no events".to_owned()))?;
         let task_id = turn.task_id;
+        // The agent whose turn it is: a child's, or the root's.
+        let agent_id = turn.agent_id.unwrap_or(identity.agent_id);
         let requested: Vec<OperationId> = events
             .iter()
             .filter_map(|event| match &event.payload {
                 E::ToolCallRequested(requested) => Some(requested.operation_id),
+                _ => None,
+            })
+            .collect();
+        let joins: Vec<OperationId> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                E::ToolCallRequested(requested) if requested.tool_name == "agents.join" => {
+                    Some(requested.operation_id)
+                }
                 _ => None,
             })
             .collect();
@@ -1561,7 +1845,47 @@ impl InProcessSessionRuntime {
             .principal(identity.principal_id)
             .session(identity.session_id)
             .turn(turn.id)
-            .agent(identity.agent_id)
+            .agent(agent_id)
+            .workspace(identity.workspace_id)
+            .caused_by(last);
+            if let Some(task_id) = task_id {
+                event = event.task(task_id);
+            }
+            last = self
+                .writer
+                .commit(
+                    event.build(),
+                    vec![StateMutation::SetOperationStatus {
+                        operation_id,
+                        status: OperationStatus::Cancelled,
+                        error: Some(why.to_owned()),
+                    }],
+                )?
+                .id;
+        }
+        // A join it held for children ends with it: the children were cancelled
+        // first, and their results wait unread.
+        let why = "the turn was cancelled while it waited for its children";
+        for operation_id in joins {
+            let still_requested =
+                oath_store::repository::operation::get(&self.db.reader()?, operation_id)?
+                    .is_some_and(|op| op.status == OperationStatus::Requested);
+            if !still_requested {
+                continue;
+            }
+            let mut event = NewEvent::builder(
+                StreamRef::operation(operation_id),
+                self.clock.now(),
+                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                    operation_id,
+                    status: OperationStatus::Cancelled,
+                    error: why.to_owned(),
+                }),
+            )
+            .principal(identity.principal_id)
+            .session(identity.session_id)
+            .turn(turn.id)
+            .agent(agent_id)
             .workspace(identity.workspace_id)
             .caused_by(last);
             if let Some(task_id) = task_id {
@@ -1591,7 +1915,7 @@ impl InProcessSessionRuntime {
         )
         .principal(identity.principal_id)
         .session(identity.session_id)
-        .agent(identity.agent_id)
+        .agent(agent_id)
         .caused_by(last);
         if let Some(task_id) = task_id {
             event = event.task(task_id);
@@ -2276,6 +2600,48 @@ mod tests {
     use super::*;
     use oath_cognition::context::TokenEstimator as _;
     use oath_inference::scripted::ScriptedModel;
+
+    // A child that does not stop once asked is given up on after its grace,
+    // rather than holding its parent's turn forever.
+    #[tokio::test]
+    async fn work_that_ignores_its_cancellation_is_given_up_on_after_its_grace() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let given_up = within_grace(
+            std::future::pending::<()>(),
+            &cancellation,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(given_up, None);
+    }
+
+    // And work that stops when asked is waited for, not abandoned; work never
+    // asked to stop is never bounded by the grace at all.
+    #[tokio::test]
+    async fn work_that_stops_when_asked_or_is_never_asked_runs_to_its_end() {
+        let cancellation = Cancellation::new();
+        let watched = cancellation.clone();
+        let stops = async move {
+            watched.cancelled().await;
+            "stopped"
+        };
+        cancellation.cancel();
+        assert_eq!(
+            within_grace(stops, &cancellation, std::time::Duration::from_secs(5)).await,
+            Some("stopped")
+        );
+
+        let untouched = Cancellation::new();
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            "done"
+        };
+        assert_eq!(
+            within_grace(slow, &untouched, std::time::Duration::from_millis(1)).await,
+            Some("done")
+        );
+    }
 
     // Before a route exists a demand is planned with the estimator that counts
     // the most, and a route compiles with its own.

@@ -1913,6 +1913,9 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     for warning in runtime.policy_warnings() {
         eprintln!("oath: warning: {warning}");
     }
+    // A child a previous host left in flight is LOST, so the parent that
+    // waits on it can resume.
+    runtime.recover_children().map_err(CliError::Runtime)?;
     // A host starting, as the daemon does: a question past its time is expired
     // before anything acts on it.
     runtime

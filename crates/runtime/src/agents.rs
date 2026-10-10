@@ -45,7 +45,7 @@ use oath_execution::{Authorization, CapabilityError};
 use oath_inference::contract::ProviderAdapter;
 use oath_store::repository::{
     agent as agent_repo, budget as budget_repo, constraint as constraint_repo, grant as grant_repo,
-    task as task_repo,
+    task as task_repo, workspace as workspace_repo,
 };
 use oath_store::{Database, EventQuery, EventStore, EventWriter, StateMutation};
 
@@ -757,6 +757,24 @@ pub struct JoinRequest {
     pub agent_ids: Vec<AgentId>,
 }
 
+/// What `agents.cancel` asks for: one of the caller's own children.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    /// The child to cancel.
+    pub agent_id: AgentId,
+}
+
+/// A host failure said as a tool's failure.
+fn as_capability_error(error: crate::error::RuntimeError) -> CapabilityError {
+    match error {
+        crate::error::RuntimeError::Store(error) => CapabilityError::Storage(error),
+        other => CapabilityError::UnsupportedOperation {
+            detail: other.to_string(),
+        },
+    }
+}
+
 /// The most of one child's summary a join shows before pointing at its
 /// result's artifact. **Provisional**: enough to say what was found.
 pub const SUMMARY_CHARS: usize = 400;
@@ -800,6 +818,83 @@ impl AgentHost {
             }
         }
         Ok(named.to_vec())
+    }
+
+    /// The child `agents.cancel` names, which must be the caller's own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for an agent that is not
+    /// the caller's child, and the store's error otherwise.
+    pub fn cancel_target(
+        &self,
+        caller: AgentId,
+        named: AgentId,
+    ) -> Result<AgentId, CapabilityError> {
+        let reader = self.db.reader()?;
+        if agent_repo::list_children(&reader, caller)?
+            .iter()
+            .any(|child| child.id == named)
+        {
+            Ok(named)
+        } else {
+            Err(refused(format!(
+                "agent {named} is not a child of this agent"
+            )))
+        }
+    }
+
+    /// Cancel a child its parent's model asked to cancel: one admitted and not
+    /// yet run ends `CANCELLED` now, with its result; one that has ended is
+    /// reported as it ended.
+    ///
+    /// A parent's turn runs only while none of its children does, since a
+    /// child runs while its parent waits, so a child is never running when
+    /// its parent can ask; one found running anyway is refused rather than
+    /// ended under a turn that may still be writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for a child found
+    /// running, and the store's error otherwise.
+    pub fn cancel_child(
+        &self,
+        child_id: AgentId,
+    ) -> Result<(String, serde_json::Value), CapabilityError> {
+        let reader = self.db.reader()?;
+        let child = agent_repo::get_agent(&reader, child_id)?
+            .ok_or_else(|| refused(format!("no agent {child_id}")))?;
+        let word = |status: oath_core::agent::AgentResultStatus| {
+            serde_json::to_value(status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        if let Some(result) = agent_repo::result_for_agent(&reader, child_id)? {
+            return Ok((
+                format!(
+                    "child agent {child_id} had already ended {}; read its result with agents.join",
+                    word(result.status)
+                ),
+                serde_json::json!({ "agent_id": child_id, "status": result.status }),
+            ));
+        }
+        drop(reader);
+        if child.status != oath_core::agent::AgentStatus::Admitted {
+            return Err(refused(format!(
+                "child agent {child_id} is running; it is cancelled with the turn that waits on it"
+            )));
+        }
+        let result = self
+            .end_child(child_id, ChildEnd::Cancelled, None)
+            .map_err(as_capability_error)?;
+        Ok((
+            format!(
+                "cancelled child agent {child_id}; its result is {}",
+                word(result.status)
+            ),
+            serde_json::json!({ "agent_id": child_id, "status": result.status }),
+        ))
     }
 
     /// Of `targets`, those whose result is not yet recorded: what a join
@@ -1208,18 +1303,43 @@ impl AgentHost {
         ));
         self.writer.commit_all(batch)?;
 
-        if let Some(view) = child.workspace_id {
-            let by = Attribution {
-                principal_id: child.principal_id,
-                session_id: Some(child.session_id),
-                task_id: Some(child.task_id),
-                agent_id: Some(child_id),
-            };
-            if let Err(error) = self.workspaces.discard(view, "its agent ended", &by) {
-                tracing::warn!(%error, %view, "a child's view could not be discarded");
-            }
-        }
+        self.discard_view(&child);
         Ok(result)
+    }
+
+    /// Discard an ended child's view, if it is still live: after its end
+    /// commits, and again at host start for one a host stopped before
+    /// discarding. A failure is logged and left for the next start, since the
+    /// view holds nothing the child's result needs.
+    pub fn discard_view(&self, child: &AgentInstance) {
+        let Some(view) = child.workspace_id else {
+            return;
+        };
+        let live = self
+            .db
+            .reader()
+            .ok()
+            .and_then(|reader| workspace_repo::get(&reader, view).ok().flatten())
+            .is_some_and(|workspace| {
+                matches!(
+                    workspace.status,
+                    oath_core::workspace::WorkspaceStatus::Created
+                        | oath_core::workspace::WorkspaceStatus::Ready
+                        | oath_core::workspace::WorkspaceStatus::Active
+                )
+            });
+        if !live {
+            return;
+        }
+        let by = Attribution {
+            principal_id: child.principal_id,
+            session_id: Some(child.session_id),
+            task_id: Some(child.task_id),
+            agent_id: Some(child.id),
+        };
+        if let Err(error) = self.workspaces.discard(view, "its agent ended", &by) {
+            tracing::warn!(%error, %view, "a child's view could not be discarded");
+        }
     }
 }
 
