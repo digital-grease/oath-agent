@@ -627,11 +627,64 @@ impl EventWriter {
         event: NewEvent,
         mutations: Vec<StateMutation>,
     ) -> StoreResult<EventEnvelope> {
+        let mut envelopes = self.commit_all(vec![(event, mutations)])?;
+        Ok(envelopes.remove(0))
+    }
+
+    /// Append several events, each with its current-state changes, in one
+    /// transaction: all of them or none.
+    ///
+    /// For records that are one fact told by several events, as a child's
+    /// admission is: its task, its instance, its budget, its grants and its
+    /// view commit together or not at all. Events are appended in the order
+    /// given, and published, in that order, only after the commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::commit`], for whichever event first fails; then nothing is
+    /// applied.
+    pub fn commit_all(
+        &self,
+        batch: Vec<(NewEvent, Vec<StateMutation>)>,
+    ) -> StoreResult<Vec<EventEnvelope>> {
+        let recorded_at = self.clock.now();
+        let mut connection = self.db.writer();
+        // IMMEDIATE, not the DEFERRED default. `commit` reads the stream's
+        // position before it writes, and a DEFERRED transaction that upgrades
+        // from a read to a write against a snapshot another connection has since
+        // moved is refused with `SQLITE_BUSY_SNAPSHOT` — which SQLite does *not*
+        // route through the busy handler, so `busy_timeout` never sees it.
+        // Taking the write lock up front means a second writer waits for the
+        // configured timeout instead of failing instantly.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut envelopes = Vec::with_capacity(batch.len());
+        for (event, mutations) in batch {
+            envelopes.push(self.append(&tx, event, &mutations, recorded_at)?);
+        }
+        tx.commit()?;
+        drop(connection);
+
+        // Publication is deliberately after the commit and outside the writer
+        // lock. `send` fails only when nobody is listening, which is not an error.
+        for envelope in &envelopes {
+            let _ = self.bus.send(Arc::new(envelope.clone()));
+        }
+
+        Ok(envelopes)
+    }
+
+    /// Append one event and apply its changes inside `tx`.
+    fn append(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        event: NewEvent,
+        mutations: &[StateMutation],
+        recorded_at: Timestamp,
+    ) -> StoreResult<EventEnvelope> {
         let mut event = event;
         if event.id == NewEvent::UNASSIGNED {
             event.id = self.ids.next();
         }
-        let recorded_at = self.clock.now();
         let event_type = event.event_type();
         let schema_version = event.schema_version();
 
@@ -646,17 +699,7 @@ impl EventWriter {
             });
         }
 
-        let mut connection = self.db.writer();
-        // IMMEDIATE, not the DEFERRED default. `commit` reads the stream's
-        // position before it writes, and a DEFERRED transaction that upgrades
-        // from a read to a write against a snapshot another connection has since
-        // moved is refused with `SQLITE_BUSY_SNAPSHOT` — which SQLite does *not*
-        // route through the busy handler, so `busy_timeout` never sees it.
-        // Taking the write lock up front means a second writer waits for the
-        // configured timeout instead of failing instantly.
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let stream_seq = next_stream_seq(&tx, &event.stream)?;
+        let stream_seq = next_stream_seq(tx, &event.stream)?;
         if let Some(expected) = event.expected_stream_seq
             && expected != stream_seq
         {
@@ -715,7 +758,7 @@ impl EventWriter {
             } else {
                 Err(StoreError::StreamSeqConflict {
                     expected: stream_seq,
-                    actual: next_stream_seq(&tx, &event.stream)?,
+                    actual: next_stream_seq(tx, &event.stream)?,
                 })
             };
         }
@@ -764,12 +807,9 @@ impl EventWriter {
             }
         }
 
-        for mutation in &mutations {
-            apply_mutation(&tx, mutation, recorded_at)?;
+        for mutation in mutations {
+            apply_mutation(tx, mutation, recorded_at)?;
         }
-
-        tx.commit()?;
-        drop(connection);
 
         let envelope = EventEnvelope {
             id: event.id,
@@ -792,10 +832,6 @@ impl EventWriter {
             artifact_refs: refs,
             sensitivity: event.sensitivity,
         };
-
-        // Publication is deliberately after the commit and outside the writer
-        // lock. `send` fails only when nobody is listening, which is not an error.
-        let _ = self.bus.send(Arc::new(envelope.clone()));
 
         Ok(envelope)
     }

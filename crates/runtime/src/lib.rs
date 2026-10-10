@@ -75,6 +75,7 @@ pub mod config;
 pub mod curator;
 pub mod error;
 pub mod eval;
+pub mod grants;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;

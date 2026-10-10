@@ -5,20 +5,18 @@
 //! module exists for: "Do not silently burn unlimited budget."
 //!
 //! Exhausting a bound is [`LoopOutcome::BudgetExhausted`] and not
-//! [`LoopOutcome::Failed`]: the work was not wrong, it was stopped, and the same
-//! continuation may proceed under a larger allocation.
+//! [`LoopOutcome::Failed`]: the work was not wrong, it was stopped, and the
+//! same continuation may proceed under a larger allocation.
 //!
 //! # Where the durable half is
 //!
-//! [`oath_core::budget::ResourceLimits`] is the durable vocabulary and this uses
-//! it for the three bounds it names — calls, wall time, cost. There is no
-//! `budgets` table at and no `Budget` record is persisted, so a limit here is
-//! in-memory session policy rather than a durable allocation. The durable side
-//! arrives with the scheduler.
+//! [`oath_core::budget::ResourceLimits`] is the durable vocabulary. Every
+//! agent's budget is stored: the root's holds the per-turn limits the host
+//! configures, with [`ROOT_MAX_CHILDREN`] and [`ROOT_MAX_RUNNING_CHILDREN`];
+//! what an agent spent is read from the ledger, never stored as a counter.
 //!
-//! Two bounds have no `ResourceLimits` field and live here instead: tool calls
-//! and no-progress iterations. The design names both models neither, so they are
-//! runtime policy until a milestone needs them to be durable.
+//! No-progress iterations have no `ResourceLimits` field and live here: the
+//! bound does not model it.
 
 use oath_core::budget::ResourceLimits;
 use oath_core::session::LoopOutcome;
@@ -38,6 +36,28 @@ pub struct TurnLimits {
     /// **Provisional.** The design lists "no task-state delta across N
     /// iterations" as a no-progress signal and does not fix N.
     pub max_no_progress_iterations: Option<u32>,
+}
+
+/// The most children one task may delegate over its life. **Provisional**:
+/// enough to delegate a few explorations in turn.
+pub const ROOT_MAX_CHILDREN: u32 = 4;
+
+/// The most children of one task running at once. **Provisional**: one at a
+/// time keeps this milestone free of the fan-out and backpressure builds.
+pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 1;
+
+impl TurnLimits {
+    /// The durable limits a root agent's budget records: these per-turn limits,
+    /// tool calls among them, and the bounds on its children.
+    #[must_use]
+    pub fn root_budget(self) -> ResourceLimits {
+        ResourceLimits {
+            max_tool_calls: self.resources.max_tool_calls.or(self.max_tool_calls),
+            max_children: Some(ROOT_MAX_CHILDREN),
+            max_concurrency: Some(ROOT_MAX_RUNNING_CHILDREN),
+            ..self.resources
+        }
+    }
 }
 
 impl Default for TurnLimits {

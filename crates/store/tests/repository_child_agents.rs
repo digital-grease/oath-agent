@@ -21,7 +21,7 @@ use oath_core::task::{ContextSpec, RequestedCapability, Task, WorkspaceSpec};
 use oath_core::workspace::WorkspaceMode;
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::{agent, budget, session, task, working_memory};
-use oath_store::{StateMutation, StoreError};
+use oath_store::{EventStore as _, StateMutation, StoreError};
 
 fn commit(h: &Harness, b: Bootstrap, mutations: Vec<StateMutation>) -> Result<(), StoreError> {
     h.writer
@@ -350,4 +350,66 @@ fn a_turn_names_its_agent() {
     .unwrap();
     let reader = h.db.reader().unwrap();
     assert_eq!(session::get_turn(&reader, turn.id).unwrap(), Some(turn));
+}
+
+// Events that tell one fact commit together. When the last of a batch fails,
+// the first is not in the ledger and its state change is not applied.
+#[test]
+fn a_batch_commits_all_of_its_events_or_none() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let budget = Budget {
+        id: h.world.next_id(),
+        owner: BudgetOwner::Agent(b.agent_id),
+        parent_budget_id: None,
+        limits: ResourceLimits::default(),
+        created_at: h.now(),
+    };
+    let before = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&oath_store::EventQuery::default())
+        .unwrap()
+        .len();
+    // The second inserts the same budget again, which the store refuses.
+    let refused = h.writer.commit_all(vec![
+        (
+            h.user_message(b.session_id, "first"),
+            vec![StateMutation::InsertBudget(Box::new(budget.clone()))],
+        ),
+        (
+            h.user_message(b.session_id, "second"),
+            vec![StateMutation::InsertBudget(Box::new(budget.clone()))],
+        ),
+    ]);
+    assert!(matches!(refused, Err(StoreError::AlreadyExists { .. })));
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        budget::get(&reader, budget.id).unwrap(),
+        None,
+        "nothing applied"
+    );
+    assert_eq!(
+        oath_store::SqliteEventStore::from_writer(&h.writer)
+            .read(&oath_store::EventQuery::default())
+            .unwrap()
+            .len(),
+        before,
+        "nothing appended"
+    );
+
+    let committed = h
+        .writer
+        .commit_all(vec![
+            (
+                h.user_message(b.session_id, "one"),
+                vec![StateMutation::InsertBudget(Box::new(budget.clone()))],
+            ),
+            (h.user_message(b.session_id, "two"), Vec::new()),
+        ])
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert!(
+        committed[0].global_seq < committed[1].global_seq,
+        "in order"
+    );
+    assert_eq!(budget::get(&reader, budget.id).unwrap(), Some(budget));
 }

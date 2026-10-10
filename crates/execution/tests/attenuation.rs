@@ -452,7 +452,7 @@ fn stored_tree(w: &World, rng: &mut Rng, leaf: GrantLifetime) -> StoredTree {
                     .delegate(
                         parent.id,
                         &ChildGrantRequest {
-                            child_agent_id: w.ids.next_id(),
+                            child_agent_id: w.child_of(holder(parent)),
                             capability: parent.capability.clone(),
                             resource_scope: parent.resource_scope.clone(),
                             lifetime: if last { leaf } else { GrantLifetime::Session },
@@ -590,4 +590,54 @@ fn every_one_use_leaf_authorizes_exactly_once() {
             );
         }
     }
+}
+
+// No agent may claim unrelated lineage, so a grant passes only to its holder's
+// own children. Carried this forward as R5-5; closes it.
+#[test]
+fn a_grant_passes_only_to_its_holders_own_child() {
+    use oath_execution::delegation::DelegationError;
+    let w = World::new();
+    let mut root = w.grant(
+        "filesystem.write",
+        GrantLifetime::Session,
+        GrantIssuer::Policy {
+            rule_id: w.ids.next_id(),
+        },
+    );
+    root.delegation_policy = DelegationPolicy {
+        allowed: true,
+        max_depth: 4,
+    };
+    w.store_grant(&root);
+    let delegator = GrantDelegator::new(
+        w.db.clone(),
+        w.writer.clone(),
+        w.clock.clone() as std::sync::Arc<dyn oath_core::time::Clock>,
+    );
+    let request = |child_agent_id| ChildGrantRequest {
+        child_agent_id,
+        capability: root.capability.clone(),
+        resource_scope: root.resource_scope.clone(),
+        lifetime: GrantLifetime::Session,
+        constraints: GrantConstraints::default(),
+        expires_at: None,
+        delegation: DelegationPolicy::default(),
+        reason: "to a child".into(),
+    };
+
+    // An agent nobody recorded, and a grandchild: neither is the holder's child.
+    let stranger: AgentId = w.ids.next_id();
+    let child = w.child_of(w.agent_id);
+    let grandchild = w.child_of(child);
+    for receiver in [stranger, grandchild] {
+        assert!(matches!(
+            delegator.delegate(root.id, &request(receiver), &delegable_ceiling()),
+            Err(DelegationError::NotTheHoldersChild { .. })
+        ));
+    }
+    let granted = delegator
+        .delegate(root.id, &request(child), &delegable_ceiling())
+        .expect("its own child receives it");
+    assert_eq!(granted.subject, GrantSubject::Agent(child));
 }

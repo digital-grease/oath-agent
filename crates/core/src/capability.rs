@@ -283,6 +283,29 @@ pub struct DelegationPolicy {
     pub max_depth: u32,
 }
 
+impl DelegationPolicy {
+    /// Delegable one level down, and no further: what a session's root grants
+    /// for the read capabilities carry.
+    #[must_use]
+    pub const fn one_level() -> Self {
+        Self {
+            allowed: true,
+            max_depth: 1,
+        }
+    }
+}
+
+/// The issuer every host-configured grant names.
+///
+/// No `PolicyRule` is stored behind it: host grants come from the host's
+/// configuration until policy has a configuration source, and this one fixed
+/// identity is how a stored grant says it came from there, so that bringing a
+/// session's grants into line with the configuration touches those and never
+/// one an approval issued. The design requires an issuer, and this is it.
+pub const HOST_CONFIGURATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_686f_7374_0001,
+));
+
 impl Default for DelegationPolicy {
     /// Non-delegable.
     fn default() -> Self {

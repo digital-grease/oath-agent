@@ -53,6 +53,12 @@ const OBJECTIVE: &str = "answer two questions";
 /// invocation, an answer, and a completion.
 fn expected_events() -> Vec<&'static str> {
     let mut expected = vec!["session.created"];
+    // The root's grants are records from the session's start, one issued per
+    // capability the host configures, and both paths configure the same.
+    expected.extend(std::iter::repeat_n(
+        "capability.grant.issued",
+        tool_capabilities().len(),
+    ));
     for turn in 0..PROMPTS.len() {
         expected.push("session.user_message.received");
         expected.push("turn.started");

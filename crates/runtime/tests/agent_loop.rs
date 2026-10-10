@@ -263,8 +263,14 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
     run(&h, session, "hello");
 
     let types = h.event_types(session);
-    let expected = [
-        "session.created",
+    let mut expected = vec!["session.created"];
+    // The root's grants are records from the session's start, one per
+    // configured capability.
+    expected.extend(std::iter::repeat_n(
+        "capability.grant.issued",
+        tool_capabilities().len(),
+    ));
+    expected.extend([
         "session.user_message.received",
         "turn.started",
         // The task moves to RUNNING as work begins: a deterministic host
@@ -278,7 +284,7 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
         "inference.invocation.completed",
         "session.assistant_message.completed",
         "turn.completed",
-    ];
+    ]);
     assert_eq!(types, expected, "got {types:?}");
 }
 
@@ -354,6 +360,11 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         // The design records the session's directory as a workspace root the
         // first time a session opens it.
         "workspace.created",
+        // The design stores the root's grants, issued at the session's start
+        // and brought into line with the host's configuration as each turn
+        // starts.
+        "capability.grant.issued",
+        "capability.grant.revoked",
     ];
     for envelope in h.all_events() {
         assert!(

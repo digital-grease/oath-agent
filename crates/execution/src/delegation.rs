@@ -158,6 +158,16 @@ pub enum DelegationError {
     /// No such parent grant is stored.
     #[error("parent grant {0} does not exist")]
     ParentNotFound(GrantId),
+    /// The receiving agent is not a child of the grant's holder: no agent
+    /// may claim unrelated lineage, so a grant passes only to its holder's own
+    /// children (carried finding R5-5).
+    #[error("agent {child} is not a child of the holder of grant {parent}")]
+    NotTheHoldersChild {
+        /// The grant.
+        parent: GrantId,
+        /// The agent that was to receive it.
+        child: AgentId,
+    },
     /// The intersection refused.
     #[error("delegation refused: {0:?}")]
     Refused(DenialReason),
@@ -197,8 +207,22 @@ impl GrantDelegator {
         request: &ChildGrantRequest,
         ceiling: &CapabilityCeiling,
     ) -> Result<CapabilityGrant, DelegationError> {
-        let parent = grant_repo::get(&self.db.reader()?, parent_id)?
+        let reader = self.db.reader()?;
+        let parent = grant_repo::get(&reader, parent_id)?
             .ok_or(DelegationError::ParentNotFound(parent_id))?;
+        let child_agent =
+            oath_store::repository::agent::get_agent(&reader, request.child_agent_id)?;
+        let holder = match parent.subject {
+            GrantSubject::Agent(agent) => Some(agent),
+            _ => None,
+        };
+        if holder.is_none() || child_agent.and_then(|agent| agent.lineage.parent_agent_id) != holder
+        {
+            return Err(DelegationError::NotTheHoldersChild {
+                parent: parent_id,
+                child: request.child_agent_id,
+            });
+        }
         let child = derive_child_grant(
             &parent,
             request,

@@ -55,6 +55,47 @@ pub struct World {
 }
 
 impl World {
+    /// Record an agent that is a child of `parent`, as a delegation's
+    /// receiver must be: a grant passes only to its holder's own children.
+    #[allow(dead_code)]
+    pub fn child_of(&self, parent: AgentId) -> AgentId {
+        let reader = self.db.reader().expect("open a reader");
+        let parent = oath_store::repository::agent::get_agent(&reader, parent)
+            .expect("read the parent")
+            .expect("the parent is recorded");
+        let child = AgentInstance {
+            id: self.ids.next_id(),
+            lineage: parent.lineage.child_of(parent.id),
+            status: AgentStatus::Admitted,
+            created_at: self.clock.now(),
+            completed_at: None,
+            ..parent
+        };
+        let id = child.id;
+        let admitted = child.clone();
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::agent(id),
+                    self.clock.now(),
+                    DomainEvent::AgentAdmitted(oath_core::event::AgentAdmitted {
+                        agent_id: id,
+                        profile_id: child.profile_id,
+                        task_id: child.task_id,
+                        parent_agent_id: child.lineage.parent_agent_id,
+                        root_agent_id: child.lineage.root_agent_id,
+                        depth: child.lineage.depth,
+                        budget_id: None,
+                        workspace_id: child.workspace_id,
+                    }),
+                )
+                .build(),
+                vec![StateMutation::InsertAgent(Box::new(admitted))],
+            )
+            .expect("record the child");
+        id
+    }
+
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = Arc::new(

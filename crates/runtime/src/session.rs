@@ -29,10 +29,7 @@ use oath_core::agent::{
     AgentInstance, AgentLineage, AgentProfile, AgentStatus, CapabilityCeiling, EpistemicRole,
     ProfileStatus,
 };
-use oath_core::capability::{
-    CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus,
-    GrantSubject, ResourceScope,
-};
+use oath_core::capability::CapabilityGrant;
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
     AgentId, AgentProfileId, EventId, IdSource, OperationId, PrincipalId, SessionId, TaskId,
@@ -467,7 +464,7 @@ impl InProcessSessionRuntime {
         };
 
         let estimator = self.estimator();
-        let catalog = self.catalog_for(&identity);
+        let catalog = self.catalog_for(&identity)?;
         let approvals = self.approval_desk();
         // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
@@ -788,20 +785,37 @@ impl InProcessSessionRuntime {
         &self.artifacts
     }
 
-    /// The grants a session's root agent holds.
+    /// The grants a session's root agent holds, brought into line with the
+    /// host's configuration first.
     ///
-    /// Minted here rather than stored, and minted per session, because a grant
-    /// names its subject: authority issued to one agent is not authority
-    /// another holds. They stay in memory, until policy has a configuration
-    /// source and they become rules. Stored policy still governs them: a
-    /// denying rule overrides one at use time, in the broker.
+    /// Stored (amending that kept them in memory), because a child derives its
+    /// authority from them. Stored policy still governs them: a denying rule
+    /// overrides one at use time, in the broker.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::SessionNotFound`] if there is no such session.
+    /// Returns [`RuntimeError::SessionNotFound`] if there is no such session,
+    /// and the store's error otherwise.
     pub fn grants_for(&self, session_id: SessionId) -> RuntimeResult<Vec<CapabilityGrant>> {
         let identity = self.identity(session_id)?;
-        Ok(self.mint_grants(&identity))
+        self.root_grants(&identity)
+    }
+
+    /// Store, revoke or keep the root's host grants so they match this host's
+    /// configuration, and return them (`crate::grants`).
+    fn root_grants(&self, identity: &SessionIdentity) -> RuntimeResult<Vec<CapabilityGrant>> {
+        crate::grants::reconcile(
+            &self.db,
+            &self.writer,
+            crate::grants::RootIdentity {
+                session_id: identity.session_id,
+                principal_id: identity.principal_id,
+                agent_id: identity.agent_id,
+                workspace_id: identity.workspace_id,
+            },
+            &self.config.granted_capabilities,
+            self.clock.now(),
+        )
     }
 
     /// Resolve a session's durable identities.
@@ -827,49 +841,21 @@ impl InProcessSessionRuntime {
         })
     }
 
-    fn mint_grants(&self, identity: &SessionIdentity) -> Vec<CapabilityGrant> {
-        self.config
-            .granted_capabilities
-            .iter()
-            .map(|capability| CapabilityGrant {
-                id: self.writer.ids().next(),
-                principal_id: identity.principal_id,
-                subject: GrantSubject::Agent(identity.agent_id),
-                capability: capability.clone(),
-                resource_scope: ResourceScope::Workspace {
-                    workspace_id: identity.workspace_id,
-                },
-                constraints: GrantConstraints::default(),
-                // Host-configured authority is policy-issued. There is no
-                // `PolicyRule` record behind the id: host grants are held in
-                // memory and become stored rules only once policy has a
-                // configuration source. The design requires an issuer and a
-                // reason, and both are here.
-                issued_by: GrantIssuer::Policy {
-                    rule_id: self.writer.ids().next(),
-                },
-                reason: "granted by the host at session start".to_owned(),
-                parent_grant_id: None,
-                lifetime: GrantLifetime::Session,
-                delegation_policy: DelegationPolicy::default(),
-                created_at: self.clock.now(),
-                expires_at: None,
-                consumed_at: None,
-                status: GrantStatus::Active,
-            })
-            .collect()
-    }
-
     /// The tool catalogue one session's agent may use.
-    fn catalog_for(&self, identity: &SessionIdentity) -> ToolCatalog {
+    ///
+    /// Its grants are stored, and brought into line with the host's
+    /// configuration here, as each turn starts; the broker reads them from the
+    /// store, so it is given none to hold.
+    fn catalog_for(&self, identity: &SessionIdentity) -> RuntimeResult<ToolCatalog> {
+        self.root_grants(identity)?;
         let broker = Arc::new(PolicyBroker::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
-            self.mint_grants(identity),
+            Vec::new(),
             SupportedCapabilities::this_build(),
         ));
-        ToolCatalog::new(
+        Ok(ToolCatalog::new(
             Arc::new(LocalFilesystem::new(
                 self.workspace_root.clone(),
                 broker.clone(),
@@ -900,7 +886,7 @@ impl InProcessSessionRuntime {
                 broker,
             )),
             self.memory.clone(),
-        )
+        ))
     }
 
     /// The ledger reader this runtime uses.
@@ -1003,7 +989,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             trigger_event: turn.trigger_event_id,
         };
         let estimator = self.estimator();
-        let catalog = self.catalog_for(&identity);
+        let catalog = self.catalog_for(&identity)?;
         let approvals = self.approval_desk();
         // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
@@ -1573,6 +1559,16 @@ impl InProcessSessionRuntime {
             updated_at: now,
             version: 1,
         };
+        // The root's budget: the per-turn limits this host configures and the
+        // bounds on its children. Its instance and its task name the same
+        // record.
+        let budget = oath_core::budget::Budget {
+            id: self.writer.ids().next(),
+            owner: oath_core::budget::BudgetOwner::Agent(agent_id),
+            parent_budget_id: None,
+            limits: self.config.limits.root_budget(),
+            created_at: now,
+        };
         let task = Task {
             capability_request: Vec::new(),
             context_spec: Default::default(),
@@ -1585,7 +1581,7 @@ impl InProcessSessionRuntime {
             deliverable: initial.deliverable.clone(),
             success_criteria: initial.success_criteria.clone(),
             initial_constraints: initial.initial_constraints.clone(),
-            budget_id: None,
+            budget_id: Some(budget.id),
             result_schema: initial.result_schema.clone(),
             contract_version: 1,
             created_at: now,
@@ -1618,7 +1614,7 @@ impl InProcessSessionRuntime {
             // grant scope, not by implementation.
             lineage: AgentLineage::root(agent_id),
             status: AgentStatus::Running,
-            budget_id: None,
+            budget_id: Some(budget.id),
             // The root of the directory this session works in.
             workspace_id: Some(workspace_id),
             created_at: now,
@@ -1659,12 +1655,22 @@ impl InProcessSessionRuntime {
             )
             .chain([
                 StateMutation::InsertSession(Box::new(session)),
+                StateMutation::InsertBudget(Box::new(budget)),
                 StateMutation::InsertTask(Box::new(task)),
                 StateMutation::InsertTaskState(Box::new(TaskState::initial(task_id, now))),
                 StateMutation::InsertAgent(Box::new(agent)),
             ])
             .collect(),
         )?;
+
+        // The root's grants are records from the session's start, issued by the
+        // host's configuration, as each turn will bring them into line with it.
+        self.root_grants(&SessionIdentity {
+            session_id,
+            principal_id,
+            agent_id,
+            workspace_id,
+        })?;
 
         Ok(session_id)
     }
