@@ -800,10 +800,11 @@ fn a_lost_agent_is_terminal_and_records_when_it_was_found_lost() {
 }
 
 #[test]
-fn a_recorded_completion_instant_is_not_overwritten_by_a_later_status_change() {
-    // `set_agent_status` writes `completed_at` with COALESCE precisely so a
-    // later transition cannot erase or move an instant that was already
-    // observed. Losing it would make the agent's own history unexplainable.
+fn an_ended_agent_keeps_its_status_and_completion_instant() {
+    // Domain model: an agent that has ended stays ended. A later status change,
+    // a child starting as a person cancels it, is refused, and the instant
+    // already observed is kept: losing either would make the agent's own
+    // history unexplainable.
     let h = Harness::new();
     let b = h.bootstrap();
     let root = root_agent(&h, b);
@@ -830,21 +831,24 @@ fn a_recorded_completion_instant_is_not_overwritten_by_a_later_status_change() {
         .completed_at
         .expect("Completed is terminal, so it was stamped");
 
-    commit(
+    let moved = commit(
         &h,
         b,
-        "and then lose track of it",
+        "and then try to run it again",
         vec![StateMutation::SetAgentStatus {
             agent_id: instance.id,
-            status: AgentStatus::Lost,
+            status: AgentStatus::Running,
         }],
-    )
-    .expect("move the agent again");
+    );
+    assert!(
+        matches!(moved, Err(StoreError::InvalidTransition { .. })),
+        "{moved:?}"
+    );
 
     let stored = agent::get_agent(&reader, instance.id)
         .expect("read the agent")
         .expect("the agent is still there");
-    assert_eq!(stored.status, AgentStatus::Lost, "the new status applies");
+    assert_eq!(stored.status, AgentStatus::Completed, "it stays ended");
     assert_eq!(
         stored.completed_at,
         Some(completed_at),

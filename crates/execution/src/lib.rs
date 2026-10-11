@@ -32,8 +32,9 @@
 //! * [`capability`] — the SDK: filesystem, process and artifact families that
 //!   authorize *inside* the shared implementation, which is what means by a
 //!   direct action and a Python action converging;
-//! * [`workspace::WorkspaceRoot`] — path containment for one
-//!   [`oath_core::workspace::WorkspaceMode::LiveRw`] view;
+//! * [`workspace::WorkspaceRoot`] — path containment for one view: the
+//!   session's [`oath_core::workspace::WorkspaceMode::LiveRw`] workspace, or
+//!   a child's [`oath_core::workspace::WorkspaceMode::SnapshotRo`] snapshot;
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
 //!   held, and [`BubblewrapBackend`], which enforces it or refuses to launch;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated

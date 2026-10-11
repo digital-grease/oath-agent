@@ -1372,6 +1372,52 @@
             "type": "string"
           }
         },
+        "constraints": {
+          "description": "The terms it is bound by: inherited and initial constraints.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "files_offered": {
+          "description": "The workspace paths its contract offered it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "structured_result": {
+          "description": "Whether it must return a structured result.",
+          "type": "boolean"
+        },
+        "current": {
+          "description": "Its execution state: what it is doing, has done, is blocked on, and\nhas left open.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "completed": {
+          "description": "What it has finished.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blocked": {
+          "description": "What stops it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unresolved": {
+          "description": "What it has left open.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "budget": {
           "description": "Its budget's bounds, where it has a budget of its own.",
           "anyOf": [
@@ -1404,6 +1450,13 @@
         "profile",
         "task",
         "success_criteria",
+        "constraints",
+        "files_offered",
+        "structured_result",
+        "current",
+        "completed",
+        "blocked",
+        "unresolved",
         "spent"
       ]
     },

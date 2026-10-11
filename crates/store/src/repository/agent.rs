@@ -17,7 +17,7 @@
 //! [`oath_core::inference::InferenceRequirements`], and there is no model column
 //! in `agent_profiles` for a caller to smuggle one into.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::agent::{AgentInstance, AgentLineage, AgentProfile, AgentStatus};
@@ -249,7 +249,11 @@ pub(crate) fn set_agent_status(
     let changed = tx.execute(
         // `COALESCE` with the recorded instant first: a later status change
         // must neither erase nor move a completion instant already recorded.
-        "UPDATE agents SET status = ?1, completed_at = COALESCE(completed_at, ?2) WHERE id = ?3",
+        // An agent that has ended stays ended: a writer that raced its end, a
+        // child starting as a person cancels it, is refused rather than
+        // bringing it back.
+        "UPDATE agents SET status = ?1, completed_at = COALESCE(completed_at, ?2)
+         WHERE id = ?3 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'LOST')",
         params![
             enum_to_sql(&status)?,
             completed_at.map(|at| at.to_rfc3339()),
@@ -257,12 +261,43 @@ pub(crate) fn set_agent_status(
         ],
     )?;
     if changed == 0 {
-        return Err(StoreError::NotFound {
-            entity: AGENT_ENTITY,
-            id: agent_id.to_string(),
+        let actual: Option<String> = tx
+            .query_row(
+                "SELECT status FROM agents WHERE id = ?1",
+                [agent_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Err(match actual {
+            Some(actual) => StoreError::InvalidTransition {
+                entity: AGENT_ENTITY,
+                id: agent_id.to_string(),
+                actual,
+                target: status_word(status),
+            },
+            None => StoreError::NotFound {
+                entity: AGENT_ENTITY,
+                id: agent_id.to_string(),
+            },
         });
     }
     Ok(())
+}
+
+/// A status's stored word, for a refusal.
+const fn status_word(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Created => "CREATED",
+        AgentStatus::Admitted => "ADMITTED",
+        AgentStatus::Starting => "STARTING",
+        AgentStatus::Running => "RUNNING",
+        AgentStatus::Waiting => "WAITING",
+        AgentStatus::Blocked => "BLOCKED",
+        AgentStatus::Completed => "COMPLETED",
+        AgentStatus::Failed => "FAILED",
+        AgentStatus::Cancelled => "CANCELLED",
+        AgentStatus::Lost => "LOST",
+    }
 }
 
 /// Read one agent instance.

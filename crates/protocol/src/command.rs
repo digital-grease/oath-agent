@@ -433,6 +433,21 @@ pub struct AgentInspectResult {
     pub deliverable: Option<String>,
     /// What counts as done.
     pub success_criteria: Vec<String>,
+    /// The terms it is bound by: inherited and initial constraints.
+    pub constraints: Vec<String>,
+    /// The workspace paths its contract offered it.
+    pub files_offered: Vec<String>,
+    /// Whether it must return a structured result.
+    pub structured_result: bool,
+    /// Its execution state: what it is doing, has done, is blocked on, and
+    /// has left open.
+    pub current: Vec<String>,
+    /// What it has finished.
+    pub completed: Vec<String>,
+    /// What stops it.
+    pub blocked: Vec<String>,
+    /// What it has left open.
+    pub unresolved: Vec<String>,
     /// Its budget's bounds, where it has a budget of its own.
     pub budget: Option<BudgetSummary>,
     /// What it has spent.

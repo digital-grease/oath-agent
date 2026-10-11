@@ -469,6 +469,12 @@ async fn a_child_uses_an_independent_context() {
                     || f.source_ref == "session:transcript"),
             "no word of its parent's conversation"
         );
+        assert!(
+            !fragments
+                .iter()
+                .any(|f| f.semantic_role == SemanticRole::WorkingMemory),
+            "and none of its parent's working memory: it noted nothing of its own"
+        );
         for fragment in fragments {
             assert!(
                 !parents_calls
@@ -539,6 +545,17 @@ async fn a_child_cannot_exceed_its_parents_grant() {
             .status,
         OperationStatus::Failed
     );
+    // Refused by its parent's grant, which does not delegate, before the
+    // profile's ceiling is even asked.
+    let refusal = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::OperationFailed(f) if f.operation_id == first_delegation => Some(f.error),
+            _ => None,
+        })
+        .unwrap();
+    assert!(refusal.contains("NotDelegable"), "{refusal}");
 
     // Every grant the child held came from one of its parent's that
     // delegates, no wider, ending with its task.
@@ -702,6 +719,20 @@ async fn the_parent_consumes_a_structured_result() {
         shown.evidence_authority,
         Some(oath_core::authority::EvidenceAuthority::SubagentInference)
     );
+    assert_eq!(
+        shown.priority,
+        Some(oath_core::context::ContextPriority::WorkingSet),
+        "P3 in the turn that joined it, below its own task's anchors"
+    );
+    // And the turn that waited on it resumed because its result was recorded.
+    let recorded = lab
+        .events(session_id)
+        .into_iter()
+        .find(|e| e.event_type.as_str() == "agent.result.recorded")
+        .unwrap();
+    assert!(lab.events(session_id).iter().any(|e| {
+        e.event_type.as_str() == "turn.resumed" && e.causation_id == Some(recorded.id)
+    }));
 
     // A value that breaks the delegation's schema is no deliverable.
     let bad = |child_task: TaskId, _| {

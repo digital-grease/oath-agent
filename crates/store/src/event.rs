@@ -635,8 +635,9 @@ impl EventWriter {
     /// transaction: all of them or none.
     ///
     /// For records that are one fact told by several events, as a child's
-    /// admission is: its task, its instance, its budget, its grants and its
-    /// view commit together or not at all. Events are appended in the order
+    /// admission is: its task, its instance, its budget and its grants commit
+    /// together or not at all. Its view is made first, in a commit of its own,
+    /// and discarded if the admission fails. Events are appended in the order
     /// given, and published, in that order, only after the commit.
     ///
     /// # Errors

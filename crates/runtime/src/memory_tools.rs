@@ -529,12 +529,25 @@ impl MemoryHost {
         let scope = MemoryScope::new(bindings).map_err(|e| CapabilityError::InvalidArguments {
             detail: e.to_string(),
         })?;
+        // A child's proposal is a subagent's inference, a root's an agent's.
+        let authority = match origin.agent_id {
+            Some(agent) => {
+                let child = oath_store::repository::agent::get_agent(&self.db().reader()?, agent)?
+                    .is_some_and(|instance| instance.lineage.parent_agent_id.is_some());
+                if child {
+                    EvidenceAuthority::SubagentInference
+                } else {
+                    EvidenceAuthority::AgentInference
+                }
+            }
+            None => EvidenceAuthority::AgentInference,
+        };
         let proposed = self
             .propose(
                 origin,
                 ProposalRequest {
                     proposed_by: Proposer::Agent,
-                    authority: EvidenceAuthority::AgentInference,
+                    authority,
                     r#type: propose.r#type,
                     content: propose.content.clone(),
                     entities: propose.entities.clone(),

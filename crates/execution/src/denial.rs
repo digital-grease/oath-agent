@@ -19,7 +19,7 @@ use oath_core::event::DomainEvent;
 use oath_core::ids::{EventId, TaskConstraintId, TaskId};
 use oath_core::task::{TaskConstraint, TaskConstraintKind, TaskConstraintStatus};
 use oath_core::time::Timestamp;
-use oath_store::repository::{approval, constraint};
+use oath_store::repository::{approval, constraint, task};
 use oath_store::{Database, EventStore as _, SqliteEventStore, StoreResult};
 
 /// Whether an active constraint already covers `capability` over `resource`
@@ -52,6 +52,35 @@ pub(crate) fn already_constrained(
         }
     }
     Ok(false)
+}
+
+/// Every task of `task_id`'s tree: its root, found by walking parents, and
+/// every task delegated under that root. Denial suppression is keyed by the
+/// tree, so an agent cannot reach a refused effect by delegating it, nor a
+/// child's refused effect through its parent.
+///
+/// Bounded, so a corrupt parent chain that loops cannot hang a decision.
+pub(crate) fn task_tree(db: &Database, task_id: TaskId) -> StoreResult<Vec<TaskId>> {
+    const LONGEST: usize = 64;
+    let reader = &db.reader()?;
+    let mut root = task_id;
+    for _ in 0..LONGEST {
+        match task::get(reader, root)?.and_then(|t| t.parent_task_id) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    let mut tree = vec![root];
+    let mut next = 0;
+    while next < tree.len() && tree.len() < LONGEST * LONGEST {
+        for child in task::list_children(reader, tree[next])? {
+            if !tree.contains(&child.id) {
+                tree.push(child.id);
+            }
+        }
+        next += 1;
+    }
+    Ok(tree)
 }
 
 /// The constraint an explicit denial establishes (fields).

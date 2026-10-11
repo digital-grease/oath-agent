@@ -31,6 +31,19 @@ pub struct ReadOnlyStore {
 }
 
 impl ReadOnlyStore {
+    /// Whether `artifact_id` holds a working-memory note's words, which a
+    /// trace never discloses.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn holds_note(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+    ) -> oath_store::StoreResult<bool> {
+        oath_store::repository::working_memory::holds_note(&self.db.reader()?, artifact_id)
+    }
+
     /// A read-only view over `db`, its ledger, and its artifacts.
     #[must_use]
     pub fn new(

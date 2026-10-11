@@ -224,8 +224,9 @@ impl Observation {
         // A join's result is its children's: an `AGENT_RESULT`, with the
         // standing of other model-produced evidence, and a child's inference
         // as its evidence. It reaches the parent this once, carried into later
-        // turns as any earlier result is.
-        let (kind, role, evidence) = if self.tool == "agents.join" {
+        // turns as any earlier result is. A join that failed carries no child's
+        // result, and is an ordinary tool's failure.
+        let (kind, role, evidence) = if self.tool == "agents.join" && !self.failed {
             (
                 FragmentKind::AgentResult,
                 SemanticRole::AgentResult,

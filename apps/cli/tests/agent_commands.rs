@@ -77,3 +77,56 @@ fn an_agent_is_shown_and_the_root_is_not_cancelled_apart_from_its_session() {
         "{stderr}"
     );
 }
+
+// An embedded command that would run recovery is refused while another host
+// works in the same data directory, rather than ending that host's work as
+// lost.
+#[test]
+fn an_embedded_host_is_refused_while_another_works_in_the_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["run", "data", "repo"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let repo = dir.path().join("repo").display().to_string();
+    let session = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "tidy the store",
+                "--workspace",
+                &repo,
+            ],
+        ),
+        "new",
+    )
+    .trim()
+    .to_owned();
+
+    // Another host holds the lock.
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join("data/host.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let refused = oath(
+        dir.path(),
+        &["session", "cancel", &session, "--workspace", &repo],
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("another oath host"), "{stderr}");
+
+    drop(held);
+    succeed(
+        oath(
+            dir.path(),
+            &["session", "cancel", &session, "--workspace", &repo],
+        ),
+        "cancel once the other host is gone",
+    );
+}

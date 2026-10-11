@@ -90,6 +90,13 @@ fn agent(
         task: TaskSummary::from_domain(&found.task, &found.state),
         deliverable: found.task.deliverable.clone(),
         success_criteria: found.task.success_criteria.clone(),
+        constraints: found.task.initial_constraints.clone(),
+        files_offered: found.task.context_spec.files.clone(),
+        structured_result: found.task.result_schema.is_some(),
+        current: found.state.current.clone(),
+        completed: found.state.completed.clone(),
+        blocked: found.state.blocked.clone(),
+        unresolved: found.state.unresolved.clone(),
         budget: found
             .budget
             .as_ref()

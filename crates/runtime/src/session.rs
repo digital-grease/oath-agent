@@ -664,11 +664,16 @@ impl InProcessSessionRuntime {
             .ok_or(RuntimeError::TaskNotFound(child.task_id))?;
         let state = task_repo::get_state(&reader, child.task_id)?
             .ok_or(RuntimeError::TaskNotFound(child.task_id))?;
-        let limits = match child.budget_id {
+        let allocated = match child.budget_id {
             Some(id) => oath_store::repository::budget::get(&reader, id)?.map(|b| b.limits),
             None => None,
         }
         .unwrap_or_default();
+        // Capped at what its parent's turn has left now.
+        let limits = match self.agent_host() {
+            Some(host) => host.cap_at_start(child, allocated)?,
+            None => allocated,
+        };
         let workspaces = self.workspaces.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
         })?;
@@ -694,7 +699,7 @@ impl InProcessSessionRuntime {
                 workspace_id: identity.workspace_id,
                 trigger_event,
             },
-            catalog: self.catalog_rooted(root, false),
+            catalog: self.catalog_rooted(root, false).for_read_only_child(),
             limits: crate::budget::TurnLimits {
                 resources: limits,
                 max_tool_calls: limits.max_tool_calls,
@@ -715,8 +720,16 @@ impl InProcessSessionRuntime {
         identity: &SessionIdentity,
         child: &AgentInstance,
         parent: &Cancellation,
-    ) -> RuntimeResult<TurnOutcome> {
+    ) -> RuntimeResult<()> {
         use oath_store::EventStore as _;
+        // Entered as running before anything else, then read again: a
+        // person's `agent.cancel` either finds it entered and asks it to
+        // stop, or ended it first, and then it does not run.
+        let running = self.running_child(child.id);
+        let current = agent_repo::get_agent(&self.db.reader()?, child.id)?;
+        if current.is_none_or(|agent| agent.status != AgentStatus::Admitted) {
+            return Ok(());
+        }
         let admitted = self
             .events
             .read(&oath_store::EventQuery::for_session(identity.session_id))?
@@ -731,7 +744,6 @@ impl InProcessSessionRuntime {
             })?;
         let scope = self.child_scope(identity, child, admitted)?;
         // Stopped by its parent's cancellation, or by a person's for it alone.
-        let running = self.running_child(child.id);
         let parent = &either(parent, &running.asked);
         let _unlink = Unlink(parent.clone());
         let (cancellation, out_of_time) = child_cancellation(parent, scope.wall_time);
@@ -769,11 +781,12 @@ impl InProcessSessionRuntime {
         // Its turn is over: the wall-time timer has nothing left to stop.
         timer.cancel();
         let Some(outcome) = outcome else {
-            return self.abandon_child(identity, child.id, &out_of_time, parent);
+            return self
+                .abandon_child(identity, child.id, &out_of_time, parent)
+                .map(|_| ());
         };
         let outcome = outcome?;
-        self.end_child_after(child.id, &outcome, &out_of_time, parent)?;
-        Ok(outcome)
+        self.end_child_after(child.id, &outcome, &out_of_time, parent)
     }
 
     /// End a child whose turn did not stop to wait, recording its result.
@@ -997,10 +1010,26 @@ impl InProcessSessionRuntime {
                 continue;
             }
             let identity = self.identity(child.session_id)?;
-            let waits = session_repo::list_turns(&self.db.reader()?, child.session_id)?
-                .iter()
-                .any(|turn| turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting);
-            if waits {
+            let turns: Vec<oath_core::session::Turn> =
+                session_repo::list_turns(&self.db.reader()?, child.session_id)?
+                    .into_iter()
+                    .filter(|turn| turn.agent_id == Some(child.id))
+                    .collect();
+            if turns.iter().any(|turn| turn.status == TurnStatus::Waiting) {
+                continue;
+            }
+            // Its turns all ended, and its host stopped before recording its
+            // result: nothing was in flight, so it is not lost, and its
+            // result is what its task says.
+            if !turns.is_empty()
+                && turns.iter().all(|turn| {
+                    matches!(
+                        turn.status,
+                        TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Cancelled
+                    )
+                })
+            {
+                host.end_child(child.id, crate::agents::ChildEnd::Ran, None)?;
                 continue;
             }
             self.end_running_turns(&identity, child.id, TurnStatus::Failed, LoopOutcome::Failed)?;
@@ -1068,7 +1097,20 @@ impl InProcessSessionRuntime {
         }
         let child = agent_repo::get_agent(&reader, agent)?
             .ok_or_else(|| RuntimeError::Refused(format!("no agent {agent}")))?;
-        let scope = self.child_scope(identity, &child, turn.trigger_event_id)?;
+        let mut scope = self.child_scope(identity, &child, turn.trigger_event_id)?;
+        // What its wall time has left: the time its turns already ran is
+        // spent, and a resumption does not restart it.
+        if let Some(limit) = scope.wall_time {
+            use oath_store::EventStore as _;
+            let ran = crate::agents::running_ms(
+                self.events
+                    .read(&oath_store::EventQuery::for_session(identity.session_id))?
+                    .iter()
+                    .filter(|e| e.agent_id == Some(child.id)),
+                self.clock.now(),
+            );
+            scope.wall_time = Some(limit.saturating_sub(std::time::Duration::from_millis(ran)));
+        }
         let running = self.running_child(child.id);
         let cancellation = &either(cancellation, &running.asked);
         let _unlink = Unlink(cancellation.clone());
@@ -1500,6 +1542,9 @@ impl InProcessSessionRuntime {
             ));
         }
         drop(reader);
+        // No turn runs or waits, so a child still unended was admitted and
+        // never run: it ends `CANCELLED` before its root does.
+        self.cancel_children(&self.identity(session_id)?)?;
 
         self.memory.withdraw_questions(session_id)?;
         if let Some(python) = &self.python {
@@ -1526,7 +1571,7 @@ impl InProcessSessionRuntime {
         }
         let consolidation = self.memory.consolidate(session_id)?;
         // The root agent ends with its session, caused by its close: its
-        // children have all ended, since no turn is left running or waiting.
+        // children have all ended, cancelled above if need be.
         let closed: oath_core::ids::EventId = self.writer.ids().next();
         let mut batch = vec![(
             NewEvent::builder(
@@ -1823,15 +1868,21 @@ impl SessionRuntime for InProcessSessionRuntime {
             .into_iter()
             .rfind(|turn| turn.agent_id == Some(agent_id) && turn.status == TurnStatus::Waiting);
         drop(reader);
-        let running = self
+        // Held while it is ended, so a child that `advance` is about to run
+        // is either entered here, and asked to stop, or ended first, and
+        // then not run (`run_child` reads it again once entered).
+        let registry = self
             .running_children
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&agent_id)
-            .cloned();
-        if let Some(asked) = running {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(asked) = registry.get(&agent_id) {
             asked.cancel();
             return Ok(AgentCancellation::Cancelling);
+        }
+        let agent = agent_repo::get_agent(&self.db.reader()?, agent_id)?
+            .ok_or_else(|| RuntimeError::Refused(format!("no agent {agent_id} in this session")))?;
+        if let Some(result) = agent_repo::result_for_agent(&self.db.reader()?, agent_id)? {
+            return Ok(AgentCancellation::AlreadyEnded(result.status));
         }
         match waiting {
             Some(turn) => {

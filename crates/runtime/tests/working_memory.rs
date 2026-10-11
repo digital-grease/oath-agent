@@ -389,7 +389,11 @@ async fn a_notes_words_go_when_its_task_ends_and_its_identity_stays() {
     let turns = |first_item: String| {
         vec![
             note("TENTATIVE_HYPOTHESIS", "zebra quartz is the culprit"),
-            note("PRIVATE_TODO", "check the tests"),
+            call(
+                "memory.note",
+                serde_json::json!({ "kind": "PRIVATE_TODO", "content": "check the tests",
+                                    "source_ref": "tests/parser.rs near the quartz case" }),
+            ),
             call("memory.note", serde_json::json!({ "expire": first_item })),
             call(
                 "task.update",
@@ -446,6 +450,7 @@ async fn a_notes_words_go_when_its_task_ends_and_its_identity_stays() {
             "its identity stays"
         );
         assert!(kept.content.is_empty(), "its words are removed");
+        assert!(kept.source_ref.is_none(), "its source_ref too");
         assert!(lab.artifacts.get(*words).is_err(), "and purged");
     }
     let expired = lab

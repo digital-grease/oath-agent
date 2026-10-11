@@ -195,6 +195,16 @@ impl PolicyBroker {
             },
         );
 
+        // A delegated agent's profile ceiling bounds its authority at use, not
+        // only when its grants were derived. Before any grant, any rule that
+        // would mint one and any question a person would be asked: a child is
+        // never given, by policy or by approval, what its profile may not hold.
+        if self.above_ceiling(request)? {
+            return Ok(AuthorizationDecision::Denied {
+                reason: DenialReason::AboveProfileCeiling,
+            });
+        }
+
         // A denial does not look at grants: none survives it.
         if let PolicyVerdict::Deny { rule_id } = evaluation.verdict {
             return Ok(AuthorizationDecision::Denied {
@@ -307,6 +317,28 @@ impl PolicyBroker {
         }
     }
 
+    /// Whether `request` reaches past its agent's profile ceiling. Only an
+    /// agent with a parent is held to it here: a root's authority is what
+    /// its host configures. A child whose profile cannot be read is held to
+    /// nothing, which is to say refused.
+    fn above_ceiling(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        let reader = self.db.reader()?;
+        let Some(agent) = agent::get_agent(&reader, request.agent_id)? else {
+            return Ok(false);
+        };
+        if agent.lineage.parent_agent_id.is_none() {
+            return Ok(false);
+        }
+        Ok(
+            agent::get_profile(&reader, agent.profile_id)?.is_none_or(|profile| {
+                !profile
+                    .capability_ceiling
+                    .allowed
+                    .contains(&request.capability)
+            }),
+        )
+    }
+
     /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired.
     ///
     /// Bounded, so a corrupt chain that loops cannot hang an authorization;
@@ -335,11 +367,11 @@ impl PolicyBroker {
 
     /// A task grant lives while the task it was issued for does.
     ///
-    /// "Task cancellation/completion invalidates it." a grant no task field, so
-    /// the binding is read from what minted it: the approval that answered a
-    /// task's request (`ApprovalRequest.task_id` is required), or, for a grant
-    /// delegated to a child, the task the child was admitted for. A task grant
-    /// with neither behind it names no task, and is refused.
+    /// "Task cancellation/completion invalidates it." a grant no task field, so the binding is
+    /// read from what minted it: the approval that answered a task's request
+    /// (`ApprovalRequest.task_id` is required), or, for a grant delegated to a child, the task
+    /// the child was admitted for. A task grant with neither behind it names no task, and is
+    /// refused.
     fn task_grant_is_live(
         &self,
         grant: &CapabilityGrant,
@@ -507,24 +539,32 @@ fn attribute(builder: oath_core::event::NewEventBuilder, request: &CapabilityReq
 }
 
 impl PolicyBroker {
-    /// The approval a person denied for this capability and resource in this
-    /// task, the most recent if there are several.
+    /// The approval a person denied for this capability and resource
+    /// anywhere in this task's tree, the most recent if there are several:
+    /// suppression is keyed by the tree's root task, so neither a child nor
+    /// its parent is asked again what a person refused the other.
     fn denied_before(
         &self,
         request: &CapabilityRequest,
     ) -> Result<Option<ApprovalRequestId>, StoreError> {
-        Ok(
-            approval::list_for_task(&self.db.reader()?, request.task_id)?
-                .into_iter()
-                .rev()
-                .find(|a| {
-                    a.status == ApprovalStatus::Resolved
-                        && a.resolution == Some(ApprovalResolution::Denied)
-                        && a.capability == request.capability
-                        && a.resource_scope == request.resource_scope
-                })
-                .map(|a| a.id),
-        )
+        let reader = self.db.reader()?;
+        let mut denied = Vec::new();
+        for task_id in crate::denial::task_tree(&self.db, request.task_id)? {
+            denied.extend(
+                approval::list_for_task(&reader, task_id)?
+                    .into_iter()
+                    .filter(|a| {
+                        a.status == ApprovalStatus::Resolved
+                            && a.resolution == Some(ApprovalResolution::Denied)
+                            && a.capability == request.capability
+                            && a.resource_scope == request.resource_scope
+                    }),
+            );
+        }
+        Ok(denied
+            .into_iter()
+            .max_by_key(|a| a.created_at)
+            .map(|a| a.id))
     }
 
     /// Record an `APPROVAL_REQUIRED` answer (`capability.approval_required`).

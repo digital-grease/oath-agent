@@ -767,6 +767,14 @@ impl ExportDirectory {
                 artifact_id,
                 digest,
             } => {
+                // A working-memory note is never shown outside its agent's
+                // own compilation, a trace included.
+                if store
+                    .holds_note(*artifact_id)
+                    .map_err(|_| ContentError::NotFound)?
+                {
+                    return Err(ContentError::Withheld);
+                }
                 if store
                     .event(handle.event_id)
                     .map_err(|_| ContentError::NotFound)?

@@ -522,6 +522,10 @@ impl TurnRunner<'_> {
             )?;
         } else {
             self.withdraw_held(handle, turn_id, &mut progress)?;
+            // A turn that ends without joining a child it delegated, cancelled,
+            // out of budget or failed, takes the child with it: one admitted
+            // and never run would otherwise outlive the turn that wanted it.
+            self.cancel_unrun_children(handle)?;
             self.commit(
                 NewEvent::builder(
                     StreamRef::turn(turn_id),
@@ -578,6 +582,78 @@ impl TurnRunner<'_> {
                 Vec::new()
             },
         })
+    }
+
+    /// The files a child's contract offers it, as P3 fragments read through
+    /// its own authority from its own view: what it could not read is offered as a
+    /// pointer saying why. Nothing for the root, whose contract offers none.
+    async fn offered_files(&self, handle: &SessionHandle, task: &Task) -> Vec<FragmentSource> {
+        if handle.agent_id == handle.root_agent_id {
+            return Vec::new();
+        }
+        let context = CapabilityContext {
+            principal_id: handle.principal_id,
+            agent_id: handle.agent_id,
+            task_id: task.id,
+            session_id: handle.session_id,
+            workspace_id: handle.workspace_id,
+            operation: None,
+        };
+        let mut fragments = Vec::new();
+        for path in &task.context_spec.files {
+            let text = match self.catalog.read_offered(&context, path).await {
+                Ok(content) => {
+                    let mut text = format!("offered file {path}:\n");
+                    for line in &content.lines {
+                        text.push_str(&format!("{:>5}  {}\n", line.number, line.text));
+                    }
+                    if content.truncated {
+                        text.push_str(&format!(
+                            "(more of its {} lines with inspect.file)\n",
+                            content.total_lines
+                        ));
+                    }
+                    text
+                }
+                Err(error) => format!("offered file {path}: not read for you ({error})"),
+            };
+            fragments.push(
+                FragmentSource::full(
+                    oath_core::context::FragmentKind::Code,
+                    oath_core::context::SemanticRole::ToolObservation,
+                    oath_core::context::ContextAuthority::ExternalEvidence,
+                    oath_core::context::ContextPriority::WorkingSet,
+                    format!("offered:{path}"),
+                    text,
+                )
+                .with_rendering(
+                    oath_core::context::Fidelity::Pointer,
+                    format!("offered file {path}; read it with inspect.file"),
+                ),
+            );
+        }
+        fragments
+    }
+
+    /// End `CANCELLED` each child of this turn's agent that was admitted
+    /// and never run. A child that is running or waiting has a turn of its
+    /// own, and ends through it.
+    fn cancel_unrun_children(&self, handle: &SessionHandle) -> RuntimeResult<()> {
+        let Some(host) = self.catalog.agent_host() else {
+            return Ok(());
+        };
+        let reader = self.writer.database().reader()?;
+        let unrun: Vec<oath_core::ids::AgentId> =
+            oath_store::repository::agent::list_children(&reader, handle.agent_id)?
+                .into_iter()
+                .filter(|child| child.status == oath_core::agent::AgentStatus::Admitted)
+                .map(|child| child.id)
+                .collect();
+        drop(reader);
+        for child in unrun {
+            host.end_child(child, crate::agents::ChildEnd::Cancelled, None)?;
+        }
+        Ok(())
     }
 
     /// The children of this turn's agent still running, if any, which the
@@ -857,6 +933,16 @@ impl TurnRunner<'_> {
             progress
                 .held_joins
                 .extend(joins.map(|(operation_id, _)| (operation_id, Vec::new())));
+        } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
+            // A new wait carries the joins not reached, with the children
+            // each waits for, so the next `turn.waiting` still names them and
+            // the next resumption shows their results.
+            for (operation_id, call) in joins {
+                let targets = serde_json::from_str::<crate::agents::JoinRequest>(&call.arguments)
+                    .map(|request| request.agent_ids)
+                    .unwrap_or_default();
+                progress.held_joins.push((operation_id, targets));
+            }
         }
         let stop = match stop {
             Some(stop) => stop,
@@ -882,6 +968,9 @@ impl TurnRunner<'_> {
         // is likely to again, and re-widening between iterations would make the
         // loop oscillate.
         let mut overflow_retries = 0u32;
+        // The files its contract offers a child, read once as this stretch
+        // of its loop begins.
+        let offered = self.offered_files(handle, &progress.task).await;
         // The attempt the next invocation retries, if it retries one: its
         // identity, why it ended, and the next attempt's index. Cleared once an
         // invocation carries it, so a later iteration that is not a retry
@@ -900,6 +989,7 @@ impl TurnRunner<'_> {
             let task = progress.task.clone();
             let state = progress.state.clone();
             let mut observations = progress.observations.clone();
+            observations.extend(offered.iter().cloned());
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
             }
@@ -1078,6 +1168,14 @@ impl TurnRunner<'_> {
                 )?
                 .id;
 
+            // What its children hold of this turn comes out of it too: a
+            // child's allocation while it runs, its spend once it ended.
+            if let Some(host) = self.catalog.agent_host() {
+                budget.set_delegated(
+                    host.children_charge(handle.agent_id, turn_id)
+                        .map_err(StopReason::Host)?,
+                );
+            }
             budget.charge_model_call().map_err(StopReason::Budget)?;
 
             let invocation_id: InvocationId = self.writer.ids().next();
@@ -1792,7 +1890,7 @@ impl TurnRunner<'_> {
     /// The tools offered to the model: the catalogue's, and `python.execute`
     /// where the host runs Python.
     fn offered_tools(&self) -> Vec<oath_inference::contract::ToolDescriptor> {
-        let mut tools = ToolCatalog::descriptors();
+        let mut tools = self.catalog.offered_descriptors();
         if self.python.is_some() {
             tools.push(ToolCatalog::python_descriptor());
         }

@@ -206,16 +206,10 @@ impl History {
         require_read(authorization)?;
         let session = authorization.context().session_id;
         let all = self.events.read(&EventQuery::for_session(session))?;
-        // A child reads only its own past; the root, which answers for its
-        // children, reads the whole session.
-        let caller = authorization.context().agent_id;
-        let all = if crate::situation::children_in(&all).contains(&caller) {
-            all.into_iter()
-                .filter(|event| event.agent_id == Some(caller))
-                .collect()
-        } else {
-            all
-        };
+        // Each agent reads only its own past: a child its own events, and the
+        // root the events no child wrote, since what a child did reaches its
+        // parent only as the result it returns.
+        let all = crate::situation::own_events(&all, authorization.context().agent_id);
         let shown: Vec<&EventEnvelope> = all.iter().filter(|e| in_families(e)).collect();
         let tools = tool_names(&all);
         match request {

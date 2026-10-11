@@ -363,7 +363,8 @@ pub fn agent(
 }
 
 /// The results of `session_id`'s children no turn has joined yet, oldest
-/// first: a result is read once a join's observation has shown it.
+/// first: a result is read once a join's observation has shown it, as that
+/// observation's first line records.
 ///
 /// # Errors
 ///
@@ -405,16 +406,25 @@ pub fn unread_results(
             DomainEvent::OperationCompleted(c) if joins.contains(&c.operation_id) => {
                 Some(match &c.observation {
                     ContentRef::Inline { text, .. } => text.clone(),
-                    ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
+                    // An externalized observation keeps its beginning in
+                    // its digest, after the digest's own preamble.
+                    ContentRef::Artifact { digest_text, .. } => digest_text
+                        .split_once("beginning: ")
+                        .map_or_else(|| digest_text.clone(), |(_, rest)| rest.to_owned()),
                 })
             }
             _ => None,
         })
         .collect();
-    results.retain(|result| {
-        let named = result.agent_id.to_string();
-        !shown.iter().any(|text| text.contains(&named))
-    });
+    // Read from each join's first line, which names exactly the children
+    // whose results it showed: never from what a child's own words quote.
+    let joined: Vec<&str> = shown
+        .iter()
+        .filter_map(|text| text.lines().next())
+        .filter_map(|line| line.strip_prefix(crate::agents::JOINED_HEADER))
+        .flat_map(|ids| ids.split(", "))
+        .collect();
+    results.retain(|result| !joined.contains(&result.agent_id.to_string().as_str()));
     results.sort_by_key(|result| result.created_at);
     Ok(results)
 }

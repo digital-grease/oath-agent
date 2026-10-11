@@ -122,11 +122,25 @@ impl BudgetExhausted {
     }
 }
 
+/// Nothing spent.
+const NOTHING: TurnSpend = TurnSpend {
+    model_calls: 0,
+    tool_calls: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cost_micros: 0,
+    no_progress_iterations: 0,
+};
+
 /// A turn's budget: its limits, and what it has spent.
 #[derive(Debug, Clone, Copy)]
 pub struct TurnBudget {
     limits: TurnLimits,
     spend: TurnSpend,
+    /// What this turn's children hold of it: what each that ended spent,
+    /// and all of what each still running was given. It comes out of the
+    /// turn's limits as the turn's own spend does.
+    delegated: TurnSpend,
 }
 
 impl TurnBudget {
@@ -134,7 +148,17 @@ impl TurnBudget {
     /// after waiting goes on spending from where it stopped, not from nothing.
     #[must_use]
     pub const fn resumed(limits: TurnLimits, spend: TurnSpend) -> Self {
-        Self { limits, spend }
+        Self {
+            limits,
+            spend,
+            delegated: NOTHING,
+        }
+    }
+
+    /// Account for what this turn's children hold of it, replacing what was
+    /// accounted before.
+    pub const fn set_delegated(&mut self, delegated: TurnSpend) {
+        self.delegated = delegated;
     }
 
     /// A budget under `limits`, with nothing spent.
@@ -142,14 +166,8 @@ impl TurnBudget {
     pub const fn new(limits: TurnLimits) -> Self {
         Self {
             limits,
-            spend: TurnSpend {
-                model_calls: 0,
-                tool_calls: 0,
-                input_tokens: 0,
-                output_tokens: 0,
-                cost_micros: 0,
-                no_progress_iterations: 0,
-            },
+            spend: NOTHING,
+            delegated: NOTHING,
         }
     }
 
@@ -175,13 +193,14 @@ impl TurnBudget {
     ///
     /// Returns [`BudgetExhausted`] when the model-call limit is reached.
     pub fn charge_model_call(&mut self) -> Result<(), BudgetExhausted> {
+        let spent = self.spend.model_calls + self.delegated.model_calls;
         if let Some(limit) = self.limits.resources.max_calls
-            && self.spend.model_calls >= limit
+            && spent >= limit
         {
             return Err(BudgetExhausted {
                 bound: "model calls",
                 limit,
-                spent: self.spend.model_calls,
+                spent,
             });
         }
         self.spend.model_calls += 1;
@@ -194,13 +213,14 @@ impl TurnBudget {
     ///
     /// Returns [`BudgetExhausted`] when the tool-call limit is reached.
     pub fn charge_tool_call(&mut self) -> Result<(), BudgetExhausted> {
+        let spent = self.spend.tool_calls + self.delegated.tool_calls;
         if let Some(limit) = self.limits.max_tool_calls
-            && self.spend.tool_calls >= limit
+            && spent >= limit
         {
             return Err(BudgetExhausted {
                 bound: "tool calls",
                 limit,
-                spent: self.spend.tool_calls,
+                spent,
             });
         }
         self.spend.tool_calls += 1;
@@ -227,17 +247,17 @@ impl TurnBudget {
             (
                 "input tokens",
                 self.limits.resources.max_input_tokens,
-                self.spend.input_tokens,
+                self.spend.input_tokens + self.delegated.input_tokens,
             ),
             (
                 "output tokens",
                 self.limits.resources.max_output_tokens,
-                self.spend.output_tokens,
+                self.spend.output_tokens + self.delegated.output_tokens,
             ),
             (
                 "cost",
                 self.limits.resources.max_cost_micros,
-                self.spend.cost_micros,
+                self.spend.cost_micros + self.delegated.cost_micros,
             ),
         ] {
             if let Some(limit) = limit

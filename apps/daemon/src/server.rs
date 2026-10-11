@@ -134,6 +134,9 @@ pub struct Daemon {
     /// so the two cannot differ.
     authority: HostAuthority,
     registry: SessionRegistry,
+    /// The data directory's host lock, held from opening until serving ends: no
+    /// embedded host runs, or recovers, beside it.
+    host_lock: std::sync::Mutex<Option<std::fs::File>>,
     /// How long a session goes without work before it is consolidated, if
     /// ever. Set by the host after it is built.
     idle_consolidation: std::sync::Mutex<Option<std::time::Duration>>,
@@ -220,6 +223,8 @@ impl Daemon {
     /// Returns [`DaemonError::Store`] if the database or artifact store cannot
     /// be opened, and [`DaemonError::Runtime`] if the runtime cannot be built.
     pub fn open(config: &DaemonConfig) -> DaemonResult<Arc<Self>> {
+        // First: recovery below assumes no other host works here.
+        let host_lock = hold_host_lock(&config.data_dir)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
             &config.data_dir,
@@ -280,6 +285,10 @@ impl Daemon {
             config.server_name.clone(),
             authority,
         );
+        *daemon
+            .host_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
         Ok(daemon)
     }
@@ -340,6 +349,7 @@ impl Daemon {
             runtime,
             authority,
             registry: SessionRegistry::new(clock),
+            host_lock: std::sync::Mutex::new(None),
             idle_consolidation: std::sync::Mutex::new(None),
             server_name,
             connections: AtomicU64::new(0),
@@ -448,6 +458,11 @@ impl Daemon {
         // refusing new work.
         self.shutdown.trigger();
         self.wind_down().await;
+        // Its work is over: another host may start here now.
+        self.host_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         Ok(())
     }
 
@@ -1981,6 +1996,42 @@ fn consolidated(done: Option<oath_runtime::memory::Consolidation>) -> MemoryCons
 }
 
 /// The principal the host identified.
+/// The data directory's host lock: one host works in a data directory at a
+/// time, because each runs recovery when it starts, and recovery ends as lost
+/// what no live host is running. A daemon takes it for as long as it serves,
+/// and an embedded command for its whole run; a second is refused rather than
+/// allowed to recover over the first.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::Configuration`] when another host holds it, or
+/// the lock file cannot be opened.
+pub fn hold_host_lock(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
+    std::fs::create_dir_all(data_dir).map_err(|error| {
+        DaemonError::Configuration(format!("the data directory cannot be made: {error}"))
+    })?;
+    let path = data_dir.join("host.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| {
+            DaemonError::Configuration(format!("{} cannot be opened: {error}", path.display()))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(DaemonError::Configuration(format!(
+            "another oath host is working in {}; wait for it to finish, or use its daemon",
+            data_dir.display()
+        ))),
+        Err(std::fs::TryLockError::Error(error)) => Err(DaemonError::Configuration(format!(
+            "{} cannot be locked: {error}",
+            path.display()
+        ))),
+    }
+}
+
 fn identified(principal: Option<PrincipalId>) -> DaemonResult<PrincipalId> {
     principal.ok_or_else(|| {
         DaemonError::Unauthorized(

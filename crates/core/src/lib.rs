@@ -25,7 +25,10 @@
 //! Defined the types listed ("Initial Schema Priority"); later milestones added
 //! their own records beside them. Added native memory's records in [`memory`]:
 //! memories and their evidence and relations, proposals and curation decisions,
-//! scope questions, episodes and embedding spaces.
+//! scope questions, episodes and embedding spaces. Added a delegated task's
+//! contract ([`task::ContextSpec`], [`task::WorkspaceSpec`],
+//! [`task::RequestedCapability`]), stored budgets, a child's [`agent::AgentResult`]
+//! and its findings, and the working-memory item.
 
 #![forbid(unsafe_code)]
 

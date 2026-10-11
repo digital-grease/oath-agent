@@ -144,6 +144,11 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
         crate::memory::MemoryHost,
     )>,
+    /// Whether this is a read-only child's catalogue: it offers only the tools
+    /// that read, never `patch`, `exec` or `process.*`. The broker refuses
+    /// those to a child whatever is offered; offering them would only invite a
+    /// refusal.
+    read_only_child: bool,
     /// Working memory's authority and its host.
     notes: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -174,7 +179,30 @@ impl ToolCatalog {
             memory: None,
             notes: None,
             agents: None,
+            read_only_child: false,
         }
+    }
+
+    /// The same catalogue, for a read-only child.
+    #[must_use]
+    pub const fn for_read_only_child(mut self) -> Self {
+        self.read_only_child = true;
+        self
+    }
+
+    /// The direct tools this catalogue offers: every one, or for a read-only
+    /// child only those that read.
+    #[must_use]
+    pub fn offered_descriptors(&self) -> Vec<ToolDescriptor> {
+        let all = Self::descriptors();
+        if !self.read_only_child {
+            return all;
+        }
+        all.into_iter()
+            .filter(|tool| {
+                tool.name != "patch" && tool.name != "exec" && !tool.name.starts_with("process.")
+            })
+            .collect()
     }
 
     /// The same catalogue, with `memory.note`, authorized by `capability` and
@@ -187,6 +215,29 @@ impl ToolCatalog {
     ) -> Self {
         self.notes = Some((capability, notes));
         self
+    }
+
+    /// Read a file a child's contract offers it, through the child's own
+    /// authority and its own view: what it may not read is not read for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read`].
+    pub async fn read_offered(
+        &self,
+        context: &CapabilityContext,
+        path: &str,
+    ) -> Result<oath_execution::capability::filesystem::FileContent, CapabilityError> {
+        self.filesystem
+            .read(
+                context,
+                &oath_execution::capability::filesystem::ReadRequest {
+                    path: path.to_owned(),
+                    first_line: None,
+                    last_line: None,
+                },
+            )
+            .await
     }
 
     /// Whether this catalogue offers `memory.note`.

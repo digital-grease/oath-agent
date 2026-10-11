@@ -689,4 +689,8 @@ async fn agents_cancel_needs_the_cancel_capability() {
     let said = lab.observation(session_id, lab.root(session_id), "agents.cancel");
     assert!(said.contains("agents.cancel"), "{said}");
     assert!(said.starts_with("FAILED"), "{said}");
+    // The child it named ran when its parent's turn joined it, and ended as
+    // its own turn did: the refused cancel touched nothing.
+    let child = lab.only_child(session_id).id;
+    lab.assert_ended(child, AgentResultStatus::Failed, TaskStatus::Failed);
 }

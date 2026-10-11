@@ -58,7 +58,8 @@ pub(crate) fn insert(
         .map_err(|e| classify_insert_error(ENTITY, item.id.to_string(), e))
 }
 
-/// Expire an item: its words go, its identity stays. Commits with
+/// Expire an item: its words go, its content and its `source_ref` alike,
+/// and its identity stays. Commits with
 /// `working_memory.item.expired`. Expiring one already expired changes
 /// nothing.
 ///
@@ -67,7 +68,7 @@ pub(crate) fn insert(
 /// Returns [`crate::StoreError::NotFound`] if the item does not exist.
 pub(crate) fn expire(tx: &Transaction<'_>, item_id: WorkingMemoryItemId) -> StoreResult<()> {
     let changed = tx.execute(
-        "UPDATE working_memory SET status = 'EXPIRED', content = '' WHERE id = ?1",
+        "UPDATE working_memory SET status = 'EXPIRED', content = '', source_ref = NULL WHERE id = ?1",
         params![item_id.to_string()],
     )?;
     if changed == 0 {

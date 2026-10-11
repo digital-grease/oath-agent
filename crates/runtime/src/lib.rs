@@ -53,18 +53,31 @@
 //! in under `history.read`, and [`inspect`] is what a person reads to learn why
 //! a context held what it did, and to list and read their memory.
 //!
+//! # Child agents
+//!
+//! [`agents`] admits a child under `agents.delegate`: its own task, a budget
+//! carved from its parent's turn, grants derived from its parent's delegable
+//! ones and a read-only snapshot view, and composes its result when it ends.
+//! [`grants`] stores the root's grants, which a child's derive from. [`session`]
+//! runs a child while its parent waits on `agents.join`, resumes a child's
+//! approval waits, cancels the tree, and ends as `LOST` at host start a child
+//! its host stopped running. [`situation`] narrows every input a compilation
+//! reads to the agent compiled for, and [`working_memory`] is each agent's own
+//! disposable notes, written by `memory.note`.
+//!
 //! # What is deliberately absent
 //!
-//! * **Child agents.** Admission control delegation contract arrive.
-//!   [`action::HarnessAction`] interprets `agents.delegate` and refuses it,
-//!   which is different from not understanding it.
-//! * **A scheduler.** The design owns admission, concurrency, and durable
-//!   budgets. [`budget`] bounds one turn in memory, which is what and no more.
-//! * **Waiting on anything but an approval.** Wake conditions are approvals,
-//!   child results, background processes, and callbacks. Built the first: a call
-//!   that needs an approval holds the turn
-//!   [`oath_core::session::LoopOutcome::Waiting`], and an answer resumes it.
-//!   Child results arrive, and the rest with the work that produces them.
+//! * **More than one child at a time, and children that write.** One child
+//!   runs at a time, only while its parent waits, read-only, at depth one;
+//!   concurrent and write-isolated children, messages and retained
+//!   specialists are.
+//! * **A scheduler.** The design owns admission across sessions and concurrency.
+//!   [`budget`] bounds one turn, and a turn's children are charged to it; the
+//!   budgets themselves are stored.
+//! * **Waiting on background processes and callbacks.** Wake conditions are
+//!   approvals, child results, background processes, and callbacks. A turn waits
+//!   on the first two: an answer, or a child's result, resumes it. The rest
+//!   arrive with the work that produces them.
 
 #![forbid(unsafe_code)]
 

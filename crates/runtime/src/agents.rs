@@ -72,7 +72,8 @@ pub const MAX_DEPTH: u32 = 1;
 
 /// A child's wall time when neither its delegation nor its parent sets one.
 /// **Provisional**: ten minutes is long enough for a read-only exploration and
-/// short enough that a child that will not finish is ended.
+/// short enough that a child that will not finish is ended. Has a child's wall
+/// time enforced; the number is settled.
 pub const DEFAULT_CHILD_WALL_TIME_MS: u64 = 600_000;
 
 /// The built-in profile named `name`, if there is one. Profile files wait for
@@ -296,7 +297,14 @@ impl AgentHost {
         let caller_state = task_repo::get_state(&reader, caller_task.id)?
             .ok_or_else(|| refused("there is no task to delegate from"))?;
 
-        // The profile.
+        // The profile: only a built-in one a child may be made. The root's own
+        // profile is stored too, and is not one.
+        if request.profile != EXPLORER {
+            return Err(refused(format!(
+                "there is no profile `{}`; this build has `{EXPLORER}`",
+                request.profile
+            )));
+        }
         let existing =
             agent_repo::get_profile_by_name(&reader, &request.profile, EXPLORER_VERSION)?;
         let profile = match existing {
@@ -443,7 +451,10 @@ impl AgentHost {
         }
 
         // The contract: inherited constraints copied in as agreed terms, the
-        // named ones and every active refusal.
+        // named ones and every active refusal, and the parent task's own
+        // initial constraints, a person's terms for the task its child works
+        // part. A refusal is a `PROHIBITION`, which only a recorded denial
+        // produces today.
         let active: BTreeSet<TaskConstraintId> =
             caller_state.active_constraint_ids.iter().copied().collect();
         let mut inherited_ids = Vec::new();
@@ -631,8 +642,6 @@ impl AgentHost {
         authorization: &Authorization,
     ) -> Result<ResourceLimits, CapabilityError> {
         let context = authorization.context();
-        let reader = self.db.reader()?;
-        let reader = &reader;
         let turn = match context.operation.as_ref() {
             Some(op) => self
                 .events
@@ -648,31 +657,12 @@ impl AgentHost {
             .filter(|e| turn.is_some() && e.turn_id == turn)
             .collect();
         let mut spent = spend_of(this_turn.iter().copied());
-        for child in agent_repo::list_children(reader, caller.id)? {
-            let Some(budget_id) = child.budget_id else {
-                continue;
-            };
-            if child.status.is_terminal() {
-                // What it spent, as its release recorded.
-                if let Some(released) = all.iter().find_map(|e| match &e.payload {
-                    DomainEvent::BudgetReleased(r) if r.budget_id == budget_id => Some(r.spent),
-                    _ => None,
-                }) {
-                    spent.model_calls += released.model_calls;
-                    spent.tool_calls += released.tool_calls;
-                    spent.input_tokens += released.input_tokens;
-                    spent.output_tokens += released.output_tokens;
-                    spent.cost_micros += released.cost_micros;
-                }
-            } else if let Some(allocated) = budget_repo::get(reader, budget_id)? {
-                let l = allocated.limits;
-                spent.model_calls += l.max_calls.unwrap_or(0);
-                spent.tool_calls += l.max_tool_calls.unwrap_or(0);
-                spent.input_tokens += l.max_input_tokens.unwrap_or(0);
-                spent.output_tokens += l.max_output_tokens.unwrap_or(0);
-                spent.cost_micros += l.max_cost_micros.unwrap_or(0);
-            }
-        }
+        let held = children_charge(&self.db, &all, caller.id, turn, None)?;
+        spent.model_calls += held.model_calls;
+        spent.tool_calls += held.tool_calls;
+        spent.input_tokens += held.input_tokens;
+        spent.output_tokens += held.output_tokens;
+        spent.cost_micros += held.cost_micros;
         let less = |limit: Option<u64>, used: u64| limit.map(|l| l.saturating_sub(used));
         Ok(ResourceLimits {
             max_calls: less(limits.max_calls, spent.model_calls),
@@ -686,6 +676,193 @@ impl AgentHost {
             max_concurrency: Some(0),
             max_external_calls: limits.max_external_calls,
         })
+    }
+}
+
+/// What `caller`'s children admitted in `turn` have spent of that turn: each
+/// ended child's spend, as its release recorded, and each running child's spend
+/// so far, counted from the ledger. What a child was given but has not spent is
+/// not charged: a child's limits are capped when it starts at what its parent's
+/// turn has left then ([`AgentHost::cap_at_start`]), so the turn and its
+/// children together never exceed the turn's limits. A child admitted in an
+/// earlier turn holds nothing of this one: the limits are per turn. `except` is
+/// a child left out of the count.
+///
+/// # Errors
+///
+/// Returns the store's error.
+fn children_charge(
+    db: &Database,
+    all: &[EventEnvelope],
+    caller: AgentId,
+    turn: Option<oath_core::ids::TurnId>,
+    except: Option<AgentId>,
+) -> oath_store::StoreResult<TurnSpend> {
+    let mut held = TurnSpend::default();
+    let Some(turn) = turn else {
+        return Ok(held);
+    };
+    let reader = &db.reader()?;
+    for child in agent_repo::list_children(reader, caller)? {
+        if Some(child.id) == except || admitting_turn(all, child.id) != Some(turn) {
+            continue;
+        }
+        let released = child.budget_id.and_then(|budget_id| {
+            all.iter().find_map(|e| match &e.payload {
+                DomainEvent::BudgetReleased(r) if r.budget_id == budget_id => Some(r.spent),
+                _ => None,
+            })
+        });
+        let spent = match released {
+            Some(released) => TurnSpend {
+                model_calls: released.model_calls,
+                tool_calls: released.tool_calls,
+                input_tokens: released.input_tokens,
+                output_tokens: released.output_tokens,
+                cost_micros: released.cost_micros,
+                no_progress_iterations: 0,
+            },
+            None => spend_of(all.iter().filter(|e| e.agent_id == Some(child.id))),
+        };
+        held.model_calls += spent.model_calls;
+        held.tool_calls += spent.tool_calls;
+        held.input_tokens += spent.input_tokens;
+        held.output_tokens += spent.output_tokens;
+        held.cost_micros += spent.cost_micros;
+    }
+    Ok(held)
+}
+
+/// How long the turns in `events` ran, in milliseconds: from each
+/// `turn.started` or `turn.resumed` to the `turn.waiting` or
+/// `turn.completed` that followed it, or to `now` for a turn still running.
+/// What a child's wall time is measured in, across its resumptions, so a
+/// wait on a person neither counts nor resets it.
+pub fn running_ms<'a>(
+    events: impl Iterator<Item = &'a EventEnvelope>,
+    now: oath_core::time::Timestamp,
+) -> u64 {
+    let mut since: Option<i128> = None;
+    let mut total: i128 = 0;
+    for event in events {
+        match &event.payload {
+            DomainEvent::TurnStarted(_) | DomainEvent::TurnResumed(_) => {
+                since.get_or_insert(event.recorded_at.unix_nanos());
+            }
+            DomainEvent::TurnWaiting(_) | DomainEvent::TurnCompleted(_) => {
+                if let Some(start) = since.take() {
+                    total += (event.recorded_at.unix_nanos() - start).max(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = since {
+        total += (now.unix_nanos() - start).max(0);
+    }
+    u64::try_from(total / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// The turn whose call admitted `child`: its admission is caused by that call.
+fn admitting_turn(all: &[EventEnvelope], child: AgentId) -> Option<oath_core::ids::TurnId> {
+    all.iter()
+        .find(|e| matches!(&e.payload, DomainEvent::AgentAdmitted(a) if a.agent_id == child))
+        .and_then(|admitted| admitted.causation_id)
+        .and_then(|cause| all.iter().find(|e| e.id == cause))
+        .and_then(|cause| cause.turn_id)
+}
+
+impl AgentHost {
+    /// `child`'s limits capped at what its parent's turn has left when it
+    /// starts: the turn's limits, less what the turn spent and what its other
+    /// children spent. A parent that went on working after delegating leaves
+    /// its child what is left, so the turn and its children never exceed the
+    /// turn's limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn cap_at_start(
+        &self,
+        child: &AgentInstance,
+        limits: ResourceLimits,
+    ) -> crate::error::RuntimeResult<ResourceLimits> {
+        let Some(parent_id) = child.lineage.parent_agent_id else {
+            return Ok(limits);
+        };
+        let reader = self.db.reader()?;
+        let Some(parent) = agent_repo::get_agent(&reader, parent_id)? else {
+            return Ok(limits);
+        };
+        let parent_limits = match parent.budget_id {
+            Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
+            None => None,
+        }
+        .unwrap_or(self.default_limits);
+        drop(reader);
+        let all = self
+            .events
+            .read(&EventQuery::for_session(child.session_id))?;
+        let Some(turn) = admitting_turn(&all, child.id) else {
+            return Ok(limits);
+        };
+        let mut used = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
+        let others = children_charge(&self.db, &all, parent_id, Some(turn), Some(child.id))?;
+        used.model_calls += others.model_calls;
+        used.tool_calls += others.tool_calls;
+        used.input_tokens += others.input_tokens;
+        used.output_tokens += others.output_tokens;
+        used.cost_micros += others.cost_micros;
+        let cap = |own: Option<u64>, parent: Option<u64>, spent: u64| match (
+            own,
+            parent.map(|p| p.saturating_sub(spent)),
+        ) {
+            (Some(own), Some(left)) => Some(own.min(left)),
+            (own, left) => own.or(left),
+        };
+        Ok(ResourceLimits {
+            max_calls: cap(limits.max_calls, parent_limits.max_calls, used.model_calls),
+            max_tool_calls: cap(
+                limits.max_tool_calls,
+                parent_limits.max_tool_calls,
+                used.tool_calls,
+            ),
+            max_input_tokens: cap(
+                limits.max_input_tokens,
+                parent_limits.max_input_tokens,
+                used.input_tokens,
+            ),
+            max_output_tokens: cap(
+                limits.max_output_tokens,
+                parent_limits.max_output_tokens,
+                used.output_tokens,
+            ),
+            max_cost_micros: cap(
+                limits.max_cost_micros,
+                parent_limits.max_cost_micros,
+                used.cost_micros,
+            ),
+            ..limits
+        })
+    }
+
+    /// What `caller`'s children admitted in `turn` have spent of it, which
+    /// the turn's own budget counts against its limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn children_charge(
+        &self,
+        caller: AgentId,
+        turn: oath_core::ids::TurnId,
+    ) -> crate::error::RuntimeResult<TurnSpend> {
+        let session = agent_repo::get_agent(&self.db.reader()?, caller)?.map(|a| a.session_id);
+        let Some(session) = session else {
+            return Ok(TurnSpend::default());
+        };
+        let all = self.events.read(&EventQuery::for_session(session))?;
+        Ok(children_charge(&self.db, &all, caller, Some(turn), None)?)
     }
 }
 
@@ -774,6 +951,9 @@ fn as_capability_error(error: crate::error::RuntimeError) -> CapabilityError {
         },
     }
 }
+
+/// How a join's observation begins: the children whose results it shows.
+pub const JOINED_HEADER: &str = "results of: ";
 
 /// The most of one child's summary a join shows before pointing at its
 /// result's artifact. **Provisional**: enough to say what was found.
@@ -932,7 +1112,20 @@ impl AgentHost {
                 serde_json::json!([]),
             ));
         }
-        let mut text = String::new();
+        // First, the children whose results this shows, by identity: what a
+        // client reads to know a result was joined, and short enough to stay
+        // within the digest an externalized observation keeps.
+        let shown: Vec<String> = targets
+            .iter()
+            .filter(|id| {
+                agent_repo::result_for_agent(&reader, **id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .map(ToString::to_string)
+            .collect();
+        let mut text = format!("{JOINED_HEADER}{}\n", shown.join(", "));
         let mut values = Vec::new();
         for id in targets {
             let Some(result) = agent_repo::result_for_agent(&reader, *id)? else {
@@ -1165,10 +1358,9 @@ impl AgentHost {
             input_tokens: spend.input_tokens,
             output_tokens: spend.output_tokens,
             cost_micros: spend.cost_micros,
-            wall_time_ms: u64::try_from(
-                (now.unix_nanos() - child.created_at.unix_nanos()).max(0) / 1_000_000,
-            )
-            .unwrap_or(u64::MAX),
+            // The time its turns ran, as its wall time is enforced: a
+            // wait on a person is not its work.
+            wall_time_ms: running_ms(mine.iter().copied(), now),
         };
         // What it produced, its notes' words excepted.
         let mut artifacts: Vec<ArtifactId> = Vec::new();

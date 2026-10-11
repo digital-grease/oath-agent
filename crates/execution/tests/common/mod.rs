@@ -63,8 +63,37 @@ impl World {
         let parent = oath_store::repository::agent::get_agent(&reader, parent)
             .expect("read the parent")
             .expect("the parent is recorded");
+        // A profile of its own, whose ceiling holds what these tests grant:
+        // a delegated agent is held to its ceiling at use.
+        let profile = AgentProfile {
+            id: self.ids.next_id(),
+            name: format!("child-{}", self.ids.next_id::<AgentId>()),
+            version: 1,
+            role: "a test's child".into(),
+            epistemic_role: EpistemicRole::Implementer,
+            inference_requirements: InferenceRequirements::default(),
+            capability_ceiling: CapabilityCeiling {
+                allowed: [
+                    "filesystem.read",
+                    "filesystem.write",
+                    "filesystem.create",
+                    "filesystem.delete",
+                    "process.exec",
+                    "artifact.read",
+                    "memory.read",
+                    "history.read",
+                ]
+                .iter()
+                .map(|c| c.parse().unwrap())
+                .collect(),
+                delegation: DelegationPolicy::default(),
+            },
+            status: ProfileStatus::Active,
+            created_at: self.clock.now(),
+        };
         let child = AgentInstance {
             id: self.ids.next_id(),
+            profile_id: profile.id,
             lineage: parent.lineage.child_of(parent.id),
             status: AgentStatus::Admitted,
             created_at: self.clock.now(),
@@ -90,7 +119,10 @@ impl World {
                     }),
                 )
                 .build(),
-                vec![StateMutation::InsertAgent(Box::new(admitted))],
+                vec![
+                    StateMutation::InsertAgentProfile(Box::new(profile)),
+                    StateMutation::InsertAgent(Box::new(admitted)),
+                ],
             )
             .expect("record the child");
         id

@@ -309,6 +309,32 @@ async fn admission_refuses_with_its_own_reason_and_records_no_child() {
             "not one of this task's active constraints",
         ),
         (
+            // The root's own profile is stored, and is not one a child is made
+            // from.
+            "the root's profile",
+            serde_json::json!({ "profile": "root", "objective": "x" }),
+            true,
+            true,
+            "no profile",
+        ),
+        (
+            "a name that is no capability",
+            serde_json::json!({ "profile": "explorer", "objective": "x",
+                                "capabilities": ["nonsense"] }),
+            true,
+            true,
+            "is not a capability",
+        ),
+        (
+            // What the parent may not delegate, refused by name.
+            "a capability its parent may not delegate",
+            serde_json::json!({ "profile": "explorer", "objective": "x",
+                                "capabilities": ["process.exec"] }),
+            true,
+            true,
+            "cannot be delegated",
+        ),
+        (
             "no route producing structured output natively",
             serde_json::json!({ "profile": "explorer", "objective": "x" }),
             true,
@@ -395,4 +421,33 @@ async fn delegation_needs_a_host_that_makes_views_and_the_spawn_capability() {
     let (ok, said) = lab.delegated(session_id);
     assert!(!ok);
     assert!(said.contains("agents.spawn"), "{said}");
+}
+
+// A child is never given what its parent does not hold. A root without
+// `memory.read` cannot hand it on, and asking for it by name is refused saying
+// so.
+#[tokio::test]
+async fn a_capability_the_parent_does_not_hold_is_refused_by_name() {
+    let lab = Lab::new();
+    let without: Vec<&str> = tool_capabilities()
+        .into_iter()
+        .filter(|c| *c != "memory.read")
+        .collect();
+    let host = lab.host_granting(
+        &[
+            delegate(serde_json::json!({ "profile": "explorer", "objective": "x",
+                                         "capabilities": ["memory.read"] })),
+            answer("refused"),
+        ],
+        true,
+        true,
+        without,
+    );
+    let session_id = host.create_session("refuse").await.unwrap();
+    host.prompt(session_id, "delegate", Cancellation::new())
+        .await
+        .unwrap();
+    let (ok, said) = lab.delegated(session_id);
+    assert!(!ok);
+    assert!(said.contains("is not held"), "{said}");
 }

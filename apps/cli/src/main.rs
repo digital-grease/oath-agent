@@ -1980,8 +1980,17 @@ fn open_database(cli: &Cli) -> Result<Database, CliError> {
 }
 
 /// Build a session runtime over the shared data directory.
+/// The data directory's host lock, held by an embedded host for the rest of
+/// the process: the host below runs recovery, which only one host at a time
+/// may.
+static HOST_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
 fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    if HOST_LOCK.get().is_none() {
+        let lock = oath_daemon::hold_host_lock(&data_dir).map_err(CliError::Daemon)?;
+        let _ = HOST_LOCK.set(lock);
+    }
     let db = Arc::new(open_database(cli)?);
     let clock = Arc::new(SystemClock);
     // 64 live-event slots. **Provisional**: and client protocol require a slow
@@ -2367,6 +2376,19 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
             }
             for criterion in &result.success_criteria {
                 println!("criterion {criterion}");
+            }
+            for constraint in &result.constraints {
+                println!("bound by  {constraint}");
+            }
+            for (label, items) in [
+                ("doing    ", &result.current),
+                ("done     ", &result.completed),
+                ("blocked  ", &result.blocked),
+                ("open     ", &result.unresolved),
+            ] {
+                for item in items {
+                    println!("{label} {item}");
+                }
             }
             if let Some(budget) = &result.budget {
                 let bound = |b: Option<u64>| b.map_or_else(|| "-".to_owned(), |b| b.to_string());
