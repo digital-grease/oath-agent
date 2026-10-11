@@ -2321,6 +2321,11 @@
           "description": "`ArtifactGist`.",
           "type": "string",
           "const": "ARTIFACT_GIST"
+        },
+        {
+          "description": "`AgentMessage`.",
+          "type": "string",
+          "const": "AGENT_MESSAGE"
         }
       ]
     },
@@ -2381,6 +2386,11 @@
           "description": "`WorkingMemory`.",
           "type": "string",
           "const": "WORKING_MEMORY"
+        },
+        {
+          "description": "`AgentMessage`.",
+          "type": "string",
+          "const": "AGENT_MESSAGE"
         }
       ]
     },

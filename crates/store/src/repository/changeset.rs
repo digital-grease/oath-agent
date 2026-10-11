@@ -4,25 +4,30 @@
 //! `workspace_changeset_tests`, `publish_journals` and
 //! `publish_journal_backups`.
 //!
-//! A change set is immutable once inserted except for its status, and every
-//! status move here is a conditional update from the states it may leave, so
-//! two writers racing to publish, reject or conflict one change set cannot both
-//! succeed. A journal is inserted with every backup, before any file changes,
-//! and closed once.
+//! It also owns `changeset_verifications`, every verifier's verdict.
+//!
+//! A change set is immutable once inserted except for its status and the
+//! revision its last pass pinned, and every status move here is a conditional
+//! update from the states it may leave, so two writers racing to publish,
+//! reject or conflict one change set cannot both succeed. A journal is inserted
+//! with every backup, before any file changes, and closed once.
 
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::artifact::ContentDigest;
-use oath_core::ids::{ArtifactId, ChangeSetId, OperationId, PublishJournalId, WorkspaceId};
+use oath_core::ids::{
+    AgentId, AgentResultId, ArtifactId, ChangeSetId, ChangeSetVerificationId, OperationId,
+    PublishJournalId, WorkspaceId,
+};
 use oath_core::workspace::{
-    ChangeSetStatus, FileChange, PublishBackup, PublishJournal, PublishJournalStatus,
-    WorkspaceChangeSet,
+    ChangeSetStatus, ChangeSetVerification, FileChange, PublishBackup, PublishJournal,
+    PublishJournalStatus, Verdict, WorkspaceChangeSet,
 };
 
 use super::{
-    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, opt_id_from_sql,
-    opt_text, opt_timestamp_from_sql, timestamp_from_sql,
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -44,8 +49,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, changeset: &WorkspaceChangeSet) -> St
     tx.execute(
         "INSERT INTO workspace_changesets
              (id, source_workspace_id, target_workspace_id, base_ref, diff_artifact_id,
-              status, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+              status, created_at, reviewed_revision, excluded_paths)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             &id,
             changeset.source_workspace_id.to_string(),
@@ -54,6 +59,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, changeset: &WorkspaceChangeSet) -> St
             changeset.diff_artifact_id.to_string(),
             enum_to_sql(&changeset.status)?,
             changeset.created_at.to_rfc3339(),
+            changeset.reviewed_revision,
+            json_to_sql(TABLE, "excluded_paths", &changeset.excluded_paths)?,
         ],
     )
     .map_err(|e| classify_insert_error(ENTITY, id.clone(), e))?;
@@ -102,7 +109,7 @@ pub fn get(
     let id = changeset_id.to_string();
     let mut statement = connection.prepare(
         "SELECT id, source_workspace_id, target_workspace_id, base_ref, diff_artifact_id,
-                status, created_at
+                status, created_at, reviewed_revision, excluded_paths
          FROM workspace_changesets WHERE id = ?1",
     )?;
     let mut rows = statement.query([&id])?;
@@ -131,6 +138,8 @@ pub fn get(
         test_artifact_ids: Vec::new(),
         status: enum_from_sql(TABLE, "status", &column::<String>(row, 5)?)?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 6)?)?,
+        reviewed_revision: opt_text(row, 7)?,
+        excluded_paths: json_from_sql(TABLE, "excluded_paths", &column::<String>(row, 8)?)?,
     };
     drop(rows);
     changeset.file_changes = file_changes(connection, &id)?;
@@ -227,6 +236,125 @@ pub(crate) fn transition(
     )?;
     debug_assert_eq!(changed, 1, "the row was read in this transaction");
     Ok(())
+}
+
+const VERIFICATIONS: &str = "changeset_verifications";
+
+/// Record a verifier's verdict. Commits with `changeset.verified` and the
+/// verifier's result.
+///
+/// A pass moves a `CREATED` or `REVIEWED` change set to `REVIEWED` and pins
+/// the verdict's revision; on a change set rejected, conflicted, publishing
+/// or published meanwhile it is recorded and changes nothing, and so is a
+/// fail, whatever the status.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown change set,
+/// [`StoreError::AlreadyExists`] if the verdict or a verdict from the same
+/// result is stored, and [`StoreError::MissingReference`] if the verifier or
+/// its result is not.
+pub(crate) fn record_verification(
+    tx: &Transaction<'_>,
+    verification: &ChangeSetVerification,
+) -> StoreResult<()> {
+    let changeset = verification.changeset_id.to_string();
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM workspace_changesets WHERE id = ?1",
+            [&changeset],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some(status) = status else {
+        return Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: changeset,
+        });
+    };
+    let id = verification.id.to_string();
+    tx.execute(
+        "INSERT INTO changeset_verifications
+             (id, changeset_id, verifier_agent_id, result_id, verdict, target_revision,
+              created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            &id,
+            &changeset,
+            verification.verifier_agent_id.to_string(),
+            verification.result_id.to_string(),
+            enum_to_sql(&verification.verdict)?,
+            verification.target_revision,
+            verification.created_at.to_rfc3339(),
+        ],
+    )
+    .map_err(|e| classify_insert_error("change-set verification", id, e))?;
+    let status: ChangeSetStatus = enum_from_sql(TABLE, "status", &status)?;
+    if verification.verdict == Verdict::Pass
+        && matches!(status, ChangeSetStatus::Created | ChangeSetStatus::Reviewed)
+    {
+        tx.execute(
+            "UPDATE workspace_changesets SET status = 'REVIEWED', reviewed_revision = ?1
+             WHERE id = ?2",
+            params![verification.target_revision, &changeset],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every verdict on a change set, oldest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn verifications(
+    connection: &Connection,
+    changeset_id: ChangeSetId,
+) -> StoreResult<Vec<ChangeSetVerification>> {
+    let mut statement = connection.prepare(
+        "SELECT id, changeset_id, verifier_agent_id, result_id, verdict, target_revision,
+                created_at
+         FROM changeset_verifications WHERE changeset_id = ?1
+         ORDER BY created_at, rowid",
+    )?;
+    let mut rows = statement.query([changeset_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(ChangeSetVerification {
+            id: id_from_sql::<ChangeSetVerificationId>(
+                VERIFICATIONS,
+                "id",
+                &column::<String>(row, 0)?,
+            )?,
+            changeset_id: id_from_sql::<ChangeSetId>(
+                VERIFICATIONS,
+                "changeset_id",
+                &column::<String>(row, 1)?,
+            )?,
+            verifier_agent_id: id_from_sql::<AgentId>(
+                VERIFICATIONS,
+                "verifier_agent_id",
+                &column::<String>(row, 2)?,
+            )?,
+            result_id: id_from_sql::<AgentResultId>(
+                VERIFICATIONS,
+                "result_id",
+                &column::<String>(row, 3)?,
+            )?,
+            verdict: enum_from_sql(VERIFICATIONS, "verdict", &column::<String>(row, 4)?)?,
+            target_revision: column(row, 5)?,
+            created_at: timestamp_from_sql(
+                VERIFICATIONS,
+                "created_at",
+                &column::<String>(row, 6)?,
+            )?,
+        });
+    }
+    Ok(out)
 }
 
 /// Record a publish journal with every backup.

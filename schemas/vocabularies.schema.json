@@ -147,6 +147,22 @@
     "memory_curator": {
       "description": "See [`MemoryCurator`].",
       "$ref": "#/$defs/MemoryCurator"
+    },
+    "message_kind": {
+      "description": "See [`MessageKind`]: it travels in `agent.message.sent`.",
+      "$ref": "#/$defs/MessageKind"
+    },
+    "message_urgency": {
+      "description": "See [`MessageUrgency`].",
+      "$ref": "#/$defs/MessageUrgency"
+    },
+    "message_reference_kind": {
+      "description": "See [`MessageReferenceKind`].",
+      "$ref": "#/$defs/MessageReferenceKind"
+    },
+    "verification": {
+      "description": "See [`Verification`]: it travels in `changeset.verified`.",
+      "$ref": "#/$defs/Verification"
     }
   },
   "required": [
@@ -185,7 +201,11 @@
     "evidence_relation",
     "memory_link",
     "curation_decision",
-    "memory_curator"
+    "memory_curator",
+    "message_kind",
+    "message_urgency",
+    "message_reference_kind",
+    "verification"
   ],
   "$defs": {
     "SessionState": {
@@ -632,7 +652,9 @@
         "memory.scope_question.withdrawn",
         "context.checkpoint.created",
         "agent.admitted",
-        "agent.ended"
+        "agent.ended",
+        "changeset.verified",
+        "agent.message.sent"
       ]
     },
     "ApprovalAnswer": {
@@ -997,6 +1019,11 @@
           "description": "`ArtifactGist`.",
           "type": "string",
           "const": "ARTIFACT_GIST"
+        },
+        {
+          "description": "`AgentMessage`.",
+          "type": "string",
+          "const": "AGENT_MESSAGE"
         }
       ]
     },
@@ -1057,6 +1084,11 @@
           "description": "`WorkingMemory`.",
           "type": "string",
           "const": "WORKING_MEMORY"
+        },
+        {
+          "description": "`AgentMessage`.",
+          "type": "string",
+          "const": "AGENT_MESSAGE"
         }
       ]
     },
@@ -1497,6 +1529,106 @@
           "description": "`Model`.",
           "type": "string",
           "const": "MODEL"
+        }
+      ]
+    },
+    "MessageKind": {
+      "description": "What an agent message is for (converted).",
+      "oneOf": [
+        {
+          "description": "It asks something.",
+          "type": "string",
+          "const": "QUESTION"
+        },
+        {
+          "description": "It answers a question.",
+          "type": "string",
+          "const": "ANSWER"
+        },
+        {
+          "description": "It asks for evidence.",
+          "type": "string",
+          "const": "EVIDENCE_REQUEST"
+        },
+        {
+          "description": "It gives evidence asked for.",
+          "type": "string",
+          "const": "EVIDENCE_RESPONSE"
+        },
+        {
+          "description": "It says how work is going.",
+          "type": "string",
+          "const": "STATUS"
+        },
+        {
+          "description": "Its sender cannot go on.",
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        {
+          "description": "It coordinates work.",
+          "type": "string",
+          "const": "COORDINATION"
+        }
+      ]
+    },
+    "MessageUrgency": {
+      "description": "How soon a message should be read (converted).",
+      "oneOf": [
+        {
+          "description": "When there is room.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "The default.",
+          "type": "string",
+          "const": "NORMAL"
+        },
+        {
+          "description": "First.",
+          "type": "string",
+          "const": "HIGH"
+        }
+      ]
+    },
+    "MessageReferenceKind": {
+      "description": "What a message points at, as the wire spells its kind (converted).",
+      "oneOf": [
+        {
+          "description": "A recorded event.",
+          "type": "string",
+          "const": "EVENT"
+        },
+        {
+          "description": "A stored artifact.",
+          "type": "string",
+          "const": "ARTIFACT"
+        },
+        {
+          "description": "A change set.",
+          "type": "string",
+          "const": "CHANGESET"
+        },
+        {
+          "description": "A child's result.",
+          "type": "string",
+          "const": "RESULT"
+        }
+      ]
+    },
+    "Verification": {
+      "description": "A verifier's verdict on a change set (converted).",
+      "oneOf": [
+        {
+          "description": "It passed.",
+          "type": "string",
+          "const": "PASS"
+        },
+        {
+          "description": "It failed.",
+          "type": "string",
+          "const": "FAIL"
         }
       ]
     }

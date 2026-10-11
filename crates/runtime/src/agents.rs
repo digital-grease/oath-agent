@@ -495,6 +495,10 @@ impl AgentHost {
                 files: request.files.clone(),
                 artifacts: request.artifacts.clone(),
                 inherited_constraint_ids: inherited_ids,
+                // Handing on a sibling's work arrives with the inputs a
+                // delegation names.
+                inputs: Vec::new(),
+                sibling_reasoning: oath_core::task::SiblingReasoning::default(),
             },
             capability_request: asked
                 .iter()

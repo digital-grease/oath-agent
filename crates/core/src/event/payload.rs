@@ -376,6 +376,96 @@ pub struct WorkingMemoryItemExpired {
     pub item_id: crate::ids::WorkingMemoryItemId,
 }
 
+/// A verifier's verdict on a change set was recorded.
+///
+/// On the stream of the change set's workspace; commits with the verifier's
+/// `agent.result.recorded` and, on a pass, the change set's move to
+/// `REVIEWED` with its revision pinned. Exposed to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetVerified {
+    /// The verdict's record.
+    pub verification_id: crate::ids::ChangeSetVerificationId,
+    /// What was verified.
+    pub changeset_id: ChangeSetId,
+    /// The verifier child.
+    pub verifier_agent_id: AgentId,
+    /// Its result.
+    pub result_id: crate::ids::AgentResultId,
+    /// What it found.
+    pub verdict: crate::workspace::Verdict,
+    /// The target's revision its view was made from.
+    pub target_revision: String,
+}
+
+impl From<&crate::workspace::ChangeSetVerification> for ChangeSetVerified {
+    fn from(verification: &crate::workspace::ChangeSetVerification) -> Self {
+        Self {
+            verification_id: verification.id,
+            changeset_id: verification.changeset_id,
+            verifier_agent_id: verification.verifier_agent_id,
+            result_id: verification.result_id,
+            verdict: verification.verdict,
+            target_revision: verification.target_revision.clone(),
+        }
+    }
+}
+
+/// A message was sent between a parent and one of its children.
+///
+/// On the recipient's stream, caused by the sending call; carries the body
+/// inline, its words having passed the secret gate before the call was
+/// recorded. Exposed to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentMessageSent {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+    /// Its sender.
+    pub from_agent_id: AgentId,
+    /// Its recipient.
+    pub to_agent_id: AgentId,
+    /// The sender's task.
+    pub task_id: crate::ids::TaskId,
+    /// What it is for.
+    pub r#type: crate::agent::MessageType,
+    /// Its words.
+    pub body: String,
+    /// What it points at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<crate::agent::MessageReference>,
+    /// The question an answer answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<crate::ids::AgentMessageId>,
+    /// How soon to read it.
+    pub priority: crate::agent::MessagePriority,
+}
+
+impl From<&crate::agent::AgentMessage> for AgentMessageSent {
+    fn from(message: &crate::agent::AgentMessage) -> Self {
+        Self {
+            message_id: message.id,
+            from_agent_id: message.from_agent_id,
+            to_agent_id: message.to_agent_id,
+            task_id: message.task_id,
+            r#type: message.r#type,
+            body: message.body.clone(),
+            references: message.references.clone(),
+            in_reply_to: message.in_reply_to,
+            priority: message.priority,
+        }
+    }
+}
+
+/// A message entered a context sent to its recipient's model, and is read. On
+/// the recipient's stream; sets its `read_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentMessageRead {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+}
+
 /// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
 /// in place of the history it paged out.
 ///
@@ -1112,6 +1202,15 @@ pub struct ChangeSetCreated {
     /// Supporting test output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_artifact_ids: Vec<ArtifactId>,
+    /// Paths Git ignores that were left out. Additive: a change set made before
+    /// has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl From<&WorkspaceChangeSet> for ChangeSetCreated {
@@ -1136,6 +1235,7 @@ impl From<&WorkspaceChangeSet> for ChangeSetCreated {
             deleted: count(FileChangeKind::Deleted),
             diff_artifact_id: changeset.diff_artifact_id,
             test_artifact_ids: changeset.test_artifact_ids.clone(),
+            excluded: u32::try_from(changeset.excluded_paths.len()).unwrap_or(u32::MAX),
         }
     }
 }
@@ -1248,6 +1348,10 @@ pub struct TurnWaiting {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_ids: Vec<crate::ids::AgentId>,
+    /// The `QUESTION` a child's turn waits to have answered. Additive: no other
+    /// wait has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<crate::ids::AgentMessageId>,
 }
 
 /// A Python kernel announced itself and is `RUNNING`.
@@ -1693,6 +1797,15 @@ pub enum DomainEvent {
     /// See [`WorkingMemoryItemExpired`].
     #[serde(rename = "working_memory.item.expired")]
     WorkingMemoryItemExpired(WorkingMemoryItemExpired),
+    /// See [`ChangeSetVerified`].
+    #[serde(rename = "changeset.verified")]
+    ChangeSetVerified(ChangeSetVerified),
+    /// See [`AgentMessageSent`].
+    #[serde(rename = "agent.message.sent")]
+    AgentMessageSent(AgentMessageSent),
+    /// See [`AgentMessageRead`].
+    #[serde(rename = "agent.message.read")]
+    AgentMessageRead(AgentMessageRead),
 }
 
 impl DomainEvent {
@@ -1792,6 +1905,9 @@ impl DomainEvent {
             Self::BudgetReleased(_) => "budget.released",
             Self::WorkingMemoryItemCreated(_) => "working_memory.item.created",
             Self::WorkingMemoryItemExpired(_) => "working_memory.item.expired",
+            Self::ChangeSetVerified(_) => "changeset.verified",
+            Self::AgentMessageSent(_) => "agent.message.sent",
+            Self::AgentMessageRead(_) => "agent.message.read",
         }
     }
 
@@ -1833,6 +1949,16 @@ impl DomainEvent {
             Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
             Self::AgentResultRecorded(e) => return vec![e.artifact_id],
             Self::WorkingMemoryItemCreated(e) => return vec![e.content_artifact_id],
+            Self::AgentMessageSent(e) => {
+                return e
+                    .references
+                    .iter()
+                    .filter_map(|reference| match reference {
+                        crate::agent::MessageReference::Artifact(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+            }
             Self::MemoryRecalled(e) => return e.candidates_artifact_id.into_iter().collect(),
             Self::ChangeSetCreated(e) => {
                 return std::iter::once(e.diff_artifact_id)
@@ -2116,6 +2242,7 @@ mod tests {
                 deleted: 0,
                 diff_artifact_id: ArtifactId::generate(),
                 test_artifact_ids: vec![ArtifactId::generate()],
+                excluded: 0,
             }),
             DomainEvent::ChangeSetPublishStarted(ChangeSetPublishStarted {
                 changeset_id: ChangeSetId::generate(),
@@ -2143,6 +2270,7 @@ mod tests {
                 turn_id: TurnId::generate(),
             }),
             DomainEvent::TurnWaiting(TurnWaiting {
+                message_id: None,
                 agent_ids: Vec::new(),
                 turn_id: TurnId::generate(),
                 approval_ids: vec![ApprovalRequestId::generate()],
@@ -2357,6 +2485,30 @@ mod tests {
             DomainEvent::WorkingMemoryItemExpired(WorkingMemoryItemExpired {
                 item_id: crate::ids::WorkingMemoryItemId::generate(),
             }),
+            DomainEvent::ChangeSetVerified(ChangeSetVerified {
+                verification_id: crate::ids::ChangeSetVerificationId::generate(),
+                changeset_id: ChangeSetId::generate(),
+                verifier_agent_id: AgentId::generate(),
+                result_id: crate::ids::AgentResultId::generate(),
+                verdict: crate::workspace::Verdict::Pass,
+                target_revision: digest().to_string(),
+            }),
+            DomainEvent::AgentMessageSent(AgentMessageSent {
+                message_id: crate::ids::AgentMessageId::generate(),
+                from_agent_id: AgentId::generate(),
+                to_agent_id: AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                r#type: crate::agent::MessageType::Answer,
+                body: "the fixture is tests/parse.rs".into(),
+                references: vec![crate::agent::MessageReference::Artifact(
+                    ArtifactId::generate(),
+                )],
+                in_reply_to: Some(crate::ids::AgentMessageId::generate()),
+                priority: crate::agent::MessagePriority::High,
+            }),
+            DomainEvent::AgentMessageRead(AgentMessageRead {
+                message_id: crate::ids::AgentMessageId::generate(),
+            }),
         ]
     }
 
@@ -2470,11 +2622,36 @@ mod tests {
                 DomainEvent::BudgetReleased(_) => 77,
                 DomainEvent::WorkingMemoryItemCreated(_) => 78,
                 DomainEvent::WorkingMemoryItemExpired(_) => 79,
+                DomainEvent::ChangeSetVerified(_) => 80,
+                DomainEvent::AgentMessageSent(_) => 81,
+                DomainEvent::AgentMessageRead(_) => 82,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 80);
+        assert_eq!(listed.len(), 83);
+    }
+
+    #[test]
+    fn a_message_declares_the_artifacts_it_points_at() {
+        // A reference names something in the ledger, and declaring an artifact
+        // reference lets the writer refuse one that points at nothing.
+        let artifact = ArtifactId::generate();
+        let sent = DomainEvent::AgentMessageSent(AgentMessageSent {
+            message_id: crate::ids::AgentMessageId::generate(),
+            from_agent_id: AgentId::generate(),
+            to_agent_id: AgentId::generate(),
+            task_id: crate::ids::TaskId::generate(),
+            r#type: crate::agent::MessageType::Status,
+            body: "halfway".into(),
+            references: vec![
+                crate::agent::MessageReference::Event(EventId::generate()),
+                crate::agent::MessageReference::Artifact(artifact),
+            ],
+            in_reply_to: None,
+            priority: crate::agent::MessagePriority::Low,
+        });
+        assert_eq!(sent.referenced_artifacts(), vec![artifact]);
     }
 
     #[test]
@@ -2500,8 +2677,8 @@ mod tests {
         // structured-output rows now writes, and the ten workspace, change-set,
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
         // kernel rows, the twenty-one memory and session-close rows context
-        // checkpoint.
-        assert_eq!(all_variants().len(), 80);
+        // checkpoint, nine child-agent rows verdict and two message rows.
+        assert_eq!(all_variants().len(), 83);
     }
 
     #[test]
@@ -2535,6 +2712,8 @@ mod tests {
             [
                 "agent.admitted",
                 "agent.ended",
+                "agent.message.read",
+                "agent.message.sent",
                 "agent.result.recorded",
                 "agent.started",
                 "approval.cancelled",
@@ -2554,6 +2733,7 @@ mod tests {
                 "changeset.publish.started",
                 "changeset.published",
                 "changeset.rejected",
+                "changeset.verified",
                 "context.checkpoint.created",
                 "context.compilation.started",
                 "context.compiled",

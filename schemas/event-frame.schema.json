@@ -97,7 +97,9 @@
         "memory.scope_question.withdrawn",
         "context.checkpoint.created",
         "agent.admitted",
-        "agent.ended"
+        "agent.ended",
+        "changeset.verified",
+        "agent.message.sent"
       ]
     },
     "SessionId": {

@@ -17,6 +17,7 @@
 //! behind it — exactly the thing exists to prevent.
 
 pub mod agent;
+pub mod agent_message;
 pub mod approval;
 pub mod budget;
 pub mod changeset;

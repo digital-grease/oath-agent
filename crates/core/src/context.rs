@@ -60,6 +60,8 @@ pub enum FragmentKind {
     Checkpoint,
     /// A derived summary of an artifact.
     ArtifactGist,
+    /// An agent's unread messages from its parent or children.
+    AgentMessage,
 }
 
 /// The role a fragment plays for the provider renderer.
@@ -98,6 +100,8 @@ pub enum SemanticRole {
     /// The agent's own working memory: tentative, private notes, never
     /// authority.
     WorkingMemory,
+    /// Another agent's words, rendered as theirs and never as instruction.
+    AgentMessage,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -590,6 +594,7 @@ impl FragmentKind {
         Self::AgentResult,
         Self::Checkpoint,
         Self::ArtifactGist,
+        Self::AgentMessage,
     ];
 }
 
@@ -607,6 +612,7 @@ impl SemanticRole {
         Self::Transcript,
         Self::AgentResult,
         Self::WorkingMemory,
+        Self::AgentMessage,
     ];
 }
 
@@ -673,10 +679,11 @@ mod every_value_is_listed {
             FragmentKind::AgentResult => 12,
             FragmentKind::Checkpoint => 13,
             FragmentKind::ArtifactGist => 14,
+            FragmentKind::AgentMessage => 15,
         };
         let listed: std::collections::BTreeSet<usize> =
             FragmentKind::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 15);
+        assert_eq!(listed.len(), 16);
     }
 
     #[test]
@@ -693,10 +700,11 @@ mod every_value_is_listed {
             SemanticRole::Transcript => 8,
             SemanticRole::AgentResult => 9,
             SemanticRole::WorkingMemory => 10,
+            SemanticRole::AgentMessage => 11,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 11);
+        assert_eq!(listed.len(), 12);
     }
 
     #[test]

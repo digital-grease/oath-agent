@@ -303,6 +303,12 @@ fn a_delegated_tasks_contract_fields_survive_storage() {
             files: vec!["src/parse.rs".into()],
             artifacts: vec![artifact(&h, b"log")],
             inherited_constraint_ids: vec![constraint],
+            // What a delegation hands on travels with the contract, read and
+            // written whole.
+            inputs: vec![oath_core::task::ContextInput::Changeset(
+                oath_core::ids::ChangeSetId::generate(),
+            )],
+            sibling_reasoning: oath_core::task::SiblingReasoning::Hidden,
         },
         capability_request: vec![RequestedCapability {
             capability: "filesystem.read".parse().unwrap(),

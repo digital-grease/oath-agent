@@ -64,6 +64,7 @@ fn samples() -> Vec<DomainEvent> {
             outcome: LoopOutcome::TurnComplete,
         }),
         DomainEvent::TurnWaiting(TurnWaiting {
+            message_id: None,
             agent_ids: Vec::new(),
             turn_id: TurnId::generate(),
             approval_ids: vec![oath_core::ids::ApprovalRequestId::generate()],
@@ -90,6 +91,27 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::AgentEnded(oath_core::event::AgentEnded {
             agent_id: oath_core::ids::AgentId::generate(),
             status: oath_core::agent::AgentResultStatus::Lost,
+        }),
+        DomainEvent::ChangeSetVerified(oath_core::event::ChangeSetVerified {
+            verification_id: oath_core::ids::ChangeSetVerificationId::generate(),
+            changeset_id: oath_core::ids::ChangeSetId::generate(),
+            verifier_agent_id: oath_core::ids::AgentId::generate(),
+            result_id: oath_core::ids::AgentResultId::generate(),
+            verdict: oath_core::workspace::Verdict::Fail,
+            target_revision: "blake3:00".into(),
+        }),
+        DomainEvent::AgentMessageSent(oath_core::event::AgentMessageSent {
+            message_id: oath_core::ids::AgentMessageId::generate(),
+            from_agent_id: oath_core::ids::AgentId::generate(),
+            to_agent_id: oath_core::ids::AgentId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            r#type: oath_core::agent::MessageType::Blocked,
+            body: "the fixture needs network access".into(),
+            references: vec![oath_core::agent::MessageReference::Changeset(
+                oath_core::ids::ChangeSetId::generate(),
+            )],
+            in_reply_to: None,
+            priority: oath_core::agent::MessagePriority::High,
         }),
         DomainEvent::MemoryScopeQuestionRaised(oath_core::event::MemoryScopeQuestionRaised {
             question_id: oath_core::ids::MemoryScopeQuestionId::generate(),

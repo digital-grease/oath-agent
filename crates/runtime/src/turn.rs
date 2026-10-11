@@ -508,6 +508,7 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                        message_id: None,
                         agent_ids: waiting_on_agents.clone(),
                         turn_id,
                         approval_ids: waiting_on.clone(),

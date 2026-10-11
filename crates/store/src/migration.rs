@@ -130,6 +130,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0016_child_agents.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 17,
+        name: "orchestration",
+        sql: include_str!("migrations/0017_orchestration.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

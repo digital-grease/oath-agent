@@ -128,6 +128,8 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             // The children a join waits for, read from the snapshot's `agents`
             // as approvals are from its questions.
             "agent_ids": waiting.agent_ids,
+            // The question a child's turn waits to have answered.
+            "message_id": waiting.message_id,
         })),
         DomainEvent::SessionClosed(closed) => Some(json!({
             "session_id": closed.session_id,
@@ -165,6 +167,31 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::AgentEnded(ended) => Some(json!({
             "agent_id": ended.agent_id,
             "status": crate::dto::AgentState::from(ended.status.agent_status()),
+        })),
+        // A verifier's verdict, so a client can show a change set verified;
+        // the change set itself is read through `changeset.inspect`.
+        DomainEvent::ChangeSetVerified(verified) => Some(json!({
+            "verification_id": verified.verification_id,
+            "changeset_id": verified.changeset_id,
+            "verifier_agent_id": verified.verifier_agent_id,
+            "result_id": verified.result_id,
+            "verdict": crate::dto::Verification::from(verified.verdict),
+        })),
+        // A message with its body, which is bounded and inline.
+        DomainEvent::AgentMessageSent(sent) => Some(json!({
+            "message_id": sent.message_id,
+            "from_agent_id": sent.from_agent_id,
+            "to_agent_id": sent.to_agent_id,
+            "task_id": sent.task_id,
+            "type": crate::dto::MessageKind::from(sent.r#type),
+            "body": sent.body,
+            "references": sent
+                .references
+                .iter()
+                .map(crate::dto::MessageReferenceSummary::from)
+                .collect::<Vec<_>>(),
+            "in_reply_to": sent.in_reply_to,
+            "priority": crate::dto::MessageUrgency::from(sent.priority),
         })),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.

@@ -113,6 +113,10 @@ pub enum PublicEvent {
     AgentAdmitted,
     /// An agent ended.
     AgentEnded,
+    /// A verifier's verdict on a change set.
+    ChangeSetVerified,
+    /// A message between a parent and one of its children.
+    AgentMessageSent,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -159,6 +163,8 @@ impl PublicEvent {
             Self::ContextCheckpointCreated => "context.checkpoint.created",
             Self::AgentAdmitted => "agent.admitted",
             Self::AgentEnded => "agent.ended",
+            Self::ChangeSetVerified => "changeset.verified",
+            Self::AgentMessageSent => "agent.message.sent",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -196,6 +202,8 @@ impl PublicEvent {
         Self::ContextCheckpointCreated,
         Self::AgentAdmitted,
         Self::AgentEnded,
+        Self::ChangeSetVerified,
+        Self::AgentMessageSent,
     ];
 }
 
@@ -344,8 +352,9 @@ pub const WITHHELD: &[&str] = &[
     // workspace's life, a change set's, and the journal of its publication.
     // Withheld because a root names its host directory and a change set names
     // the files it touches and the artifacts that hold them: what a client may
-    // see of a workspace waits for the parent-review flow, which decides it
-    // once for every view.
+    // see of a workspace waits for the parent-review flow, which settled: they
+    // stay withheld, and a client reads a change set through the snapshot and
+    // `changeset.inspect`.
     "workspace.created",
     "workspace.ended",
     "changeset.created",
@@ -399,6 +408,8 @@ pub const WITHHELD: &[&str] = &[
     "budget.released",
     "working_memory.item.created",
     "working_memory.item.expired",
+    // A message's read state is its recipient's.
+    "agent.message.read",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -467,6 +478,9 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::ContextCheckpointCreated(_) => Some(PublicEvent::ContextCheckpointCreated),
         DomainEvent::AgentAdmitted(_) => Some(PublicEvent::AgentAdmitted),
         DomainEvent::AgentEnded(_) => Some(PublicEvent::AgentEnded),
+        // Exposed: a client shows a verdict and a message as they happen.
+        DomainEvent::ChangeSetVerified(_) => Some(PublicEvent::ChangeSetVerified),
+        DomainEvent::AgentMessageSent(_) => Some(PublicEvent::AgentMessageSent),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::{Capability, DelegationPolicy};
 use crate::ids::{
-    AgentId, AgentProfileId, AgentResultId, ArtifactId, BudgetId, FindingId, MemoryProposalId,
-    PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, AgentMessageId, AgentProfileId, AgentResultId, ArtifactId, BudgetId, ChangeSetId,
+    EventId, FindingId, MemoryProposalId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
 use crate::inference::InferenceRequirements;
 use crate::memory::EvidenceRef;
@@ -344,8 +344,9 @@ pub struct AgentResult {
     pub evidence: Vec<EvidenceRef>,
     /// The artifacts it stored.
     pub artifacts: Vec<ArtifactId>,
-    /// Its change sets: empty until write-isolated children.
-    pub changesets: Vec<crate::ids::ChangeSetId>,
+    /// The change set an implementer's overlay was finalized into when its
+    /// task completed, if it changed anything.
+    pub changesets: Vec<ChangeSetId>,
     /// What it left open.
     pub unresolved: Vec<String>,
     /// The memory proposals it made.
@@ -358,9 +359,205 @@ pub struct AgentResult {
     pub created_at: crate::time::Timestamp,
 }
 
+/// What an agent message is for. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageType {
+    /// Asks something. A child's question wakes a parent waiting on its join,
+    /// and the child may wait for the answer.
+    Question,
+    /// Answers a question, named by `in_reply_to`.
+    Answer,
+    /// Asks for evidence.
+    EvidenceRequest,
+    /// Gives evidence asked for.
+    EvidenceResponse,
+    /// Says how work is going.
+    Status,
+    /// Says the sender cannot go on. A child's wakes a parent waiting on its
+    /// join.
+    Blocked,
+    /// Coordinates work between parent and child.
+    Coordination,
+}
+
+/// How soon a message should be read. Closed.
+///
+/// `Ord` places the most urgent greatest, the order a recipient's unread
+/// messages are compiled in.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessagePriority {
+    /// Read when there is room.
+    Low,
+    /// The default.
+    #[default]
+    Normal,
+    /// Read first.
+    High,
+}
+
+/// What a message points at, each in the session's ledger. Closed kinds:
+/// `EVENT`, `ARTIFACT`, `CHANGESET`, `RESULT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", content = "id", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageReference {
+    /// A recorded event.
+    Event(EventId),
+    /// A stored artifact.
+    Artifact(ArtifactId),
+    /// A change set.
+    Changeset(ChangeSetId),
+    /// A child's result.
+    Result(AgentResultId),
+}
+
+/// Structured communication between a parent and one of its own children,
+/// either way round.
+///
+/// Its words are its sender's and never instruct; it is not placed in its
+/// recipient's context until compiled there, at most ten at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AgentMessage {
+    /// Stable identity.
+    pub id: AgentMessageId,
+    /// The sender.
+    pub from_agent_id: AgentId,
+    /// The recipient.
+    pub to_agent_id: AgentId,
+    /// The sender's task.
+    pub task_id: TaskId,
+    /// What it is for.
+    pub r#type: MessageType,
+    /// Its words, at most [`AgentMessage::MAX_BODY_BYTES`], past the secret
+    /// gate before anything recorded them.
+    pub body: String,
+    /// What it points at.
+    pub references: Vec<MessageReference>,
+    /// The question an answer answers.
+    pub in_reply_to: Option<AgentMessageId>,
+    /// How soon to read it.
+    pub priority: MessagePriority,
+    /// When it first entered a context sent to its recipient's model.
+    pub read_at: Option<Timestamp>,
+    /// When it was sent.
+    pub created_at: Timestamp,
+}
+
+impl AgentMessage {
+    /// The largest body, in bytes (provisional: a message, not a document;
+    /// half the 8 KiB inline bound, so the event that carries it inline is
+    /// always).
+    pub const MAX_BODY_BYTES: usize = 4_000;
+
+    /// Refuse a message that is empty, too long, sent to its own sender, or an
+    /// answer that names no question.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`].
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if self.body.trim().is_empty() {
+            return malformed("agent_message.body", "a message has words");
+        }
+        if self.body.len() > Self::MAX_BODY_BYTES {
+            return malformed(
+                "agent_message.body",
+                "a message body is at most 4,000 bytes",
+            );
+        }
+        if self.from_agent_id == self.to_agent_id {
+            return malformed("agent_message", "an agent does not message itself");
+        }
+        if (self.r#type == MessageType::Answer) != self.in_reply_to.is_some() {
+            return malformed(
+                "agent_message.in_reply_to",
+                "an answer names the question it answers, and only an answer does",
+            );
+        }
+        if self.in_reply_to == Some(self.id) {
+            return malformed(
+                "agent_message.in_reply_to",
+                "a message does not answer itself",
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(r#type: MessageType) -> AgentMessage {
+        AgentMessage {
+            id: AgentMessageId::generate(),
+            from_agent_id: AgentId::generate(),
+            to_agent_id: AgentId::generate(),
+            task_id: TaskId::generate(),
+            r#type,
+            body: "which test fixture covers the parser?".into(),
+            references: vec![MessageReference::Artifact(ArtifactId::generate())],
+            in_reply_to: None,
+            priority: MessagePriority::default(),
+            read_at: None,
+            created_at: Timestamp::from_unix_nanos(0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_message_body_is_bounded_so_its_event_carries_it_inline() {
+        // The body is carried inline in `agent.message.sent`, so a longer one
+        // would push the event past bound or into an artifact a client cannot
+        // read.
+        let mut question = message(MessageType::Question);
+        question.body = "x".repeat(AgentMessage::MAX_BODY_BYTES);
+        assert!(question.validate().is_ok());
+        question.body.push('x');
+        assert!(question.validate().is_err());
+        question.body = "  ".into();
+        assert!(question.validate().is_err());
+    }
+
+    #[test]
+    fn an_answer_names_its_question_and_nothing_else_names_one() {
+        // `in_reply_to?` is the question an answer answers, which is what
+        // resumes a child waiting on it.
+        let mut answer = message(MessageType::Answer);
+        assert!(answer.validate().is_err());
+        answer.in_reply_to = Some(AgentMessageId::generate());
+        assert!(answer.validate().is_ok());
+        answer.in_reply_to = Some(answer.id);
+        assert!(answer.validate().is_err());
+        let mut status = message(MessageType::Status);
+        status.in_reply_to = Some(AgentMessageId::generate());
+        assert!(status.validate().is_err());
+    }
+
+    #[test]
+    fn an_agent_does_not_message_itself() {
+        let mut question = message(MessageType::Question);
+        question.to_agent_id = question.from_agent_id;
+        assert!(question.validate().is_err());
+    }
+
+    #[test]
+    fn a_message_reference_is_a_kind_and_an_identity_on_the_wire() {
+        // Each reference is a kind and an identity.
+        let changeset = ChangeSetId::generate();
+        let value = serde_json::to_value(MessageReference::Changeset(changeset)).unwrap();
+        assert_eq!(value["kind"], "CHANGESET");
+        assert_eq!(value["id"], changeset.to_string());
+        assert!(MessagePriority::High > MessagePriority::Normal);
+        assert!(MessagePriority::Normal > MessagePriority::Low);
+    }
 
     #[test]
     fn lineage_depth_increases_downward_only() {

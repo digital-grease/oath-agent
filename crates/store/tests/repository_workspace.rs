@@ -237,6 +237,8 @@ fn changeset_in(h: &Harness, source: &Workspace, target: &Workspace) -> Workspac
         diff_artifact_id: blob(h, b"--- a\n+++ b\n"),
         test_artifact_ids: vec![blob(h, b"test result: ok")],
         status: ChangeSetStatus::Created,
+        reviewed_revision: None,
+        excluded_paths: Vec::new(),
         created_at: h.now(),
     }
 }
@@ -723,6 +725,7 @@ fn only_a_waiting_turn_resumes() {
             &h,
             StreamRef::session(b.session_id),
             DomainEvent::TurnWaiting(TurnWaiting {
+                message_id: None,
                 agent_ids: Vec::new(),
                 turn_id: turn.id,
                 approval_ids: Vec::new(),

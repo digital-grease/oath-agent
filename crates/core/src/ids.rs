@@ -288,6 +288,10 @@ define_id!(
     ChangeSetId => "changeset"
 );
 define_id!(
+    /// One verifier's verdict on a change set.
+    ChangeSetVerificationId => "verification"
+);
+define_id!(
     /// What publishing a change set needs to be completed or undone after an
     /// interruption.
     PublishJournalId => "journal"

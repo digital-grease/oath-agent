@@ -84,6 +84,21 @@
       "const": "agent.cancel"
     },
     {
+      "description": "Read a change set, its files and its verdicts.",
+      "type": "string",
+      "const": "changeset.inspect"
+    },
+    {
+      "description": "Publish a reviewed change set: the person's act.",
+      "type": "string",
+      "const": "changeset.publish"
+    },
+    {
+      "description": "Reject a change set not yet published: the person's act.",
+      "type": "string",
+      "const": "changeset.reject"
+    },
+    {
       "description": "Fetch an artifact's metadata and a bounded view of its content.",
       "type": "string",
       "const": "artifact.get"

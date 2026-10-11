@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::artifact::ContentDigest;
 use crate::error::DomainError;
 use crate::ids::{
-    AgentId, ArtifactId, ChangeSetId, OperationId, PrincipalId, PublishJournalId, WorkspaceId,
-    WorkspaceTrustId,
+    AgentId, AgentResultId, ArtifactId, ChangeSetId, ChangeSetVerificationId, OperationId,
+    PrincipalId, PublishJournalId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::time::Timestamp;
 
@@ -404,8 +404,8 @@ impl FileChange {
 pub enum ChangeSetStatus {
     /// Produced but not yet examined.
     Created,
-    /// Examined and accepted for publication. Parent review, not entered by the
-    /// first implementation.
+    /// A verifier child passed it, against the target revision its
+    /// `reviewed_revision?` names; the only status that publishes.
     Reviewed,
     /// Being written to the target workspace.
     Publishing,
@@ -427,7 +427,8 @@ impl ChangeSetStatus {
 
 /// A reviewable set of mutations produced from an isolated workspace.
 ///
-/// Immutable once created, except for its status.
+/// Immutable once created, except for its status and `reviewed_revision?`,
+/// which each passing verdict sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct WorkspaceChangeSet {
@@ -447,6 +448,13 @@ pub struct WorkspaceChangeSet {
     pub test_artifact_ids: Vec<ArtifactId>,
     /// Lifecycle state.
     pub status: ChangeSetStatus,
+    /// The target's revision its last passing verdict was verified against: a
+    /// publish onto a target whose revision differs is refused until a verifier
+    /// passes it again.
+    pub reviewed_revision: Option<String>,
+    /// The paths of its source view that Git ignores and does not track,
+    /// left out of it. Empty for a view Git was not asked about.
+    pub excluded_paths: Vec<String>,
     /// When the change set was produced.
     pub created_at: Timestamp,
 }
@@ -474,8 +482,105 @@ impl WorkspaceChangeSet {
                 reason: "a change set is published somewhere other than where it was made",
             });
         }
+        let mut excluded = std::collections::BTreeSet::new();
+        for path in &self.excluded_paths {
+            check_workspace_path(path)?;
+            if seen.contains(path.as_str()) || !excluded.insert(path.as_str()) {
+                return Err(DomainError::Malformed {
+                    field: "workspace_changeset.excluded_paths",
+                    reason: "an excluded path appears twice, or is also a change",
+                });
+            }
+        }
+        // A pass sets the revision and moves a change set to `REVIEWED`, and
+        // nothing returns one to `CREATED`; a later status keeps whatever it
+        // had.
+        let consistent = match self.status {
+            ChangeSetStatus::Created => self.reviewed_revision.is_none(),
+            ChangeSetStatus::Reviewed => self.reviewed_revision.is_some(),
+            _ => true,
+        };
+        if !consistent {
+            return Err(DomainError::Malformed {
+                field: "workspace_changeset.reviewed_revision",
+                reason: "a REVIEWED change set names the revision it was verified against, and a CREATED one names none",
+            });
+        }
         Ok(())
     }
+}
+
+/// A verifier's verdict on a change set. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    /// The change set does what its requirement asks, on the target as it
+    /// was verified. Moves it to `REVIEWED`.
+    Pass,
+    /// It does not. Changes no status, and a change set whose latest verdict
+    /// is a fail is not published.
+    Fail,
+}
+
+/// What one of a verifier's checks found. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CheckOutcome {
+    /// It showed what was required.
+    Passed,
+    /// It showed otherwise.
+    Failed,
+    /// It could not be run or read.
+    NotRun,
+}
+
+/// One check a verifier made: what it ran or read, and what that showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct VerificationCheck {
+    /// A command or a path.
+    pub subject: String,
+    /// What it found.
+    pub outcome: CheckOutcome,
+    /// What it showed, briefly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The `details` a verifier's result carries, in a schema the host sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct VerifierDetails {
+    /// The verdict.
+    pub verdict: Verdict,
+    /// What was checked.
+    pub checks: Vec<VerificationCheck>,
+}
+
+/// One verifier's verdict on one change set.
+///
+/// Recorded when the verifier's task completes, with its result and
+/// `changeset.verified`; a verifier that ends any other way gave no verdict
+/// and has none recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChangeSetVerification {
+    /// Stable identity.
+    pub id: ChangeSetVerificationId,
+    /// What was verified.
+    pub changeset_id: ChangeSetId,
+    /// The verifier child.
+    pub verifier_agent_id: AgentId,
+    /// Its result.
+    pub result_id: AgentResultId,
+    /// What it found.
+    pub verdict: Verdict,
+    /// The target's revision its view was made from.
+    pub target_revision: String,
+    /// When it was recorded.
+    pub created_at: Timestamp,
 }
 
 /// The target's content before a publish overwrote one path.
@@ -899,6 +1004,8 @@ mod tests {
             diff_artifact_id: ArtifactId::generate(),
             test_artifact_ids: Vec::new(),
             status: ChangeSetStatus::Created,
+            reviewed_revision: None,
+            excluded_paths: Vec::new(),
             created_at: Timestamp::from_unix_nanos(0).unwrap(),
         };
         assert!(changeset.validate().is_ok());
@@ -906,6 +1013,56 @@ mod tests {
         assert!(changeset.validate().is_err());
         changeset.file_changes.pop();
         changeset.source_workspace_id = workspace;
+        assert!(changeset.validate().is_err());
+    }
+
+    fn changeset() -> WorkspaceChangeSet {
+        WorkspaceChangeSet {
+            id: ChangeSetId::generate(),
+            source_workspace_id: WorkspaceId::generate(),
+            target_workspace_id: WorkspaceId::generate(),
+            base_ref: "blake3:00".into(),
+            file_changes: vec![modified("src/lib.rs")],
+            diff_artifact_id: ArtifactId::generate(),
+            test_artifact_ids: Vec::new(),
+            status: ChangeSetStatus::Created,
+            reviewed_revision: None,
+            excluded_paths: Vec::new(),
+            created_at: Timestamp::from_unix_nanos(0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_reviewed_change_set_names_the_revision_it_was_verified_against() {
+        // A pass is pinned to the target's revision, so a REVIEWED change set
+        // without one could publish onto a target nobody tested, and a CREATED
+        // one with one claims a pass it never had.
+        let mut reviewed = changeset();
+        reviewed.status = ChangeSetStatus::Reviewed;
+        assert!(reviewed.validate().is_err());
+        reviewed.reviewed_revision = Some("blake3:01".into());
+        assert!(reviewed.validate().is_ok());
+        let mut created = changeset();
+        created.reviewed_revision = Some("blake3:01".into());
+        assert!(created.validate().is_err());
+        // A published or rejected change set keeps whatever it had.
+        reviewed.status = ChangeSetStatus::Published;
+        assert!(reviewed.validate().is_ok());
+    }
+
+    #[test]
+    fn an_excluded_path_is_a_workspace_path_listed_once_and_never_a_change() {
+        // What Git ignores is left out of the change set, so a path both
+        // excluded and changed would be published while the person was told it
+        // was not.
+        let mut changeset = changeset();
+        changeset.excluded_paths = vec!["target/debug/app".into()];
+        assert!(changeset.validate().is_ok());
+        changeset.excluded_paths.push("target/debug/app".into());
+        assert!(changeset.validate().is_err());
+        changeset.excluded_paths = vec!["src/lib.rs".into()];
+        assert!(changeset.validate().is_err());
+        changeset.excluded_paths = vec!["../outside".into()];
         assert!(changeset.validate().is_err());
     }
 

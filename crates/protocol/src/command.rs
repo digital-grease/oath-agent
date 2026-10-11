@@ -109,6 +109,16 @@ pub enum Method {
     #[serde(rename = "agent.cancel")]
     AgentCancel,
 
+    /// Read a change set, its files and its verdicts.
+    #[serde(rename = "changeset.inspect")]
+    ChangesetInspect,
+    /// Publish a reviewed change set: the person's act.
+    #[serde(rename = "changeset.publish")]
+    ChangesetPublish,
+    /// Reject a change set not yet published: the person's act.
+    #[serde(rename = "changeset.reject")]
+    ChangesetReject,
+
     /// Fetch an artifact's metadata and a bounded view of its content.
     #[serde(rename = "artifact.get")]
     ArtifactGet,
@@ -183,6 +193,9 @@ impl Method {
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
             Self::AgentCancel => "agent.cancel",
+            Self::ChangesetInspect => "changeset.inspect",
+            Self::ChangesetPublish => "changeset.publish",
+            Self::ChangesetReject => "changeset.reject",
             Self::ArtifactGet => "artifact.get",
             Self::ArtifactSearch => "artifact.search",
             Self::ContextInspect => "context.inspect",
@@ -222,6 +235,9 @@ impl Method {
             Self::TaskInspect,
             Self::AgentInspect,
             Self::AgentCancel,
+            Self::ChangesetInspect,
+            Self::ChangesetPublish,
+            Self::ChangesetReject,
             Self::ArtifactGet,
             Self::ArtifactSearch,
             Self::ContextInspect,
@@ -1238,6 +1254,9 @@ mod tests {
             "task.inspect",
             "agent.inspect",
             "agent.cancel",
+            "changeset.inspect",
+            "changeset.publish",
+            "changeset.reject",
             "artifact.get",
             "artifact.search",
             "context.inspect",

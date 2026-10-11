@@ -255,6 +255,119 @@ impl From<oath_core::agent::EpistemicType> for FindingKind {
     }
 }
 
+/// What an agent message is for (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageKind {
+    /// It asks something.
+    Question,
+    /// It answers a question.
+    Answer,
+    /// It asks for evidence.
+    EvidenceRequest,
+    /// It gives evidence asked for.
+    EvidenceResponse,
+    /// It says how work is going.
+    Status,
+    /// Its sender cannot go on.
+    Blocked,
+    /// It coordinates work.
+    Coordination,
+}
+
+impl From<oath_core::agent::MessageType> for MessageKind {
+    fn from(kind: oath_core::agent::MessageType) -> Self {
+        use oath_core::agent::MessageType as M;
+        match kind {
+            M::Question => Self::Question,
+            M::Answer => Self::Answer,
+            M::EvidenceRequest => Self::EvidenceRequest,
+            M::EvidenceResponse => Self::EvidenceResponse,
+            M::Status => Self::Status,
+            M::Blocked => Self::Blocked,
+            M::Coordination => Self::Coordination,
+        }
+    }
+}
+
+/// How soon a message should be read (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageUrgency {
+    /// When there is room.
+    Low,
+    /// The default.
+    Normal,
+    /// First.
+    High,
+}
+
+impl From<oath_core::agent::MessagePriority> for MessageUrgency {
+    fn from(priority: oath_core::agent::MessagePriority) -> Self {
+        use oath_core::agent::MessagePriority as P;
+        match priority {
+            P::Low => Self::Low,
+            P::Normal => Self::Normal,
+            P::High => Self::High,
+        }
+    }
+}
+
+/// What a message points at, as the wire spells its kind (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageReferenceKind {
+    /// A recorded event.
+    Event,
+    /// A stored artifact.
+    Artifact,
+    /// A change set.
+    Changeset,
+    /// A child's result.
+    Result,
+}
+
+/// One reference of a message, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MessageReferenceSummary {
+    /// What it points at.
+    pub kind: MessageReferenceKind,
+    /// Its identity.
+    pub id: String,
+}
+
+impl From<&oath_core::agent::MessageReference> for MessageReferenceSummary {
+    fn from(reference: &oath_core::agent::MessageReference) -> Self {
+        use oath_core::agent::MessageReference as R;
+        let (kind, id) = match reference {
+            R::Event(id) => (MessageReferenceKind::Event, id.to_string()),
+            R::Artifact(id) => (MessageReferenceKind::Artifact, id.to_string()),
+            R::Changeset(id) => (MessageReferenceKind::Changeset, id.to_string()),
+            R::Result(id) => (MessageReferenceKind::Result, id.to_string()),
+        };
+        Self { kind, id }
+    }
+}
+
+/// A verifier's verdict on a change set (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verification {
+    /// It passed.
+    Pass,
+    /// It failed.
+    Fail,
+}
+
+impl From<oath_core::workspace::Verdict> for Verification {
+    fn from(verdict: oath_core::workspace::Verdict) -> Self {
+        match verdict {
+            oath_core::workspace::Verdict::Pass => Self::Pass,
+            oath_core::workspace::Verdict::Fail => Self::Fail,
+        }
+    }
+}
+
 /// One finding of a child's result, as a client is shown it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FindingSummary {
@@ -667,6 +780,8 @@ pub enum ContextFragmentKind {
     Checkpoint,
     /// `ArtifactGist`.
     ArtifactGist,
+    /// `AgentMessage`.
+    AgentMessage,
 }
 
 impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
@@ -689,6 +804,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
             oath_core::context::FragmentKind::AgentResult => Self::AgentResult,
             oath_core::context::FragmentKind::Checkpoint => Self::Checkpoint,
             oath_core::context::FragmentKind::ArtifactGist => Self::ArtifactGist,
+            oath_core::context::FragmentKind::AgentMessage => Self::AgentMessage,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextFragmentKind",
@@ -725,6 +841,8 @@ pub enum ContextRole {
     AgentResult,
     /// `WorkingMemory`.
     WorkingMemory,
+    /// `AgentMessage`.
+    AgentMessage,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -743,6 +861,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::Transcript => Self::Transcript,
             oath_core::context::SemanticRole::AgentResult => Self::AgentResult,
             oath_core::context::SemanticRole::WorkingMemory => Self::WorkingMemory,
+            oath_core::context::SemanticRole::AgentMessage => Self::AgentMessage,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",
@@ -2015,4 +2134,12 @@ pub struct Vocabularies {
     pub curation_decision: CurationDecision,
     /// See [`MemoryCurator`].
     pub memory_curator: MemoryCurator,
+    /// See [`MessageKind`]: it travels in `agent.message.sent`.
+    pub message_kind: MessageKind,
+    /// See [`MessageUrgency`].
+    pub message_urgency: MessageUrgency,
+    /// See [`MessageReferenceKind`].
+    pub message_reference_kind: MessageReferenceKind,
+    /// See [`Verification`]: it travels in `changeset.verified`.
+    pub verification: Verification,
 }

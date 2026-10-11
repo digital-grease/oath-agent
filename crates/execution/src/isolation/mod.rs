@@ -535,6 +535,10 @@ impl WorkspaceService {
             diff_artifact_id,
             test_artifact_ids,
             status: ChangeSetStatus::Created,
+            // Nothing is left out yet: leaving out what Git ignores
+            // arrives with an implementer's change set.
+            reviewed_revision: None,
+            excluded_paths: Vec::new(),
             created_at: self.clock.now(),
         };
         self.commit(

@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::EvidenceAuthority;
 use crate::capability::{Capability, ResourceScope};
-use crate::ids::{AgentId, ArtifactId, BudgetId, EventId, SessionId, TaskConstraintId, TaskId};
+use crate::ids::{
+    AgentId, AgentResultId, ArtifactId, BudgetId, ChangeSetId, EventId, SessionId,
+    TaskConstraintId, TaskId,
+};
 use crate::time::Timestamp;
 use crate::workspace::WorkspaceMode;
 
@@ -97,16 +100,72 @@ pub struct ContextSpec {
     /// into the child's `initial_constraints`; these keep their identities.
     #[serde(default)]
     pub inherited_constraint_ids: Vec<TaskConstraintId>,
+    /// What the delegation hands on from the parent's other children.
+    #[serde(default)]
+    pub inputs: Vec<ContextInput>,
+    /// How much of a handed-on result's reasoning the child sees.
+    #[serde(default)]
+    pub sibling_reasoning: SiblingReasoning,
 }
 
 impl ContextSpec {
-    /// Whether it offers nothing, as a root task's does.
+    /// Whether it offers nothing, as a root task's does. A policy with
+    /// nothing to apply to offers nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
             && self.artifacts.is_empty()
             && self.inherited_constraint_ids.is_empty()
+            && self.inputs.is_empty()
     }
+
+    /// The change sets it hands on.
+    pub fn changesets(&self) -> impl Iterator<Item = ChangeSetId> + '_ {
+        self.inputs.iter().filter_map(|input| match input {
+            ContextInput::Changeset(id) => Some(*id),
+            ContextInput::Result(_) => None,
+        })
+    }
+
+    /// The results it hands on.
+    pub fn results(&self) -> impl Iterator<Item = AgentResultId> + '_ {
+        self.inputs.iter().filter_map(|input| match input {
+            ContextInput::Result(id) => Some(*id),
+            ContextInput::Changeset(_) => None,
+        })
+    }
+}
+
+/// One thing a delegation hands on from an ended sibling: a kind and an
+/// identity. Closed kinds: `RESULT`, `CHANGESET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", content = "id", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextInput {
+    /// The result of an ended child of the same parent.
+    Result(AgentResultId),
+    /// A change set one of them made.
+    Changeset(ChangeSetId),
+}
+
+/// How much of a handed-on result's reasoning a child sees. Closed.
+///
+/// `Ord` places the most shown greatest.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SiblingReasoning {
+    /// Its change sets' file lists and diffs and its `exec` outputs, as
+    /// primary evidence; never its summary, findings, transcript or notes.
+    /// The only policy a verifier is given.
+    Hidden,
+    /// As hidden, and its summary. The default for every other profile.
+    #[default]
+    Summary,
+    /// As hidden, and the whole result.
+    Full,
 }
 
 /// How a task works against its workspace.
@@ -528,6 +587,41 @@ impl TaskPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_spec_written_before_inputs_existed_still_decodes() {
+        // `tasks.context_spec` rows have no `inputs` or `sibling_reasoning`;
+        // they read as handing nothing on.
+        let spec: ContextSpec = serde_json::from_str(r#"{"files":["src/lib.rs"]}"#).unwrap();
+        assert!(spec.inputs.is_empty());
+        assert_eq!(spec.sibling_reasoning, SiblingReasoning::Summary);
+        assert!(
+            serde_json::from_str::<ContextSpec>("{}")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_input_is_a_kind_and_an_identity_and_counts_as_an_offer() {
+        // Each input is a kind and an identity.
+        let changeset = ChangeSetId::generate();
+        let result = AgentResultId::generate();
+        let spec = ContextSpec {
+            inputs: vec![
+                ContextInput::Changeset(changeset),
+                ContextInput::Result(result),
+            ],
+            ..ContextSpec::default()
+        };
+        assert!(!spec.is_empty());
+        assert_eq!(spec.changesets().collect::<Vec<_>>(), vec![changeset]);
+        assert_eq!(spec.results().collect::<Vec<_>>(), vec![result]);
+        let value = serde_json::to_value(spec.inputs[0]).unwrap();
+        assert_eq!(value["kind"], "CHANGESET");
+        assert!(SiblingReasoning::Full > SiblingReasoning::Summary);
+        assert!(SiblingReasoning::Summary > SiblingReasoning::Hidden);
+    }
 
     fn contract() -> Task {
         Task {

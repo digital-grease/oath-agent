@@ -58,8 +58,27 @@ fn the_transcript_is_not_a_table() {
     let connection = h.db.reader().unwrap();
 
     const FORBIDDEN: &[&str] = &["message", "transcript", "conversation", "chat"];
+    // `agent_messages` is `AgentMessage`, which: a typed, bounded message
+    // between a parent and one of its children, sent through a tool and never a
+    // turn's conversation. It is excused by name only, and only while it keeps
+    // that shape: a sender and a recipient that are agents, and no speaker role
+    // or turn to make it a transcript.
+    const TYPED_AGENT_MESSAGES: &str = "agent_messages";
+    let columns = column_names(&connection, TYPED_AGENT_MESSAGES);
+    for required in ["from_agent_id", "to_agent_id", "type"] {
+        assert!(
+            columns.iter().any(|c| c == required),
+            "{TYPED_AGENT_MESSAGES} lost {required}, which is what keeps it a typed agent message"
+        );
+    }
+    for forbidden in ["role", "turn_id", "session_id", "content"] {
+        assert!(
+            !columns.iter().any(|c| c == forbidden),
+            "{TYPED_AGENT_MESSAGES}.{forbidden} would make it a stored conversation"
+        );
+    }
     for (kind, name, _) in schema_sql(&connection) {
-        if kind != "table" {
+        if kind != "table" || name == TYPED_AGENT_MESSAGES {
             continue;
         }
         let lowered = name.to_lowercase();

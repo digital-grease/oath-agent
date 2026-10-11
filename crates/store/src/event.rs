@@ -219,6 +219,13 @@ pub enum StateMutation {
     /// Expire a working-memory item, removing its words. Commits with
     /// `working_memory.item.expired`.
     ExpireWorkingMemoryItem(oath_core::ids::WorkingMemoryItemId),
+    /// Record a verifier's verdict, and on a pass move its change set to
+    /// `REVIEWED` with the revision pinned. Commits with `changeset.verified`.
+    RecordVerification(Box<oath_core::workspace::ChangeSetVerification>),
+    /// Record a message. Commits with `agent.message.sent`.
+    InsertAgentMessage(Box<oath_core::agent::AgentMessage>),
+    /// Mark a message read. Commits with `agent.message.read`.
+    MarkAgentMessageRead(oath_core::ids::AgentMessageId),
     /// Record a model invocation.
     InsertInferenceInvocation(Box<oath_core::inference::InferenceInvocation>),
     /// Close a model invocation.
@@ -853,9 +860,9 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, approval, budget, changeset, constraint, context, grant, inference, kernel, memory,
-        operation, policy, principal, process, projection, sandbox, session, task, trust,
-        working_memory, workspace,
+        agent, agent_message, approval, budget, changeset, constraint, context, grant, inference,
+        kernel, memory, operation, policy, principal, process, projection, sandbox, session, task,
+        trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1128,6 +1135,9 @@ fn apply_mutation(
             content_artifact_id,
         } => working_memory::insert(tx, item, *content_artifact_id)?,
         StateMutation::ExpireWorkingMemoryItem(id) => working_memory::expire(tx, *id)?,
+        StateMutation::RecordVerification(v) => changeset::record_verification(tx, v)?,
+        StateMutation::InsertAgentMessage(m) => agent_message::insert(tx, m)?,
+        StateMutation::MarkAgentMessageRead(id) => agent_message::mark_read(tx, *id, now)?,
         StateMutation::InsertInferenceInvocation(i) => inference::insert_invocation(tx, i)?,
         StateMutation::CompleteInferenceInvocation {
             invocation_id,
