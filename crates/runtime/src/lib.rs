@@ -22,62 +22,63 @@
 //!
 //! # Persistent Python
 //!
-//! [`kernels`] holds each session's kernel: started at its first
-//! `python.execute`, restored from the session's latest save, saved after every
-//! execution and at shutdown, replaced when the workspace view its session's
-//! grants give changes, and recorded at each step. [`turn`] runs an execution in
-//! it, and journals each host call the code makes as an operation of its own,
-//! decided by the same capability a direct tool uses. [`python`] provisions the
-//! managed runtime.
+//! [`kernels`] holds each session's kernel: started at its first `python.execute`,
+//! restored from the session's latest save, saved after every execution and at
+//! shutdown, replaced when the workspace view its session's grants give changes, and
+//! recorded at each step. [`turn`] runs an execution in it, and journals each host
+//! call the code makes as an operation of its own, decided by the same capability a
+//! direct tool uses. [`python`] provisions the managed runtime.
 //!
 //! # Native memory
 //!
 //! [`memory`] is memory's host side: a candidate becomes a proposal, the rules
-//! curate it, and what they decide commits with its event; a person's
-//! "remember", command, correction, pin and forget act on their own memory; a
-//! session's close withdraws its questions, ends its kernel and processes, and
-//! consolidates it into an episode. [`recall`] shows a model what was
-//! remembered, scoped, ranked and labelled, and records each recall;
-//! [`memory_tools`] gives the agent memory tools under `memory.read` and
-//! `memory.propose`; [`curator`] is the configured model curator, run as a host
-//! workload of its own and never past the rules; the host embeds memory with the
-//! configured source and recalls by meaning within one embedding space.
+//! curate it, and what they decide commits with its event; a person's "remember",
+//! command, correction, pin and forget act on their own memory; a session's close
+//! withdraws its questions, ends its kernel and processes, and consolidates it into
+//! an episode. [`recall`] shows a model what was remembered, scoped, ranked and
+//! labelled, and records each recall; [`memory_tools`] gives the agent memory tools
+//! under `memory.read` and `memory.propose`; [`curator`] is the configured model
+//! curator, run as a host workload of its own and never past the rules; the host
+//! embeds memory with the configured source and recalls by meaning within one
+//! embedding space.
 //!
 //! # The context compiler v2
 //!
 //! [`observation`] turns a tool's recorded result into a fragment in any later
-//! compilation, at four fidelities, kept as a pointer once a file it was read
-//! from has changed; [`checkpoint`] assembles what compaction leaves in place of
-//! the history that leaves the transcript tail, from records and never by a
-//! model. [`history_tools`] lets the agent page its own session's history back
-//! in under `history.read`, and [`inspect`] is what a person reads to learn why
-//! a context held what it did, and to list and read their memory.
+//! compilation, at four fidelities, kept as a pointer once a file it was read from
+//! has changed; [`checkpoint`] assembles what compaction leaves in place of the
+//! history that leaves the transcript tail, from records and never by a model.
+//! [`history_tools`] lets the agent page its own session's history back in under
+//! `history.read`, and [`inspect`] is what a person reads to learn why a context
+//! held what it did, and to list and read their memory.
 //!
 //! # Child agents
 //!
-//! [`agents`] admits a child under `agents.delegate`: its own task, a budget
-//! carved from its parent's turn, grants derived from its parent's delegable
-//! ones and a read-only snapshot view, and composes its result when it ends.
-//! [`grants`] stores the root's grants, which a child's derive from. [`session`]
-//! runs a child while its parent waits on `agents.join`, resumes a child's
-//! approval waits, cancels the tree, and ends as `LOST` at host start a child
-//! its host stopped running. [`situation`] narrows every input a compilation
-//! reads to the agent compiled for, and [`working_memory`] is each agent's own
-//! disposable notes, written by `memory.note`.
+//! [`agents`] admits a child under `agents.delegate`: its own task, a budget carved
+//! from its parent's turn, grants derived from its parent's delegable ones and a
+//! view its profile's mode decides, and composes its result when it ends. An
+//! `implementer@1` writes and runs in its own overlay, with what writes or runs
+//! delegated over that view alone. [`grants`] stores the root's grants, which a
+//! child's derive from. [`session`] runs a child while its parent waits on
+//! `agents.join`, resumes a child's approval waits, cancels the tree, and ends as
+//! `LOST` at host start a child its host stopped running. [`situation`] narrows
+//! every input a compilation reads to the agent compiled for, and [`working_memory`]
+//! is each agent's own disposable notes, written by `memory.note`.
 //!
 //! # What is deliberately absent
 //!
-//! * **More than one child at a time, and children that write.** One child
-//!   runs at a time, only while its parent waits, read-only, at depth one;
-//!   concurrent and write-isolated children, messages and retained
-//!   specialists are.
+//! * **More than one child at a time, and the rest of orchestration.** One
+//!   child runs at a time, only while its parent waits, at depth one; an
+//!   implementer's change set, verification, publishing, concurrent
+//!   children, messages and what a delegation hands on are the rest, and retained
+//!   specialists have no milestone yet.
 //! * **A scheduler.** The design owns admission across sessions and concurrency.
 //!   [`budget`] bounds one turn, and a turn's children are charged to it; the
 //!   budgets themselves are stored.
 //! * **Waiting on background processes and callbacks.** Wake conditions are
-//!   approvals, child results, background processes, and callbacks. A turn waits
-//!   on the first two: an answer, or a child's result, resumes it. The rest
-//!   arrive with the work that produces them.
+//!   approvals, child results, background processes, and callbacks. A turn waits on
+//!   the first two: an answer, or a child's result, resumes it. The rest arrive with
+//!   the work that produces them.
 
 #![forbid(unsafe_code)]
 

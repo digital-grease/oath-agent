@@ -146,6 +146,7 @@ impl CapabilityContext {
             }),
             AuthorizationDecision::ApprovalRequired => Err(CapabilityError::ApprovalRequired {
                 capability: capability.clone(),
+                workspace_id: self.workspace_id,
             }),
             AuthorizationDecision::Unsupported => Err(CapabilityError::Unsupported {
                 capability: capability.clone(),

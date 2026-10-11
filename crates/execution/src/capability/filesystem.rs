@@ -358,6 +358,10 @@ pub struct LocalFilesystem {
     root: WorkspaceRoot,
     broker: Arc<dyn CapabilityBroker>,
     artifacts: Arc<dyn ArtifactStore>,
+    /// The view `root` is, when it is a child's: its requests name the view,
+    /// so they are answered only by grants over it or over the workspace it
+    /// was made.
+    view: Option<oath_core::ids::WorkspaceId>,
 }
 
 impl LocalFilesystem {
@@ -372,6 +376,26 @@ impl LocalFilesystem {
             root,
             broker,
             artifacts,
+            view: None,
+        }
+    }
+
+    /// The same capability over a child's view: `root` is the view's
+    /// directory, and every authorization it asks for names the view.
+    #[must_use]
+    pub const fn in_view(mut self, view: oath_core::ids::WorkspaceId) -> Self {
+        self.view = Some(view);
+        self
+    }
+
+    /// `context`, naming this capability's view when it has one.
+    fn scoped(&self, context: &CapabilityContext) -> CapabilityContext {
+        match self.view {
+            Some(workspace_id) => CapabilityContext {
+                workspace_id,
+                ..*context
+            },
+            None => *context,
         }
     }
 
@@ -553,7 +577,8 @@ impl FilesystemCapability for LocalFilesystem {
     }
 
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
-        context.authorize_all(self.broker.as_ref(), &[read_capability()])
+        self.scoped(context)
+            .authorize_all(self.broker.as_ref(), &[read_capability()])
     }
 
     fn authorize_patch(
@@ -569,7 +594,7 @@ impl FilesystemCapability for LocalFilesystem {
         // Every capability the operation list needs, checked before anything is
         // read and long before anything is written. A patch that would be
         // refused half way through is refused before it starts.
-        context.authorize_all(
+        self.scoped(context).authorize_all(
             self.broker.as_ref(),
             &required_capabilities(&request.operations),
         )

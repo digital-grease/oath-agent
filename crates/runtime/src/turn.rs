@@ -1585,7 +1585,12 @@ impl TurnRunner<'_> {
                 | HarnessAction::AgentDelegationRequest(call)
                     if matches!(action, HarnessAction::DirectToolCall(_))
                         || (matches!(action, HarnessAction::PythonExecutionRequest(_))
-                            && self.python.is_some())
+                            && self.python.is_some()
+                            // `python.execute` is authorized as `process.exec`
+                            // and runs in the session's one kernel, so a
+                            // child's `exec` would reach it: a delegated agent
+                            // never runs Python, whatever it holds.
+                            && handle.agent_id == handle.root_agent_id)
                         || (matches!(action, HarnessAction::MemoryProposal(_))
                             && self.memory.is_some())
                         || (matches!(action, HarnessAction::AgentDelegationRequest(_))
@@ -1652,6 +1657,10 @@ impl TurnRunner<'_> {
                                 call.name
                             )
                         }
+                        None if handle.agent_id != handle.root_agent_id => format!(
+                            "`{}` is not available: a delegated agent does not run Python",
+                            call.name
+                        ),
                         None => {
                             format!("`{}` is not available: this host runs no Python", call.name)
                         }
@@ -1783,8 +1792,15 @@ impl TurnRunner<'_> {
         let prepared = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => prepared,
             Err(refused) => {
-                if let Some(capability) = &refused.approval_required {
-                    self.hold(handle, progress, operation_id, call, capability)?;
+                if let Some((capability, workspace_id)) = &refused.approval_required {
+                    self.hold(
+                        handle,
+                        progress,
+                        operation_id,
+                        call,
+                        capability,
+                        *workspace_id,
+                    )?;
                     return Ok(None);
                 }
                 self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
@@ -2123,8 +2139,9 @@ impl TurnRunner<'_> {
     /// Raise an approval for a held call.
     ///
     /// The question names the capability the broker asked about, over the
-    /// workspace the call was made in, and the operation it holds, so the
-    /// grant an answer mints is for exactly this.
+    /// workspace it was asked over (a child's view for what acts on its
+    /// files), and the operation it holds, so the grant an answer mints is for
+    /// exactly this.
     fn hold(
         &self,
         handle: &SessionHandle,
@@ -2132,17 +2149,16 @@ impl TurnRunner<'_> {
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
         capability: &oath_core::capability::Capability,
+        workspace_id: oath_core::ids::WorkspaceId,
     ) -> Result<(), StopReason> {
         let request = oath_execution::CapabilityRequest {
             principal_id: handle.principal_id,
             agent_id: handle.agent_id,
             task_id: progress.task.id,
             session_id: Some(handle.session_id),
-            workspace_id: Some(handle.workspace_id),
+            workspace_id: Some(workspace_id),
             capability: capability.clone(),
-            resource_scope: oath_core::capability::ResourceScope::Workspace {
-                workspace_id: handle.workspace_id,
-            },
+            resource_scope: oath_core::capability::ResourceScope::Workspace { workspace_id },
             operation: None,
         };
         let raised = self

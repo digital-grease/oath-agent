@@ -19,6 +19,14 @@
 //! Every refusal names a [`DenialReason`]: `NOT_DELEGABLE` when the parent may
 //! not pass this on, `ABOVE_PROFILE_CEILING` when the child's profile may not
 //! hold it, and `NO_MATCHING_GRANT` when the parent does not hold it at all.
+//!
+//! A grant may be scoped to the child's own view rather than its parent's
+//! workspace: a view made from a workspace lies within it, so a grant over the
+//! view is an attenuation of one over the workspace (narrower-scope term). The
+//! view is named by its record, which is checked here rather than trusted: it
+//! must be a view of the parent's workspace, owned by the child. The
+//! capabilities that write or run something are delegable only that way
+//! ([`VIEW_ONLY`]).
 
 use std::sync::Arc;
 
@@ -30,10 +38,29 @@ use oath_core::capability::{
 use oath_core::event::{CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{AgentId, GrantId};
 use oath_core::time::{Clock, Timestamp};
+use oath_core::workspace::Workspace;
 use oath_store::repository::grant as grant_repo;
 use oath_store::{Database, EventWriter, StateMutation, StoreError};
 
 use crate::grant::scope_covers;
+
+/// The capabilities a child may be delegated only over its own view, never
+/// its parent's workspace: what writes files or runs a process reaches only the
+/// view the child works in, so nothing a child does with them lands where its
+/// parent works until a change set is published.
+pub const VIEW_ONLY: &[&str] = &[
+    "filesystem.create",
+    "filesystem.write",
+    "filesystem.delete",
+    "filesystem.rename",
+    "process.exec",
+];
+
+/// Whether `capability` is delegable only over a child's own view.
+#[must_use]
+pub fn view_only(capability: &Capability) -> bool {
+    VIEW_ONLY.contains(&capability.to_string().as_str())
+}
 
 /// What a child is asked to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +69,12 @@ pub struct ChildGrantRequest {
     pub child_agent_id: AgentId,
     /// The capability, which must be the parent's own.
     pub capability: Capability,
-    /// What it applies to, which the parent must cover.
+    /// What it applies to, which the parent must cover, or the child's own
+    /// view when `view` names it.
     pub resource_scope: ResourceScope,
+    /// The child's view, when the grant is to be scoped to it: a view made
+    /// from the parent grant's workspace and owned by the child.
+    pub view: Option<Workspace>,
     /// How long it should last, subject table.
     pub lifetime: GrantLifetime,
     /// Further narrowing. Intersected with the parent's, never replacing them.
@@ -88,10 +119,40 @@ pub fn derive_child_grant(
     if parent.status != GrantStatus::Active || lapsed {
         return Err(DenialReason::NoMatchingGrant);
     }
-    if request.capability != parent.capability
-        || !scope_covers(&parent.resource_scope, &request.resource_scope)
-    {
+    if request.capability != parent.capability {
         return Err(DenialReason::NoMatchingGrant);
+    }
+    match &request.view {
+        // Scoped to the child's view: the view is a view of the parent's
+        // workspace, owned by the child, and is exactly what was asked for.
+        Some(view) => {
+            let asked_for_view = request.resource_scope
+                == ResourceScope::Workspace {
+                    workspace_id: view.id,
+                };
+            let of_parent = view.parent_workspace_id.is_some_and(|workspace_id| {
+                scope_covers(
+                    &parent.resource_scope,
+                    &ResourceScope::Workspace { workspace_id },
+                )
+            });
+            let childs = view.host_path.is_none()
+                && view.owner_agent_id == Some(request.child_agent_id)
+                && !view.status.is_terminal();
+            if !(asked_for_view && of_parent && childs) {
+                return Err(DenialReason::NoMatchingGrant);
+            }
+        }
+        None => {
+            if !scope_covers(&parent.resource_scope, &request.resource_scope) {
+                return Err(DenialReason::NoMatchingGrant);
+            }
+            // What writes or runs is never delegated over the parent's own
+            // workspace.
+            if view_only(&request.capability) {
+                return Err(DenialReason::NotDelegable);
+            }
+        }
     }
     // The parent may pass it on.
     if !parent.delegation_policy.allowed || parent.delegation_policy.max_depth == 0 {
@@ -222,6 +283,13 @@ impl GrantDelegator {
                 parent: parent_id,
                 child: request.child_agent_id,
             });
+        }
+        // A view named for the grant is the one stored, not a description of
+        // one.
+        if let Some(view) = &request.view
+            && oath_store::repository::workspace::get(&reader, view.id)?.as_ref() != Some(view)
+        {
+            return Err(DelegationError::Refused(DenialReason::NoMatchingGrant));
         }
         let child = derive_child_grant(
             &parent,

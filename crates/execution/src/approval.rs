@@ -271,7 +271,7 @@ impl ApprovalDesk {
             .map_err(|e| refusal(e, approval_id))?;
 
         if resolution == ApprovalResolution::AllowedPolicy {
-            let rule = self.standing_rule(&request);
+            let rule = self.standing_rule(&request)?;
             self.writer.commit(
                 self.about_at(
                     &request,
@@ -409,8 +409,14 @@ impl ApprovalDesk {
     /// recording its approval. The user layer is the decider's own: that
     /// answers a requirement from the user layer or a weaker one, and never a
     /// system or compiled-safety layer's.
-    fn standing_rule(&self, request: &ApprovalRequest) -> PolicyRule {
-        PolicyRule {
+    ///
+    /// A question a child asked over its own view is answered for the root
+    /// the view was made from: policy is matched against the root, never a
+    /// view, so a rule naming a view would never apply, and "always" means the
+    /// workspace the person is working in.
+    fn standing_rule(&self, request: &ApprovalRequest) -> Result<PolicyRule, ApprovalError> {
+        let resource_scope = crate::denial::root_scope(&self.db, &request.resource_scope)?;
+        Ok(PolicyRule {
             id: self.writer.ids().next(),
             scope: PolicyScope::Principal {
                 principal_id: request.principal_id,
@@ -418,9 +424,7 @@ impl ApprovalDesk {
             effect: PolicyEffect::Allow,
             matcher: PolicyMatcher::Capability {
                 capability: request.capability.clone(),
-                resource: ResourceMatch::Scope {
-                    resource_scope: request.resource_scope.clone(),
-                },
+                resource: ResourceMatch::Scope { resource_scope },
             },
             constraints: GrantConstraints::default(),
             source: PolicyLayer::User,
@@ -430,7 +434,7 @@ impl ApprovalDesk {
             provenance: None,
             created_at: self.clock.now(),
             revoked_at: None,
-        }
+        })
     }
 
     /// An event about `request`, attributed to its identities.

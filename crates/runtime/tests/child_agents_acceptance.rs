@@ -500,7 +500,8 @@ async fn a_child_uses_an_independent_context() {
 // scope or narrower, ending with its task. It is never given what its parent
 // holds but may not delegate, nor what its parent does not hold, and the broker
 // refuses what it was not given: a child cannot run a process, though its
-// parent can.
+// parent can. `process.exec` is delegable over a child's own view, so what is
+// asked for here is a background process, which is never delegable.
 #[tokio::test]
 async fn a_child_cannot_exceed_its_parents_grant() {
     let lab = Lab::without_rules();
@@ -508,7 +509,7 @@ async fn a_child_cannot_exceed_its_parents_grant() {
         call(
             "agents.delegate",
             serde_json::json!({ "profile": "explorer", "objective": "x",
-                                "capabilities": ["process.exec"] }),
+                                "capabilities": ["process.spawn_background"] }),
         ),
         explore(),
         join(),
@@ -588,7 +589,26 @@ async fn a_child_cannot_exceed_its_parents_grant() {
             parent.delegation_policy.allowed,
             "one its parent may delegate"
         );
-        assert_eq!(parent.resource_scope, grant.resource_scope);
+        // The same scope, the child's own view of it for what acts on its
+        // files: narrower, never wider.
+        if parent.resource_scope != grant.resource_scope {
+            let oath_core::capability::ResourceScope::Workspace { workspace_id } =
+                grant.resource_scope
+            else {
+                panic!("a child's grant over no workspace: {grant:?}");
+            };
+            let view = oath_store::repository::workspace::get(&reader, workspace_id)
+                .unwrap()
+                .expect("the child's view is recorded");
+            assert_eq!(
+                parent.resource_scope,
+                oath_core::capability::ResourceScope::Workspace {
+                    workspace_id: view.parent_workspace_id.expect("a view")
+                }
+            );
+            assert_eq!(view.owner_agent_id, Some(child));
+            assert!(grant.capability.to_string().starts_with("filesystem."));
+        }
         assert_eq!(grant.lifetime, oath_core::capability::GrantLifetime::Task);
         assert!(!grant.delegation_policy.allowed, "and passes nothing on");
     }

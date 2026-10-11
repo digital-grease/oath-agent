@@ -43,6 +43,10 @@ pub enum CapabilityError {
     ApprovalRequired {
         /// What was asked for.
         capability: Capability,
+        /// The workspace it was asked over: a child's own view for what
+        /// acts on its files, so the question, and the grant an answer mints,
+        /// are for exactly what was asked.
+        workspace_id: oath_core::ids::WorkspaceId,
     },
 
     /// The authorization presented does not cover what the call needs.

@@ -172,8 +172,9 @@ pub enum SiblingReasoning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct WorkspaceSpec {
-    /// `LIVE_RW` for a root task, `SNAPSHOT_RO` for a delegated one in this
-    /// build.
+    /// `LIVE_RW` for a root task; for a delegated one, its profile's: an
+    /// explorer's `SNAPSHOT_RO`, an implementer's `OVERLAY_RW`, a verifier's
+    /// `EPHEMERAL`.
     pub mode: WorkspaceMode,
 }
 

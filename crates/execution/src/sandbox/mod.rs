@@ -137,6 +137,20 @@ impl WorkspaceAccess {
             Self::ReadOnly
         }
     }
+
+    /// This access, for a workspace that is an `EPHEMERAL` view when
+    /// `ephemeral`: a view that is never finalized or published is mounted
+    /// read-write whenever it is mounted at all, so a verifier that holds no
+    /// write capability can still build and test in it (as amended). What is
+    /// hidden stays hidden: the rule changes how a visible workspace is mounted,
+    /// never whether it is.
+    #[must_use]
+    pub const fn in_ephemeral_view(self, ephemeral: bool) -> Self {
+        match self {
+            Self::ReadOnly if ephemeral => Self::ReadWrite,
+            other => other,
+        }
+    }
 }
 
 /// The host system files a sandbox shows, read-only.

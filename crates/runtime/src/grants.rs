@@ -3,20 +3,21 @@
 //!
 //! The grants the host configured were minted in memory for each call and never
 //! stored. A child derives its authority from its parent's grants, so the
-//! parent's must be records: they are now stored, with the root agent as
-//! subject, the `SESSION` lifetime and the session's workspace as scope, issued
-//! by the one identity that marks host configuration
-//! ([`HOST_CONFIGURATION_RULE`]).
+//! parent's must be records: they are now stored, with the root agent as subject,
+//! the `SESSION` lifetime and the session's workspace as scope, issued by the one
+//! identity that marks host configuration ([`HOST_CONFIGURATION_RULE`]).
 //!
 //! The configuration can differ from one invocation to the next (a
 //! command-line `--allow`), so a session's stored host grants are brought into
 //! line with it as each turn starts: a configured grant not yet stored is
 //! issued, and a stored one no longer configured is revoked. Grants an
-//! approval issued are never touched. A session created gets its grants this
-//! way on its first turn after.
+//! approval issued are never touched. A session created gets its grants this way
+//! on its first turn after.
 //!
 //! The read capabilities, with `memory.propose` and `memory.note`, are
-//! delegable one level down; nothing else is.
+//! delegable one level down so are every filesystem mutation and `process.exec`,
+//! but only over a child's own view, which the derivation itself enforces
+//! (`oath_execution::delegation::VIEW_ONLY`). Nothing else is.
 
 use std::collections::BTreeSet;
 
@@ -44,6 +45,12 @@ pub const DELEGABLE: &[&str] = &[
     "history.read",
     "memory.propose",
     "memory.note",
+    // Delegable only over the child's own view.
+    "filesystem.create",
+    "filesystem.write",
+    "filesystem.delete",
+    "filesystem.rename",
+    "process.exec",
 ];
 
 /// Whether a root grant of `capability` may be delegated.

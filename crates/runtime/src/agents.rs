@@ -67,6 +67,71 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "memory.note",
 ];
 
+/// The built-in implementer's name.
+pub const IMPLEMENTER: &str = "implementer";
+/// Its version.
+pub const IMPLEMENTER_VERSION: u32 = 1;
+
+/// The capabilities `implementer@1` may hold: the explorer's, and every
+/// filesystem mutation and `exec`, each delegated only over its own
+/// `OVERLAY_RW` view. No background process and no signal; Python is refused to
+/// every delegated agent, whatever it holds.
+pub const IMPLEMENTER_CEILING: &[&str] = &[
+    "filesystem.read",
+    "artifact.read",
+    "memory.read",
+    "history.read",
+    "memory.propose",
+    "memory.note",
+    "filesystem.create",
+    "filesystem.write",
+    "filesystem.delete",
+    "filesystem.rename",
+    "process.exec",
+];
+
+/// The built-in verifier's name.
+pub const VERIFIER: &str = "verifier";
+/// Its version.
+pub const VERIFIER_VERSION: u32 = 1;
+
+/// The capabilities `verifier@1` may hold: the explorer's, and `exec` over its
+/// own `EPHEMERAL` view, which is mounted read-write so it can build and test
+/// what it judges without being able to change it with its tools.
+pub const VERIFIER_CEILING: &[&str] = &[
+    "filesystem.read",
+    "artifact.read",
+    "memory.read",
+    "history.read",
+    "memory.propose",
+    "memory.note",
+    "process.exec",
+];
+
+/// Every built-in profile a child may be made from, by name.
+pub const PROFILES: &[&str] = &[EXPLORER, IMPLEMENTER, VERIFIER];
+
+/// The workspace mode a profile's child is given: the mode of the view it
+/// works.
+#[must_use]
+pub const fn workspace_mode(role: EpistemicRole) -> WorkspaceMode {
+    match role {
+        EpistemicRole::Implementer => WorkspaceMode::OverlayRw,
+        EpistemicRole::Verifier => WorkspaceMode::Ephemeral,
+        _ => WorkspaceMode::SnapshotRo,
+    }
+}
+
+/// Whether a child's grant of `capability` is scoped to its own view rather
+/// than its parent's workspace: what acts on files or runs a process acts on
+/// the view and only there, so it is authorized over the view. Memory, history
+/// and artifacts are the session's, and keep its scope.
+#[must_use]
+pub fn scoped_to_view(capability: &Capability) -> bool {
+    let name = capability.to_string();
+    name.starts_with("filesystem.") || name == "process.exec"
+}
+
 /// How deep a tree may grow: the root and its children.
 pub const MAX_DEPTH: u32 = 1;
 
@@ -84,25 +149,59 @@ pub fn builtin_profile(
     id: oath_core::ids::AgentProfileId,
     now: oath_core::Timestamp,
 ) -> Option<AgentProfile> {
-    (name == EXPLORER).then(|| AgentProfile {
+    let (version, role, epistemic_role, ceiling) = match name {
+        EXPLORER => (
+            EXPLORER_VERSION,
+            "Explores a snapshot of the workspace and reports what it found",
+            EpistemicRole::Explorer,
+            EXPLORER_CEILING,
+        ),
+        IMPLEMENTER => (
+            IMPLEMENTER_VERSION,
+            "Changes files in its own overlay of the workspace, builds and tests them, \
+             and hands back a change set",
+            EpistemicRole::Implementer,
+            IMPLEMENTER_CEILING,
+        ),
+        VERIFIER => (
+            VERIFIER_VERSION,
+            "Checks a change set against its requirement in a scratch copy of the workspace \
+             and gives a verdict",
+            EpistemicRole::Verifier,
+            VERIFIER_CEILING,
+        ),
+        _ => return None,
+    };
+    Some(AgentProfile {
         id,
-        name: EXPLORER.to_owned(),
-        version: EXPLORER_VERSION,
-        role: "Explores a snapshot of the workspace and reports what it found".to_owned(),
-        epistemic_role: EpistemicRole::Explorer,
+        name: name.to_owned(),
+        version,
+        role: role.to_owned(),
+        epistemic_role,
         // The root's requirements: a profile asks for capabilities, never a
         // model.
         inference_requirements: InferenceRequirements::default(),
         capability_ceiling: CapabilityCeiling {
-            allowed: EXPLORER_CEILING
+            allowed: ceiling
                 .iter()
                 .map(|name| name.parse().expect("a built-in capability name is valid"))
                 .collect(),
+            // Depth stays one: a child of any profile delegates nothing.
             delegation: DelegationPolicy::default(),
         },
         status: ProfileStatus::Active,
         created_at: now,
     })
+}
+
+/// A built-in profile's version, by name.
+fn builtin_version(name: &str) -> Option<u32> {
+    match name {
+        EXPLORER => Some(EXPLORER_VERSION),
+        IMPLEMENTER => Some(IMPLEMENTER_VERSION),
+        VERIFIER => Some(VERIFIER_VERSION),
+        _ => None,
+    }
 }
 
 /// What `agents.delegate` asks for.
@@ -299,25 +398,33 @@ impl AgentHost {
 
         // The profile: only a built-in one a child may be made. The root's own
         // profile is stored too, and is not one.
-        if request.profile != EXPLORER {
-            return Err(refused(format!(
-                "there is no profile `{}`; this build has `{EXPLORER}`",
-                request.profile
-            )));
+        let unknown = || {
+            refused(format!(
+                "there is no profile `{}`; this build has {}",
+                request.profile,
+                PROFILES
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        };
+        let version = builtin_version(&request.profile).ok_or_else(unknown)?;
+        // A verifier verifies exactly one change set handed to it, and a
+        // delegation does not hand change sets on yet.
+        if request.profile == VERIFIER {
+            return Err(refused(
+                "a verifier is delegated with exactly one change set to verify, and this \
+                 build does not yet hand a change set to a child",
+            ));
         }
-        let existing =
-            agent_repo::get_profile_by_name(&reader, &request.profile, EXPLORER_VERSION)?;
+        let existing = agent_repo::get_profile_by_name(&reader, &request.profile, version)?;
         let profile = match existing {
             Some(profile) => profile,
-            None => builtin_profile(&request.profile, self.writer.ids().next(), now).ok_or_else(
-                || {
-                    refused(format!(
-                        "there is no profile `{}`; this build has `{EXPLORER}`",
-                        request.profile
-                    ))
-                },
-            )?,
+            None => builtin_profile(&request.profile, self.writer.ids().next(), now)
+                .ok_or_else(unknown)?,
         };
+        let mode = workspace_mode(profile.epistemic_role);
         let new_profile = agent_repo::get_profile(&reader, profile.id)?.is_none();
         if profile.status != ProfileStatus::Active {
             return Err(refused(format!(
@@ -375,64 +482,26 @@ impl AgentHost {
                 .collect::<Result<_, _>>()?
         };
         let held = grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(caller.id))?;
-        let mut grants: Vec<CapabilityGrant> = Vec::new();
-        for capability in &asked {
-            let parents: Vec<&CapabilityGrant> = held
-                .iter()
-                .filter(|g| &g.capability == capability)
-                .collect();
-            let Some(parent) = parents
-                .iter()
-                .find(|g| g.delegation_policy.allowed)
-                .or_else(|| parents.first())
-            else {
-                // Not held at all: an explorer asking for its whole ceiling
-                // gets what its parent can give, and a named request that the
-                // parent cannot cover is refused below.
-                if request.capabilities.is_empty() {
-                    continue;
-                }
-                return Err(refused(format!(
-                    "`{capability}` is not held, so it cannot be delegated"
-                )));
-            };
-            let child_request = ChildGrantRequest {
-                child_agent_id: child_id,
-                capability: capability.clone(),
-                resource_scope: parent.resource_scope.clone(),
-                lifetime: GrantLifetime::Task,
-                constraints: GrantConstraints {
-                    // Observation only where that means something (`grant.rs`'s
-                    // read-only allowlist); the view is read-only on disk too.
-                    read_only: matches!(
-                        capability.to_string().as_str(),
-                        "filesystem.read" | "artifact.read"
-                    ),
-                    ..GrantConstraints::default()
-                },
-                expires_at: None,
-                delegation: DelegationPolicy::default(),
-                reason: format!("delegated to child {child_id}"),
-            };
-            match derive_child_grant(
-                parent,
-                &child_request,
-                &profile.capability_ceiling,
-                self.writer.ids().next(),
-                now,
-            ) {
-                Ok(grant) => grants.push(grant),
-                Err(reason) if request.capabilities.is_empty() => {
-                    // The ceiling is an upper bound, not a demand.
-                    let _ = reason;
-                }
-                Err(reason) => {
-                    return Err(refused(format!(
-                        "`{capability}` cannot be delegated: {reason:?}"
-                    )));
-                }
-            }
-        }
+        // Checked now against the view the child will be given, before
+        // anything is made, so a refusal comes order; derived again below
+        // against the view as made.
+        let provisional = oath_core::workspace::Workspace {
+            id: self.writer.ids().next(),
+            backend: oath_core::workspace::WorkspaceBackendKind::Copy,
+            host_path: None,
+            base_ref: None,
+            base_manifest_artifact_id: None,
+            parent_workspace_id: Some(context.workspace_id),
+            mode,
+            owner_agent_id: Some(child_id),
+            status: oath_core::workspace::WorkspaceStatus::Ready,
+            created_at: now,
+            ended_at: None,
+        };
+        let derive_all = |view: &oath_core::workspace::Workspace| {
+            self.derive_grants(request, &asked, &held, &profile, child_id, view, now)
+        };
+        derive_all(&provisional)?;
 
         // The budget: carved from the caller's remaining.
         let remaining = self.remaining(&caller, caller_budget, authorization)?;
@@ -507,9 +576,7 @@ impl AgentHost {
                     resource_scope: None,
                 })
                 .collect(),
-            workspace_spec: WorkspaceSpec {
-                mode: WorkspaceMode::SnapshotRo,
-            },
+            workspace_spec: WorkspaceSpec { mode },
             budget_id: Some(budget.id),
             result_schema: Some(schema),
             contract_version: 1,
@@ -526,13 +593,17 @@ impl AgentHost {
         };
         let view = self
             .workspaces
-            .create_view(
-                context.workspace_id,
-                WorkspaceMode::SnapshotRo,
-                Some(child_id),
-                &by,
-            )
-            .map_err(|e| refused(format!("a snapshot view could not be made: {e}")))?;
+            .create_view(context.workspace_id, mode, Some(child_id), &by)
+            .map_err(|e| refused(format!("the child's view could not be made: {e}")))?;
+        let grants = match derive_all(&view) {
+            Ok(grants) => grants,
+            Err(error) => {
+                let _ = self
+                    .workspaces
+                    .discard(view.id, "the child could not be admitted", &by);
+                return Err(error);
+            }
+        };
 
         let child = AgentInstance {
             id: child_id,
@@ -634,6 +705,91 @@ impl AgentHost {
             agent_id: child_id,
             task_id: child_task_id,
         })
+    }
+
+    /// The grants a child of `profile` is given for `asked`, each derived
+    /// from a grant its parent holds and may delegate, within the profile's
+    /// ceiling: over `view` for what acts on files or runs a process, over the
+    /// parent grant's scope for the rest. With no capability asked for by name,
+    /// the ceiling is an upper bound and what cannot be derived is left out; a
+    /// capability asked for by name that cannot be derived refuses the
+    /// delegation.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_grants(
+        &self,
+        request: &DelegateRequest,
+        asked: &[Capability],
+        held: &[CapabilityGrant],
+        profile: &AgentProfile,
+        child_id: AgentId,
+        view: &oath_core::workspace::Workspace,
+        now: oath_core::Timestamp,
+    ) -> Result<Vec<CapabilityGrant>, CapabilityError> {
+        let mut grants = Vec::new();
+        for capability in asked {
+            let parents: Vec<&CapabilityGrant> = held
+                .iter()
+                .filter(|g| &g.capability == capability)
+                .collect();
+            let Some(parent) = parents
+                .iter()
+                .find(|g| g.delegation_policy.allowed)
+                .or_else(|| parents.first())
+            else {
+                // Not held at all: a child asking for its whole ceiling gets
+                // what its parent can give, and a named request that the
+                // parent cannot cover is refused.
+                if request.capabilities.is_empty() {
+                    continue;
+                }
+                return Err(refused(format!(
+                    "`{capability}` is not held, so it cannot be delegated"
+                )));
+            };
+            let in_view = scoped_to_view(capability);
+            let child_request = ChildGrantRequest {
+                child_agent_id: child_id,
+                capability: capability.clone(),
+                resource_scope: if in_view {
+                    oath_core::capability::ResourceScope::Workspace {
+                        workspace_id: view.id,
+                    }
+                } else {
+                    parent.resource_scope.clone()
+                },
+                view: in_view.then(|| view.clone()),
+                lifetime: GrantLifetime::Task,
+                constraints: GrantConstraints {
+                    // Observation only where that means something (`grant.rs`'s
+                    // read-only allowlist).
+                    read_only: matches!(
+                        capability.to_string().as_str(),
+                        "filesystem.read" | "artifact.read"
+                    ),
+                    ..GrantConstraints::default()
+                },
+                expires_at: None,
+                delegation: DelegationPolicy::default(),
+                reason: format!("delegated to child {child_id}"),
+            };
+            match derive_child_grant(
+                parent,
+                &child_request,
+                &profile.capability_ceiling,
+                self.writer.ids().next(),
+                now,
+            ) {
+                Ok(grant) => grants.push(grant),
+                // The ceiling is an upper bound, not a demand.
+                Err(_) if request.capabilities.is_empty() => {}
+                Err(reason) => {
+                    return Err(refused(format!(
+                        "`{capability}` cannot be delegated: {reason:?}"
+                    )));
+                }
+            }
+        }
+        Ok(grants)
     }
 
     /// The caller's remaining budget: its limits less what this turn spent,

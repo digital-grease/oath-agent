@@ -178,22 +178,42 @@ impl PolicyBroker {
         }
     }
 
-    fn decide(&self, request: &CapabilityRequest) -> Result<AuthorizationDecision, StoreError> {
+    /// Evaluate the stored policy for `request`.
+    ///
+    /// Policy is read from a root, never from a view, and a rule scoped to a
+    /// workspace is matched against the root a view was made from, so a
+    /// project's `DENY` or `REQUIRE_APPROVAL` reaches what a child does in its
+    /// view. Only the evaluation sees the root: the request, and any grant
+    /// minted or asked for it, keep the view.
+    fn policy_for(
+        &self,
+        request: &CapabilityRequest,
+    ) -> Result<crate::policy::PolicyEvaluation, StoreError> {
         let reader = self.db.reader()?;
         let rules = policy::list_for_capability(&reader, &request.capability)?;
-        let evaluation = evaluate(
+        let workspace_id = request
+            .workspace_id
+            .map(|id| crate::denial::root_workspace(&self.db, id))
+            .transpose()?;
+        let resource_scope = crate::denial::root_scope(&self.db, &request.resource_scope)?;
+        Ok(evaluate(
             &rules,
             &PolicySubject {
                 principal_id: request.principal_id,
                 session_id: request.session_id,
                 task_id: Some(request.task_id),
-                workspace_id: request.workspace_id,
+                workspace_id,
                 target: PolicyTarget::Capability {
                     capability: &request.capability,
-                    resource_scope: &request.resource_scope,
+                    resource_scope: &resource_scope,
                 },
             },
-        );
+        ))
+    }
+
+    fn decide(&self, request: &CapabilityRequest) -> Result<AuthorizationDecision, StoreError> {
+        let evaluation = self.policy_for(request)?;
+        let reader = self.db.reader()?;
 
         // A delegated agent's profile ceiling bounds its authority at use, not
         // only when its grants were derived. Before any grant, any rule that
@@ -548,18 +568,21 @@ impl PolicyBroker {
         request: &CapabilityRequest,
     ) -> Result<Option<ApprovalRequestId>, StoreError> {
         let reader = self.db.reader()?;
+        // A view's files are its root's: a person who refused the parent a
+        // read of the workspace refused its child the same read of a view of
+        // it.
+        let resource = crate::denial::root_scope(&self.db, &request.resource_scope)?;
         let mut denied = Vec::new();
         for task_id in crate::denial::task_tree(&self.db, request.task_id)? {
-            denied.extend(
-                approval::list_for_task(&reader, task_id)?
-                    .into_iter()
-                    .filter(|a| {
-                        a.status == ApprovalStatus::Resolved
-                            && a.resolution == Some(ApprovalResolution::Denied)
-                            && a.capability == request.capability
-                            && a.resource_scope == request.resource_scope
-                    }),
-            );
+            for a in approval::list_for_task(&reader, task_id)? {
+                if a.status == ApprovalStatus::Resolved
+                    && a.resolution == Some(ApprovalResolution::Denied)
+                    && a.capability == request.capability
+                    && crate::denial::root_scope(&self.db, &a.resource_scope)? == resource
+                {
+                    denied.push(a);
+                }
+            }
         }
         Ok(denied
             .into_iter()
@@ -662,21 +685,8 @@ impl PolicyBroker {
     /// with every effect removed: no spending, no minting, no event. A store
     /// that cannot be read holds nothing.
     fn standing(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        let evaluation = self.policy_for(request)?;
         let reader = self.db.reader()?;
-        let rules = policy::list_for_capability(&reader, &request.capability)?;
-        let evaluation = evaluate(
-            &rules,
-            &PolicySubject {
-                principal_id: request.principal_id,
-                session_id: request.session_id,
-                task_id: Some(request.task_id),
-                workspace_id: request.workspace_id,
-                target: PolicyTarget::Capability {
-                    capability: &request.capability,
-                    resource_scope: &request.resource_scope,
-                },
-            },
-        );
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
         }
@@ -714,21 +724,8 @@ impl PolicyBroker {
     /// would be spent, and an allow as it would mint, but nothing is spent,
     /// minted, asked or recorded.
     fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        let evaluation = self.policy_for(request)?;
         let reader = self.db.reader()?;
-        let rules = policy::list_for_capability(&reader, &request.capability)?;
-        let evaluation = evaluate(
-            &rules,
-            &PolicySubject {
-                principal_id: request.principal_id,
-                session_id: request.session_id,
-                task_id: Some(request.task_id),
-                workspace_id: request.workspace_id,
-                target: PolicyTarget::Capability {
-                    capability: &request.capability,
-                    resource_scope: &request.resource_scope,
-                },
-            },
-        );
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
         }

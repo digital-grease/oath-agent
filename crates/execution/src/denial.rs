@@ -22,8 +22,41 @@ use oath_core::time::Timestamp;
 use oath_store::repository::{approval, constraint, task};
 use oath_store::{Database, EventStore as _, SqliteEventStore, StoreResult};
 
+/// The workspace `workspace_id` was made from: itself for a root or a
+/// workspace that is not recorded, its parent's root for a view. Bounded, so a
+/// corrupt loop of views cannot hang a decision.
+pub(crate) fn root_workspace(
+    db: &Database,
+    workspace_id: oath_core::ids::WorkspaceId,
+) -> StoreResult<oath_core::ids::WorkspaceId> {
+    const DEEPEST_VIEW: usize = 16;
+    let reader = db.reader()?;
+    let mut current = workspace_id;
+    for _ in 0..DEEPEST_VIEW {
+        match oath_store::repository::workspace::get(&reader, current)?
+            .and_then(|workspace| workspace.parent_workspace_id)
+        {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    Ok(current)
+}
+
+/// `resource`, with a view named by the root it was made from: what policy
+/// and a person's refusals are about, since a view's files are its root's
+/// until a change set says otherwise.
+pub(crate) fn root_scope(db: &Database, resource: &ResourceScope) -> StoreResult<ResourceScope> {
+    Ok(match resource {
+        ResourceScope::Workspace { workspace_id } => ResourceScope::Workspace {
+            workspace_id: root_workspace(db, *workspace_id)?,
+        },
+        other => other.clone(),
+    })
+}
+
 /// Whether an active constraint already covers `capability` over `resource`
-/// in `task_id`.
+/// in `task_id`, a view counting as the root it was made from.
 pub(crate) fn already_constrained(
     db: &Database,
     events: &SqliteEventStore,
@@ -31,6 +64,7 @@ pub(crate) fn already_constrained(
     capability: &Capability,
     resource: &ResourceScope,
 ) -> StoreResult<bool> {
+    let resource = &root_scope(db, resource)?;
     let reader = db.reader()?;
     for existing in constraint::list_for_task(&reader, task_id)? {
         if existing.status != TaskConstraintStatus::Active {
@@ -41,10 +75,18 @@ pub(crate) fn already_constrained(
         };
         let covered = match &source.payload {
             DomainEvent::CapabilityDenied(denied) => {
-                &denied.capability == capability && &denied.resource_scope == resource
+                &denied.capability == capability
+                    && &root_scope(db, &denied.resource_scope)? == resource
             }
-            DomainEvent::ApprovalDenied(denied) => approval::get(&reader, denied.approval_id)?
-                .is_some_and(|a| &a.capability == capability && &a.resource_scope == resource),
+            DomainEvent::ApprovalDenied(denied) => {
+                match approval::get(&reader, denied.approval_id)? {
+                    Some(a) => {
+                        &a.capability == capability
+                            && &root_scope(db, &a.resource_scope)? == resource
+                    }
+                    None => false,
+                }
+            }
             _ => false,
         };
         if covered {

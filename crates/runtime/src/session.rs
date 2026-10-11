@@ -565,6 +565,18 @@ impl InProcessSessionRuntime {
     /// workspace for the root, a child's snapshot view for a child, which may
     /// not delegate in turn and runs no Python.
     fn catalog_rooted(&self, root: WorkspaceRoot, delegates: bool) -> ToolCatalog {
+        self.catalog_with(root, delegates, None)
+    }
+
+    /// A catalogue rooted at `root`, over `view` when it is a child's.
+    fn catalog_with(
+        &self,
+        root: WorkspaceRoot,
+        delegates: bool,
+        view: Option<&oath_core::workspace::Workspace>,
+    ) -> ToolCatalog {
+        let ephemeral =
+            view.is_some_and(|v| v.mode == oath_core::workspace::WorkspaceMode::Ephemeral);
         let broker = Arc::new(PolicyBroker::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -572,17 +584,16 @@ impl InProcessSessionRuntime {
             Vec::new(),
             SupportedCapabilities::this_build(),
         ));
+        let mut filesystem =
+            LocalFilesystem::new(root.clone(), broker.clone(), Arc::clone(&self.artifacts));
+        let mut process = LocalProcess::new(root, broker.clone(), Arc::clone(&self.supervisor));
+        if let Some(view) = view {
+            filesystem = filesystem.in_view(view.id);
+            process = process.in_view(view.id, ephemeral);
+        }
         let catalog = ToolCatalog::new(
-            Arc::new(LocalFilesystem::new(
-                root.clone(),
-                broker.clone(),
-                Arc::clone(&self.artifacts),
-            )),
-            Arc::new(LocalProcess::new(
-                root,
-                broker.clone(),
-                Arc::clone(&self.supervisor),
-            )),
+            Arc::new(filesystem),
+            Arc::new(process),
             Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
                 Arc::clone(&self.db),
                 Arc::clone(&self.artifacts),
@@ -619,6 +630,17 @@ impl InProcessSessionRuntime {
             ),
             _ => catalog,
         }
+    }
+
+    /// A child's catalogue: rooted at its view's directory, with file and
+    /// process authority asked over the view, and an `EPHEMERAL` view mounted
+    /// read-write. It delegates nothing.
+    fn catalog_in_view(
+        &self,
+        root: WorkspaceRoot,
+        view: &oath_core::workspace::Workspace,
+    ) -> ToolCatalog {
+        self.catalog_with(root, false, Some(view))
     }
 
     /// Working memory's host side.
@@ -699,7 +721,7 @@ impl InProcessSessionRuntime {
                 workspace_id: identity.workspace_id,
                 trigger_event,
             },
-            catalog: self.catalog_rooted(root, false).for_read_only_child(),
+            catalog: self.catalog_in_view(root, &view).for_child(view.mode),
             limits: crate::budget::TurnLimits {
                 resources: limits,
                 max_tool_calls: limits.max_tool_calls,

@@ -93,7 +93,10 @@ pub struct ToolOutcome {
     ///
     /// Not a refusal: "ask" apart from "no". A runtime that can wait holds the
     /// call and raises an approval for it rather than recording this outcome.
-    pub approval_required: Option<oath_core::capability::Capability>,
+    pub approval_required: Option<(
+        oath_core::capability::Capability,
+        oath_core::ids::WorkspaceId,
+    )>,
     /// The result as a structured value, for a Python host call: what the SDK
     /// returns to the code that called it. Never sent to the model.
     pub value: Option<serde_json::Value>,
@@ -144,11 +147,12 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
         crate::memory::MemoryHost,
     )>,
-    /// Whether this is a read-only child's catalogue: it offers only the tools
-    /// that read, never `patch`, `exec` or `process.*`. The broker refuses
-    /// those to a child whatever is offered; offering them would only invite a
-    /// refusal.
-    read_only_child: bool,
+    /// The child this catalogue is for, if it is a child's: its view's mode
+    /// decides what it is offered. A child is never offered `process.*`, and is
+    /// offered `patch` only in an `OVERLAY_RW` view and `exec` only in that or
+    /// an `EPHEMERAL` one. The broker refuses what its grants do not cover
+    /// whatever is offered; offering more would only invite a refusal.
+    child: Option<oath_core::workspace::WorkspaceMode>,
     /// Working memory's authority and its host.
     notes: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -179,29 +183,27 @@ impl ToolCatalog {
             memory: None,
             notes: None,
             agents: None,
-            read_only_child: false,
+            child: None,
         }
     }
 
-    /// The same catalogue, for a read-only child.
+    /// The same catalogue, for a child working in a view of `mode`.
     #[must_use]
-    pub const fn for_read_only_child(mut self) -> Self {
-        self.read_only_child = true;
+    pub const fn for_child(mut self, mode: oath_core::workspace::WorkspaceMode) -> Self {
+        self.child = Some(mode);
         self
     }
 
-    /// The direct tools this catalogue offers: every one, or for a read-only
-    /// child only those that read.
+    /// The direct tools this catalogue offers: every one, or for a child what
+    /// its view's mode allows.
     #[must_use]
     pub fn offered_descriptors(&self) -> Vec<ToolDescriptor> {
         let all = Self::descriptors();
-        if !self.read_only_child {
+        let Some(mode) = self.child else {
             return all;
-        }
+        };
         all.into_iter()
-            .filter(|tool| {
-                tool.name != "patch" && tool.name != "exec" && !tool.name.starts_with("process.")
-            })
+            .filter(|tool| child_offered(mode, &tool.name))
             .collect()
     }
 
@@ -323,16 +325,18 @@ impl ToolCatalog {
         vec![
             ToolDescriptor {
                 name: "agents.delegate".into(),
-                description:
-                    "Hand a typed task to a child agent that works in a read-only snapshot \
-                          of the workspace with its own context and budget, and reports a \
-                          structured result. Returns the child's id at once; wait for its result \
-                          with agents.join."
-                        .into(),
+                description: "Hand a typed task to a child agent with its own context and budget, \
+                          which reports a structured result. `explorer` reads a snapshot of the \
+                          workspace; `implementer` changes files in its own overlay, builds and \
+                          tests there, and hands back a change set; nothing it does reaches the \
+                          workspace until the change set is verified and published. Returns the \
+                          child's id at once; wait for its result with agents.join."
+                    .into(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["profile", "objective"], "additionalProperties": false,
                     "properties": {
-                        "profile": { "type": "string", "enum": [crate::agents::EXPLORER] },
+                        "profile": { "type": "string",
+                                     "enum": [crate::agents::EXPLORER, crate::agents::IMPLEMENTER] },
                         "objective": { "type": "string" },
                         "deliverable": { "type": "string" },
                         "success_criteria": { "type": "array", "items": { "type": "string" } },
@@ -1298,9 +1302,9 @@ impl ToolCatalog {
                 Some((_, host)) => {
                     let admitted = host.delegate(&authorization, &request)?;
                     Ok(Success::text(format!(
-                        "admitted child agent {} for task {}; it works in a read-only snapshot \
-                         and reports a structured result. Wait for it with agents.join.",
-                        admitted.agent_id, admitted.task_id
+                        "admitted child agent {} ({}) for task {}; it reports a structured \
+                         result. Wait for it with agents.join.",
+                        admitted.agent_id, request.profile, admitted.task_id
                     ))
                     .with_value(&serde_json::json!({
                         "agent_id": admitted.agent_id,
@@ -1573,6 +1577,19 @@ enum PreparedRequest {
     Note(crate::working_memory::NoteRequest),
 }
 
+/// Whether a child working in a view of `mode` is offered the direct tool
+/// `name`: never a background process or a signal, `patch` only in an
+/// `OVERLAY_RW` view it may change, and `exec` there or in an `EPHEMERAL` one
+/// it builds and tests in.
+fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool {
+    use oath_core::workspace::WorkspaceMode as Mode;
+    match name {
+        "patch" => mode == Mode::OverlayRw,
+        "exec" => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
+        _ => !name.starts_with("process."),
+    }
+}
+
 /// The outcome of a call that could not complete.
 fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) -> ToolOutcome {
     ToolOutcome {
@@ -1585,7 +1602,10 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         artifacts: Vec::new(),
         denied: error.is_denial(),
         approval_required: match error {
-            CapabilityError::ApprovalRequired { capability } => Some(capability.clone()),
+            CapabilityError::ApprovalRequired {
+                capability,
+                workspace_id,
+            } => Some((capability.clone(), *workspace_id)),
             _ => None,
         },
         value: None,
@@ -1757,6 +1777,45 @@ mod tests {
                 "task.update"
             ]
         );
+    }
+
+    #[test]
+    fn a_child_is_offered_what_its_views_mode_allows_and_never_a_background_process() {
+        // An explorer reads, an implementer also patches and runs, a verifier
+        // also runs; none starts a background process or signals one.
+        use oath_core::workspace::WorkspaceMode as Mode;
+        let offered = |mode| -> Vec<String> {
+            ToolCatalog::descriptors()
+                .into_iter()
+                .map(|tool| tool.name)
+                .filter(|name| child_offered(mode, name))
+                .collect()
+        };
+        let reads = [
+            "inspect.file",
+            "inspect.search",
+            "artifact.read",
+            "artifact.search",
+        ];
+        for mode in [Mode::SnapshotRo, Mode::OverlayRw, Mode::Ephemeral] {
+            let names = offered(mode);
+            for read in reads {
+                assert!(
+                    names.iter().any(|n| n == read),
+                    "{mode:?} reads with {read}"
+                );
+            }
+            assert!(
+                names.iter().all(|n| !n.starts_with("process.")),
+                "{mode:?}: {names:?}"
+            );
+        }
+        assert!(!offered(Mode::SnapshotRo).contains(&"patch".to_owned()));
+        assert!(!offered(Mode::SnapshotRo).contains(&"exec".to_owned()));
+        assert!(offered(Mode::OverlayRw).contains(&"patch".to_owned()));
+        assert!(offered(Mode::OverlayRw).contains(&"exec".to_owned()));
+        assert!(!offered(Mode::Ephemeral).contains(&"patch".to_owned()));
+        assert!(offered(Mode::Ephemeral).contains(&"exec".to_owned()));
     }
 
     #[test]

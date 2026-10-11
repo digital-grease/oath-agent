@@ -355,6 +355,11 @@ pub struct LocalProcess {
     root: WorkspaceRoot,
     broker: Arc<dyn CapabilityBroker>,
     supervisor: Arc<ProcessSupervisor>,
+    /// The view `root` is, when it is a child's: its requests name the view.
+    view: Option<oath_core::ids::WorkspaceId>,
+    /// Whether that view is `EPHEMERAL`, and so mounted read-write whatever
+    /// the grants (as amended).
+    ephemeral: bool,
 }
 
 impl LocalProcess {
@@ -369,7 +374,35 @@ impl LocalProcess {
             root,
             broker,
             supervisor,
+            view: None,
+            ephemeral: false,
         }
+    }
+
+    /// The same capability over a child's view: `root` is the view's
+    /// directory, every authorization it asks for names the view, and an
+    /// `EPHEMERAL` one is mounted read-write.
+    #[must_use]
+    pub const fn in_view(mut self, view: oath_core::ids::WorkspaceId, ephemeral: bool) -> Self {
+        self.view = Some(view);
+        self.ephemeral = ephemeral;
+        self
+    }
+
+    /// `context`, naming this capability's view when it has one.
+    fn scoped(&self, context: &CapabilityContext) -> CapabilityContext {
+        match self.view {
+            Some(workspace_id) => CapabilityContext {
+                workspace_id,
+                ..*context
+            },
+            None => *context,
+        }
+    }
+
+    /// How the workspace is mounted for a process `context` runs.
+    fn access(&self, context: &CapabilityContext) -> WorkspaceAccess {
+        WorkspaceAccess::derive(self.broker.as_ref(), context).in_ephemeral_view(self.ephemeral)
     }
 
     /// The directory inside the sandbox that `cwd` names.
@@ -417,11 +450,13 @@ pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 #[async_trait]
 impl ProcessCapability for LocalProcess {
     fn authorize_exec(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
-        context.authorize_all(self.broker.as_ref(), &[exec_capability()])
+        self.scoped(context)
+            .authorize_all(self.broker.as_ref(), &[exec_capability()])
     }
 
     fn authorize_start(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
-        context.authorize_all(self.broker.as_ref(), &[spawn_background_capability()])
+        self.scoped(context)
+            .authorize_all(self.broker.as_ref(), &[spawn_background_capability()])
     }
 
     async fn start_authorized(
@@ -432,7 +467,7 @@ impl ProcessCapability for LocalProcess {
         authorization.require(&[spawn_background_capability()])?;
         let (program, arguments) = command_of(&request.argv)?;
         let context = *authorization.context();
-        let access = WorkspaceAccess::derive(self.broker.as_ref(), &context);
+        let access = self.access(&context);
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
         let process_id = self
             .supervisor
@@ -462,7 +497,8 @@ impl ProcessCapability for LocalProcess {
         context: &CapabilityContext,
         control: &ProcessControl,
     ) -> CapabilityResult<Authorization> {
-        context.authorize_all(self.broker.as_ref(), &[control.capability()])
+        self.scoped(context)
+            .authorize_all(self.broker.as_ref(), &[control.capability()])
     }
 
     async fn control_authorized(
@@ -557,10 +593,7 @@ impl ProcessCapability for LocalProcess {
 
     fn python_access(&self, authorization: &Authorization) -> CapabilityResult<WorkspaceAccess> {
         authorization.require(&[exec_capability()])?;
-        Ok(WorkspaceAccess::derive(
-            self.broker.as_ref(),
-            authorization.context(),
-        ))
+        Ok(self.access(authorization.context()))
     }
 
     async fn exec_authorized(
@@ -579,7 +612,7 @@ impl ProcessCapability for LocalProcess {
         }
 
         let context = *authorization.context();
-        let access = WorkspaceAccess::derive(self.broker.as_ref(), &context);
+        let access = self.access(&context);
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
 
         let supervised = self

@@ -31,6 +31,8 @@ use oath_core::capability::{
 use oath_core::event::{CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{AgentId, GrantId, PrincipalId, TaskId, WorkspaceId};
 use oath_core::time::Timestamp;
+use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
+use oath_execution::delegation::view_only;
 use oath_execution::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, ChildGrantRequest, GrantDelegator,
     derive_child_grant, may_delegate_lifetime,
@@ -157,6 +159,47 @@ impl Universe {
     }
 
     fn request(&self, parent: &CapabilityGrant, rng: &mut Rng) -> ChildGrantRequest {
+        let mut request = self.plain_request(parent, rng);
+        // Mostly, a child is given what writes or runs over a view of its
+        // parent's workspace, as a host gives it; sometimes over a view of
+        // another workspace, owned by someone else, or ended, and sometimes
+        // over no view at all, to test the refusals.
+        if rng.chance(4) {
+            return request;
+        }
+        let parent_workspace = match parent.resource_scope {
+            ResourceScope::Workspace { workspace_id } if !rng.chance(6) => workspace_id,
+            _ => self.workspaces[usize::from(rng.chance(2))],
+        };
+        let view = Workspace {
+            id: WorkspaceId::generate(),
+            backend: WorkspaceBackendKind::Copy,
+            host_path: None,
+            base_ref: None,
+            base_manifest_artifact_id: None,
+            parent_workspace_id: Some(parent_workspace),
+            mode: WorkspaceMode::OverlayRw,
+            owner_agent_id: Some(if rng.chance(8) {
+                AgentId::generate()
+            } else {
+                request.child_agent_id
+            }),
+            status: if rng.chance(8) {
+                WorkspaceStatus::Discarded
+            } else {
+                WorkspaceStatus::Ready
+            },
+            created_at: at(0),
+            ended_at: None,
+        };
+        request.resource_scope = ResourceScope::Workspace {
+            workspace_id: view.id,
+        };
+        request.view = Some(view);
+        request
+    }
+
+    fn plain_request(&self, parent: &CapabilityGrant, rng: &mut Rng) -> ChildGrantRequest {
         ChildGrantRequest {
             child_agent_id: AgentId::generate(),
             // Mostly the parent's own capability and scope, sometimes another:
@@ -172,6 +215,7 @@ impl Universe {
             } else {
                 parent.resource_scope.clone()
             },
+            view: None,
             // Mostly a lifetime the parent may delegate, sometimes any: a
             // generator drawing uniformly would be refused nearly every time
             // and prove little about the derivations that succeed.
@@ -233,9 +277,35 @@ fn check_derivation(
     request: &ChildGrantRequest,
     child: &CapabilityGrant,
 ) {
-    // Scope: the parent's capability, over a resource the parent covers.
+    // Scope: the parent's capability, over a resource the parent covers: the
+    // parent's own, or a ready view of the parent's workspace owned by the
+    // child. What writes or runs is never delegated over the parent's workspace
+    // itself (`VIEW_ONLY`).
     assert_eq!(child.capability, parent.capability);
-    assert_eq!(child.resource_scope, parent.resource_scope);
+    match &request.view {
+        Some(view) => {
+            assert_eq!(
+                child.resource_scope,
+                ResourceScope::Workspace {
+                    workspace_id: view.id
+                }
+            );
+            let ResourceScope::Workspace { workspace_id } = parent.resource_scope else {
+                panic!("a view was delegated from a grant over no workspace");
+            };
+            assert_eq!(view.parent_workspace_id, Some(workspace_id));
+            assert_eq!(view.owner_agent_id, Some(request.child_agent_id));
+            assert_eq!(view.status, WorkspaceStatus::Ready);
+        }
+        None => {
+            assert_eq!(child.resource_scope, parent.resource_scope);
+            assert!(
+                !view_only(&child.capability),
+                "{} was delegated over a workspace rather than a view",
+                child.capability
+            );
+        }
+    }
     assert_eq!(child.principal_id, parent.principal_id);
     assert_eq!(child.parent_grant_id, Some(parent.id));
     assert_eq!(
@@ -339,6 +409,7 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         child_agent_id: AgentId::generate(),
         capability: parent.capability.clone(),
         resource_scope: parent.resource_scope.clone(),
+        view: None,
         lifetime: GrantLifetime::Task,
         constraints: GrantConstraints::default(),
         expires_at: None,
@@ -413,7 +484,7 @@ impl StoredTree {
 
 fn delegable_ceiling() -> CapabilityCeiling {
     CapabilityCeiling {
-        allowed: vec!["filesystem.write".parse().unwrap()],
+        allowed: vec!["filesystem.read".parse().unwrap()],
         delegation: DelegationPolicy {
             allowed: true,
             max_depth: 8,
@@ -425,7 +496,7 @@ fn delegable_ceiling() -> CapabilityCeiling {
 /// session-lifetime descendants beneath it, all committed.
 fn stored_tree(w: &World, rng: &mut Rng, leaf: GrantLifetime) -> StoredTree {
     let mut root = w.grant(
-        "filesystem.write",
+        "filesystem.read",
         GrantLifetime::Session,
         GrantIssuer::Policy {
             rule_id: w.ids.next_id(),
@@ -455,6 +526,7 @@ fn stored_tree(w: &World, rng: &mut Rng, leaf: GrantLifetime) -> StoredTree {
                             child_agent_id: w.child_of(holder(parent)),
                             capability: parent.capability.clone(),
                             resource_scope: parent.resource_scope.clone(),
+                            view: None,
                             lifetime: if last { leaf } else { GrantLifetime::Session },
                             constraints: GrantConstraints::default(),
                             expires_at: None,
@@ -486,7 +558,7 @@ fn holder(grant: &CapabilityGrant) -> AgentId {
 fn request_by(w: &World, agent_id: AgentId) -> CapabilityRequest {
     CapabilityRequest {
         agent_id,
-        ..w.request("filesystem.write")
+        ..w.request("filesystem.read")
     }
 }
 
@@ -546,7 +618,7 @@ fn a_denying_rule_overrides_every_grant_in_a_tree() {
         let w = World::new();
         let tree = stored_tree(&w, &mut rng, GrantLifetime::Session);
         w.rule(
-            "filesystem.write",
+            "filesystem.read",
             PolicyLayer::SessionOverride,
             PolicyEffect::Deny,
             true,
@@ -599,7 +671,7 @@ fn a_grant_passes_only_to_its_holders_own_child() {
     use oath_execution::delegation::DelegationError;
     let w = World::new();
     let mut root = w.grant(
-        "filesystem.write",
+        "filesystem.read",
         GrantLifetime::Session,
         GrantIssuer::Policy {
             rule_id: w.ids.next_id(),
@@ -619,6 +691,7 @@ fn a_grant_passes_only_to_its_holders_own_child() {
         child_agent_id,
         capability: root.capability.clone(),
         resource_scope: root.resource_scope.clone(),
+        view: None,
         lifetime: GrantLifetime::Session,
         constraints: GrantConstraints::default(),
         expires_at: None,

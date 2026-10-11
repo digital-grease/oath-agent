@@ -1277,7 +1277,7 @@ fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the
         )
         .unwrap_err();
     assert!(
-        matches!(&error, CapabilityError::ApprovalRequired { capability } if capability.to_string() == "filesystem.delete"),
+        matches!(&error, CapabilityError::ApprovalRequired { capability, .. } if capability.to_string() == "filesystem.delete"),
         "{error}"
     );
     assert_eq!(

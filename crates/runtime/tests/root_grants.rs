@@ -119,6 +119,8 @@ async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
         );
         assert_eq!(g.lifetime, GrantLifetime::Session);
         assert!(matches!(g.resource_scope, ResourceScope::Workspace { .. }));
+        // Read capabilities, every filesystem mutation and `exec`, which the
+        // derivation lets pass only over a child's own view.
         let read = matches!(
             g.capability.to_string().as_str(),
             "filesystem.read"
@@ -127,6 +129,11 @@ async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
                 | "history.read"
                 | "memory.propose"
                 | "memory.note"
+                | "filesystem.create"
+                | "filesystem.write"
+                | "filesystem.delete"
+                | "filesystem.rename"
+                | "process.exec"
         );
         assert_eq!(
             g.delegation_policy,
