@@ -1319,6 +1319,13 @@ impl AgentHost {
             for open in &result.unresolved {
                 text.push_str(&format!("  unresolved: {open}\n"));
             }
+            // An implementer's change set: what it changed, waiting to be
+            // verified before it can be published.
+            for changeset in &result.changesets {
+                text.push_str(&format!(
+                    "  change set: {changeset}, not yet verified or published\n"
+                ));
+            }
             text.push_str(&format!(
                 "  whole result: artifact {}; read it with artifact.read\n",
                 result.artifact_id
@@ -1328,6 +1335,7 @@ impl AgentHost {
                 "result_id": result.id,
                 "status": result.status,
                 "artifact_id": result.artifact_id,
+                "changesets": result.changesets,
             }));
         }
         Ok((text, serde_json::Value::Array(values)))
@@ -1539,6 +1547,21 @@ impl AgentHost {
             })
             .collect();
 
+        // The change set an implementer's completion made of its overlay:
+        // committed with that completion, so it is in the child's own record
+        // whether the child ended then or at a host's next start.
+        let changesets: Vec<oath_core::ids::ChangeSetId> = mine
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ChangeSetCreated(created)
+                    if Some(created.source_workspace_id) == child.workspace_id =>
+                {
+                    Some(created.changeset_id)
+                }
+                _ => None,
+            })
+            .collect();
+
         let result_id: oath_core::ids::AgentResultId = self.writer.ids().next();
         let mut whole = serde_json::json!({
             "id": result_id,
@@ -1549,6 +1572,7 @@ impl AgentHost {
             "findings": findings,
             "evidence": evidence,
             "artifacts": artifacts,
+            "changesets": changesets,
             "unresolved": unresolved,
             "memory_proposals": memory_proposals,
             "usage": usage,
@@ -1575,7 +1599,7 @@ impl AgentHost {
             findings,
             evidence,
             artifacts,
-            changesets: Vec::new(),
+            changesets,
             unresolved,
             memory_proposals,
             usage,

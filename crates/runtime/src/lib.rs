@@ -58,7 +58,8 @@
 //! from its parent's turn, grants derived from its parent's delegable ones and a
 //! view its profile's mode decides, and composes its result when it ends. An
 //! `implementer@1` writes and runs in its own overlay, with what writes or runs
-//! delegated over that view alone. [`grants`] stores the root's grants, which a
+//! delegated over that view alone, and its task's completion makes the overlay into
+//! a change set, committed with it. [`grants`] stores the root's grants, which a
 //! child's derive from. [`session`] runs a child while its parent waits on
 //! `agents.join`, resumes a child's approval waits, cancels the tree, and ends as
 //! `LOST` at host start a child its host stopped running. [`situation`] narrows
@@ -68,8 +69,8 @@
 //! # What is deliberately absent
 //!
 //! * **More than one child at a time, and the rest of orchestration.** One
-//!   child runs at a time, only while its parent waits, at depth one; an
-//!   implementer's change set, verification, publishing, concurrent
+//!   child runs at a time, only while its parent waits, at depth one;
+//!   verification, publishing, concurrent
 //!   children, messages and what a delegation hands on are the rest, and retained
 //!   specialists have no milestone yet.
 //! * **A scheduler.** The design owns admission across sessions and concurrency.

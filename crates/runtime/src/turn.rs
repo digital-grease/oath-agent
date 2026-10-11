@@ -2398,31 +2398,98 @@ impl TurnRunner<'_> {
             return Ok(false);
         }
 
+        // An implementer's completion makes its overlay into a change set,
+        // committed with the completion, so a child never completes without
+        // its change set and no change set is made from a view already ended. A
+        // finalization that refuses refuses the completion, naming why, and the
+        // child may fix it and complete again.
+        let mut batch = Vec::new();
+        let mut made = None;
+        if next.status == TaskStatus::Completed
+            && progress.state.status != TaskStatus::Completed
+            && let Some((workspaces, view)) = self.catalog.overlay()
+        {
+            match workspaces.prepare_changeset(*view, Vec::new()) {
+                Ok(None) => {}
+                Ok(Some(changeset)) => {
+                    let by = oath_execution::isolation::Attribution {
+                        principal_id: handle.principal_id,
+                        session_id: Some(handle.session_id),
+                        task_id: Some(progress.task.id),
+                        agent_id: Some(handle.agent_id),
+                    };
+                    let (event, mutations) =
+                        workspaces.changeset_created(&changeset, &by, Some(progress.last_event));
+                    batch.push((event, mutations));
+                    made = Some(changeset);
+                }
+                Err(oath_execution::isolation::WorkspaceError::Unpublishable { reason }) => {
+                    progress.observations.push(situation::observation_fragment(
+                        "task.update",
+                        &format!(
+                            "the task-state proposal was rejected: what you changed cannot be \
+                             made into a change set ({reason}); remove it and propose COMPLETED \
+                             again"
+                        ),
+                    ));
+                    return Ok(true);
+                }
+                Err(error) => {
+                    return Err(StopReason::Host(RuntimeError::Refused(format!(
+                        "the child's change set could not be made: {error}"
+                    ))));
+                }
+            }
+        }
+
         let expected_version = progress.state.version;
-        progress.last_event = self
-            .commit(
-                NewEvent::builder(
-                    StreamRef::task(progress.task.id),
-                    self.clock.now(),
-                    DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
-                        task_id: next.task_id,
-                        status: next.status,
-                        version: next.version,
-                        changed: changed.clone(),
-                    }),
-                )
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .caused_by(progress.last_event),
-                vec![StateMutation::ReplaceTaskState {
-                    state: Box::new(next.clone()),
-                    expected_version,
-                }],
-            )?
-            .id;
+        batch.push((
+            NewEvent::builder(
+                StreamRef::task(progress.task.id),
+                self.clock.now(),
+                DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                    task_id: next.task_id,
+                    status: next.status,
+                    version: next.version,
+                    changed: changed.clone(),
+                }),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .turn(turn_id)
+            .task(progress.task.id)
+            .agent(handle.agent_id)
+            .caused_by(progress.last_event)
+            .build(),
+            vec![StateMutation::ReplaceTaskState {
+                state: Box::new(next.clone()),
+                expected_version,
+            }],
+        ));
+        let recorded = self
+            .writer
+            .commit_all(batch)
+            .map_err(|e| StopReason::Host(e.into()))?;
+        progress.last_event = recorded.last().map(|e| e.id).unwrap_or(progress.last_event);
+        if let Some(changeset) = made {
+            progress.observations.push(situation::observation_fragment(
+                "task.update",
+                &format!(
+                    "your changes were recorded as change set {} ({} file(s){}); it is \
+                     published only once a verifier passes it",
+                    changeset.id,
+                    changeset.file_changes.len(),
+                    if changeset.excluded_paths.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", {} path(s) Git ignores left out",
+                            changeset.excluded_paths.len()
+                        )
+                    }
+                ),
+            ));
+        }
 
         progress.observations.push(situation::observation_fragment(
             "task.update",

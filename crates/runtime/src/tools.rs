@@ -153,6 +153,13 @@ pub struct ToolCatalog {
     /// an `EPHEMERAL` one. The broker refuses what its grants do not cover
     /// whatever is offered; offering more would only invite a refusal.
     child: Option<oath_core::workspace::WorkspaceMode>,
+    /// The overlay an implementer works in and the service that makes its
+    /// change set, when this is an implementer's catalogue: its task's
+    /// completion finalizes the overlay.
+    overlay: Option<(
+        Arc<oath_execution::isolation::WorkspaceService>,
+        oath_core::ids::WorkspaceId,
+    )>,
     /// Working memory's authority and its host.
     notes: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -184,7 +191,32 @@ impl ToolCatalog {
             notes: None,
             agents: None,
             child: None,
+            overlay: None,
         }
+    }
+
+    /// The same catalogue, for an implementer whose task's completion makes
+    /// its overlay `view` into a change set with `workspaces`.
+    #[must_use]
+    pub fn with_overlay(
+        mut self,
+        workspaces: Arc<oath_execution::isolation::WorkspaceService>,
+        view: oath_core::ids::WorkspaceId,
+    ) -> Self {
+        self.overlay = Some((workspaces, view));
+        self
+    }
+
+    /// The overlay this catalogue's agent works in, if it is an
+    /// implementer's.
+    #[must_use]
+    pub fn overlay(
+        &self,
+    ) -> Option<&(
+        Arc<oath_execution::isolation::WorkspaceService>,
+        oath_core::ids::WorkspaceId,
+    )> {
+        self.overlay.as_ref()
     }
 
     /// The same catalogue, for a child working in a view of `mode`.

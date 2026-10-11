@@ -449,3 +449,292 @@ async fn a_projects_deny_reaches_a_childs_writes_in_its_view() {
         .expect_err("the project denies creating files");
     assert!(refused.contains("PolicyDenied"), "{refused}");
 }
+
+// ── An implementer's change set ─────────────────────────
+
+/// An answer that delivers a result and, in the same answer, completes the
+/// child's task at the version it saw.
+fn complete(task_id: oath_core::ids::TaskId, version: u64) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [
+            { "kind": "STRUCTURED_OUTPUT", "value": {
+                "summary": "notes added", "findings": [], "unresolved": [] } },
+            { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+              "arguments": serde_json::json!({ "task_id": task_id.to_string(),
+                                               "expected_task_state_version": version,
+                                               "status": "COMPLETED" }).to_string() }
+        ]
+    })
+}
+
+/// Run one prompt over the script `turns` builds from the child's task
+/// identifier, after a first run in a throwaway lab finds it: identifiers are
+/// seeded, so the second run admits the same task.
+async fn run_with_task(
+    prepare: impl Fn(&Lab),
+    turns: impl Fn(oath_core::ids::TaskId) -> Vec<serde_json::Value>,
+) -> (Lab, SessionId) {
+    let placeholder: oath_core::ids::TaskId =
+        "task_00000000-0000-7000-8000-000000000000".parse().unwrap();
+    let probe = Lab::new();
+    prepare(&probe);
+    let host = probe.host(&turns(placeholder));
+    let session_id = host.create_session("write notes").await.unwrap();
+    let _ = host
+        .prompt(session_id, "add notes", Cancellation::new())
+        .await;
+    let child_task = probe.only_child(session_id).task_id;
+
+    let lab = Lab::new();
+    prepare(&lab);
+    let session_id = run(&lab, &turns(child_task)).await;
+    assert_eq!(lab.only_child(session_id).task_id, child_task);
+    (lab, session_id)
+}
+
+fn result_of(lab: &Lab, child: AgentId) -> oath_core::agent::AgentResult {
+    agent::result_for_agent(&lab.db.reader().unwrap(), child)
+        .unwrap()
+        .expect("the child has a result")
+}
+
+fn changeset(
+    lab: &Lab,
+    id: oath_core::ids::ChangeSetId,
+) -> oath_core::workspace::WorkspaceChangeSet {
+    oath_store::repository::changeset::get(&lab.db.reader().unwrap(), id)
+        .unwrap()
+        .expect("the change set is stored")
+}
+
+// An implementer's completion makes its overlay into a change set whose target
+// is the workspace its view was made from, committed with the completion and
+// named in its result; the overlay is discarded once the child ends, and the
+// change set, its contents stored, outlives it.
+#[tokio::test]
+async fn a_completed_implementer_hands_back_its_overlay_as_a_change_set() {
+    let (lab, session_id) = run_with_task(
+        |_| {},
+        |task| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(task, 2),
+                answer("done"),
+                answer("the child made a change set"),
+            ]
+        },
+    )
+    .await;
+    let child = lab.only_child(session_id);
+    let result = result_of(&lab, child.id);
+    assert_eq!(
+        result.status,
+        oath_core::agent::AgentResultStatus::Completed
+    );
+    assert_eq!(result.changesets.len(), 1, "{result:?}");
+    let made = changeset(&lab, result.changesets[0]);
+    assert_eq!(Some(made.source_workspace_id), child.workspace_id);
+    let reader = lab.db.reader().unwrap();
+    let view = workspace::get(&reader, made.source_workspace_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(made.target_workspace_id), view.parent_workspace_id);
+    assert_eq!(made.status, oath_core::workspace::ChangeSetStatus::Created);
+    let paths: Vec<_> = made.file_changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["notes.txt"]);
+    let content = made.file_changes[0].content_artifact_id.unwrap();
+    assert_eq!(
+        lab.artifacts.get(content).unwrap(),
+        b"written by the child\n"
+    );
+
+    // The change set and the completion are one commit, before the child's end.
+    let events = lab.events(session_id);
+    let created = events
+        .iter()
+        .find(
+            |e| matches!(&e.payload, DomainEvent::ChangeSetCreated(c) if c.changeset_id == made.id),
+        )
+        .expect("changeset.created");
+    let completed = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload,
+            DomainEvent::TaskStateUpdated(u)
+                if u.task_id == child.task_id && u.status == oath_core::task::TaskStatus::Completed)
+        })
+        .expect("the completion");
+    let ended = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::AgentEnded(a) if a.agent_id == child.id))
+        .expect("agent.ended");
+    assert_eq!(created.recorded_at, completed.recorded_at, "one commit");
+    assert!(created.global_seq < completed.global_seq);
+    assert!(completed.global_seq < ended.global_seq);
+    assert_eq!(created.agent_id, Some(child.id));
+
+    // Nothing reached the workspace, and the overlay is gone.
+    assert!(!lab.workspace_path("notes.txt").exists());
+    assert!(view.status.is_terminal(), "{:?}", view.status);
+    let joined = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(c) if e.agent_id == Some(lab.root(session_id)) => {
+                match &c.observation {
+                    ContentRef::Inline { text, .. } => Some(text.clone()),
+                    ContentRef::Artifact { .. } => None,
+                }
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(joined.contains(&made.id.to_string()), "{joined}");
+}
+
+// An overlay with no changes yields no change set.
+#[tokio::test]
+async fn an_implementer_that_changed_nothing_hands_back_no_change_set() {
+    let (lab, session_id) = run_with_task(
+        |_| {},
+        |task| {
+            vec![
+                delegate("implementer"),
+                join(),
+                complete(task, 2),
+                answer("done"),
+                answer("nothing changed"),
+            ]
+        },
+    )
+    .await;
+    let child = lab.only_child(session_id);
+    let result = result_of(&lab, child.id);
+    assert_eq!(
+        result.status,
+        oath_core::agent::AgentResultStatus::Completed
+    );
+    assert!(result.changesets.is_empty());
+    assert!(
+        !lab.events(session_id)
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::ChangeSetCreated(_)))
+    );
+}
+
+// A change that cannot be carried, here a symbolic link, refuses the
+// completion, naming it; the task stays as it was, and once the child removes
+// it, it completes with a change set that holds only its files.
+#[tokio::test]
+async fn a_link_refuses_the_completion_until_the_child_removes_it() {
+    let (lab, session_id) = run_with_task(
+        |_| {},
+        |task| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                shell("ln -s notes.txt pointer"),
+                complete(task, 2),
+                shell("rm pointer"),
+                complete(task, 3),
+                answer("done"),
+                answer("the child completed on its second try"),
+            ]
+        },
+    )
+    .await;
+    let child = lab.only_child(session_id);
+    let events = lab.events(session_id);
+    let completions = events
+        .iter()
+        .filter(|e| {
+            matches!(&e.payload,
+            DomainEvent::TaskStateUpdated(u)
+                if u.task_id == child.task_id && u.status == oath_core::task::TaskStatus::Completed)
+        })
+        .count();
+    assert_eq!(completions, 1, "the first completion was refused");
+    let result = result_of(&lab, child.id);
+    assert_eq!(
+        result.status,
+        oath_core::agent::AgentResultStatus::Completed
+    );
+    assert_eq!(result.changesets.len(), 1);
+    let made = changeset(&lab, result.changesets[0]);
+    let paths: Vec<_> = made.file_changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["notes.txt"]);
+}
+
+/// Make the lab's workspace a Git repository with one commit that ignores
+/// `target/`.
+fn git_repository(lab: &Lab) {
+    let root = lab.workspace_path("");
+    std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(&args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+// In a view made from a Git worktree, what the root's ignore rules ignore and
+// its base did not hold is left out of the change set and listed, links among
+// it included, so a build's output is neither carried nor a reason to refuse.
+#[tokio::test]
+async fn what_git_ignores_is_left_out_of_an_implementers_change_set_and_listed() {
+    let (lab, session_id) = run_with_task(git_repository, |task| {
+        vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            shell("mkdir -p target && echo built > target/app && ln -s app target/current"),
+            complete(task, 2),
+            answer("done"),
+            answer("the build output stayed out"),
+        ]
+    })
+    .await;
+    let child = lab.only_child(session_id);
+    let reader = lab.db.reader().unwrap();
+    let view = workspace::get(&reader, child.workspace_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.backend,
+        oath_core::workspace::WorkspaceBackendKind::GitWorktree,
+        "this host has Git, so the view is a worktree"
+    );
+    let result = result_of(&lab, child.id);
+    assert_eq!(result.changesets.len(), 1, "{result:?}");
+    let made = changeset(&lab, result.changesets[0]);
+    let paths: Vec<_> = made.file_changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["notes.txt"]);
+    assert_eq!(
+        made.excluded_paths,
+        vec!["target/app".to_owned(), "target/current".to_owned()]
+    );
+}

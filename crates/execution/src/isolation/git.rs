@@ -20,9 +20,11 @@
 //! - never looks above the root for a repository. A root whose `.git` is empty
 //!   or missing is not its parent's repository, and a root whose repository's
 //!   top level is anywhere else is not given a worktree at all;
-//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree` and
-//!   `cat-file --batch`, none of which applies a filter, runs a hook once hooks
-//!   are pointed nowhere, or starts a pager.
+//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree`,
+//!   `cat-file --batch` and `check-ignore`, none of which applies a filter,
+//!   runs a hook once hooks are pointed nowhere, or starts a pager.
+//!   `check-ignore` reads the view's own ignore files and the repository's
+//!   `info/exclude`, and no excludes file the configuration names.
 //!
 //! A view's worktree registration is removed by this module, exactly: the
 //! registration the view's own `.git` pointer names, and only when that
@@ -304,6 +306,70 @@ impl Git {
             std::os::unix::fs::symlink(link, &target)?;
         }
         Ok(())
+    }
+
+    /// Which of `paths`, relative to the worktree at `dir`, its ignore rules
+    /// ignore.
+    ///
+    /// Asked with `--no-index`, so the answer is the rules' alone: whether a
+    /// path is tracked is the caller's to say, from the view's base. The
+    /// rules are the view's own ignore files and the repository's
+    /// `info/exclude`; an excludes file named by configuration is not read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Failed`] if Git could not answer.
+    pub fn ignored(
+        &self,
+        dir: &Path,
+        paths: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>, GitError> {
+        const STEP: &str = "check-ignore";
+        if paths.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let mut child = self
+            .command(dir)
+            .args([
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "--no-index",
+                "--stdin",
+                "-z",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| GitError::Failed { step: STEP })?;
+        let mut stdin = child.stdin.take().ok_or(GitError::Failed { step: STEP })?;
+        let mut request = Vec::new();
+        for path in paths {
+            request.extend_from_slice(path.as_bytes());
+            request.push(0);
+        }
+        // Written from another thread, as for `cat-file`: Git answers as it
+        // reads.
+        let writer = std::thread::spawn(move || stdin.write_all(&request));
+        let mut answer = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or(GitError::Failed { step: STEP })?
+            .read_to_end(&mut answer)?;
+        let _ = writer.join();
+        let status = child.wait()?;
+        // 0: some were ignored; 1: none was; anything else is a failure.
+        if !matches!(status.code(), Some(0 | 1)) {
+            return Err(GitError::Failed { step: STEP });
+        }
+        Ok(answer
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .filter(|path| paths.contains(&path.as_str()))
+            .collect())
     }
 
     /// The content of each blob, in order, from one `cat-file --batch`.

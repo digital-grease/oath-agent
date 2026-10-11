@@ -590,6 +590,76 @@ async fn a_child_its_host_stopped_mid_turn_is_lost_and_its_parent_resumes_with_t
     assert!(seen.contains("LOST"), "{seen}");
 }
 
+// Fault injection: an implementer's task completes in the same commit as its
+// change set, and its turn then closes. A host that stops between the two
+// leaves a completed task and a turn in flight; the next host ends the child by
+// what its task says, `COMPLETED`, not `LOST`, since its work is done and
+// recorded.
+#[tokio::test]
+async fn a_child_whose_task_completed_before_its_host_stopped_is_ended_by_its_task() {
+    let lab = Lab::new();
+    let (_, session_id, child) = waiting_on_a_question(&lab, &[explore(), join(), read()]).await;
+    lab.desk()
+        .resolve(
+            lab.childs_question(child).id,
+            ApprovalResolution::AllowedOnce,
+            LOCAL_USER,
+        )
+        .unwrap();
+    let turn_id = lab.turns_of(session_id, child)[0].id;
+    let child_task = lab.only_child(session_id).task_id;
+    let reader = lab.db.reader().unwrap();
+    let state = task::get_state(&reader, child_task).unwrap().unwrap();
+    drop(reader);
+    let mut completed = state.clone();
+    completed.status = TaskStatus::Completed;
+    completed.version = state.version + 1;
+    let attributed = |payload| {
+        NewEvent::builder(StreamRef::turn(turn_id), lab.clock.now(), payload)
+            .session(session_id)
+            .task(child_task)
+            .agent(child)
+            .build()
+    };
+    // Resumed, and its task completed, by a host that then stops.
+    lab.writer
+        .commit_all(vec![
+            (
+                attributed(DomainEvent::TurnResumed(oath_core::event::TurnResumed {
+                    turn_id,
+                })),
+                vec![StateMutation::ResumeTurn { turn_id }],
+            ),
+            (
+                attributed(DomainEvent::TaskStateUpdated(
+                    oath_core::event::TaskStateUpdated {
+                        task_id: child_task,
+                        status: TaskStatus::Completed,
+                        version: completed.version,
+                        changed: state.changed_fields(&completed),
+                    },
+                )),
+                vec![StateMutation::ReplaceTaskState {
+                    state: Box::new(completed),
+                    expected_version: state.version,
+                }],
+            ),
+        ])
+        .unwrap();
+
+    let next = lab.host(&[answer("the child finished")]);
+    assert!(
+        next.recover_children().unwrap().is_empty(),
+        "a child whose task completed is not lost"
+    );
+    lab.assert_ended(child, AgentResultStatus::Completed, TaskStatus::Completed);
+    assert_eq!(
+        lab.turns_of(session_id, child)[0].status,
+        TurnStatus::Failed,
+        "the turn that was in flight is closed"
+    );
+}
+
 // `agents.cancel` ends one of the caller's children that has not run yet,
 // `CANCELLED` with its result and never started; it refuses an agent that is
 // not the caller's child.

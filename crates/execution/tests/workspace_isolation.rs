@@ -1464,3 +1464,125 @@ fn remove_files_under(dir: &Path) {
         }
     }
 }
+
+// A change that cannot be carried is refused naming the path, so the
+// implementer told why knows what to remove.
+#[test]
+fn a_refused_change_set_names_what_could_not_be_carried() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::os::unix::fs::symlink("README.md", dir.join("pointer")).unwrap();
+    let WorkspaceError::Unpublishable { reason } =
+        service.prepare_changeset(view.id, Vec::new()).unwrap_err()
+    else {
+        panic!("refused as unpublishable");
+    };
+    assert!(reason.contains("pointer"), "{reason}");
+}
+
+// Preparing a change set records nothing, and an overlay that changed nothing
+// yields none rather than an error.
+#[test]
+fn preparing_a_change_set_records_nothing_and_an_unchanged_overlay_yields_none() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert!(
+        service
+            .prepare_changeset(view.id, Vec::new())
+            .unwrap()
+            .is_none()
+    );
+    std::fs::write(service.directory(&view).join("README.md"), "# changed\n").unwrap();
+    let prepared = service
+        .prepare_changeset(view.id, Vec::new())
+        .unwrap()
+        .expect("a change");
+    assert!(
+        matches!(
+            service.changeset(prepared.id),
+            Err(WorkspaceError::NotFound { .. })
+        ),
+        "nothing is recorded until its event commits"
+    );
+    // A copy view has no Git to ask, so nothing is left out.
+    assert!(prepared.excluded_paths.is_empty());
+}
+
+// In a Git worktree view, what the ignore rules ignore and the base did not
+// hold is left out and listed; a file the base held is a change whatever the
+// rules say, since it is tracked; and an ignore file the implementer edits
+// counts, its edit itself a change.
+#[test]
+fn a_worktree_view_leaves_out_what_git_ignores_and_keeps_what_its_base_held() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.host.join("generated")).unwrap();
+    std::fs::write(lab.host.join("generated/kept.txt"), "tracked\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    std::fs::write(lab.host.join(".gitignore"), "target/\ngenerated/\n").unwrap();
+    git(&lab.host, &["add", ".gitignore"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(view.backend, WorkspaceBackendKind::GitWorktree);
+    let dir = service.directory(&view);
+    std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    std::fs::write(dir.join("target/debug/app"), "binary").unwrap();
+    std::os::unix::fs::symlink("app", dir.join("target/debug/current")).unwrap();
+    std::fs::write(dir.join("generated/kept.txt"), "changed\n").unwrap();
+    std::fs::write(dir.join("generated/new.txt"), "ignored\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+    std::fs::write(dir.join("scratch.log"), "kept: not ignored yet\n").unwrap();
+
+    let prepared = service
+        .prepare_changeset(view.id, Vec::new())
+        .unwrap()
+        .expect("changes");
+    let paths: Vec<_> = prepared
+        .file_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["generated/kept.txt", "scratch.log", "src/lib.rs"]
+    );
+    assert_eq!(
+        prepared.excluded_paths,
+        vec![
+            "generated/new.txt".to_owned(),
+            "target/debug/app".to_owned(),
+            "target/debug/current".to_owned(),
+        ]
+    );
+
+    // An ignore file edited in the view is read, and is itself a change.
+    std::fs::write(dir.join(".gitignore"), "target/\ngenerated/\n*.log\n").unwrap();
+    let prepared = service
+        .prepare_changeset(view.id, Vec::new())
+        .unwrap()
+        .expect("changes");
+    let paths: Vec<_> = prepared
+        .file_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![".gitignore", "generated/kept.txt", "src/lib.rs"]
+    );
+    assert!(prepared.excluded_paths.contains(&"scratch.log".to_owned()));
+}

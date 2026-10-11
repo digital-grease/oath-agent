@@ -721,7 +721,14 @@ impl InProcessSessionRuntime {
                 workspace_id: identity.workspace_id,
                 trigger_event,
             },
-            catalog: self.catalog_in_view(root, &view).for_child(view.mode),
+            catalog: {
+                let catalog = self.catalog_in_view(root, &view).for_child(view.mode);
+                if view.mode == oath_core::workspace::WorkspaceMode::OverlayRw {
+                    catalog.with_overlay(Arc::clone(workspaces), view.id)
+                } else {
+                    catalog
+                }
+            },
             limits: crate::budget::TurnLimits {
                 resources: limits,
                 max_tool_calls: limits.max_tool_calls,
@@ -1054,7 +1061,17 @@ impl InProcessSessionRuntime {
                 host.end_child(child.id, crate::agents::ChildEnd::Ran, None)?;
                 continue;
             }
+            // Its task already ended, as an implementer's does when its
+            // completion commits with its change set: the work is done and
+            // recorded, and only the turn that was saying so was in flight.
+            // It is ended by what its task says, not lost.
+            let task_ended = task_repo::get_state(&self.db.reader()?, child.task_id)?
+                .is_some_and(|state| state.status.is_terminal());
             self.end_running_turns(&identity, child.id, TurnStatus::Failed, LoopOutcome::Failed)?;
+            if task_ended {
+                host.end_child(child.id, crate::agents::ChildEnd::Ran, None)?;
+                continue;
+            }
             host.end_child(child.id, crate::agents::ChildEnd::Lost, None)?;
             tracing::warn!(child = %child.id, "a child its host stopped running is LOST");
             lost.push(child.id);

@@ -430,6 +430,55 @@ impl WorkspaceService {
         test_artifact_ids: Vec<ArtifactId>,
         by: &Attribution,
     ) -> WorkspaceResult<WorkspaceChangeSet> {
+        let changeset = self
+            .prepare_changeset(view_id, test_artifact_ids)?
+            .ok_or_else(|| WorkspaceError::Unpublishable {
+                reason: "nothing changed".to_owned(),
+            })?;
+        let (event, mutations) = self.changeset_created(&changeset, by, None);
+        self.commit(event, mutations)?;
+        Ok(changeset)
+    }
+
+    /// What `changeset` is recorded with: `changeset.created`, on the stream
+    /// of the view it was made in, and its row. For a caller that commits it
+    /// with something else, as a child's completion does.
+    #[must_use]
+    pub fn changeset_created(
+        &self,
+        changeset: &WorkspaceChangeSet,
+        by: &Attribution,
+        caused_by: Option<EventId>,
+    ) -> (NewEvent, Vec<StateMutation>) {
+        (
+            self.event(
+                StreamRef::workspace(changeset.source_workspace_id),
+                DomainEvent::ChangeSetCreated(ChangeSetCreated::from(changeset)),
+                by,
+                caused_by,
+            ),
+            vec![StateMutation::InsertChangeSet(Box::new(changeset.clone()))],
+        )
+    }
+
+    /// Make the changes in a writable view into a change set, its contents
+    /// stored and nothing recorded, or `None` when nothing changed.
+    ///
+    /// In a view made from a Git worktree, the paths its ignore rules ignore
+    /// and its base did not hold are left out and listed in `excluded_paths`:
+    /// build output is not a change, and a path the base held is tracked
+    /// whatever the rules say. A copy view has no Git to ask, and keeps every
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// As [`WorkspaceService::finalize`], except that nothing changing is not
+    /// an error.
+    pub fn prepare_changeset(
+        &self,
+        view_id: WorkspaceId,
+        test_artifact_ids: Vec<ArtifactId>,
+    ) -> WorkspaceResult<Option<WorkspaceChangeSet>> {
         let view = self.live(view_id)?;
         if view.mode == WorkspaceMode::SnapshotRo {
             return Err(refused(
@@ -448,12 +497,24 @@ impl WorkspaceService {
         let parent = self.get(parent_id)?;
         let base = self.base_manifest(&view)?;
         let dir = self.directory(&view);
-        let current = manifest::scan(&dir)?;
+        let mut current = manifest::scan(&dir)?;
+        let excluded = self.leave_out_ignored(&view, &dir, &base, &mut current)?;
         if current.others != base.others {
+            let paths: Vec<&String> = current
+                .others
+                .symmetric_difference(&base.others)
+                .take(ChangeSetConflicted::LISTED_PATHS)
+                .collect();
             return Err(WorkspaceError::Unpublishable {
-                reason: "a change involves something that is not a regular file, such as a \
-                         symbolic link"
-                    .to_owned(),
+                reason: format!(
+                    "a change involves something that is not a regular file, such as a \
+                     symbolic link, or is under .git or .oath: {}",
+                    paths
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             });
         }
 
@@ -505,9 +566,7 @@ impl WorkspaceService {
             afters.push(after_bytes);
         }
         if changes.is_empty() {
-            return Err(WorkspaceError::Unpublishable {
-                reason: "nothing changed".to_owned(),
-            });
+            return Ok(None);
         }
         let inputs: Vec<diff::DiffInput<'_>> = changes
             .iter()
@@ -535,22 +594,46 @@ impl WorkspaceService {
             diff_artifact_id,
             test_artifact_ids,
             status: ChangeSetStatus::Created,
-            // Nothing is left out yet: leaving out what Git ignores
-            // arrives with an implementer's change set.
             reviewed_revision: None,
-            excluded_paths: Vec::new(),
+            excluded_paths: excluded,
             created_at: self.clock.now(),
         };
-        self.commit(
-            self.event(
-                StreamRef::workspace(view.id),
-                DomainEvent::ChangeSetCreated(ChangeSetCreated::from(&changeset)),
-                by,
-                None,
-            ),
-            vec![StateMutation::InsertChangeSet(Box::new(changeset.clone()))],
-        )?;
-        Ok(changeset)
+        Ok(Some(changeset))
+    }
+
+    /// Remove from `current` the paths a Git worktree view's ignore rules
+    /// ignore and its base did not hold, and return them sorted. Nothing for a
+    /// copy view, or on a host without Git.
+    fn leave_out_ignored(
+        &self,
+        view: &Workspace,
+        dir: &Path,
+        base: &oath_core::workspace::WorkspaceManifest,
+        current: &mut oath_core::workspace::WorkspaceManifest,
+    ) -> WorkspaceResult<Vec<String>> {
+        let (WorkspaceBackendKind::GitWorktree, Some(git)) = (view.backend, &self.git) else {
+            return Ok(Vec::new());
+        };
+        let candidates: Vec<&str> = current
+            .files
+            .keys()
+            .filter(|path| !base.files.contains_key(*path))
+            .chain(
+                current
+                    .others
+                    .iter()
+                    .filter(|path| !base.others.contains(*path)),
+            )
+            .map(String::as_str)
+            .collect();
+        let ignored = git
+            .ignored(dir, &candidates)
+            .map_err(|e| WorkspaceError::Unpublishable {
+                reason: format!("what Git ignores could not be read: {e}"),
+            })?;
+        current.files.retain(|path, _| !ignored.contains(path));
+        current.others.retain(|path| !ignored.contains(path));
+        Ok(ignored.into_iter().collect())
     }
 
     /// One change set.
