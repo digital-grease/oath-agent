@@ -1362,6 +1362,107 @@ impl AgentHost {
         }
     }
 
+    /// The change set a caller asks to publish, if it may ask: one of its own
+    /// children made it, for the workspace the caller works in, and it is
+    /// verified for that workspace as it is now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for a change set that is
+    /// not recorded, is for another workspace, or was not made by one of the
+    /// caller's children.
+    pub fn publish_target(
+        &self,
+        context: &oath_execution::CapabilityContext,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> Result<oath_core::ids::ChangeSetId, CapabilityError> {
+        let reader = self.db.reader()?;
+        let changeset = oath_store::repository::changeset::get(&reader, changeset_id)?
+            .ok_or_else(|| refused(format!("there is no change set {changeset_id}")))?;
+        if changeset.target_workspace_id != context.workspace_id {
+            return Err(refused(format!(
+                "change set {changeset_id} is for another workspace"
+            )));
+        }
+        let made_by_a_child = workspace_repo::get(&reader, changeset.source_workspace_id)?
+            .and_then(|view| view.owner_agent_id)
+            .and_then(|owner| agent_repo::get_agent(&reader, owner).ok().flatten())
+            .is_some_and(|maker| maker.lineage.parent_agent_id == Some(context.agent_id));
+        if !made_by_a_child {
+            return Err(refused(format!(
+                "change set {changeset_id} was not made by one of this agent's children"
+            )));
+        }
+        // Checked now so that a change set that could not publish asks no
+        // one, and again when the publish runs, after any answer.
+        match self.workspaces.check_verified(changeset_id) {
+            Ok(()) => Ok(changeset_id),
+            Err(oath_execution::isolation::WorkspaceError::Refused { reason }) => {
+                Err(refused(reason))
+            }
+            Err(error) => Err(refused(format!(
+                "the change set could not be checked: {error}"
+            ))),
+        }
+    }
+
+    /// Publish a change set the caller was authorized to publish, as
+    /// verified: a conflict ends it `CONFLICTED`, naming the paths, and a
+    /// change set not verified for the target as it is now is refused, saying
+    /// which check failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for a refusal, and the
+    /// store's or workspace's error otherwise.
+    pub fn publish(
+        &self,
+        authorization: oath_execution::Authorization,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> Result<(String, serde_json::Value), CapabilityError> {
+        let operation = authorization
+            .context()
+            .operation
+            .ok_or_else(|| refused("a publish belongs to an operation"))?;
+        // `changeset.publish.started` is caused by the authorization the
+        // runtime journaled for this operation.
+        let authorized = self
+            .events
+            .read(&EventQuery::for_stream(StreamRef::operation(
+                operation.operation_id,
+            )))?
+            .into_iter()
+            .rev()
+            .find(|e| matches!(e.payload, DomainEvent::OperationAuthorized(_)))
+            .map(|e| e.id)
+            .ok_or_else(|| refused("the publish's authorization was not journaled"))?;
+        match self
+            .workspaces
+            .publish_verified(authorization, changeset_id, authorized)
+        {
+            Ok(oath_execution::isolation::PublishOutcome::Published) => Ok((
+                format!("published change set {changeset_id} into the workspace"),
+                serde_json::json!({ "changeset_id": changeset_id, "status": "PUBLISHED" }),
+            )),
+            Ok(oath_execution::isolation::PublishOutcome::Conflicted { paths }) => Ok((
+                format!(
+                    "change set {changeset_id} was not published: the workspace changed under it \
+                     at {}; it is now CONFLICTED",
+                    paths.join(", ")
+                ),
+                serde_json::json!({ "changeset_id": changeset_id, "status": "CONFLICTED",
+                                    "paths": paths }),
+            )),
+            Ok(oath_execution::isolation::PublishOutcome::Interrupted) => {
+                Err(refused("the publish was interrupted"))
+            }
+            Err(oath_execution::isolation::WorkspaceError::Refused { reason }) => {
+                Err(refused(reason))
+            }
+            Err(error) => Err(refused(format!("the publish failed: {error}"))),
+        }
+    }
+
     /// Cancel a child its parent's model asked to cancel: one admitted and not
     /// yet run ends `CANCELLED` now, with its result; one that has ended is
     /// reported as it ended.

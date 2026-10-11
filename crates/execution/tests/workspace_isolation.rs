@@ -76,16 +76,39 @@ impl Lab {
         .unwrap()
     }
 
+    /// A broker under which `target`, if any, may be published into.
+    ///
+    /// Every publish is asked about by the host's built-in rule, which no grant
+    /// the host configures answers, so the person has said "always" for the
+    /// target: the standing answer that waives the question, made the way a
+    /// person makes it.
     fn broker(&self, target: Option<WorkspaceId>) -> oath_execution::PolicyBroker {
-        let grants = target
-            .map(|id| {
-                let mut grant = self.w.host_grant("workspace.publish");
-                grant.resource_scope =
-                    oath_core::capability::ResourceScope::Workspace { workspace_id: id };
-                vec![grant]
-            })
-            .unwrap_or_default();
-        self.w.broker(grants)
+        if let Some(id) = target {
+            let desk = oath_execution::ApprovalDesk::new(
+                Arc::clone(&self.w.db),
+                Arc::clone(&self.w.writer),
+                self.w.clock.clone() as Arc<dyn Clock>,
+            );
+            let mut request = self.w.request("workspace.publish");
+            request.workspace_id = Some(id);
+            request.resource_scope =
+                oath_core::capability::ResourceScope::Workspace { workspace_id: id };
+            let asked = desk
+                .raise(
+                    &request,
+                    None,
+                    "publish into this workspace",
+                    oath_core::capability::ApprovalRisk::Unknown,
+                )
+                .unwrap();
+            desk.resolve(
+                asked.id,
+                oath_core::capability::ApprovalResolution::AllowedPolicy,
+                self.w.principal_id,
+            )
+            .unwrap();
+        }
+        self.w.broker(Vec::new())
     }
 
     /// The copy backend only, for the tests that are about publishing rather
@@ -630,7 +653,7 @@ fn publishing_needs_workspace_publish_over_the_target_and_an_operation() {
     std::fs::write(service.directory(&view).join("README.md"), "# changed\n").unwrap();
     let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
 
-    // No grant: the broker refuses.
+    // No answer yet: every publish is asked about.
     assert!(matches!(
         lab.service()
             .authorize_publish(
@@ -638,7 +661,7 @@ fn publishing_needs_workspace_publish_over_the_target_and_an_operation() {
                 &lab.context(root.id, Some(lab.operation()))
             )
             .unwrap_err(),
-        CapabilityError::Denied { .. }
+        CapabilityError::ApprovalRequired { .. }
     ));
     // Authorized, but for no operation.
     let granted = lab.service_for(Some(root.id)).without_git();

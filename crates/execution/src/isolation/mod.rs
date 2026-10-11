@@ -866,6 +866,57 @@ impl WorkspaceService {
         self.publish_inner(authorization, changeset_id, caused_by, None)
     }
 
+    /// Publish a change set a verifier passed, onto the target it verified: the
+    /// one way a host publishes, whoever asks. [`WorkspaceService::publish`] is
+    /// the journaled write this gates.
+    ///
+    /// Checked when the publish runs, after any approval and immediately
+    /// before the journal is written: the change set is `REVIEWED`, its
+    /// latest verdict is a pass, and the target's judged revision is the one
+    /// that pass pinned, so what is published is exactly what was verified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] saying which check failed, and
+    /// otherwise as for [`WorkspaceService::publish`].
+    pub fn publish_verified(
+        &self,
+        authorization: Authorization,
+        changeset_id: ChangeSetId,
+        caused_by: EventId,
+    ) -> WorkspaceResult<PublishOutcome> {
+        self.check_verified(changeset_id)?;
+        self.publish_inner(authorization, changeset_id, caused_by, None)
+    }
+
+    /// Why `changeset_id` may not be published as verified, if it may not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] naming the check that failed.
+    pub fn check_verified(&self, changeset_id: ChangeSetId) -> WorkspaceResult<()> {
+        let changeset = self.changeset(changeset_id)?;
+        if changeset.status != ChangeSetStatus::Reviewed {
+            return Err(refused(
+                "only a change set a verifier has passed is published: verify it first",
+            ));
+        }
+        let verdicts =
+            oath_store::repository::changeset::verifications(&self.db.reader()?, changeset_id)?;
+        if verdicts.last().map(|v| v.verdict) != Some(oath_core::workspace::Verdict::Pass) {
+            return Err(refused(
+                "the change set's latest verdict is a fail: a later verifier found it wanting",
+            ));
+        }
+        let now = self.judged_revision(changeset.target_workspace_id)?;
+        if changeset.reviewed_revision.as_deref() != Some(now.as_str()) {
+            return Err(refused(
+                "the workspace has changed since the change set was verified: verify it again",
+            ));
+        }
+        Ok(())
+    }
+
     /// [`WorkspaceService::publish`], stopping after `files` files with the
     /// journal left open, as a crash would leave it. For fault injection
     /// (recovery changes need it); nothing else calls it.

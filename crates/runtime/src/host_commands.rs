@@ -150,7 +150,10 @@ impl HostAuthority {
         let resource_scope = workspace_id.map_or(ResourceScope::Nothing, |workspace_id| {
             ResourceScope::Workspace { workspace_id }
         });
-        let rules = policy::list_for_capability(&reader, capability)?;
+        // With the host's built-in rules, which are evaluated as the
+        // broker evaluates them, so the explanation is the decision's own.
+        let mut rules = policy::list_for_capability(&reader, capability)?;
+        rules.extend(oath_core::capability::built_in_rules(capability));
         let evaluation = evaluate(
             &rules,
             &PolicySubject {

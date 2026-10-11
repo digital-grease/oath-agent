@@ -1,0 +1,113 @@
+//! The host's one built-in rule: every publish of a change set is asked about,
+//! at the profile layer, so a person's standing answer satisfies it, a policy
+//! file's `DENY` still denies, and a plain `ALLOW` from any file does not waive
+//! it.
+
+mod common;
+
+use common::World;
+use oath_core::capability::{
+    BUILT_IN_PUBLISH_RULE, DenialReason, PolicyEffect, PolicyLayer, built_in_rules,
+};
+use oath_execution::{AuthorizationDecision, CapabilityBroker};
+
+// With no rule stored, a publish is asked about, and only a publish.
+#[test]
+fn every_publish_is_asked_about_and_nothing_else_is() {
+    let w = World::new();
+    let broker = w.broker(Vec::new());
+    assert_eq!(
+        broker.authorize(&w.request("workspace.publish")),
+        AuthorizationDecision::ApprovalRequired
+    );
+    assert!(built_in_rules(&"filesystem.write".parse().unwrap()).is_empty());
+    let rules = built_in_rules(&"workspace.publish".parse().unwrap());
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, BUILT_IN_PUBLISH_RULE);
+    assert_eq!(rules[0].source, PolicyLayer::Profile);
+    assert!(rules[0].trusted);
+    assert_eq!(rules[0].provenance, None);
+}
+
+// A plain `ALLOW` never satisfies a `REQUIRE_APPROVAL`, whatever file it comes
+// from; the person is still asked.
+#[test]
+fn a_policy_files_allow_does_not_waive_the_question() {
+    let w = World::new();
+    w.rule(
+        "workspace.publish",
+        PolicyLayer::Workspace,
+        PolicyEffect::Allow,
+        true,
+    );
+    w.rule(
+        "workspace.publish",
+        PolicyLayer::User,
+        PolicyEffect::Allow,
+        true,
+    );
+    let broker = w.broker(Vec::new());
+    assert_eq!(
+        broker.authorize(&w.request("workspace.publish")),
+        AuthorizationDecision::ApprovalRequired
+    );
+}
+
+// A person's standing answer, "always", is a user-layer rule that records the
+// approval it came from, and it satisfies a requirement from the profile layer,
+// so the person is not asked again.
+#[test]
+fn a_persons_standing_answer_waives_the_question() {
+    use oath_core::capability::{ApprovalResolution, ApprovalRisk};
+    use oath_execution::{ApprovalDesk, ApprovalOutcome};
+    let w = World::new();
+    let broker = w.broker(Vec::new());
+    let desk = ApprovalDesk::new(
+        w.db.clone(),
+        w.writer.clone(),
+        w.clock.clone() as std::sync::Arc<dyn oath_core::time::Clock>,
+    );
+    let asked = desk
+        .raise(
+            &w.request("workspace.publish"),
+            None,
+            "changeset.publish wants to publish a change set",
+            ApprovalRisk::Unknown,
+        )
+        .unwrap();
+    let ApprovalOutcome::RuleCreated { rule } = desk
+        .resolve(asked.id, ApprovalResolution::AllowedPolicy, w.principal_id)
+        .unwrap()
+    else {
+        panic!("always creates a standing rule");
+    };
+    assert_eq!(rule.source, PolicyLayer::User);
+    for _ in 0..2 {
+        assert!(
+            matches!(
+                broker.authorize(&w.request("workspace.publish")),
+                AuthorizationDecision::Authorized { .. }
+            ),
+            "not asked again"
+        );
+    }
+}
+
+// A policy file's `DENY` denies a publish however it is asked for.
+#[test]
+fn a_policy_files_deny_denies_every_publish() {
+    let w = World::new();
+    let deny = w.rule(
+        "workspace.publish",
+        PolicyLayer::Workspace,
+        PolicyEffect::Deny,
+        false,
+    );
+    let broker = w.broker(Vec::new());
+    assert_eq!(
+        broker.authorize(&w.request("workspace.publish")),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::PolicyDenied { rule_id: deny.id }
+        }
+    );
+}

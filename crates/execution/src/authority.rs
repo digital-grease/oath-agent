@@ -190,7 +190,10 @@ impl PolicyBroker {
         request: &CapabilityRequest,
     ) -> Result<crate::policy::PolicyEvaluation, StoreError> {
         let reader = self.db.reader()?;
-        let rules = policy::list_for_capability(&reader, &request.capability)?;
+        // The stored rules, and the one the host holds without storing:
+        // every publish is asked about.
+        let mut rules = policy::list_for_capability(&reader, &request.capability)?;
+        rules.extend(oath_core::capability::built_in_rules(&request.capability));
         let workspace_id = request
             .workspace_id
             .map(|id| crate::denial::root_workspace(&self.db, id))

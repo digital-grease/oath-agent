@@ -406,6 +406,19 @@ impl ToolCatalog {
                 }),
             },
             ToolDescriptor {
+                name: "changeset.publish".into(),
+                description: "Publish a change set one of your children made into your workspace. \
+                          Only a change set a verifier has passed, for the workspace as it is now, \
+                          publishes; the person is asked first unless they have said always. A \
+                          change set the workspace has moved under ends CONFLICTED, naming the \
+                          paths."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["changeset_id"], "additionalProperties": false,
+                    "properties": { "changeset_id": { "type": "string" } }
+                }),
+            },
+            ToolDescriptor {
                 name: "agents.cancel".into(),
                 description: "Cancel one of your children that has not run yet. It ends with a \
                           CANCELLED result, which agents.join returns."
@@ -995,6 +1008,21 @@ impl ToolCatalog {
                     detail: "this agent has no children to join".to_owned(),
                 }),
             },
+            "changeset.publish" => match &self.agents {
+                Some((capability, host)) => {
+                    parse::<PublishRequest>(&call.arguments).and_then(|request| {
+                        // The change set is checked first, so a request for
+                        // one the caller may not publish asks no one.
+                        let target = host.publish_target(context, request.changeset_id)?;
+                        let authorization = capability.authorize_publish(context)?;
+                        Ok((authorization, PreparedRequest::Publish(target)))
+                    })
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "only an agent that delegates publishes its children's change sets"
+                        .to_owned(),
+                }),
+            },
             "agents.cancel" => match &self.agents {
                 Some((capability, host)) => parse::<crate::agents::CancelRequest>(&call.arguments)
                     .and_then(|request| {
@@ -1377,6 +1405,16 @@ impl ToolCatalog {
                     detail: "this host keeps no working memory".to_owned(),
                 }),
             },
+            PreparedRequest::Publish(changeset_id) => match &self.agents {
+                Some((_, host)) => {
+                    let (text, value) = host.publish(authorization, changeset_id)?;
+                    Ok(Success::text(text).with_value(&value))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "only an agent that delegates publishes its children's change sets"
+                        .to_owned(),
+                }),
+            },
             PreparedRequest::CancelChild(child) => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_cancel(&authorization)?;
@@ -1616,6 +1654,8 @@ enum PreparedRequest {
     Join(Vec<oath_core::ids::AgentId>),
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
+    /// `changeset.publish`, of a change set the caller's child made.
+    Publish(oath_core::ids::ChangeSetId),
     /// `memory.note`, in the caller's own working memory.
     Note(crate::working_memory::NoteRequest),
 }
@@ -1631,6 +1671,13 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
         "exec" => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
         _ => !name.starts_with("process."),
     }
+}
+
+/// `changeset.publish`'s arguments.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishRequest {
+    changeset_id: oath_core::ids::ChangeSetId,
 }
 
 /// The outcome of a call that could not complete.
@@ -1728,8 +1775,9 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         // with a result has ended, and cancelling it again changes nothing.
         "agents.cancel" => RecoveryStrategy::ReconcileAgentRegistry,
         // A staged local mutation with content hashes to reconcile against,
-        // which is precisely what this strategy names.
-        "patch" => RecoveryStrategy::JournalReconcile,
+        // which is precisely what this strategy names; a publish has its own
+        // journal, which host start reconciles.
+        "patch" | "changeset.publish" => RecoveryStrategy::JournalReconcile,
         // Fail closed. Some commands are safe to re-run and the runtime cannot
         // tell which, so an interrupted `exec` is an ambiguous non-idempotent
         // effect blindly retrying one. The supervisor now records what it

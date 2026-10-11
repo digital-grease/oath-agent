@@ -48,6 +48,15 @@ pub trait AgentsCapability: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
     fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize `changeset.publish` for `context`: `workspace.publish` over
+    /// the workspace it names, which a change set's target must be. By default
+    /// the host's built-in rule asks the person first.
+    ///
+    /// # Errors
+    ///
+    /// The broker's refusal, or that an approval is required.
+    fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 }
 
 /// Refuse unless `authorization` covers delegating: what the runtime checks
@@ -90,5 +99,14 @@ impl AgentsCapability for BrokeredAgents {
 
     fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[cancel_capability()])
+    }
+
+    fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(
+            self.broker.as_ref(),
+            &["workspace.publish"
+                .parse()
+                .expect("workspace.publish is a valid capability")],
+        )
     }
 }

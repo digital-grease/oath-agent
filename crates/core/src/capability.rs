@@ -306,6 +306,44 @@ pub const HOST_CONFIGURATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::
     0x6f61_7468_0000_4000_8000_686f_7374_0001,
 ));
 
+/// The identity of the one rule the host holds without storing it: every
+/// publish of a change set is asked about.
+///
+/// At the profile layer, weaker than user and project policy, so a person's
+/// standing answer, stored at the user layer, satisfies it, and a policy
+/// file's `DENY` still denies; a plain `ALLOW` does not waive it, as for any
+/// rule that asks. Trusted, scoped to every workspace, with no provenance, as
+/// [`HOST_CONFIGURATION_RULE`] has no stored rule behind it.
+pub const BUILT_IN_PUBLISH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7075_626c_0001,
+));
+
+/// The rules the host evaluates for `capability` without storing them:
+/// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`, and nothing else.
+#[must_use]
+pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
+    if capability.to_string() != "workspace.publish" {
+        return Vec::new();
+    }
+    vec![PolicyRule {
+        id: BUILT_IN_PUBLISH_RULE,
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::RequireApproval,
+        matcher: PolicyMatcher::Capability {
+            capability: capability.clone(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::Profile,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: crate::time::Timestamp::UNIX_EPOCH,
+        revoked_at: None,
+    }]
+}
+
 impl Default for DelegationPolicy {
     /// Non-delegable.
     fn default() -> Self {

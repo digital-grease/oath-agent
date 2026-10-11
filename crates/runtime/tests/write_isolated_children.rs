@@ -748,6 +748,7 @@ struct Named {
     implementer: oath_core::ids::TaskId,
     changeset: oath_core::ids::ChangeSetId,
     verifier: oath_core::ids::TaskId,
+    second_verifier: oath_core::ids::TaskId,
 }
 
 impl Named {
@@ -758,6 +759,7 @@ impl Named {
                 .parse()
                 .unwrap(),
             verifier: "task_00000000-0000-7000-8000-000000000001".parse().unwrap(),
+            second_verifier: "task_00000000-0000-7000-8000-000000000002".parse().unwrap(),
         }
     }
 }
@@ -776,7 +778,10 @@ fn profile_of(lab: &Lab, child: &AgentInstance) -> String {
 /// What a run named, as far as it got.
 fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
     let mut named = was;
-    for child in children(lab, session_id) {
+    let mut verifiers = 0;
+    let mut admitted = children(lab, session_id);
+    admitted.sort_by_key(|c| c.created_at);
+    for child in admitted {
         match profile_of(lab, &child).as_str() {
             "implementer" => {
                 named.implementer = child.task_id;
@@ -787,7 +792,14 @@ fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
                     named.changeset = result.changesets[0];
                 }
             }
-            "verifier" => named.verifier = child.task_id,
+            "verifier" => {
+                if verifiers == 0 {
+                    named.verifier = child.task_id;
+                } else {
+                    named.second_verifier = child.task_id;
+                }
+                verifiers += 1;
+            }
             _ => {}
         }
     }
@@ -801,6 +813,16 @@ async fn run_naming(
     prepare: impl Fn(&Lab),
     turns: impl Fn(Named) -> Vec<serde_json::Value>,
 ) -> (Lab, SessionId, Named) {
+    let (lab, session_id, named, _) = run_naming_host(prepare, turns).await;
+    (lab, session_id, named)
+}
+
+/// As [`run_naming`], keeping the host, so a session left waiting can be
+/// answered and resumed by the host whose script it is.
+async fn run_naming_host(
+    prepare: impl Fn(&Lab),
+    turns: impl Fn(Named) -> Vec<serde_json::Value>,
+) -> (Lab, SessionId, Named, InProcessSessionRuntime) {
     let mut named = Named::placeholders();
     for _ in 0..6 {
         let lab = Lab::new();
@@ -812,7 +834,7 @@ async fn run_naming(
             .await;
         let learned = named_by(&lab, session_id, named);
         if learned == named {
-            return (lab, session_id, named);
+            return (lab, session_id, named, host);
         }
         named = learned;
     }
@@ -825,7 +847,7 @@ fn delegate_verifier(changeset: oath_core::ids::ChangeSetId) -> serde_json::Valu
         serde_json::json!({ "profile": "verifier",
                             "objective": "check that notes.txt says who wrote it",
                             "inputs": [{ "kind": "CHANGESET", "id": changeset.to_string() }],
-                            "budget": { "max_calls": 6 } }),
+                            "budget": { "max_calls": 3 } }),
     )
 }
 
@@ -1124,4 +1146,208 @@ async fn a_verifier_is_not_handed_a_change_set_its_parents_children_did_not_make
         "{refused}"
     );
     assert!(children(&lab, session_id).is_empty());
+}
+
+// ── Publishing ──────────────────────────────
+
+fn publish(changeset: oath_core::ids::ChangeSetId) -> serde_json::Value {
+    call(
+        "changeset.publish",
+        serde_json::json!({ "changeset_id": changeset.to_string() }),
+    )
+}
+
+fn desk(lab: &Lab) -> oath_execution::ApprovalDesk {
+    oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    )
+}
+
+/// The root's failed calls' errors, in order.
+fn root_failures(lab: &Lab, session_id: SessionId) -> Vec<String> {
+    let root = lab.root(session_id);
+    lab.events(session_id)
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) if e.agent_id == Some(root) => Some(f.error.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// A parent asks to publish a verified change set with `changeset.publish`; the
+// host's built-in rule asks the person, the parent's turn waits, and once the
+// person answers the publish writes the change set into the workspace and it is
+// PUBLISHED.
+#[tokio::test]
+async fn a_verified_change_set_publishes_once_the_person_approves() {
+    let (lab, session_id, named, host) = run_naming_host(
+        |_| {},
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.push(publish(named.changeset));
+            turns.push(answer("published"));
+            turns
+        },
+    )
+    .await;
+    assert!(
+        !lab.workspace_path("notes.txt").exists(),
+        "not before the person answers"
+    );
+    let reader = lab.db.reader().unwrap();
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let asked = oath_store::repository::approval::list_for_task(&reader, root_task).unwrap();
+    assert_eq!(asked.len(), 1, "the person is asked");
+    assert_eq!(asked[0].capability.to_string(), "workspace.publish");
+    drop(reader);
+
+    desk(&lab)
+        .resolve(
+            asked[0].id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            oath_core::principal::LOCAL_USER,
+        )
+        .unwrap();
+    let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.assistant_message.as_deref(), Some("published"));
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace_path("notes.txt")).unwrap(),
+        "written by the child\n"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Published
+    );
+    let said = lab
+        .outcome(session_id, lab.root(session_id), "changeset.publish")
+        .expect("the publish completed");
+    assert!(said.contains("published change set"), "{said}");
+}
+
+// A change set no verifier has passed is refused, and the person is not asked
+// about a publish that could not happen.
+#[tokio::test]
+async fn an_unverified_change_set_is_refused_without_asking_anyone() {
+    let (lab, session_id, named, _host) = run_naming_host(
+        |_| {},
+        |named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                publish(named.changeset),
+                answer("not published"),
+            ]
+        },
+    )
+    .await;
+    let failures = root_failures(&lab, session_id);
+    assert!(
+        failures.iter().any(|f| f.contains("verify it first")),
+        "{failures:?}"
+    );
+    let reader = lab.db.reader().unwrap();
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    assert!(
+        oath_store::repository::approval::list_for_task(&reader, root_task)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Created
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+}
+
+// A pass is pinned to the workspace as it was verified; once the workspace has
+// changed, the publish is refused saying to verify again.
+#[tokio::test]
+async fn a_change_set_verified_against_a_workspace_that_has_since_moved_is_refused() {
+    let (lab, session_id, named, _host) = run_naming_host(
+        |_| {},
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.push(call(
+                "patch",
+                serde_json::json!({
+            "path": "src/lib.rs",
+            "operations": [{ "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                             "content": "pub fn add_moved() {}" }] }),
+            ));
+            turns.push(publish(named.changeset));
+            turns.push(answer("not published"));
+            turns
+        },
+    )
+    .await;
+    let failures = root_failures(&lab, session_id);
+    assert!(
+        failures.iter().any(|f| f.contains("verify it again")),
+        "{failures:?}"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Reviewed
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+}
+
+// A change set whose latest verdict is a fail is not published, even after an
+// earlier pass for the same workspace.
+#[tokio::test]
+async fn a_change_set_a_later_verifier_failed_is_not_published() {
+    let (lab, session_id, named, _host) = run_naming_host(
+        |_| {},
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.extend([
+                delegate_verifier(named.changeset),
+                join(),
+                verdict(named.second_verifier, "FAIL"),
+                answer("checked again"),
+                publish(named.changeset),
+                answer("not published"),
+            ]);
+            turns
+        },
+    )
+    .await;
+    let verdicts = oath_store::repository::changeset::verifications(
+        &lab.db.reader().unwrap(),
+        named.changeset,
+    )
+    .unwrap();
+    let given: Vec<_> = verdicts.iter().map(|v| v.verdict).collect();
+    assert_eq!(
+        given,
+        vec![
+            oath_core::workspace::Verdict::Pass,
+            oath_core::workspace::Verdict::Fail
+        ]
+    );
+    let failures = root_failures(&lab, session_id);
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("latest verdict is a fail")),
+        "{failures:?}"
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
 }
