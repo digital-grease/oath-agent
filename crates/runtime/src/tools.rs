@@ -361,14 +361,18 @@ impl ToolCatalog {
                           which reports a structured result. `explorer` reads a snapshot of the \
                           workspace; `implementer` changes files in its own overlay, builds and \
                           tests there, and hands back a change set; nothing it does reaches the \
-                          workspace until the change set is verified and published. Returns the \
+                          workspace until the change set is verified and published. `verifier` \
+                          checks one change set, handed to it in `inputs`, in a copy of the \
+                          workspace with the change set applied, and gives a PASS or FAIL \
+                          verdict; a pass is what lets a change set be published. Returns the \
                           child's id at once; wait for its result with agents.join."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["profile", "objective"], "additionalProperties": false,
                     "properties": {
                         "profile": { "type": "string",
-                                     "enum": [crate::agents::EXPLORER, crate::agents::IMPLEMENTER] },
+                                     "enum": [crate::agents::EXPLORER, crate::agents::IMPLEMENTER,
+                                              crate::agents::VERIFIER] },
                         "objective": { "type": "string" },
                         "deliverable": { "type": "string" },
                         "success_criteria": { "type": "array", "items": { "type": "string" } },
@@ -390,7 +394,14 @@ impl ToolCatalog {
                             }
                         },
                         "result_schema": { "type": "object",
-                                           "description": "JSON Schema for task-specific fields the child returns under `details`." }
+                                           "description": "JSON Schema for task-specific fields the child returns under `details`. Not for a verifier, whose verdict and checks are its details." },
+                        "inputs": { "type": "array",
+                                    "description": "What this child is handed from your other children: a verifier is handed exactly one change set to verify.",
+                                    "items": { "type": "object", "required": ["kind", "id"], "additionalProperties": false,
+                                               "properties": { "kind": { "type": "string", "enum": ["CHANGESET"] },
+                                                               "id": { "type": "string" } } } },
+                        "sibling_reasoning": { "type": "string", "enum": ["HIDDEN", "SUMMARY", "FULL"],
+                                               "description": "How much of a handed-on result's reasoning the child sees; a verifier sees only HIDDEN." }
                     }
                 }),
             },

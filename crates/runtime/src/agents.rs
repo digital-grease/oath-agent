@@ -233,9 +233,44 @@ pub struct DelegateRequest {
     /// The budget asked for; the caller's remaining where unset.
     #[serde(default)]
     pub budget: BudgetRequest,
-    /// JSON Schema for task-specific fields, carried under `details`.
+    /// JSON Schema for task-specific fields, carried under `details`. Not
+    /// for a verifier, whose `details` the host sets.
     #[serde(default)]
     pub result_schema: Option<serde_json::Value>,
+    /// What this delegation hands on from the caller's other children.
+    #[serde(default)]
+    pub inputs: Vec<oath_core::task::ContextInput>,
+    /// How much of a handed-on result's reasoning the child sees; its
+    /// profile's default when unset, and only `HIDDEN` for a verifier.
+    #[serde(default)]
+    pub sibling_reasoning: Option<oath_core::task::SiblingReasoning>,
+}
+
+/// The `details` a verifier's result carries, set by the host whatever the
+/// delegation asks: its verdict, and each check it made with what that showed.
+#[must_use]
+pub fn verifier_details_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["verdict", "checks"],
+        "additionalProperties": false,
+        "properties": {
+            "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+            "checks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["subject", "outcome"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "subject": { "type": "string" },
+                        "outcome": { "type": "string", "enum": ["PASSED", "FAILED", "NOT_RUN"] },
+                        "detail": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// A delegation's budget, in the dimensions this build enforces.
@@ -410,14 +445,6 @@ impl AgentHost {
             ))
         };
         let version = builtin_version(&request.profile).ok_or_else(unknown)?;
-        // A verifier verifies exactly one change set handed to it, and a
-        // delegation does not hand change sets on yet.
-        if request.profile == VERIFIER {
-            return Err(refused(
-                "a verifier is delegated with exactly one change set to verify, and this \
-                 build does not yet hand a change set to a child",
-            ));
-        }
         let existing = agent_repo::get_profile_by_name(&reader, &request.profile, version)?;
         let profile = match existing {
             Some(profile) => profile,
@@ -425,6 +452,80 @@ impl AgentHost {
                 .ok_or_else(unknown)?,
         };
         let mode = workspace_mode(profile.epistemic_role);
+        let verifier = profile.epistemic_role == EpistemicRole::Verifier;
+
+        // What it is handed: a verifier exactly one change set an ended child
+        // of the caller made for the caller's workspace, still waiting to be
+        // published, and only `HIDDEN` reasoning. Handing a result on, or
+        // anything to another profile, arrives with the rest of what a
+        // delegation hands on.
+        let mut handed = Vec::new();
+        for input in &request.inputs {
+            match input {
+                oath_core::task::ContextInput::Changeset(id) if verifier => handed.push(*id),
+                _ => {
+                    return Err(refused(
+                        "this build hands a child nothing but a verifier's change set",
+                    ));
+                }
+            }
+        }
+        let sibling_reasoning = match (verifier, request.sibling_reasoning) {
+            (true, None | Some(oath_core::task::SiblingReasoning::Hidden)) => {
+                oath_core::task::SiblingReasoning::Hidden
+            }
+            (true, Some(_)) => {
+                return Err(refused(
+                    "a verifier is never given a sibling's reasoning: only HIDDEN",
+                ));
+            }
+            (false, asked) => asked.unwrap_or_default(),
+        };
+        let verified = if verifier {
+            let [changeset_id] = handed[..] else {
+                return Err(refused(
+                    "a verifier is delegated with exactly one change set to verify, named \
+                     in `inputs` as { \"kind\": \"CHANGESET\", \"id\": ... }",
+                ));
+            };
+            let changeset = oath_store::repository::changeset::get(&reader, changeset_id)?
+                .ok_or_else(|| refused(format!("there is no change set {changeset_id}")))?;
+            let made_by = workspace_repo::get(&reader, changeset.source_workspace_id)?
+                .and_then(|view| view.owner_agent_id)
+                .and_then(|owner| agent_repo::get_agent(&reader, owner).ok().flatten());
+            let a_childs = made_by.as_ref().is_some_and(|maker| {
+                maker.lineage.parent_agent_id == Some(caller.id) && maker.status.is_terminal()
+            });
+            if !a_childs {
+                return Err(refused(format!(
+                    "change set {changeset_id} was not made by one of this agent's ended children"
+                )));
+            }
+            if changeset.target_workspace_id != context.workspace_id {
+                return Err(refused(format!(
+                    "change set {changeset_id} is for another workspace"
+                )));
+            }
+            if !matches!(
+                changeset.status,
+                oath_core::workspace::ChangeSetStatus::Created
+                    | oath_core::workspace::ChangeSetStatus::Reviewed
+            ) {
+                return Err(refused(format!(
+                    "change set {changeset_id} is not waiting to be published, so there is \
+                     nothing to verify"
+                )));
+            }
+            if request.result_schema.is_some() {
+                return Err(refused(
+                    "a verifier's result schema is the host's: its verdict and its checks",
+                ));
+            }
+            Some(changeset_id)
+        } else {
+            None
+        };
+
         let new_profile = agent_repo::get_profile(&reader, profile.id)?.is_none();
         if profile.status != ProfileStatus::Active {
             return Err(refused(format!(
@@ -508,7 +609,11 @@ impl AgentHost {
         let limits = carve(&request.budget, remaining)?;
 
         // A route that produces this child's result natively.
-        let schema = result_schema(request.result_schema.as_ref());
+        let schema = if verifier {
+            result_schema(Some(&verifier_details_schema()))
+        } else {
+            result_schema(request.result_schema.as_ref())
+        };
         if !self
             .adapters
             .iter()
@@ -564,10 +669,8 @@ impl AgentHost {
                 files: request.files.clone(),
                 artifacts: request.artifacts.clone(),
                 inherited_constraint_ids: inherited_ids,
-                // Handing on a sibling's work arrives with the inputs a
-                // delegation names.
-                inputs: Vec::new(),
-                sibling_reasoning: oath_core::task::SiblingReasoning::default(),
+                inputs: request.inputs.clone(),
+                sibling_reasoning,
             },
             capability_request: asked
                 .iter()
@@ -591,10 +694,19 @@ impl AgentHost {
             task_id: Some(child_task_id),
             agent_id: Some(child_id),
         };
-        let view = self
-            .workspaces
-            .create_view(context.workspace_id, mode, Some(child_id), &by)
-            .map_err(|e| refused(format!("the child's view could not be made: {e}")))?;
+        // A verifier's is a copy of its change set's target as it is now, with
+        // the change set written; every other child's is a view of the caller's
+        // workspace in its profile's mode.
+        let view = match verified {
+            Some(changeset_id) => self
+                .workspaces
+                .create_verification_view(changeset_id, child_id, &by)
+                .map_err(|e| refused(format!("the verifier's view could not be made: {e}")))?,
+            None => self
+                .workspaces
+                .create_view(context.workspace_id, mode, Some(child_id), &by)
+                .map_err(|e| refused(format!("the child's view could not be made: {e}")))?,
+        };
         let grants = match derive_all(&view) {
             Ok(grants) => grants,
             Err(error) => {
@@ -790,6 +902,72 @@ impl AgentHost {
             }
         }
         Ok(grants)
+    }
+
+    /// The verdict a verifier gave, and the stream of the change set it is
+    /// about, when `child` is a verifier whose task completed with one: the
+    /// change set it was handed, the verdict its result carries, and the target
+    /// revision its view was made from, which a pass pins. A verifier that
+    /// ended any other way gave no verdict.
+    fn verdict(
+        &self,
+        child: &AgentInstance,
+        status: oath_core::agent::AgentResultStatus,
+        delivered: Option<&serde_json::Value>,
+        result_id: oath_core::ids::AgentResultId,
+        now: oath_core::Timestamp,
+    ) -> Result<
+        Option<(
+            oath_core::workspace::ChangeSetVerification,
+            oath_core::ids::WorkspaceId,
+        )>,
+        oath_store::StoreError,
+    > {
+        if status != oath_core::agent::AgentResultStatus::Completed {
+            return Ok(None);
+        }
+        let reader = &self.db.reader()?;
+        let verifier = agent_repo::get_profile(reader, child.profile_id)?
+            .is_some_and(|profile| profile.epistemic_role == EpistemicRole::Verifier);
+        if !verifier {
+            return Ok(None);
+        }
+        let verdict = match delivered
+            .and_then(|value| value.pointer("/details/verdict"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("PASS") => oath_core::workspace::Verdict::Pass,
+            Some("FAIL") => oath_core::workspace::Verdict::Fail,
+            _ => return Ok(None),
+        };
+        let Some(task) = task_repo::get(reader, child.task_id)? else {
+            return Ok(None);
+        };
+        let Some(changeset_id) = task.context_spec.changesets().next() else {
+            return Ok(None);
+        };
+        let Some(changeset) = oath_store::repository::changeset::get(reader, changeset_id)? else {
+            return Ok(None);
+        };
+        let Some(target_revision) = child
+            .workspace_id
+            .and_then(|id| workspace_repo::get(reader, id).ok().flatten())
+            .and_then(|view| view.base_ref)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            oath_core::workspace::ChangeSetVerification {
+                id: self.writer.ids().next(),
+                changeset_id,
+                verifier_agent_id: child.id,
+                result_id,
+                verdict,
+                target_revision,
+                created_at: now,
+            },
+            changeset.source_workspace_id,
+        )))
     }
 
     /// The caller's remaining budget: its limits less what this turn spent,
@@ -1711,6 +1889,21 @@ impl AgentHost {
             .build(),
             vec![StateMutation::InsertAgentResult(Box::new(result.clone()))],
         ));
+        if let Some(verification) =
+            self.verdict(&child, status, delivered.as_ref(), result_id, now)?
+        {
+            batch.push((
+                event(
+                    StreamRef::workspace(verification.1),
+                    DomainEvent::ChangeSetVerified(oath_core::event::ChangeSetVerified::from(
+                        &verification.0,
+                    )),
+                    Some(ended_id),
+                )
+                .build(),
+                vec![StateMutation::RecordVerification(Box::new(verification.0))],
+            ));
+        }
         self.writer.commit_all(batch)?;
 
         self.expire_notes(&child)?;
@@ -1784,9 +1977,21 @@ impl AgentHost {
 /// rendered as the contract they are and never as a person's instruction.
 #[must_use]
 pub fn render_contract(task: &Task) -> String {
+    // Where it works, by its view's mode.
+    let place = match task.workspace_spec.mode {
+        WorkspaceMode::OverlayRw => {
+            "in your own overlay of the workspace: what you change and run stays there, and \
+             when your task completes your changes are made into a change set, which is \
+             published only after a verifier passes it"
+        }
+        WorkspaceMode::Ephemeral => {
+            "in a scratch copy of the workspace with the change set you verify applied: build \
+             and test there as you need; nothing you do there is kept"
+        }
+        _ => "in a read-only snapshot of the workspace",
+    };
     let mut text = format!(
-        "You are a child agent working one delegated task in a read-only snapshot of the \
-         workspace.\nobjective: {}\n",
+        "You are a child agent working one delegated task {place}.\nobjective: {}\n",
         task.objective
     );
     if let Some(deliverable) = &task.deliverable {
@@ -1818,6 +2023,14 @@ pub fn render_contract(task: &Task) -> String {
             .map(ToString::to_string)
             .collect();
         text.push_str(&format!("artifacts offered: {}\n", names.join(", ")));
+    }
+    for changeset in task.context_spec.changesets() {
+        text.push_str(&format!(
+            "you verify change set {changeset}: judge whether it does what the objective \
+             requires, from what you run and read, not from what anyone said about it. In your \
+             result's details give a verdict, PASS or FAIL, and each check you made: what you \
+             ran or read, whether it PASSED, FAILED or was NOT_RUN, and what it showed.\n"
+        ));
     }
     text.push_str(
         "When you are done, give your result as structured output, and in the same answer mark \

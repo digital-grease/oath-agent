@@ -738,3 +738,390 @@ async fn what_git_ignores_is_left_out_of_an_implementers_change_set_and_listed()
         vec!["target/app".to_owned(), "target/current".to_owned()]
     );
 }
+
+// ── Verification ───────────────────────────
+
+/// The identities a script names: the implementer's task, its change set, and
+/// the verifier's task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Named {
+    implementer: oath_core::ids::TaskId,
+    changeset: oath_core::ids::ChangeSetId,
+    verifier: oath_core::ids::TaskId,
+}
+
+impl Named {
+    fn placeholders() -> Self {
+        Self {
+            implementer: "task_00000000-0000-7000-8000-000000000000".parse().unwrap(),
+            changeset: "changeset_00000000-0000-7000-8000-000000000000"
+                .parse()
+                .unwrap(),
+            verifier: "task_00000000-0000-7000-8000-000000000001".parse().unwrap(),
+        }
+    }
+}
+
+fn children(lab: &Lab, session_id: SessionId) -> Vec<AgentInstance> {
+    agent::list_children(&lab.db.reader().unwrap(), lab.root(session_id)).unwrap()
+}
+
+fn profile_of(lab: &Lab, child: &AgentInstance) -> String {
+    agent::get_profile(&lab.db.reader().unwrap(), child.profile_id)
+        .unwrap()
+        .unwrap()
+        .name
+}
+
+/// What a run named, as far as it got.
+fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
+    let mut named = was;
+    for child in children(lab, session_id) {
+        match profile_of(lab, &child).as_str() {
+            "implementer" => {
+                named.implementer = child.task_id;
+                if let Some(result) = agent::result_for_agent(&lab.db.reader().unwrap(), child.id)
+                    .unwrap()
+                    .filter(|r| !r.changesets.is_empty())
+                {
+                    named.changeset = result.changesets[0];
+                }
+            }
+            "verifier" => named.verifier = child.task_id,
+            _ => {}
+        }
+    }
+    named
+}
+
+/// Run the script `turns` builds, rerunning in throwaway labs until every
+/// identity it names is the one the run produces: identifiers are seeded, so
+/// each run learns one more and the last is exact.
+async fn run_naming(
+    prepare: impl Fn(&Lab),
+    turns: impl Fn(Named) -> Vec<serde_json::Value>,
+) -> (Lab, SessionId, Named) {
+    let mut named = Named::placeholders();
+    for _ in 0..6 {
+        let lab = Lab::new();
+        prepare(&lab);
+        let host = lab.host(&turns(named));
+        let session_id = host.create_session("write notes").await.unwrap();
+        let _ = host
+            .prompt(session_id, "add notes", Cancellation::new())
+            .await;
+        let learned = named_by(&lab, session_id, named);
+        if learned == named {
+            return (lab, session_id, named);
+        }
+        named = learned;
+    }
+    panic!("the identities never settled: {named:?}");
+}
+
+fn delegate_verifier(changeset: oath_core::ids::ChangeSetId) -> serde_json::Value {
+    call(
+        "agents.delegate",
+        serde_json::json!({ "profile": "verifier",
+                            "objective": "check that notes.txt says who wrote it",
+                            "inputs": [{ "kind": "CHANGESET", "id": changeset.to_string() }],
+                            "budget": { "max_calls": 6 } }),
+    )
+}
+
+/// A verifier's closing answer: its verdict, delivered and completed together.
+fn verdict(task_id: oath_core::ids::TaskId, verdict: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [
+            { "kind": "STRUCTURED_OUTPUT", "value": {
+                "summary": format!("the change set {verdict}ES"),
+                "findings": [], "unresolved": [],
+                "details": { "verdict": verdict, "checks": [
+                    { "subject": "cat notes.txt", "outcome": "PASSED",
+                      "detail": "it says who wrote it" } ] } } },
+            { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+              "arguments": serde_json::json!({ "task_id": task_id.to_string(),
+                                               "expected_task_state_version": 2,
+                                               "status": "COMPLETED" }).to_string() }
+        ]
+    })
+}
+
+/// An implementer that adds notes, then a verifier of its change set that
+/// reads them and gives `given`.
+fn implement_then_verify(given: &'static str) -> impl Fn(Named) -> Vec<serde_json::Value> {
+    move |named: Named| {
+        vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            delegate_verifier(named.changeset),
+            join(),
+            shell("cat notes.txt"),
+            verdict(named.verifier, given),
+            answer("checked"),
+            answer("the change set was verified"),
+        ]
+    }
+}
+
+fn the_child(lab: &Lab, session_id: SessionId, profile: &str) -> AgentInstance {
+    children(lab, session_id)
+        .into_iter()
+        .find(|c| profile_of(lab, c) == profile)
+        .unwrap_or_else(|| panic!("a {profile}"))
+}
+
+// A verifier is handed exactly one change set, works in an ephemeral copy of
+// the target with it applied, and its pass, recorded with its result, moves the
+// change set to REVIEWED pinned to the revision its view was made from. Nothing
+// reaches the workspace.
+#[tokio::test]
+async fn a_verifiers_pass_reviews_the_change_set_pinned_to_what_it_verified() {
+    let (lab, session_id, named) = run_naming(|_| {}, implement_then_verify("PASS")).await;
+    let verifier = the_child(&lab, session_id, "verifier");
+    let reader = lab.db.reader().unwrap();
+    let view = workspace::get(&reader, verifier.workspace_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.mode, WorkspaceMode::Ephemeral);
+    assert_eq!(
+        view.backend,
+        oath_core::workspace::WorkspaceBackendKind::Copy
+    );
+    assert!(
+        view.status.is_terminal(),
+        "discarded when the verifier ended"
+    );
+    let contract = task::get(&reader, verifier.task_id).unwrap().unwrap();
+    assert_eq!(contract.workspace_spec.mode, WorkspaceMode::Ephemeral);
+    assert_eq!(
+        contract.context_spec.sibling_reasoning,
+        oath_core::task::SiblingReasoning::Hidden
+    );
+
+    let ran = lab
+        .outcome(session_id, verifier.id, "exec")
+        .expect("exec ran");
+    assert!(
+        ran.contains("written by the child"),
+        "the change set is applied: {ran}"
+    );
+
+    let made = changeset(&lab, named.changeset);
+    assert_eq!(made.status, oath_core::workspace::ChangeSetStatus::Reviewed);
+    assert_eq!(
+        made.reviewed_revision, view.base_ref,
+        "pinned to what it verified"
+    );
+    let verdicts =
+        oath_store::repository::changeset::verifications(&reader, named.changeset).unwrap();
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].verdict, oath_core::workspace::Verdict::Pass);
+    assert_eq!(verdicts[0].verifier_agent_id, verifier.id);
+    assert_eq!(Some(&verdicts[0].target_revision), view.base_ref.as_ref());
+
+    // Recorded with the verifier's result, on the change set's stream.
+    let events = lab.events(session_id);
+    let verified = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::ChangeSetVerified(_)))
+        .expect("changeset.verified");
+    let recorded = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload,
+            DomainEvent::AgentResultRecorded(r) if r.agent_id == verifier.id)
+        })
+        .expect("the verifier's result");
+    assert_eq!(verified.recorded_at, recorded.recorded_at, "one commit");
+    assert_eq!(
+        verified.stream,
+        oath_core::event::StreamRef::workspace(made.source_workspace_id)
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+}
+
+// A fail is recorded and changes no status.
+#[tokio::test]
+async fn a_verifiers_fail_is_recorded_and_leaves_the_change_set_created() {
+    let (lab, _session_id, named) = run_naming(|_| {}, implement_then_verify("FAIL")).await;
+    let made = changeset(&lab, named.changeset);
+    assert_eq!(made.status, oath_core::workspace::ChangeSetStatus::Created);
+    assert_eq!(made.reviewed_revision, None);
+    let verdicts = oath_store::repository::changeset::verifications(
+        &lab.db.reader().unwrap(),
+        named.changeset,
+    )
+    .unwrap();
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].verdict, oath_core::workspace::Verdict::Fail);
+}
+
+// A verifier is refused without exactly one change set, a change set that is
+// not one of the caller's children's, a schema of the caller's, or any
+// reasoning but HIDDEN; no other profile is handed anything yet.
+#[tokio::test]
+async fn a_verifier_is_refused_anything_but_one_change_set_of_its_parents_children() {
+    let bogus = "changeset_00000000-0000-7000-8000-00000000abcd";
+    let lab = Lab::new();
+    let session_id = run(
+        &lab,
+        &[
+            call(
+                "agents.delegate",
+                serde_json::json!({
+                "profile": "verifier", "objective": "x" }),
+            ),
+            call(
+                "agents.delegate",
+                serde_json::json!({
+                "profile": "verifier", "objective": "x",
+                "inputs": [{ "kind": "CHANGESET", "id": bogus }] }),
+            ),
+            call(
+                "agents.delegate",
+                serde_json::json!({
+                "profile": "verifier", "objective": "x", "sibling_reasoning": "SUMMARY",
+                "inputs": [{ "kind": "CHANGESET", "id": bogus }] }),
+            ),
+            call(
+                "agents.delegate",
+                serde_json::json!({
+                "profile": "explorer", "objective": "x",
+                "inputs": [{ "kind": "CHANGESET", "id": bogus }] }),
+            ),
+            answer("none of them could be delegated"),
+        ],
+    )
+    .await;
+    let root = lab.root(session_id);
+    let failures: Vec<String> = lab
+        .events(session_id)
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) if e.agent_id == Some(root) => Some(f.error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 4, "{failures:?}");
+    assert!(
+        failures[0].contains("exactly one change set"),
+        "{}",
+        failures[0]
+    );
+    assert!(
+        failures[1].contains("there is no change set"),
+        "{}",
+        failures[1]
+    );
+    assert!(failures[2].contains("only HIDDEN"), "{}", failures[2]);
+    assert!(
+        failures[3].contains("nothing but a verifier's change set"),
+        "{}",
+        failures[3]
+    );
+    assert!(children(&lab, session_id).is_empty());
+}
+
+// A change set the target has moved under is not verified; the delegation is
+// refused naming the paths that conflict.
+#[tokio::test]
+async fn a_change_set_its_target_moved_under_is_not_verified() {
+    let (lab, session_id, _named) = run_naming(
+        |_| {},
+        |named: Named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                call(
+                    "patch",
+                    serde_json::json!({
+                    "path": "src/lib.rs",
+                    "operations": [{ "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                                     "content": "pub fn add_by_the_child() {}" }] }),
+                ),
+                complete(named.implementer, 2),
+                answer("done"),
+                call(
+                    "patch",
+                    serde_json::json!({
+                    "path": "src/lib.rs",
+                    "operations": [{ "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                                     "content": "pub fn add_by_the_parent() {}" }] }),
+                ),
+                delegate_verifier(named.changeset),
+                answer("the change set no longer applies"),
+            ]
+        },
+    )
+    .await;
+    let root = lab.root(session_id);
+    let refused = lab
+        .events(session_id)
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) if e.agent_id == Some(root) => Some(f.error.clone()),
+            _ => None,
+        })
+        .expect("the verifier's delegation failed");
+    assert!(refused.contains("no longer applies"), "{refused}");
+    assert!(refused.contains("src/lib.rs"), "{refused}");
+    assert!(
+        children(&lab, session_id)
+            .iter()
+            .all(|c| profile_of(&lab, c) != "verifier"),
+        "no verifier was admitted"
+    );
+}
+
+// A verifier verifies only a change set one of its parent's ended children
+// made; one made any other way, here directly through the workspace service
+// callers do, is refused.
+#[tokio::test]
+async fn a_verifier_is_not_handed_a_change_set_its_parents_children_did_not_make() {
+    let lab = Lab::new();
+    let service = oath_execution::isolation::WorkspaceService::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        &lab.dir.path().join("state"),
+    )
+    .unwrap();
+    let root = service.open_root(&lab.workspace_path(""), None).unwrap();
+    let by = oath_execution::isolation::Attribution {
+        principal_id: oath_core::principal::LOCAL_USER,
+        session_id: None,
+        task_id: None,
+        agent_id: None,
+    };
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &by)
+        .unwrap();
+    std::fs::write(service.directory(&view).join("elsewhere.txt"), "x\n").unwrap();
+    let stray = service.finalize(view.id, Vec::new(), &by).unwrap();
+
+    let session_id = run(&lab, &[delegate_verifier(stray.id), answer("refused")]).await;
+    let root_agent = lab.root(session_id);
+    let refused = lab
+        .events(session_id)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) if e.agent_id == Some(root_agent) => {
+                Some(f.error.clone())
+            }
+            _ => None,
+        })
+        .expect("the delegation failed");
+    assert!(
+        refused.contains("not made by one of this agent's ended children"),
+        "{refused}"
+    );
+    assert!(children(&lab, session_id).is_empty());
+}

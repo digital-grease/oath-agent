@@ -45,6 +45,57 @@ pub(super) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copy the tree at `from` into the directory `to`, as [`copy_tree`] does,
+/// leaving out the workspace-relative paths in `left_out`: what Git ignores
+/// and does not track, for a verifier's copy of a root. A directory left with
+/// nothing in it is made all the same.
+///
+/// # Errors
+///
+/// As [`copy_tree`].
+pub(super) fn copy_tree_except(
+    from: &Path,
+    to: &Path,
+    left_out: &std::collections::BTreeSet<String>,
+) -> std::io::Result<()> {
+    copy_except(from, to, "", left_out)
+}
+
+fn copy_except(
+    from: &Path,
+    to: &Path,
+    prefix: &str,
+    left_out: &std::collections::BTreeSet<String>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if skipped(&entry.file_name()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if left_out.contains(&path) {
+            continue;
+        }
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_except(&source, &target, &path, left_out)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;

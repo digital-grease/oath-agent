@@ -222,6 +222,28 @@ impl Git {
         self.write_entries(repo, dir, &entries)
     }
 
+    /// The paths the commit `HEAD` names in the repository at `repo` holds,
+    /// or `None` when `HEAD` names none: what is tracked, for leaving out
+    /// only what is ignored and untracked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Git::materialize`]'s reading of the tree.
+    pub fn tracked(
+        &self,
+        repo: &Path,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, GitError> {
+        let Some(commit) = self.head(repo) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.tree(repo, &commit)?
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect(),
+        ))
+    }
+
     fn tree(&self, repo: &Path, commit: &str) -> Result<Vec<TreeEntry>, GitError> {
         let out = self.output(
             repo,

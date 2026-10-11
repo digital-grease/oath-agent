@@ -633,7 +633,86 @@ impl TurnRunner<'_> {
                 ),
             );
         }
+        // A change set it is handed: its file list and its diff, as primary
+        // evidence, never what its maker concluded.
+        for changeset_id in task.context_spec.changesets() {
+            fragments.push(self.handed_changeset(changeset_id));
+        }
         fragments
+    }
+
+    /// The most of a handed-on change set's diff shown inline. **Provisional**:
+    /// 16 KiB shows a modest change whole; a larger one is shown up to here and
+    /// read in full with `artifact.read`, as any artifact is.
+    const HANDED_DIFF_BYTES: usize = 16 * 1024;
+
+    /// One handed-on change set as a fragment: `ARTIFACT_GIST`, in the role of
+    /// a tool's observation, as external evidence, at `POINTER` under pressure.
+    fn handed_changeset(&self, changeset_id: oath_core::ids::ChangeSetId) -> FragmentSource {
+        let changeset = self.writer.database().reader().ok().and_then(|reader| {
+            oath_store::repository::changeset::get(&reader, changeset_id)
+                .ok()
+                .flatten()
+        });
+        let (text, pointer) = match changeset {
+            Some(changeset) => {
+                let mut text = format!(
+                    "change set {changeset_id}, {} file(s):\n",
+                    changeset.file_changes.len()
+                );
+                for change in &changeset.file_changes {
+                    let kind = serde_json::to_value(change.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    text.push_str(&format!("  {kind} {}\n", change.path));
+                }
+                if !changeset.excluded_paths.is_empty() {
+                    text.push_str(&format!(
+                        "  ({} path(s) Git ignores were left out)\n",
+                        changeset.excluded_paths.len()
+                    ));
+                }
+                let diff = self
+                    .artifacts
+                    .get(changeset.diff_artifact_id)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                if diff.len() > Self::HANDED_DIFF_BYTES {
+                    let cut = (0..=Self::HANDED_DIFF_BYTES)
+                        .rev()
+                        .find(|i| diff.is_char_boundary(*i))
+                        .unwrap_or(0);
+                    text.push_str(&format!(
+                        "diff (the first {cut} bytes; all of it is artifact {}):\n{}\n",
+                        changeset.diff_artifact_id,
+                        &diff[..cut]
+                    ));
+                } else {
+                    text.push_str(&format!("diff:\n{diff}\n"));
+                }
+                let pointer = format!(
+                    "change set {changeset_id}: {} file(s); its diff is artifact {}, read it with \
+                     artifact.read",
+                    changeset.file_changes.len(),
+                    changeset.diff_artifact_id
+                );
+                (text, pointer)
+            }
+            None => {
+                let missing = format!("change set {changeset_id} could not be read");
+                (missing.clone(), missing)
+            }
+        };
+        FragmentSource::full(
+            oath_core::context::FragmentKind::ArtifactGist,
+            oath_core::context::SemanticRole::ToolObservation,
+            oath_core::context::ContextAuthority::ExternalEvidence,
+            oath_core::context::ContextPriority::WorkingSet,
+            format!("handed:{changeset_id}"),
+            text,
+        )
+        .with_rendering(oath_core::context::Fidelity::Pointer, pointer)
     }
 
     /// End `CANCELLED` each child of this turn's agent that was admitted

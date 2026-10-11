@@ -379,6 +379,155 @@ impl WorkspaceService {
         recorded
     }
 
+    /// The workspace `target` as a verifier judges it and a publish checks
+    /// it: its manifest less what Git ignores and does not track, when it is
+    /// a Git root with a commit, and those paths. A parent's own build output
+    /// therefore moves neither the revision a pass pins nor what a verifier is
+    /// given.
+    fn judged_manifest(
+        &self,
+        target: &Workspace,
+    ) -> WorkspaceResult<(oath_core::workspace::WorkspaceManifest, BTreeSet<String>)> {
+        let dir = self.directory(target);
+        let mut current = manifest::scan(&dir)?;
+        let mut left_out = BTreeSet::new();
+        if let (true, Some(git)) = (target.is_root(), &self.git) {
+            let tracked = git.tracked(&dir).map_err(|e| WorkspaceError::Refused {
+                reason: format!("what Git tracks could not be read: {e}"),
+            })?;
+            if let Some(tracked) = tracked {
+                let untracked: Vec<&str> = current
+                    .files
+                    .keys()
+                    .chain(current.others.iter())
+                    .filter(|path| !tracked.contains(*path))
+                    .map(String::as_str)
+                    .collect();
+                left_out = git
+                    .ignored(&dir, &untracked)
+                    .map_err(|e| WorkspaceError::Refused {
+                        reason: format!("what Git ignores could not be read: {e}"),
+                    })?;
+                current.files.retain(|path, _| !left_out.contains(path));
+                current.others.retain(|path| !left_out.contains(path));
+            }
+        }
+        Ok((current, left_out))
+    }
+
+    /// The revision of `target` as a verifier judges it and a publish checks
+    /// it, its manifest less what Git ignores and does not track: what a
+    /// passing verdict pins and what a publish compares with the pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the scan, or Git's.
+    pub fn judged_revision(&self, target_id: WorkspaceId) -> WorkspaceResult<String> {
+        let target = self.live(target_id)?;
+        Ok(manifest::revision(&self.judged_manifest(&target)?.0).to_string())
+    }
+
+    /// A verifier's view of `changeset`: an `EPHEMERAL` copy of the change
+    /// set's target as it is now, whether or not the target is a Git root,
+    /// without `.git`, `.oath` or what Git ignores and does not track, with the
+    /// change set's contents written in. Its `base_ref` is the target's
+    /// revision it was made from, which a passing verdict pins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] for a change set not `CREATED` or
+    /// `REVIEWED`, or one that no longer applies to its target, naming the
+    /// paths that differ from both its base and its desired content, and the
+    /// error that stopped the view being made.
+    pub fn create_verification_view(
+        &self,
+        changeset_id: ChangeSetId,
+        owner_agent_id: AgentId,
+        by: &Attribution,
+    ) -> WorkspaceResult<Workspace> {
+        let changeset = self.changeset(changeset_id)?;
+        if !matches!(
+            changeset.status,
+            ChangeSetStatus::Created | ChangeSetStatus::Reviewed
+        ) {
+            return Err(refused(
+                "only a change set that is CREATED or REVIEWED is verified",
+            ));
+        }
+        let target = self.live(changeset.target_workspace_id)?;
+        let (judged, left_out) = self.judged_manifest(&target)?;
+        let revision = manifest::revision(&judged).to_string();
+        let id: WorkspaceId = self.writer.ids().next();
+        let staging = self.views.join(STAGING).join(id.to_string());
+        std::fs::create_dir(&staging)?;
+        let made = (|| {
+            copy::copy_tree_except(&self.directory(&target), &staging, &left_out)?;
+            let executable_changes = self.executable_changes(&changeset)?;
+            let dispositions = dispositions(&staging, &changeset, &executable_changes)?;
+            let foreign = foreign_paths(&changeset, &dispositions);
+            if !foreign.is_empty() {
+                return Err(WorkspaceError::Refused {
+                    reason: format!(
+                        "the change set no longer applies to its target; these paths differ \
+                         from both its base and its change: {}",
+                        foreign
+                            .iter()
+                            .take(ChangeSetConflicted::LISTED_PATHS)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+            for ((change, disposition), executable_changed) in changeset
+                .file_changes
+                .iter()
+                .zip(&dispositions)
+                .zip(&executable_changes)
+            {
+                if *disposition == Disposition::Unwritten {
+                    self.apply(&staging, change, *executable_changed)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = made {
+            remove_dir(&staging);
+            return Err(error);
+        }
+        let dir = self.views.join(id.to_string());
+        std::fs::rename(&staging, &dir)?;
+        let recorded = (|| {
+            let manifest_id = self.store_durable(
+                &judged.canonical_bytes(),
+                ArtifactKind::WorkspaceSnapshot,
+                "application/json",
+            )?;
+            let view = Workspace {
+                id,
+                backend: WorkspaceBackendKind::Copy,
+                host_path: None,
+                base_ref: Some(revision.clone()),
+                base_manifest_artifact_id: Some(manifest_id),
+                parent_workspace_id: Some(target.id),
+                mode: WorkspaceMode::Ephemeral,
+                owner_agent_id: Some(owner_agent_id),
+                status: WorkspaceStatus::Ready,
+                created_at: self.clock.now(),
+                ended_at: None,
+            };
+            self.commit(
+                self.event(StreamRef::workspace(id), created(&view), by, None),
+                vec![StateMutation::InsertWorkspace(Box::new(view.clone()))],
+            )?;
+            Ok(view)
+        })();
+        if recorded.is_err() {
+            remove_dir(&dir);
+        }
+        recorded
+    }
+
     /// Discard a view: record it ended, then remove its directory.
     ///
     /// # Errors

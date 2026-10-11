@@ -1586,3 +1586,168 @@ fn a_worktree_view_leaves_out_what_git_ignores_and_keeps_what_its_base_held() {
     );
     assert!(prepared.excluded_paths.contains(&"scratch.log".to_owned()));
 }
+
+// ── A verifier's view ───────────────────────
+
+/// A change set made in an overlay of `root` that edits `src/lib.rs` and adds
+/// `added.txt`.
+fn overlay_changeset(
+    lab: &Lab,
+    service: &WorkspaceService,
+    root: &Workspace,
+) -> oath_core::workspace::WorkspaceChangeSet {
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+    std::fs::write(dir.join("added.txt"), "new\n").unwrap();
+    service.finalize(view.id, Vec::new(), &lab.by()).unwrap()
+}
+
+// A verifier's view is a copy of the target as it is now, a copy even of a Git
+// root, without `.git`, `.oath` or what Git ignores and does not track, with
+// the change set written in; its base is the revision it was made from.
+#[test]
+fn a_verifiers_view_is_a_copy_of_the_target_now_with_the_change_set_applied() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let made = overlay_changeset(&lab, &service, &root);
+    // The parent's own uncommitted work, and its build output.
+    std::fs::write(lab.host.join("README.md"), "# edited, not committed\n").unwrap();
+    std::fs::create_dir_all(lab.host.join("target")).unwrap();
+    std::fs::write(lab.host.join("target/app"), "binary").unwrap();
+    std::fs::create_dir_all(lab.host.join(".oath/policies")).unwrap();
+    std::fs::write(
+        lab.host.join(".oath/policies/p.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+
+    let owner: oath_core::ids::AgentId = lab.w.ids.next_id();
+    let view = service
+        .create_verification_view(made.id, owner, &lab.by())
+        .unwrap();
+    assert_eq!(view.mode, WorkspaceMode::Ephemeral);
+    assert_eq!(
+        view.backend,
+        WorkspaceBackendKind::Copy,
+        "a copy, even of a Git root"
+    );
+    assert_eq!(view.parent_workspace_id, Some(root.id));
+    assert_eq!(view.owner_agent_id, Some(owner));
+    assert_eq!(
+        view.base_ref.as_deref(),
+        Some(service.judged_revision(root.id).unwrap().as_str()),
+        "its base is the revision a pass pins"
+    );
+    let dir = service.directory(&view);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn two() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("added.txt")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).unwrap(),
+        "# edited, not committed\n",
+        "the target as it is now, not as its last commit"
+    );
+    assert!(
+        !dir.join("target").join("app").exists(),
+        "build output is not copied"
+    );
+    assert!(!dir.join(".git").exists());
+    assert!(!dir.join(".oath").exists());
+    // Nothing was written to the target.
+    assert_eq!(lab.read("src/lib.rs"), "pub fn one() {}\n");
+    assert!(!lab.host.join("added.txt").exists());
+}
+
+// The revision a pass pins does not move with what Git ignores, so a parent's
+// builds do not make a verified change set unpublishable; it moves with
+// anything else.
+#[test]
+fn the_judged_revision_ignores_build_output_and_follows_everything_else() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let before = service.judged_revision(root.id).unwrap();
+    std::fs::create_dir_all(lab.host.join("target")).unwrap();
+    std::fs::write(lab.host.join("target/app"), "binary").unwrap();
+    assert_eq!(service.judged_revision(root.id).unwrap(), before);
+    std::fs::write(lab.host.join("notes.txt"), "changed\n").unwrap();
+    assert_ne!(service.judged_revision(root.id).unwrap(), before);
+}
+
+// What is left out is what Git ignores and does not track. A file committed
+// before the rule that ignores it is tracked: it is copied for a verifier, and
+// a change to it moves the revision.
+#[test]
+fn a_tracked_file_an_ignore_rule_matches_is_still_judged() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.host.join("target")).unwrap();
+    std::fs::write(lab.host.join("target/kept.txt"), "committed\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    git(&lab.host, &["add", ".gitignore"]);
+    git(&lab.host, &["commit", "-q", "-m", "ignore target"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let made = overlay_changeset(&lab, &service, &root);
+    let before = service.judged_revision(root.id).unwrap();
+    let owner: oath_core::ids::AgentId = lab.w.ids.next_id();
+    let view = service
+        .create_verification_view(made.id, owner, &lab.by())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(service.directory(&view).join("target/kept.txt")).unwrap(),
+        "committed\n",
+        "a tracked file is copied whatever the rules say"
+    );
+    std::fs::write(lab.host.join("target/kept.txt"), "edited\n").unwrap();
+    assert_ne!(service.judged_revision(root.id).unwrap(), before);
+}
+
+// A change set that no longer applies to its target is not verified, and the
+// refusal names the paths that differ from both its base and its change; one
+// already published, rejected or conflicted is not verified at all.
+#[test]
+fn a_change_set_that_no_longer_applies_or_is_not_waiting_is_not_verified() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let made = overlay_changeset(&lab, &service, &root);
+    std::fs::write(lab.host.join("src/lib.rs"), "pub fn three() {}\n").unwrap();
+    let owner: oath_core::ids::AgentId = lab.w.ids.next_id();
+    let WorkspaceError::Refused { reason } = service
+        .create_verification_view(made.id, owner, &lab.by())
+        .unwrap_err()
+    else {
+        panic!("refused");
+    };
+    assert!(reason.contains("src/lib.rs"), "{reason}");
+    assert!(!reason.contains("added.txt"), "{reason}");
+
+    let rejected = overlay_changeset(&lab, &service, &root);
+    service
+        .reject(rejected.id, "not wanted", &lab.by())
+        .unwrap();
+    assert!(matches!(
+        service.create_verification_view(rejected.id, owner, &lab.by()),
+        Err(WorkspaceError::Refused { .. })
+    ));
+}
