@@ -184,7 +184,18 @@ impl PolicyBroker {
     /// workspace is matched against the root a view was made from, so a
     /// project's `DENY` or `REQUIRE_APPROVAL` reaches what a child does in its
     /// view. Only the evaluation sees the root: the request, and any grant
-    /// minted or asked for it, keep the view.
+    /// minted or asked for it, keep the view. What policy says of `request`,
+    /// stored rules and built-in alike, a view read as its root, without asking
+    /// for, spending or recording anything: for a caller that must refuse on a
+    /// `DENY` before it does anything else, as a person's publish does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn policy_verdict(&self, request: &CapabilityRequest) -> Result<PolicyVerdict, StoreError> {
+        Ok(self.policy_for(request)?.verdict)
+    }
+
     fn policy_for(
         &self,
         request: &CapabilityRequest,

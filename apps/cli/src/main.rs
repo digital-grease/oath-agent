@@ -178,6 +178,49 @@ enum Command {
     /// Inspect a session's agents, and cancel a child.
     #[command(subcommand)]
     Agent(AgentCommand),
+
+    /// Inspect, publish or reject the change sets a session's children made.
+    #[command(subcommand)]
+    Changeset(ChangesetCommand),
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum ChangesetCommand {
+    /// A change set: its files, what Git left out, and every verdict a
+    /// verifier gave it.
+    Show {
+        /// The session one of whose children made it.
+        session: SessionId,
+        /// The change set.
+        changeset: oath_core::ids::ChangeSetId,
+    },
+    /// Publish a change set a verifier passed into the session's workspace.
+    ///
+    /// Only one passed for the workspace as it is now publishes, and never
+    /// past a policy that denies publishing there.
+    Publish {
+        /// The session one of whose children made it.
+        session: SessionId,
+        /// The change set.
+        changeset: oath_core::ids::ChangeSetId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Reject a change set that is not yet published.
+    Reject {
+        /// The session one of whose children made it.
+        session: SessionId,
+        /// The change set.
+        changeset: oath_core::ids::ChangeSetId,
+        /// Why, kept with the rejection.
+        #[arg(long)]
+        reason: Option<String>,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1085,6 +1128,110 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Changeset(ChangesetCommand::Show { session, changeset }) => {
+            let request =
+                Request::ChangesetInspect(oath_protocol::command::ChangesetInspectParams {
+                    session_id: *session,
+                    changeset_id: *changeset,
+                });
+            print_inspection(&inspect(cli, &remote, request)?, None);
+            Ok(())
+        }
+
+        Command::Changeset(ChangesetCommand::Publish {
+            session,
+            changeset,
+            run,
+        }) => {
+            let (session_id, changeset_id) = (*session, *changeset);
+            let conflicts = match &remote {
+                Some(endpoint) => {
+                    match block_on_client(endpoint, |client| async move {
+                        client
+                            .call(Request::ChangesetPublish(
+                                oath_protocol::command::ChangesetPublishParams {
+                                    session_id,
+                                    changeset_id,
+                                },
+                            ))
+                            .await
+                    })? {
+                        Response::ChangesetPublish(result) => result.conflicts,
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let runtime = build_runtime(cli, run)?;
+                    match block_on(runtime.publish_changeset(
+                        oath_core::principal::LOCAL_USER,
+                        session_id,
+                        changeset_id,
+                    ))? {
+                        oath_runtime::ChangesetPublication::Published => Vec::new(),
+                        oath_runtime::ChangesetPublication::Conflicted(paths) => paths,
+                    }
+                }
+            };
+            if conflicts.is_empty() {
+                println!("PUBLISHED: change set {changeset_id}");
+            } else {
+                println!(
+                    "CONFLICTED: change set {changeset_id}; the workspace changed under it at {}",
+                    conflicts.join(", ")
+                );
+            }
+            Ok(())
+        }
+
+        Command::Changeset(ChangesetCommand::Reject {
+            session,
+            changeset,
+            reason,
+            run,
+        }) => {
+            let (session_id, changeset_id) = (*session, *changeset);
+            match &remote {
+                Some(endpoint) => {
+                    let reason = reason.clone();
+                    match block_on_client(endpoint, |client| async move {
+                        client
+                            .call(Request::ChangesetReject(
+                                oath_protocol::command::ChangesetRejectParams {
+                                    session_id,
+                                    changeset_id,
+                                    reason,
+                                },
+                            ))
+                            .await
+                    })? {
+                        Response::ChangesetReject => {}
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let runtime = build_runtime(cli, run)?;
+                    block_on(runtime.reject_changeset(
+                        oath_core::principal::LOCAL_USER,
+                        session_id,
+                        changeset_id,
+                        reason.as_deref().unwrap_or("rejected by the person"),
+                    ))?;
+                }
+            }
+            println!("REJECTED: change set {changeset_id}");
+            Ok(())
+        }
+
         Command::Agent(AgentCommand::Show { session, agent }) => {
             let request = Request::AgentInspect(oath_protocol::command::AgentInspectParams {
                 session_id: *session,
@@ -1727,6 +1874,16 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
         println!("unread    agent {}", unread.agent_id);
         print_agent_result(unread);
     }
+    let word = |value: &dyn erased_serialize::Word| value.word();
+    for changeset in &snapshot.changesets {
+        println!(
+            "changeset {} {} by agent {}{}",
+            changeset.changeset_id,
+            word(&changeset.status),
+            changeset.made_by,
+            if changeset.verified { ", verified" } else { "" }
+        );
+    }
     println!(
         "usage     {} in / {} out over {} invocation(s){}",
         snapshot.usage.input_tokens,
@@ -2357,6 +2514,50 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
                 for memory in &result.memories {
                     print_memory_line(memory);
                 }
+            }
+        }
+        Response::ChangesetInspect(result) => {
+            println!("changeset {}", result.changeset_id);
+            println!("status    {}", word(&result.status));
+            if let Some(maker) = result.made_by {
+                println!("made by   agent {maker}");
+            }
+            println!("target    {}", result.target_workspace_id);
+            for file in &result.files {
+                match file.size {
+                    Some(size) => println!("  {} {} ({size} bytes)", word(&file.change), file.path),
+                    None => println!("  {} {}", word(&file.change), file.path),
+                }
+            }
+            if !result.excluded_paths.is_empty() {
+                println!(
+                    "left out  {} path(s) Git ignores",
+                    result.excluded_paths.len()
+                );
+                for path in &result.excluded_paths {
+                    println!("  {path}");
+                }
+            }
+            println!("diff      artifact {}", result.diff_artifact_id);
+            for verdict in &result.verdicts {
+                println!(
+                    "verdict   {} by agent {} against {}",
+                    word(&verdict.verification),
+                    verdict.verifier_agent_id,
+                    verdict.target_revision
+                );
+                for check in &verdict.checks {
+                    match &check.detail {
+                        Some(detail) => {
+                            println!("  {} {}: {detail}", word(&check.check), check.subject);
+                        }
+                        None => println!("  {} {}", word(&check.check), check.subject),
+                    }
+                }
+            }
+            match &result.reviewed_revision {
+                Some(revision) => println!("pinned    {revision}"),
+                None => println!("pinned    no pass yet"),
             }
         }
         Response::AgentInspect(result) => {

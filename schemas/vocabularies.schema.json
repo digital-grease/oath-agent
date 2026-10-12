@@ -163,6 +163,18 @@
     "verification": {
       "description": "See [`Verification`]: it travels in `changeset.verified`.",
       "$ref": "#/$defs/Verification"
+    },
+    "changeset_state": {
+      "description": "See [`ChangesetState`]: `changeset.inspect` and the snapshot.",
+      "$ref": "#/$defs/ChangesetState"
+    },
+    "file_change": {
+      "description": "See [`FileChangeState`].",
+      "$ref": "#/$defs/FileChangeState"
+    },
+    "check": {
+      "description": "See [`CheckResult`].",
+      "$ref": "#/$defs/CheckResult"
     }
   },
   "required": [
@@ -205,7 +217,10 @@
     "message_kind",
     "message_urgency",
     "message_reference_kind",
-    "verification"
+    "verification",
+    "changeset_state",
+    "file_change",
+    "check"
   ],
   "$defs": {
     "SessionState": {
@@ -1629,6 +1644,81 @@
           "description": "It failed.",
           "type": "string",
           "const": "FAIL"
+        }
+      ]
+    },
+    "ChangesetState": {
+      "description": "Where a change set is (converted).",
+      "oneOf": [
+        {
+          "description": "Made, and not yet passed by a verifier.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "A verifier passed it.",
+          "type": "string",
+          "const": "REVIEWED"
+        },
+        {
+          "description": "Being written into its target.",
+          "type": "string",
+          "const": "PUBLISHING"
+        },
+        {
+          "description": "Written.",
+          "type": "string",
+          "const": "PUBLISHED"
+        },
+        {
+          "description": "Its target moved under it.",
+          "type": "string",
+          "const": "CONFLICTED"
+        },
+        {
+          "description": "Declined.",
+          "type": "string",
+          "const": "REJECTED"
+        }
+      ]
+    },
+    "FileChangeState": {
+      "description": "What a change set does to one file (converted).",
+      "oneOf": [
+        {
+          "description": "It adds the file.",
+          "type": "string",
+          "const": "ADDED"
+        },
+        {
+          "description": "It changes the file.",
+          "type": "string",
+          "const": "MODIFIED"
+        },
+        {
+          "description": "It deletes the file.",
+          "type": "string",
+          "const": "DELETED"
+        }
+      ]
+    },
+    "CheckResult": {
+      "description": "What one of a verifier's checks found (converted).",
+      "oneOf": [
+        {
+          "description": "It showed what was required.",
+          "type": "string",
+          "const": "PASSED"
+        },
+        {
+          "description": "It showed otherwise.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "It could not be run or read.",
+          "type": "string",
+          "const": "NOT_RUN"
         }
       ]
     }

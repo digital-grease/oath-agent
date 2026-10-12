@@ -72,6 +72,14 @@
       },
       "default": []
     },
+    "changesets": {
+      "description": "The session's change sets that are `CREATED`, `REVIEWED` or `PUBLISHING`,\noldest first: what a client inspects, publishes or rejects.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PendingChangeset"
+      },
+      "default": []
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -702,6 +710,74 @@
       "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
       "type": "string",
       "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PendingChangeset": {
+      "description": "A change set waiting on a person or a verifier, as the snapshot lists it.",
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "description": "The change set.",
+          "$ref": "#/$defs/ChangeSetId"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/ChangesetState"
+        },
+        "made_by": {
+          "description": "The child that made it.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "verified": {
+          "description": "Whether its latest verdict is a pass.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "changeset_id",
+        "status",
+        "made_by",
+        "verified"
+      ]
+    },
+    "ChangeSetId": {
+      "description": "Opaque durable identifier of the form `changeset_<uuid>`.",
+      "type": "string",
+      "pattern": "^changeset_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ChangesetState": {
+      "description": "Where a change set is (converted).",
+      "oneOf": [
+        {
+          "description": "Made, and not yet passed by a verifier.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "A verifier passed it.",
+          "type": "string",
+          "const": "REVIEWED"
+        },
+        {
+          "description": "Being written into its target.",
+          "type": "string",
+          "const": "PUBLISHING"
+        },
+        {
+          "description": "Written.",
+          "type": "string",
+          "const": "PUBLISHED"
+        },
+        {
+          "description": "Its target moved under it.",
+          "type": "string",
+          "const": "CONFLICTED"
+        },
+        {
+          "description": "Declined.",
+          "type": "string",
+          "const": "REJECTED"
+        }
+      ]
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",

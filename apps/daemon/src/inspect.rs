@@ -36,7 +36,7 @@ use crate::error::{DaemonError, DaemonResult};
 /// together, the runtime's not-found for a context or memory not to be found,
 /// and the store's error otherwise.
 pub fn answer_inspect_request(
-    db: &Database,
+    db: &Arc<Database>,
     events: &dyn EventStore,
     artifacts: &Arc<dyn ArtifactStore>,
     principal: Option<PrincipalId>,
@@ -56,6 +56,32 @@ pub fn answer_inspect_request(
         Request::AgentInspect(params) => Ok(Response::AgentInspect(Box::new(agent(
             db, events, by, &params,
         )?))),
+        Request::ChangesetInspect(params) => {
+            // A change set names the person's files: the session's person's,
+            // as every inspection of a session is.
+            let session = oath_store::repository::session::get(&db.reader()?, params.session_id)?
+                .ok_or(DaemonError::SessionNotFound(params.session_id))?;
+            if session.principal_id != by {
+                return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                    "the session is another principal's".to_owned(),
+                )));
+            }
+            let Some(found) = inspect::changeset(
+                db,
+                artifacts.as_ref(),
+                params.session_id,
+                params.changeset_id,
+            )?
+            else {
+                return Err(DaemonError::Store(oath_store::StoreError::NotFound {
+                    entity: "change set",
+                    id: params.changeset_id.to_string(),
+                }));
+            };
+            Ok(Response::ChangesetInspect(Box::new(changeset_result(
+                &found,
+            ))))
+        }
         other => Err(DaemonError::InvalidParams(format!(
             "`{}` is not an inspection",
             other.method().as_str()
@@ -307,4 +333,51 @@ fn view(memory: &Memory) -> MemoryView {
 
 fn unmapped(error: UnmappedValue) -> DaemonError {
     DaemonError::InvalidParams(error.to_string())
+}
+
+/// `changeset.inspect`'s answer, from what the runtime read.
+pub(crate) fn changeset_result(
+    found: &oath_runtime::inspect::ChangesetInspection,
+) -> oath_protocol::command::ChangesetInspectResult {
+    use oath_protocol::dto::{CheckSummary, FileChangeSummary, VerdictSummary};
+    let changeset = &found.changeset;
+    oath_protocol::command::ChangesetInspectResult {
+        changeset_id: changeset.id,
+        status: changeset.status.into(),
+        made_by: found.maker,
+        source_workspace_id: changeset.source_workspace_id,
+        target_workspace_id: changeset.target_workspace_id,
+        files: changeset
+            .file_changes
+            .iter()
+            .zip(&found.sizes)
+            .map(|(change, size)| FileChangeSummary {
+                path: change.path.clone(),
+                change: change.kind.into(),
+                size: *size,
+            })
+            .collect(),
+        excluded_paths: changeset.excluded_paths.clone(),
+        diff_artifact_id: changeset.diff_artifact_id,
+        verdicts: found
+            .verdicts
+            .iter()
+            .map(|verdict| VerdictSummary {
+                verifier_agent_id: verdict.verification.verifier_agent_id,
+                result_id: verdict.verification.result_id,
+                verification: verdict.verification.verdict.into(),
+                target_revision: verdict.verification.target_revision.clone(),
+                checks: verdict
+                    .checks
+                    .iter()
+                    .map(|check| CheckSummary {
+                        subject: check.subject.clone(),
+                        check: check.outcome.into(),
+                        detail: check.detail.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        reviewed_revision: changeset.reviewed_revision.clone(),
+    }
 }

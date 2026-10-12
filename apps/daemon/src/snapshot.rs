@@ -114,6 +114,17 @@ pub fn build(
             .iter()
             .map(oath_protocol::dto::AgentResultSummary::from_domain)
             .collect(),
+        changesets: oath_runtime::inspect::session_changesets(db, session_id)?
+            .into_iter()
+            .map(
+                |(changeset, made_by, verified)| oath_protocol::dto::PendingChangeset {
+                    changeset_id: changeset.id,
+                    status: changeset.status.into(),
+                    made_by,
+                    verified,
+                },
+            )
+            .collect(),
         cursor,
     })
 }

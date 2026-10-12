@@ -129,8 +129,8 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
-    AgentCancellation, InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords,
-    SessionRuntime,
+    AgentCancellation, ChangesetPublication, InProcessSessionRuntime, InitialTask, SessionHandle,
+    SessionRecords, SessionRuntime,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

@@ -208,6 +208,57 @@
       ]
     },
     {
+      "description": "See [`ChangesetInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/ChangesetInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ChangesetPublishParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.publish"
+        },
+        "params": {
+          "$ref": "#/$defs/ChangesetPublishParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ChangesetRejectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.reject"
+        },
+        "params": {
+          "$ref": "#/$defs/ChangesetRejectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`ApprovalResolveParams`].",
       "type": "object",
       "properties": {
@@ -782,6 +833,73 @@
       "required": [
         "session_id",
         "agent_id"
+      ]
+    },
+    "ChangesetInspectParams": {
+      "description": "Parameters for [`Method::ChangesetInspect`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session one of whose agents made it.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "changeset_id": {
+          "description": "Which change set.",
+          "$ref": "#/$defs/ChangeSetId"
+        }
+      },
+      "required": [
+        "session_id",
+        "changeset_id"
+      ]
+    },
+    "ChangeSetId": {
+      "description": "Opaque durable identifier of the form `changeset_<uuid>`.",
+      "type": "string",
+      "pattern": "^changeset_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ChangesetPublishParams": {
+      "description": "Parameters for [`Method::ChangesetPublish`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session one of whose agents made it.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "changeset_id": {
+          "description": "Which change set: one a verifier passed for the workspace as it is\nnow.",
+          "$ref": "#/$defs/ChangeSetId"
+        }
+      },
+      "required": [
+        "session_id",
+        "changeset_id"
+      ]
+    },
+    "ChangesetRejectParams": {
+      "description": "Parameters for [`Method::ChangesetReject`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session one of whose agents made it.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "changeset_id": {
+          "description": "Which change set: one `CREATED` or `REVIEWED`.",
+          "$ref": "#/$defs/ChangeSetId"
+        },
+        "reason": {
+          "description": "Why, in the person's words, kept with the rejection. Bounded.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_id",
+        "changeset_id"
       ]
     },
     "ApprovalResolveParams": {

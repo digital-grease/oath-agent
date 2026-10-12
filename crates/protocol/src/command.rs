@@ -277,6 +277,9 @@ impl Method {
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
+                | Self::ChangesetInspect
+                | Self::ChangesetPublish
+                | Self::ChangesetReject
                 | Self::ArtifactGet
                 | Self::ApprovalResolve
                 | Self::PolicyExplain
@@ -488,6 +491,73 @@ pub struct AgentCancelResult {
     pub outcome: AgentCancelOutcome,
     /// How it ended, when it has.
     pub status: Option<AgentResultState>,
+}
+
+/// Parameters for [`Method::ChangesetInspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangesetInspectParams {
+    /// The session one of whose agents made it.
+    pub session_id: SessionId,
+    /// Which change set.
+    pub changeset_id: oath_core::ids::ChangeSetId,
+}
+
+/// Result of [`Method::ChangesetInspect`]: a change set, what it does to
+/// each file, what Git left out of it, every verdict a verifier gave it and
+/// the revision its last pass pinned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangesetInspectResult {
+    /// The change set.
+    pub changeset_id: oath_core::ids::ChangeSetId,
+    /// Where it is.
+    pub status: crate::dto::ChangesetState,
+    /// The child that made it.
+    pub made_by: Option<AgentId>,
+    /// The view it was made in.
+    pub source_workspace_id: oath_core::ids::WorkspaceId,
+    /// The workspace it would be published into.
+    pub target_workspace_id: oath_core::ids::WorkspaceId,
+    /// Its files.
+    pub files: Vec<crate::dto::FileChangeSummary>,
+    /// The paths Git ignores that were left out of it.
+    pub excluded_paths: Vec<String>,
+    /// Its whole diff, read with `artifact.get`.
+    pub diff_artifact_id: ArtifactId,
+    /// Every verdict given on it, oldest first.
+    pub verdicts: Vec<crate::dto::VerdictSummary>,
+    /// The revision its last pass pinned, if one has.
+    pub reviewed_revision: Option<String>,
+}
+
+/// Parameters for [`Method::ChangesetPublish`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangesetPublishParams {
+    /// The session one of whose agents made it.
+    pub session_id: SessionId,
+    /// Which change set: one a verifier passed for the workspace as it is
+    /// now.
+    pub changeset_id: oath_core::ids::ChangeSetId,
+}
+
+/// Result of [`Method::ChangesetPublish`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangesetPublishResult {
+    /// `PUBLISHED`, or `CONFLICTED` when the workspace moved under it.
+    pub status: crate::dto::ChangesetState,
+    /// The paths that conflicted, when it did.
+    pub conflicts: Vec<String>,
+}
+
+/// Parameters for [`Method::ChangesetReject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangesetRejectParams {
+    /// The session one of whose agents made it.
+    pub session_id: SessionId,
+    /// Which change set: one `CREATED` or `REVIEWED`.
+    pub changeset_id: oath_core::ids::ChangeSetId,
+    /// Why, in the person's words, kept with the rejection. Bounded.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// Parameters for [`Method::ArtifactGet`].
@@ -994,6 +1064,15 @@ pub enum Request {
     /// See [`AgentCancelParams`].
     #[serde(rename = "agent.cancel")]
     AgentCancel(AgentCancelParams),
+    /// See [`ChangesetInspectParams`].
+    #[serde(rename = "changeset.inspect")]
+    ChangesetInspect(ChangesetInspectParams),
+    /// See [`ChangesetPublishParams`].
+    #[serde(rename = "changeset.publish")]
+    ChangesetPublish(ChangesetPublishParams),
+    /// See [`ChangesetRejectParams`].
+    #[serde(rename = "changeset.reject")]
+    ChangesetReject(ChangesetRejectParams),
     /// See [`ApprovalResolveParams`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveParams),
@@ -1055,6 +1134,9 @@ impl Request {
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
             Self::AgentCancel(_) => Method::AgentCancel,
+            Self::ChangesetInspect(_) => Method::ChangesetInspect,
+            Self::ChangesetPublish(_) => Method::ChangesetPublish,
+            Self::ChangesetReject(_) => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
@@ -1139,6 +1221,15 @@ pub enum Response {
     /// See [`AgentCancelResult`].
     #[serde(rename = "agent.cancel")]
     AgentCancel(AgentCancelResult),
+    /// See [`ChangesetInspectResult`].
+    #[serde(rename = "changeset.inspect")]
+    ChangesetInspect(Box<ChangesetInspectResult>),
+    /// See [`ChangesetPublishResult`].
+    #[serde(rename = "changeset.publish")]
+    ChangesetPublish(ChangesetPublishResult),
+    /// Rejecting returns nothing; `changeset.rejected` records it.
+    #[serde(rename = "changeset.reject")]
+    ChangesetReject,
     /// See [`ApprovalResolveResult`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveResult),
@@ -1200,6 +1291,9 @@ impl Response {
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
             Self::AgentCancel(_) => Method::AgentCancel,
+            Self::ChangesetInspect(_) => Method::ChangesetInspect,
+            Self::ChangesetPublish(_) => Method::ChangesetPublish,
+            Self::ChangesetReject => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,

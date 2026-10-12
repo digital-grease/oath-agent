@@ -1351,3 +1351,245 @@ async fn a_change_set_a_later_verifier_failed_is_not_published() {
     );
     assert!(!lab.workspace_path("notes.txt").exists());
 }
+
+// ── A person's acts on a change set ──────────────
+
+const PERSON: oath_core::ids::PrincipalId = oath_core::principal::LOCAL_USER;
+
+/// A session whose implementer's change set a verifier passed, the root's
+/// turn ended.
+async fn verified_session() -> (Lab, SessionId, Named, InProcessSessionRuntime) {
+    run_naming_host(|_| {}, implement_then_verify("PASS")).await
+}
+
+// A person publishes a verified change set from a client. The act is recorded
+// as an answered question, and journaled through the broker as an operation of
+// the root's, so nothing is left to spend after.
+#[tokio::test]
+async fn a_person_publishes_a_verified_change_set_and_the_act_is_journaled() {
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = verified_session().await;
+    assert!(!lab.workspace_path("notes.txt").exists());
+    let published = host
+        .publish_changeset(PERSON, session_id, named.changeset)
+        .await
+        .unwrap();
+    assert_eq!(published, oath_runtime::ChangesetPublication::Published);
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace_path("notes.txt")).unwrap(),
+        "written by the child\n"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Published
+    );
+
+    let events = lab.events(session_id);
+    let root_task = session::get(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let answered = oath_store::SqliteEventStore::from_writer(&lab.writer)
+        .read(&EventQuery::for_stream(oath_core::event::StreamRef::task(
+            root_task,
+        )))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ApprovalGranted(g) => Some((g.approval_id, e.principal_id)),
+            _ => None,
+        })
+        .expect("the person's act is an answered question");
+    assert_eq!(answered.1, Some(PERSON));
+    let operation = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationAuthorized(a) => Some(a.operation_id),
+            _ => None,
+        })
+        .expect("authorized as an operation");
+    let reader = lab.db.reader().unwrap();
+    let recorded = oath_store::repository::operation::get(&reader, operation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.kind, "changeset.publish");
+    assert_eq!(
+        recorded.status,
+        oath_core::operation::OperationStatus::Completed
+    );
+    assert_eq!(recorded.principal_id, PERSON);
+    // No grant to publish is left for anyone to spend.
+    let root = lab.root(session_id);
+    let left =
+        grant::list_active_for_subject(&reader, oath_core::capability::GrantSubject::Agent(root))
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.capability.to_string() == "workspace.publish")
+            .count();
+    assert_eq!(left, 0);
+}
+
+// A policy `DENY` for publishing binds the person too, and refuses before
+// anything is asked or recorded.
+#[tokio::test]
+async fn a_policy_deny_refuses_a_persons_publish() {
+    use oath_core::time::Clock as _;
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = verified_session().await;
+    let rule = oath_core::capability::PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: oath_core::capability::PolicyScope::Global,
+        effect: oath_core::capability::PolicyEffect::Deny,
+        matcher: oath_core::capability::PolicyMatcher::Capability {
+            capability: "workspace.publish".parse().unwrap(),
+            resource: oath_core::capability::ResourceMatch::Any,
+        },
+        constraints: oath_core::capability::GrantConstraints::default(),
+        source: oath_core::capability::PolicyLayer::Workspace,
+        priority: 0,
+        trusted: false,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(
+                rule.clone(),
+            ))],
+        )
+        .unwrap();
+    let before = lab.events(session_id).len();
+    let refused = host
+        .publish_changeset(PERSON, session_id, named.changeset)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("denied by policy"),
+        "{refused}"
+    );
+    assert_eq!(lab.events(session_id).len(), before, "nothing was recorded");
+    assert!(!lab.workspace_path("notes.txt").exists());
+}
+
+// A person's publish is refused for a change set a verifier has not passed, and
+// a person rejects only one not yet published.
+#[tokio::test]
+async fn a_person_publishes_only_what_was_verified_and_rejects_only_what_waits() {
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = run_naming_host(
+        |_| {},
+        |named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                answer("made"),
+            ]
+        },
+    )
+    .await;
+    let before = lab.events(session_id).len();
+    let refused = host
+        .publish_changeset(PERSON, session_id, named.changeset)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("verify it first"), "{refused}");
+    assert_eq!(
+        lab.events(session_id).len(),
+        before,
+        "refused before anything is asked or recorded"
+    );
+
+    // Another principal's session is not theirs to act on, while the change
+    // set still waits.
+    let stranger: oath_core::ids::PrincipalId = lab.writer.ids().next();
+    let theirs = host
+        .reject_changeset(stranger, session_id, named.changeset, "x")
+        .await
+        .unwrap_err();
+    assert!(
+        theirs.to_string().contains("another principal's"),
+        "{theirs}"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Created
+    );
+
+    host.reject_changeset(PERSON, session_id, named.changeset, "not wanted")
+        .await
+        .unwrap();
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Rejected
+    );
+    let again = host
+        .reject_changeset(PERSON, session_id, named.changeset, "again")
+        .await
+        .unwrap_err();
+    assert!(again.to_string().contains("CREATED or REVIEWED"), "{again}");
+}
+
+// A person reads a change set whole, and the snapshot lists those still in
+// play, verified or not.
+#[tokio::test]
+async fn a_person_reads_a_change_set_and_the_session_lists_those_in_play() {
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = verified_session().await;
+    let implementer = the_child(&lab, session_id, "implementer");
+    let verifier = the_child(&lab, session_id, "verifier");
+    let found = oath_runtime::inspect::changeset(
+        &lab.db,
+        lab.artifacts.as_ref(),
+        session_id,
+        named.changeset,
+    )
+    .unwrap()
+    .expect("the session's change set");
+    assert_eq!(found.maker, Some(implementer.id));
+    assert_eq!(
+        found.sizes,
+        vec![Some("written by the child\n".len() as u64)]
+    );
+    assert_eq!(found.verdicts.len(), 1);
+    assert_eq!(
+        found.verdicts[0].verification.verifier_agent_id,
+        verifier.id
+    );
+    assert_eq!(found.verdicts[0].checks.len(), 1);
+    assert_eq!(found.verdicts[0].checks[0].subject, "cat notes.txt");
+
+    let listed = oath_runtime::inspect::session_changesets(&lab.db, session_id).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.id, named.changeset);
+    assert!(listed[0].2, "verified");
+
+    host.publish_changeset(PERSON, session_id, named.changeset)
+        .await
+        .unwrap();
+    assert!(
+        oath_runtime::inspect::session_changesets(&lab.db, session_id)
+            .unwrap()
+            .is_empty(),
+        "a published change set is no longer in play"
+    );
+    // Another session's change set is not disclosed.
+    let other = host.create_session("another").await.unwrap();
+    assert!(
+        oath_runtime::inspect::changeset(&lab.db, lab.artifacts.as_ref(), other, named.changeset,)
+            .unwrap()
+            .is_none()
+    );
+}

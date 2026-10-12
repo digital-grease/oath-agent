@@ -1090,6 +1090,73 @@ impl Daemon {
                 ))
             }
 
+            Request::ChangesetPublish(params) => {
+                // The person's act, recorded with the principal the host
+                // identified, and journaled through the broker like an
+                // agent's.
+                let by = identified(connection.principal)?;
+                let session_id = params.session_id;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Refused while the session is doing anything, rather than
+                // writing a workspace a turn is working in; otherwise through
+                // its worker, so nothing starts while it publishes.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is working; publish once its turn has ended".to_owned(),
+                    )));
+                }
+                let runtime = Arc::clone(&self.runtime);
+                let worker = self.registry.worker_for(session_id);
+                let published = worker
+                    .run_turn(Cancellation::new(), |_| async move {
+                        runtime
+                            .publish_changeset(by, session_id, params.changeset_id)
+                            .await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                let (status, conflicts) = match published? {
+                    oath_runtime::ChangesetPublication::Published => {
+                        (oath_protocol::dto::ChangesetState::Published, Vec::new())
+                    }
+                    oath_runtime::ChangesetPublication::Conflicted(paths) => {
+                        (oath_protocol::dto::ChangesetState::Conflicted, paths)
+                    }
+                };
+                Ok((
+                    Response::ChangesetPublish(oath_protocol::command::ChangesetPublishResult {
+                        status,
+                        conflicts,
+                    }),
+                    None,
+                ))
+            }
+
+            Request::ChangesetReject(params) => {
+                let by = identified(connection.principal)?;
+                let session_id = params.session_id;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                let runtime = Arc::clone(&self.runtime);
+                let reason = params
+                    .reason
+                    .unwrap_or_else(|| "rejected by the person".to_owned());
+                let worker = self.registry.worker_for(session_id);
+                let rejected = worker
+                    .run_turn(Cancellation::new(), |_| async move {
+                        runtime
+                            .reject_changeset(by, session_id, params.changeset_id, &reason)
+                            .await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                rejected?;
+                Ok((Response::ChangesetReject, None))
+            }
+
             Request::SessionClose(SessionCloseParams { session_id }) => {
                 let by = identified(connection.principal)?;
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
@@ -1153,7 +1220,8 @@ impl Daemon {
 
             inspection @ (Request::ContextInspect(_)
             | Request::MemoryInspect(_)
-            | Request::AgentInspect(_)) => Ok((
+            | Request::AgentInspect(_)
+            | Request::ChangesetInspect(_)) => Ok((
                 crate::inspect::answer_inspect_request(
                     &self.db,
                     self.events.as_ref(),

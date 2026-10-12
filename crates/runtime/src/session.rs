@@ -358,6 +358,36 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         agent_id: AgentId,
     ) -> RuntimeResult<AgentCancellation>;
 
+    /// A person publishes one of the session's change sets from a client: only
+    /// one a verifier passed for the workspace as it is now, never past a
+    /// policy `DENY`, recorded with that person's principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] saying why it may not be published,
+    /// and the store's or workspace's error otherwise.
+    async fn publish_changeset(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<ChangesetPublication>;
+
+    /// A person rejects one of the session's change sets that is `CREATED`
+    /// or `REVIEWED`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for one in any other status, or not
+    /// the session's, and the store's error otherwise.
+    async fn reject_changeset(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+        reason: &str,
+    ) -> RuntimeResult<()>;
+
     /// The sessions whose latest turn is waiting with none of its questions
     /// still pending: what a host resumes when it starts.
     ///
@@ -365,6 +395,15 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`RuntimeError::Store`] if the store fails.
     fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>>;
+}
+
+/// What became of a person's publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesetPublication {
+    /// Every file was written; it is `PUBLISHED`.
+    Published,
+    /// The workspace moved under it at these paths; it is `CONFLICTED`.
+    Conflicted(Vec<String>),
 }
 
 /// What became of a person's request to cancel a child agent.
@@ -1734,6 +1773,300 @@ impl InProcessSessionRuntime {
     }
 
     /// Resolve a session's durable identities.
+    /// The session's, and its person's: a change set one of `session_id`'s
+    /// agents made, asked about by the principal whose session it is.
+    fn persons_changeset(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<()> {
+        let session = session_repo::get(&self.db.reader()?, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's".to_owned(),
+            ));
+        }
+        let artifacts: &dyn ArtifactStore = self.artifacts.as_ref();
+        if crate::inspect::changeset(&self.db, artifacts, session_id, changeset_id)?.is_none() {
+            return Err(RuntimeError::Refused(format!(
+                "no change set {changeset_id} in this session"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A person's publish.
+    ///
+    /// The person's act is recorded the way an approval is: a question about
+    /// the publish, raised over the session's root, answered once by the
+    /// person, whose answer mints the one-use grant the publish spends, so it
+    /// is journaled through the broker like an agent's. A policy `DENY` is
+    /// read first and refuses before anything is recorded; a standing grant
+    /// that answers instead leaves the person's grant unspent, and it is
+    /// revoked. The checks that the change set is verified for the workspace
+    /// as it is now run before anything is asked and again at the write.
+    fn publish_as_person(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<ChangesetPublication> {
+        use oath_core::capability::{ApprovalResolution, ApprovalRisk, ResourceScope};
+        use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
+        use oath_execution::isolation::{PublishOutcome, WorkspaceError};
+        self.persons_changeset(by, session_id, changeset_id)?;
+        let workspaces = self.workspaces.as_ref().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no change sets".to_owned())
+        })?;
+        let refused = |error: WorkspaceError| match error {
+            WorkspaceError::Refused { reason } => RuntimeError::Refused(reason),
+            other => RuntimeError::Refused(other.to_string()),
+        };
+        workspaces.check_verified(changeset_id).map_err(refused)?;
+        let identity = self.identity(session_id)?;
+        let target = workspaces
+            .changeset(changeset_id)
+            .map_err(refused)?
+            .target_workspace_id;
+        if target != identity.workspace_id {
+            return Err(RuntimeError::Refused(format!(
+                "change set {changeset_id} is for another workspace than this session's"
+            )));
+        }
+        let task_id = session_repo::get(&self.db.reader()?, session_id)?
+            .and_then(|session| session.current_task_id)
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let broker = PolicyBroker::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Vec::new(),
+            SupportedCapabilities::this_build(),
+        );
+        let capability: oath_core::capability::Capability = "workspace.publish"
+            .parse()
+            .expect("workspace.publish is a valid capability");
+        let mut request = oath_execution::CapabilityRequest {
+            principal_id: by,
+            agent_id: identity.agent_id,
+            task_id,
+            session_id: Some(session_id),
+            workspace_id: Some(target),
+            capability: capability.clone(),
+            resource_scope: ResourceScope::Workspace {
+                workspace_id: target,
+            },
+            operation: None,
+        };
+        if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&request)? {
+            return Err(RuntimeError::Refused(format!(
+                "publishing into this workspace is denied by policy rule {rule_id}"
+            )));
+        }
+
+        // The person's act, recorded as an answered question.
+        let desk = oath_execution::ApprovalDesk::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+        );
+        let asked = desk
+            .raise(
+                &request,
+                None,
+                format!("the person publishes change set {changeset_id} from a client"),
+                ApprovalRisk::Unknown,
+            )
+            .map_err(|e| RuntimeError::Refused(e.to_string()))?;
+        let oath_execution::ApprovalOutcome::Granted { grant } = desk
+            .resolve(asked.id, ApprovalResolution::AllowedOnce, by)
+            .map_err(|e| RuntimeError::Refused(e.to_string()))?
+        else {
+            return Err(RuntimeError::Refused(
+                "the person's answer minted no grant".to_owned(),
+            ));
+        };
+        let answered = oath_store::EventStore::read(
+            &self.events,
+            &oath_store::EventQuery::for_stream(StreamRef::task(task_id)),
+        )?
+        .into_iter()
+        .rev()
+        .find(|e| {
+            matches!(&e.payload,
+                DomainEvent::ApprovalGranted(g) if g.approval_id == asked.id)
+        })
+        .map(|e| e.id)
+        .ok_or_else(|| RuntimeError::Refused("the person's answer was not recorded".to_owned()))?;
+
+        let operation_id: oath_core::ids::OperationId = self.writer.ids().next();
+        let binding = oath_execution::OperationBinding {
+            operation_id,
+            requested_by: answered,
+        };
+        request.operation = Some(binding);
+        let context = oath_execution::CapabilityContext {
+            principal_id: by,
+            agent_id: identity.agent_id,
+            task_id,
+            session_id,
+            workspace_id: target,
+            operation: Some(binding),
+        };
+        let authorization = match workspaces.authorize_publish(&broker, &context) {
+            Ok(authorization) => authorization,
+            Err(error) => {
+                self.revoke_unspent(&grant, &request)?;
+                return Err(RuntimeError::Refused(error.to_string()));
+            }
+        };
+        if !authorization.grant_ids().contains(&grant.id) {
+            self.revoke_unspent(&grant, &request)?;
+        }
+        let now = self.clock.now();
+        let attributed = |payload: DomainEvent, cause: oath_core::ids::EventId| {
+            NewEvent::builder(
+                StreamRef::operation(operation_id),
+                self.clock.now(),
+                payload,
+            )
+            .principal(by)
+            .session(session_id)
+            .task(task_id)
+            .agent(identity.agent_id)
+            .workspace(target)
+            .caused_by(cause)
+            .build()
+        };
+        let authorized = self
+            .writer
+            .commit(
+                attributed(
+                    DomainEvent::OperationAuthorized(oath_core::event::OperationAuthorized {
+                        operation_id,
+                        capabilities: authorization.capabilities(),
+                        grant_ids: authorization.grant_ids(),
+                    }),
+                    answered,
+                ),
+                vec![StateMutation::InsertOperation(Box::new(Operation {
+                    id: operation_id,
+                    kind: "changeset.publish".to_owned(),
+                    principal_id: by,
+                    agent_id: Some(identity.agent_id),
+                    task_id: Some(task_id),
+                    status: OperationStatus::Authorized,
+                    idempotency_key: None,
+                    recovery_strategy: RecoveryStrategy::JournalReconcile,
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: now,
+                    started_at: None,
+                    finished_at: None,
+                    error: None,
+                }))],
+            )?
+            .id;
+        let outcome = workspaces.publish_verified(authorization, changeset_id, authorized);
+        let (ended, publication) = match outcome {
+            Ok(PublishOutcome::Published) => (
+                DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
+                    operation_id,
+                    observation: oath_core::event::ContentRef::inline(format!(
+                        "published change set {changeset_id}"
+                    ))
+                    .map_err(|e| RuntimeError::Refused(e.to_string()))?,
+                    sources: Vec::new(),
+                }),
+                Ok(ChangesetPublication::Published),
+            ),
+            Ok(PublishOutcome::Conflicted { paths }) => (
+                DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
+                    operation_id,
+                    observation: oath_core::event::ContentRef::inline(format!(
+                        "change set {changeset_id} conflicted at {} path(s)",
+                        paths.len()
+                    ))
+                    .map_err(|e| RuntimeError::Refused(e.to_string()))?,
+                    sources: Vec::new(),
+                }),
+                Ok(ChangesetPublication::Conflicted(paths)),
+            ),
+            Ok(PublishOutcome::Interrupted) => (
+                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                    operation_id,
+                    status: OperationStatus::Unknown,
+                    error: "the publish was interrupted".to_owned(),
+                }),
+                Err(RuntimeError::Refused(
+                    "the publish was interrupted".to_owned(),
+                )),
+            ),
+            Err(error) => {
+                let said = match &error {
+                    WorkspaceError::Refused { reason } => reason.clone(),
+                    other => other.to_string(),
+                };
+                (
+                    DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                        operation_id,
+                        status: OperationStatus::Failed,
+                        error: said.chars().take(512).collect(),
+                    }),
+                    Err(RuntimeError::Refused(said)),
+                )
+            }
+        };
+        let status = match &ended {
+            DomainEvent::OperationCompleted(_) => OperationStatus::Completed,
+            DomainEvent::OperationFailed(failed) => failed.status,
+            _ => OperationStatus::Failed,
+        };
+        let error = match &ended {
+            DomainEvent::OperationFailed(failed) => Some(failed.error.clone()),
+            _ => None,
+        };
+        self.writer.commit(
+            attributed(ended, authorized),
+            vec![StateMutation::SetOperationStatus {
+                operation_id,
+                status,
+                error,
+            }],
+        )?;
+        publication
+    }
+
+    /// Revoke the grant a person's answer minted when nothing spent it, so
+    /// no one-use grant to publish is left behind for the root to find.
+    fn revoke_unspent(
+        &self,
+        grant: &oath_core::capability::CapabilityGrant,
+        request: &oath_execution::CapabilityRequest,
+    ) -> RuntimeResult<()> {
+        let stored = oath_store::repository::grant::get(&self.db.reader()?, grant.id)?;
+        if stored.is_some_and(|g| g.status == oath_core::capability::GrantStatus::Active) {
+            self.writer.commit(
+                NewEvent::builder(
+                    StreamRef::capability(grant.id),
+                    self.clock.now(),
+                    DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                        grant_id: grant.id,
+                        reason: "the person's publish was answered another way".to_owned(),
+                    }),
+                )
+                .principal(request.principal_id)
+                .agent(request.agent_id)
+                .task(request.task_id)
+                .build(),
+                vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+            )?;
+        }
+        Ok(())
+    }
+
     fn identity(&self, session_id: SessionId) -> RuntimeResult<SessionIdentity> {
         let reader = self.db.reader()?;
         let session = session_repo::get(&reader, session_id)?
@@ -1875,6 +2208,50 @@ impl SessionRuntime for InProcessSessionRuntime {
                 oath_execution::ApprovalError::Store(error) => RuntimeError::Store(error),
                 other => RuntimeError::Refused(other.to_string()),
             })
+    }
+
+    async fn publish_changeset(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<ChangesetPublication> {
+        self.publish_as_person(by, session_id, changeset_id)
+    }
+
+    async fn reject_changeset(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+        reason: &str,
+    ) -> RuntimeResult<()> {
+        self.persons_changeset(by, session_id, changeset_id)?;
+        let workspaces = self.workspaces.as_ref().ok_or_else(|| {
+            RuntimeError::Configuration("this host makes no change sets".to_owned())
+        })?;
+        let changeset = workspaces
+            .changeset(changeset_id)
+            .map_err(|e| RuntimeError::Refused(e.to_string()))?;
+        if !matches!(
+            changeset.status,
+            oath_core::workspace::ChangeSetStatus::Created
+                | oath_core::workspace::ChangeSetStatus::Reviewed
+        ) {
+            return Err(RuntimeError::Refused(
+                "only a change set that is CREATED or REVIEWED is rejected".to_owned(),
+            ));
+        }
+        let by_attribution = oath_execution::isolation::Attribution {
+            principal_id: by,
+            session_id: Some(session_id),
+            task_id: None,
+            agent_id: None,
+        };
+        let reason: String = reason.chars().take(512).collect();
+        workspaces
+            .reject(changeset_id, &reason, &by_attribution)
+            .map_err(|e| RuntimeError::Refused(e.to_string()))
     }
 
     async fn cancel_agent(

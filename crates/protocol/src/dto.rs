@@ -14,8 +14,8 @@ use oath_core::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, PolicyEffect, PolicyLayer, ResourceScope,
 };
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, MemoryScopeQuestionId, PolicyRuleId, PrincipalId,
-    SessionId, TaskId, TurnId,
+    AgentId, AgentResultId, ApprovalRequestId, ArtifactId, ChangeSetId, MemoryScopeQuestionId,
+    PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
 };
 use oath_core::session::Session;
 use oath_core::task::{Task, TaskState as DomainTaskState};
@@ -349,6 +349,134 @@ impl From<&oath_core::agent::MessageReference> for MessageReferenceSummary {
     }
 }
 
+/// Where a change set is (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ChangesetState {
+    /// Made, and not yet passed by a verifier.
+    Created,
+    /// A verifier passed it.
+    Reviewed,
+    /// Being written into its target.
+    Publishing,
+    /// Written.
+    Published,
+    /// Its target moved under it.
+    Conflicted,
+    /// Declined.
+    Rejected,
+}
+
+impl From<oath_core::workspace::ChangeSetStatus> for ChangesetState {
+    fn from(status: oath_core::workspace::ChangeSetStatus) -> Self {
+        use oath_core::workspace::ChangeSetStatus as S;
+        match status {
+            S::Created => Self::Created,
+            S::Reviewed => Self::Reviewed,
+            S::Publishing => Self::Publishing,
+            S::Published => Self::Published,
+            S::Conflicted => Self::Conflicted,
+            S::Rejected => Self::Rejected,
+        }
+    }
+}
+
+/// What a change set does to one file (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileChangeState {
+    /// It adds the file.
+    Added,
+    /// It changes the file.
+    Modified,
+    /// It deletes the file.
+    Deleted,
+}
+
+impl From<oath_core::workspace::FileChangeKind> for FileChangeState {
+    fn from(kind: oath_core::workspace::FileChangeKind) -> Self {
+        use oath_core::workspace::FileChangeKind as K;
+        match kind {
+            K::Added => Self::Added,
+            K::Modified => Self::Modified,
+            K::Deleted => Self::Deleted,
+        }
+    }
+}
+
+/// What one of a verifier's checks found (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CheckResult {
+    /// It showed what was required.
+    Passed,
+    /// It showed otherwise.
+    Failed,
+    /// It could not be run or read.
+    NotRun,
+}
+
+impl From<oath_core::workspace::CheckOutcome> for CheckResult {
+    fn from(outcome: oath_core::workspace::CheckOutcome) -> Self {
+        use oath_core::workspace::CheckOutcome as C;
+        match outcome {
+            C::Passed => Self::Passed,
+            C::Failed => Self::Failed,
+            C::NotRun => Self::NotRun,
+        }
+    }
+}
+
+/// One file of a change set, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileChangeSummary {
+    /// The workspace path.
+    pub path: String,
+    /// What the change set does to it.
+    pub change: FileChangeState,
+    /// Its new content's size in bytes; absent for a deletion.
+    pub size: Option<u64>,
+}
+
+/// One check a verifier made, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CheckSummary {
+    /// What was run or read.
+    pub subject: String,
+    /// What it found.
+    pub check: CheckResult,
+    /// What it showed, briefly.
+    pub detail: Option<String>,
+}
+
+/// One verifier's verdict on a change set, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VerdictSummary {
+    /// The verifier child.
+    pub verifier_agent_id: AgentId,
+    /// Its result, which `agent.inspect` shows whole.
+    pub result_id: AgentResultId,
+    /// What it found.
+    pub verification: Verification,
+    /// The workspace revision it verified against.
+    pub target_revision: String,
+    /// Its checks.
+    pub checks: Vec<CheckSummary>,
+}
+
+/// A change set waiting on a person or a verifier, as the snapshot lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PendingChangeset {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Where it is.
+    pub status: ChangesetState,
+    /// The child that made it.
+    pub made_by: AgentId,
+    /// Whether its latest verdict is a pass.
+    pub verified: bool,
+}
+
 /// A verifier's verdict on a change set (converted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -636,6 +764,11 @@ pub struct SessionSnapshot {
     /// The results of children no turn has joined yet, oldest first.
     #[serde(default)]
     pub unread_results: Vec<AgentResultSummary>,
+    /// The session's change sets that are `CREATED`, `REVIEWED` or
+    /// `PUBLISHING`, oldest first: what a client inspects, publishes or
+    /// rejects.
+    #[serde(default)]
+    pub changesets: Vec<PendingChangeset>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -1477,6 +1610,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            changesets: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2142,4 +2276,10 @@ pub struct Vocabularies {
     pub message_reference_kind: MessageReferenceKind,
     /// See [`Verification`]: it travels in `changeset.verified`.
     pub verification: Verification,
+    /// See [`ChangesetState`]: `changeset.inspect` and the snapshot.
+    pub changeset_state: ChangesetState,
+    /// See [`FileChangeState`].
+    pub file_change: FileChangeState,
+    /// See [`CheckResult`].
+    pub check: CheckResult,
 }

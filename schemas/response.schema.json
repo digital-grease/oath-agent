@@ -196,6 +196,53 @@
       ]
     },
     {
+      "description": "See [`ChangesetInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/ChangesetInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ChangesetPublishResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.publish"
+        },
+        "result": {
+          "$ref": "#/$defs/ChangesetPublishResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "Rejecting returns nothing; `changeset.rejected` records it.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "changeset.reject"
+        }
+      },
+      "required": [
+        "method"
+      ]
+    },
+    {
       "description": "See [`ApprovalResolveResult`].",
       "type": "object",
       "properties": {
@@ -819,6 +866,14 @@
           },
           "default": []
         },
+        "changesets": {
+          "description": "The session's change sets that are `CREATED`, `REVIEWED` or `PUBLISHING`,\noldest first: what a client inspects, publishes or rejects.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingChangeset"
+          },
+          "default": []
+        },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
           "$ref": "#/$defs/EventCursor"
@@ -1241,6 +1296,74 @@
       "type": "string",
       "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
+    "PendingChangeset": {
+      "description": "A change set waiting on a person or a verifier, as the snapshot lists it.",
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "description": "The change set.",
+          "$ref": "#/$defs/ChangeSetId"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/ChangesetState"
+        },
+        "made_by": {
+          "description": "The child that made it.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "verified": {
+          "description": "Whether its latest verdict is a pass.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "changeset_id",
+        "status",
+        "made_by",
+        "verified"
+      ]
+    },
+    "ChangeSetId": {
+      "description": "Opaque durable identifier of the form `changeset_<uuid>`.",
+      "type": "string",
+      "pattern": "^changeset_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ChangesetState": {
+      "description": "Where a change set is (converted).",
+      "oneOf": [
+        {
+          "description": "Made, and not yet passed by a verifier.",
+          "type": "string",
+          "const": "CREATED"
+        },
+        {
+          "description": "A verifier passed it.",
+          "type": "string",
+          "const": "REVIEWED"
+        },
+        {
+          "description": "Being written into its target.",
+          "type": "string",
+          "const": "PUBLISHING"
+        },
+        {
+          "description": "Written.",
+          "type": "string",
+          "const": "PUBLISHED"
+        },
+        {
+          "description": "Its target moved under it.",
+          "type": "string",
+          "const": "CONFLICTED"
+        },
+        {
+          "description": "Declined.",
+          "type": "string",
+          "const": "REJECTED"
+        }
+      ]
+    },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
       "type": "string",
@@ -1623,6 +1746,250 @@
           "type": "string",
           "const": "ALREADY_ENDED"
         }
+      ]
+    },
+    "ChangesetInspectResult": {
+      "description": "Result of [`Method::ChangesetInspect`]: a change set, what it does to each\nfile, what Git left out of it, every verdict a verifier gave it and the\nrevision its last pass pinned.",
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "description": "The change set.",
+          "$ref": "#/$defs/ChangeSetId"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/ChangesetState"
+        },
+        "made_by": {
+          "description": "The child that made it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_workspace_id": {
+          "description": "The view it was made in.",
+          "$ref": "#/$defs/WorkspaceId"
+        },
+        "target_workspace_id": {
+          "description": "The workspace it would be published into.",
+          "$ref": "#/$defs/WorkspaceId"
+        },
+        "files": {
+          "description": "Its files.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileChangeSummary"
+          }
+        },
+        "excluded_paths": {
+          "description": "The paths Git ignores that were left out of it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "diff_artifact_id": {
+          "description": "Its whole diff, read with `artifact.get`.",
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "verdicts": {
+          "description": "Every verdict given on it, oldest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VerdictSummary"
+          }
+        },
+        "reviewed_revision": {
+          "description": "The revision its last pass pinned, if one has.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "changeset_id",
+        "status",
+        "source_workspace_id",
+        "target_workspace_id",
+        "files",
+        "excluded_paths",
+        "diff_artifact_id",
+        "verdicts"
+      ]
+    },
+    "WorkspaceId": {
+      "description": "Opaque durable identifier of the form `workspace_<uuid>`.",
+      "type": "string",
+      "pattern": "^workspace_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "FileChangeSummary": {
+      "description": "One file of a change set, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The workspace path.",
+          "type": "string"
+        },
+        "change": {
+          "description": "What the change set does to it.",
+          "$ref": "#/$defs/FileChangeState"
+        },
+        "size": {
+          "description": "Its new content's size in bytes; absent for a deletion.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "change"
+      ]
+    },
+    "FileChangeState": {
+      "description": "What a change set does to one file (converted).",
+      "oneOf": [
+        {
+          "description": "It adds the file.",
+          "type": "string",
+          "const": "ADDED"
+        },
+        {
+          "description": "It changes the file.",
+          "type": "string",
+          "const": "MODIFIED"
+        },
+        {
+          "description": "It deletes the file.",
+          "type": "string",
+          "const": "DELETED"
+        }
+      ]
+    },
+    "VerdictSummary": {
+      "description": "One verifier's verdict on a change set, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "verifier_agent_id": {
+          "description": "The verifier child.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "result_id": {
+          "description": "Its result, which `agent.inspect` shows whole.",
+          "$ref": "#/$defs/AgentResultId"
+        },
+        "verification": {
+          "description": "What it found.",
+          "$ref": "#/$defs/Verification"
+        },
+        "target_revision": {
+          "description": "The workspace revision it verified against.",
+          "type": "string"
+        },
+        "checks": {
+          "description": "Its checks.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckSummary"
+          }
+        }
+      },
+      "required": [
+        "verifier_agent_id",
+        "result_id",
+        "verification",
+        "target_revision",
+        "checks"
+      ]
+    },
+    "Verification": {
+      "description": "A verifier's verdict on a change set (converted).",
+      "oneOf": [
+        {
+          "description": "It passed.",
+          "type": "string",
+          "const": "PASS"
+        },
+        {
+          "description": "It failed.",
+          "type": "string",
+          "const": "FAIL"
+        }
+      ]
+    },
+    "CheckSummary": {
+      "description": "One check a verifier made, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "subject": {
+          "description": "What was run or read.",
+          "type": "string"
+        },
+        "check": {
+          "description": "What it found.",
+          "$ref": "#/$defs/CheckResult"
+        },
+        "detail": {
+          "description": "What it showed, briefly.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "subject",
+        "check"
+      ]
+    },
+    "CheckResult": {
+      "description": "What one of a verifier's checks found (converted).",
+      "oneOf": [
+        {
+          "description": "It showed what was required.",
+          "type": "string",
+          "const": "PASSED"
+        },
+        {
+          "description": "It showed otherwise.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "It could not be run or read.",
+          "type": "string",
+          "const": "NOT_RUN"
+        }
+      ]
+    },
+    "ChangesetPublishResult": {
+      "description": "Result of [`Method::ChangesetPublish`].",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "`PUBLISHED`, or `CONFLICTED` when the workspace moved under it.",
+          "$ref": "#/$defs/ChangesetState"
+        },
+        "conflicts": {
+          "description": "The paths that conflicted, when it did.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "status",
+        "conflicts"
       ]
     },
     "ApprovalResolveResult": {

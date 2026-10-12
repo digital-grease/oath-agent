@@ -428,3 +428,147 @@ pub fn unread_results(
     results.sort_by_key(|result| result.created_at);
     Ok(results)
 }
+
+/// One verifier's verdict on a change set, with the checks its result gave.
+#[derive(Debug, Clone)]
+pub struct VerdictInspection {
+    /// The verdict's record.
+    pub verification: oath_core::workspace::ChangeSetVerification,
+    /// The checks the verifier's result named, as it gave them; empty when
+    /// its result could not be read.
+    pub checks: Vec<oath_core::workspace::VerificationCheck>,
+}
+
+/// What a person reads of a change set: the record, the child that made it,
+/// each file's size, and every verdict given on it.
+#[derive(Debug, Clone)]
+pub struct ChangesetInspection {
+    /// The change set.
+    pub changeset: oath_core::workspace::WorkspaceChangeSet,
+    /// The child whose view it was made from.
+    pub maker: Option<oath_core::ids::AgentId>,
+    /// Each file change's new content's size in bytes, in the order of
+    /// `file_changes`; `None` for a deletion.
+    pub sizes: Vec<Option<u64>>,
+    /// Every verdict, oldest first.
+    pub verdicts: Vec<VerdictInspection>,
+}
+
+/// The agent whose view `changeset` was made in, when that agent is
+/// `session_id`'s: a change set is a session's when one of its agents made
+/// it, so another session's is not disclosed.
+fn maker_in_session(
+    reader: &oath_store::Database,
+    changeset: &oath_core::workspace::WorkspaceChangeSet,
+    session_id: SessionId,
+) -> RuntimeResult<Option<oath_core::ids::AgentId>> {
+    use oath_store::repository::{agent as agent_repo, workspace as workspace_repo};
+    let reader = reader.reader()?;
+    let maker = workspace_repo::get(&reader, changeset.source_workspace_id)?
+        .and_then(|view| view.owner_agent_id)
+        .map(|owner| agent_repo::get_agent(&reader, owner))
+        .transpose()?
+        .flatten()
+        .filter(|agent| agent.session_id == session_id);
+    Ok(maker.map(|agent| agent.id))
+}
+
+/// Inspect one of `session_id`'s change sets. `None` for one no agent of the
+/// session made.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn changeset(
+    db: &Arc<Database>,
+    artifacts: &dyn ArtifactStore,
+    session_id: SessionId,
+    changeset_id: oath_core::ids::ChangeSetId,
+) -> RuntimeResult<Option<ChangesetInspection>> {
+    use oath_store::artifact::ArtifactCatalog as _;
+    use oath_store::repository::{agent as agent_repo, changeset as changeset_repo};
+    let Some(changeset) = changeset_repo::get(&db.reader()?, changeset_id)? else {
+        return Ok(None);
+    };
+    let Some(maker) = maker_in_session(db, &changeset, session_id)? else {
+        return Ok(None);
+    };
+    let catalog = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(db));
+    let mut sizes = Vec::with_capacity(changeset.file_changes.len());
+    for change in &changeset.file_changes {
+        sizes.push(match change.content_artifact_id {
+            Some(id) => catalog.get(id)?.map(|artifact| artifact.size),
+            None => None,
+        });
+    }
+    let reader = db.reader()?;
+    let mut verdicts = Vec::new();
+    for verification in changeset_repo::verifications(&reader, changeset_id)? {
+        // The checks are the verifier's own words, in its result's details.
+        let checks = agent_repo::result_for_agent(&reader, verification.verifier_agent_id)?
+            .and_then(|result| artifacts.get(result.artifact_id).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|whole| {
+                serde_json::from_value::<Vec<oath_core::workspace::VerificationCheck>>(
+                    whole.pointer("/details/checks")?.clone(),
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        verdicts.push(VerdictInspection {
+            verification,
+            checks,
+        });
+    }
+    Ok(Some(ChangesetInspection {
+        changeset,
+        maker: Some(maker),
+        sizes,
+        verdicts,
+    }))
+}
+
+/// `session_id`'s change sets still in play, `CREATED`, `REVIEWED` or
+/// `PUBLISHING`, oldest first, each with the child that made it and whether
+/// its latest verdict is a pass.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn session_changesets(
+    db: &Database,
+    session_id: SessionId,
+) -> RuntimeResult<
+    Vec<(
+        oath_core::workspace::WorkspaceChangeSet,
+        oath_core::ids::AgentId,
+        bool,
+    )>,
+> {
+    use oath_core::workspace::{ChangeSetStatus, Verdict};
+    use oath_store::repository::{agent as agent_repo, changeset as changeset_repo};
+    let reader = db.reader()?;
+    let mut out = Vec::new();
+    for agent in agent_repo::list_for_session(&reader, session_id)? {
+        if agent.lineage.depth == 0 {
+            continue;
+        }
+        let Some(view) = agent.workspace_id else {
+            continue;
+        };
+        for changeset in changeset_repo::list_for_source(&reader, view)? {
+            if !matches!(
+                changeset.status,
+                ChangeSetStatus::Created | ChangeSetStatus::Reviewed | ChangeSetStatus::Publishing
+            ) {
+                continue;
+            }
+            let passed = changeset_repo::verifications(&reader, changeset.id)?
+                .last()
+                .is_some_and(|v| v.verdict == Verdict::Pass);
+            out.push((changeset, agent.id, passed));
+        }
+    }
+    out.sort_by_key(|(changeset, _, _)| changeset.created_at);
+    Ok(out)
+}

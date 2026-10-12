@@ -238,6 +238,34 @@ pub(crate) fn transition(
     Ok(())
 }
 
+/// The change sets made in `source_workspace_id`, oldest first: a child's
+/// view yields at most one, made when its task completed.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_source(
+    connection: &Connection,
+    source_workspace_id: WorkspaceId,
+) -> StoreResult<Vec<WorkspaceChangeSet>> {
+    let ids: Vec<String> = {
+        let mut statement = connection.prepare(
+            "SELECT id FROM workspace_changesets WHERE source_workspace_id = ?1
+             ORDER BY created_at, rowid",
+        )?;
+        let rows = statement.query_map([source_workspace_id.to_string()], |row| row.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id_from_sql::<ChangeSetId>(TABLE, "id", &id)?;
+        if let Some(changeset) = get(connection, id)? {
+            out.push(changeset);
+        }
+    }
+    Ok(out)
+}
+
 const VERIFICATIONS: &str = "changeset_verifications";
 
 /// Record a verifier's verdict. Commits with `changeset.verified` and the
