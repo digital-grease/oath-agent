@@ -39,12 +39,21 @@ pub struct TurnLimits {
 }
 
 /// The most children one task may delegate over its life. **Provisional**:
-/// enough to delegate a few explorations in turn.
-pub const ROOT_MAX_CHILDREN: u32 = 4;
+/// enough for a fan-out of a few, an implementer and a verifier or two. A
+/// session's root budget stored the four it was stored.
+pub const ROOT_MAX_CHILDREN: u32 = 6;
 
-/// The most children of one task running at once. **Provisional**: one at a
-/// time keeps this milestone free of the fan-out and backpressure builds.
-pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 1;
+/// The most children of one task running at once; more are queued in
+/// admission order. **Provisional**: enough for a fan-out of a few, and well
+/// below most model rate limits. A root budget stored the one it was stored
+/// with.
+pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 3;
+
+/// How many model invocations, of every agent of every session, the host
+/// has in flight at once; the rest wait. **Provisional**: enough for three
+/// children and a root, and a bound on what a burst of children sends a
+/// provider at once. A waiting agent holds none.
+pub const HOST_MODEL_SLOTS: usize = 4;
 
 impl TurnLimits {
     /// The durable limits a root agent's budget records: these per-turn limits,

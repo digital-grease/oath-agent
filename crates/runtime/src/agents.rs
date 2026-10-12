@@ -553,19 +553,15 @@ impl AgentHost {
                 children.len()
             )));
         }
-        let child_agents = agent_repo::list_children(&reader, caller.id)?;
-        let running = child_agents
-            .iter()
-            .filter(|a| !a.status.is_terminal())
-            .count();
-        let at_once = caller_budget
-            .max_concurrency
-            .unwrap_or(ROOT_MAX_RUNNING_CHILDREN);
-        if running >= at_once as usize {
-            return Err(refused(format!(
-                "{running} child is still running, the most at once; join it first"
-            )));
-        }
+        // Running children are not a reason to refuse: a child admitted while
+        // the task's running slots are full is queued, and starts in
+        // admission order as one ends.
+        let slots = u64::from(
+            caller_budget
+                .max_concurrency
+                .unwrap_or(ROOT_MAX_RUNNING_CHILDREN)
+                .max(1),
+        );
 
         // Capabilities: each derived from a grant the caller holds and may
         // delegate, within the profile's ceiling.
@@ -606,7 +602,7 @@ impl AgentHost {
 
         // The budget: carved from the caller's remaining.
         let remaining = self.remaining(&caller, caller_budget, authorization)?;
-        let limits = carve(&request.budget, remaining)?;
+        let limits = carve(&request.budget, remaining, slots)?;
 
         // A route that produces this child's result natively.
         let schema = if verifier {
@@ -995,7 +991,7 @@ impl AgentHost {
             .filter(|e| turn.is_some() && e.turn_id == turn)
             .collect();
         let mut spent = spend_of(this_turn.iter().copied());
-        let held = children_charge(&self.db, &all, caller.id, turn, None)?;
+        let held = children_charge(&self.db, &all, caller.id, turn, None, false)?;
         spent.model_calls += held.model_calls;
         spent.tool_calls += held.tool_calls;
         spent.input_tokens += held.input_tokens;
@@ -1035,6 +1031,7 @@ fn children_charge(
     caller: AgentId,
     turn: Option<oath_core::ids::TurnId>,
     except: Option<AgentId>,
+    reserve: bool,
 ) -> oath_store::StoreResult<TurnSpend> {
     let mut held = TurnSpend::default();
     let Some(turn) = turn else {
@@ -1061,6 +1058,30 @@ fn children_charge(
                 no_progress_iterations: 0,
             },
             None => spend_of(all.iter().filter(|e| e.agent_id == Some(child.id))),
+        };
+        // Reserving, a sibling that has started and not ended holds what it
+        // was allocated, however little of it it has spent yet, so siblings
+        // running at once are never capped at the same remainder. One not
+        // started yet is capped at its own start.
+        let started = child.status != AgentStatus::Admitted && !child.status.is_terminal();
+        let spent = match (reserve && released.is_none() && started, child.budget_id) {
+            (true, Some(budget_id)) => match budget_repo::get(reader, budget_id)? {
+                Some(budget) => {
+                    let held = |allocated: Option<u64>, spent: u64| {
+                        allocated.map_or(spent, |a| a.max(spent))
+                    };
+                    TurnSpend {
+                        model_calls: held(budget.limits.max_calls, spent.model_calls),
+                        tool_calls: held(budget.limits.max_tool_calls, spent.tool_calls),
+                        input_tokens: held(budget.limits.max_input_tokens, spent.input_tokens),
+                        output_tokens: held(budget.limits.max_output_tokens, spent.output_tokens),
+                        cost_micros: held(budget.limits.max_cost_micros, spent.cost_micros),
+                        no_progress_iterations: 0,
+                    }
+                }
+                None => spent,
+            },
+            _ => spent,
         };
         held.model_calls += spent.model_calls;
         held.tool_calls += spent.tool_calls;
@@ -1145,7 +1166,7 @@ impl AgentHost {
             return Ok(limits);
         };
         let mut used = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
-        let others = children_charge(&self.db, &all, parent_id, Some(turn), Some(child.id))?;
+        let others = children_charge(&self.db, &all, parent_id, Some(turn), Some(child.id), true)?;
         used.model_calls += others.model_calls;
         used.tool_calls += others.tool_calls;
         used.input_tokens += others.input_tokens;
@@ -1200,17 +1221,39 @@ impl AgentHost {
             return Ok(TurnSpend::default());
         };
         let all = self.events.read(&EventQuery::for_session(session))?;
-        Ok(children_charge(&self.db, &all, caller, Some(turn), None)?)
+        Ok(children_charge(
+            &self.db,
+            &all,
+            caller,
+            Some(turn),
+            None,
+            false,
+        )?)
     }
 }
 
-/// A child's limits: what it asked for within the caller's remaining, the
-/// remaining where it asked for nothing, never more.
+/// A child's limits: what it asked for within the caller's remaining, and
+/// where it asked for nothing, its share of the remaining: divided by the
+/// task's `slots` running slots, so a fan-out that names no budget shares
+/// what is left rather than the first child taking all of it. **Provisional**:
+/// a share is rounded down, and is never less than one of something any is left
+/// of; siblings reserve against each other when they start, so shares that
+/// overrun the remaining are caught there. Wall time is not divided: siblings
+/// run at once, so theirs do not add up.
 fn carve(
     asked: &BudgetRequest,
     remaining: ResourceLimits,
+    slots: u64,
 ) -> Result<ResourceLimits, CapabilityError> {
+    let share = |left: Option<u64>| left.map(|l| if l == 0 { 0 } else { (l / slots).max(1) });
     let fit = |name: &str, asked: Option<u64>, left: Option<u64>| match (asked, left) {
+        (Some(a), Some(l)) if a > l => Err(refused(format!(
+            "the child asks for {a} {name}, and only {l} remain"
+        ))),
+        (Some(a), _) => Ok(Some(a)),
+        (None, left) => Ok(share(left)),
+    };
+    let whole = |name: &str, asked: Option<u64>, left: Option<u64>| match (asked, left) {
         (Some(a), Some(l)) if a > l => Err(refused(format!(
             "the child asks for {a} {name}, and only {l} remain"
         ))),
@@ -1230,12 +1273,13 @@ fn carve(
             asked.max_output_tokens,
             remaining.max_output_tokens,
         )?,
-        max_wall_time_ms: fit(
+        max_wall_time_ms: whole(
             "milliseconds of wall time",
             asked.max_wall_time_ms,
             remaining.max_wall_time_ms,
         )?
         .or(Some(DEFAULT_CHILD_WALL_TIME_MS)),
+        max_cost_micros: fit("micro-units of cost", None, remaining.max_cost_micros)?,
         ..remaining
     };
     if limits.max_calls == Some(0) {

@@ -445,6 +445,9 @@ pub struct InProcessSessionRuntime {
     /// The children running in this process, each with what a person's
     /// `agent.cancel` raises to stop it alone.
     running_children: RunningChildren,
+    /// The host's model slots: every model invocation, of every agent of
+    /// every session this runtime hosts and of its curator, waits for one.
+    model_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// The children a host is running now, by agent.
@@ -582,6 +585,7 @@ impl InProcessSessionRuntime {
             python: self.python.as_ref(),
             memory: Some(&self.memory),
             starts_agent: false,
+            model_slots: &self.model_slots,
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger.id)
@@ -782,7 +786,45 @@ impl InProcessSessionRuntime {
         })
     }
 
-    /// Run a child's first turn, ending it unless it waits.
+    /// Run a child's first turn, ending it unless it waits. Run `admitted`
+    /// children, at most the root's running slots at once, the rest queued in
+    /// admission order. Every child is driven to the end of its turn even when
+    /// another fails, so none is left with a turn marked running; the first
+    /// failure is returned after.
+    async fn run_children(
+        &self,
+        identity: &SessionIdentity,
+        admitted: &[AgentInstance],
+        cancellation: &Cancellation,
+    ) -> RuntimeResult<()> {
+        use futures_util::stream::{FuturesUnordered, StreamExt as _};
+        let reader = self.db.reader()?;
+        let slots = agent_repo::get_agent(&reader, identity.agent_id)?
+            .and_then(|root| root.budget_id)
+            .map(|id| oath_store::repository::budget::get(&reader, id))
+            .transpose()?
+            .flatten()
+            .and_then(|budget| budget.limits.max_concurrency)
+            .unwrap_or(crate::budget::ROOT_MAX_RUNNING_CHILDREN)
+            .max(1) as usize;
+        drop(reader);
+        let mut queue = admitted.iter();
+        let mut running = FuturesUnordered::new();
+        for child in queue.by_ref().take(slots) {
+            running.push(self.run_child(identity, child, cancellation));
+        }
+        let mut first_failure = None;
+        while let Some(done) = running.next().await {
+            if let Err(error) = done {
+                first_failure.get_or_insert(error);
+            }
+            if let Some(next) = queue.next() {
+                running.push(self.run_child(identity, next, cancellation));
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
     async fn run_child(
         &self,
         identity: &SessionIdentity,
@@ -811,6 +853,22 @@ impl InProcessSessionRuntime {
                 RuntimeError::Refused(format!("child {} was never admitted", child.id))
             })?;
         let scope = self.child_scope(identity, child, admitted)?;
+        // Capped at start at what its parent's turn has left, its running
+        // siblings' allocations held: one left no model call does not start,
+        // and ends saying why.
+        if scope.limits.resources.max_calls == Some(0) {
+            let host = self.agent_host().ok_or_else(|| {
+                RuntimeError::Configuration(
+                    "this host makes no views, so runs no children".to_owned(),
+                )
+            })?;
+            host.end_child(
+                child.id,
+                crate::agents::ChildEnd::Ran,
+                Some("its budget was exhausted before it began: its siblings hold the rest"),
+            )?;
+            return Ok(());
+        }
         // Stopped by its parent's cancellation, or by a person's for it alone.
         let parent = &either(parent, &running.asked);
         let _unlink = Unlink(parent.clone());
@@ -833,6 +891,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory: Some(&self.memory),
             starts_agent: true,
+            model_slots: &self.model_slots,
         };
         let outcome = within_grace(
             runner.run(
@@ -1170,6 +1229,7 @@ impl InProcessSessionRuntime {
                 python: self.python.as_ref(),
                 memory: Some(&self.memory),
                 starts_agent: false,
+                model_slots: &self.model_slots,
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -1209,6 +1269,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory: Some(&self.memory),
             starts_agent: false,
+            model_slots: &self.model_slots,
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),
@@ -1225,14 +1286,17 @@ impl InProcessSessionRuntime {
         Ok(outcome)
     }
 
-    /// Move a session's agents as far as they can go: run each admitted
-    /// child, and resume each waiting turn whose wait is over, until nothing
+    /// Move a session's agents as far as they can go: run the admitted
+    /// children, and resume each waiting turn whose wait is over, until nothing
     /// more can move.
     ///
-    /// A session runs one continuation at a time, so a child runs while its
-    /// parent waits; with one child running at a time, that changes nothing a
-    /// result depends on. Returns the root's last outcome, if it moved, and
-    /// why the last turn that could not move could not.
+    /// A session runs one continuation at a time, and its children run while
+    /// their parent waits: concurrently, up to the parent's running slots, the
+    /// next in admission order starting as one ends or stops to wait. They are
+    /// polled together on this continuation's task, so each one's start, which
+    /// reads what its running siblings hold to cap it, runs before the next
+    /// begins. Returns the root's last outcome, if it moved, and why the last
+    /// turn that could not move could not.
     async fn advance(
         &self,
         session_id: SessionId,
@@ -1253,8 +1317,9 @@ impl InProcessSessionRuntime {
                         agent.lineage.depth > 0 && agent.status == AgentStatus::Admitted
                     })
                     .collect();
-            for child in &admitted {
-                self.run_child(&identity, child, &cancellation).await?;
+            if !admitted.is_empty() {
+                self.run_children(&identity, &admitted, &cancellation)
+                    .await?;
                 moved = true;
             }
             let waiting: Vec<oath_core::session::Turn> =
@@ -1486,6 +1551,7 @@ impl InProcessSessionRuntime {
         // The curator's model is a deployment of its own, routed by a router
         // of its own: an agent's turn is never routed to it, nor it to the
         // agent's model.
+        let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
         let curator = config
             .curator
             .as_ref()
@@ -1504,6 +1570,7 @@ impl InProcessSessionRuntime {
                     Arc::new(estimator),
                     Arc::clone(&writer),
                     Arc::clone(&clock),
+                    Arc::clone(&model_slots),
                 )))
             })
             .transpose()?;
@@ -1564,6 +1631,7 @@ impl InProcessSessionRuntime {
             config,
             policy_warnings,
             running_children: RunningChildren::default(),
+            model_slots,
         };
         built.python = built.python_host();
         Ok(built)

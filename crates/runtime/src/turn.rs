@@ -225,6 +225,8 @@ pub(crate) struct TurnRunner<'a> {
     /// Whether this is a child's first turn, which records that the child
     /// started (`agent.started`).
     pub(crate) starts_agent: bool,
+    /// The host's model slots, one held for each invocation in flight.
+    pub(crate) model_slots: &'a tokio::sync::Semaphore,
 }
 
 /// State carried between iterations of one turn.
@@ -1354,9 +1356,14 @@ impl TurnRunner<'_> {
 
             // A cancellation that arrives while the call is in flight abandons
             // it, asks the provider to stop, and records the invocation as
-            // cancelled. Partial output is never final.
+            // cancelled. Partial output is never final. One of the host's model
+            // slots is held for the call and no longer: a turn waiting on
+            // anything else holds none.
             let answered = tokio::select! {
-                answered = adapter.invoke(request) => Some(answered),
+                answered = async {
+                    let _slot = self.model_slots.acquire().await.ok();
+                    adapter.invoke(request).await
+                } => Some(answered),
                 () = self.cancellation.cancelled() => None,
             };
             let Some(answered) = answered else {

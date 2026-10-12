@@ -126,6 +126,9 @@ pub struct ModelCurator {
     events: Arc<dyn EventStore>,
     clock: Arc<dyn Clock>,
     version: String,
+    /// The host's model slots: a curator's call waits for one as an agent's
+    /// does.
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// What the curator is shown about a proposal, gathered by the memory host.
@@ -146,6 +149,7 @@ impl ModelCurator {
         estimator: Arc<dyn TokenEstimator>,
         writer: Arc<EventWriter>,
         clock: Arc<dyn Clock>,
+        slots: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let version = router.registry().deployments().first().map_or_else(
             || "model/unknown".to_owned(),
@@ -160,6 +164,7 @@ impl ModelCurator {
             events,
             clock,
             version,
+            slots,
         }
     }
 
@@ -431,7 +436,13 @@ impl ModelCurator {
 
         let request =
             InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
-        let answered = tokio::time::timeout(CURATOR_TIMEOUT, adapter.invoke(request)).await;
+        let answered = tokio::time::timeout(CURATOR_TIMEOUT, async {
+            // A host workload's call takes one of the host's model slots, as
+            // an agent's does; the wait for it counts against the timeout.
+            let _slot = self.slots.acquire().await.ok();
+            adapter.invoke(request).await
+        })
+        .await;
         let (status, usage, finish_reason, text) = match answered {
             Ok(Ok(result)) => {
                 let text: String = result

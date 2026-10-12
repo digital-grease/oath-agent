@@ -1,0 +1,314 @@
+//! Children running at once: while their parent waits on its join, a task's
+//! children run concurrently up to its running slots, more are queued in
+//! admission order, a delegation that names no budget gets a share of what is
+//! left, and siblings running at once reserve against each other so their
+//! parent's turn is never overrun.
+//!
+//! The scripted model answers in the order the host asks, and children
+//! running at once are asked in an interleaved order, so every ask a child
+//! makes here is answered the same way: it runs something that takes a
+//! moment, until its two model calls are spent. Whichever child an answer
+//! reaches, it is the right one.
+
+use std::sync::Arc;
+
+use oath_core::agent::{AgentInstance, AgentResultStatus};
+use oath_core::event::{DomainEvent, EventEnvelope};
+use oath_core::ids::{SeededIds, SessionId};
+use oath_core::time::{FixedClock, Timestamp};
+use oath_runtime::{
+    Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
+    tool_capabilities,
+};
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::{agent, budget, session};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
+
+struct Lab {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<FixedClock>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
+        std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(
+            EventWriter::new(Arc::clone(&db), clock.clone(), 64)
+                .with_ids(Arc::new(SeededIds::new(11))),
+        );
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        Self {
+            dir,
+            db,
+            writer,
+            artifacts,
+            clock,
+        }
+    }
+
+    fn host(
+        &self,
+        turns: &[serde_json::Value],
+        limit: impl FnOnce(&mut oath_runtime::budget::TurnLimits),
+    ) -> InProcessSessionRuntime {
+        let mut config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({ "turns": turns, "structured_output": true })
+                    .to_string(),
+            },
+        )
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(self.dir.path().join("state"));
+        limit(&mut config.limits);
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::for_session(session_id))
+            .unwrap()
+    }
+
+    fn children(&self, session_id: SessionId) -> Vec<AgentInstance> {
+        let reader = self.db.reader().unwrap();
+        let root = session::get(&reader, session_id)
+            .unwrap()
+            .unwrap()
+            .root_agent_id
+            .unwrap();
+        let mut children = agent::list_children(&reader, root).unwrap();
+        children.sort_by_key(|c| c.created_at);
+        children
+    }
+}
+
+fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
+                    "arguments": arguments.to_string() }]
+    })
+}
+
+fn answer(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND",
+        "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": text }]
+    })
+}
+
+/// An implementer given `calls` model calls, or a share when `None`.
+fn delegate(calls: Option<u64>) -> serde_json::Value {
+    let mut arguments =
+        serde_json::json!({ "profile": "implementer", "objective": "wait a moment" });
+    if let Some(calls) = calls {
+        arguments["budget"] = serde_json::json!({ "max_calls": calls });
+    }
+    call("agents.delegate", arguments)
+}
+
+fn join() -> serde_json::Value {
+    call("agents.join", serde_json::json!({}))
+}
+
+/// What every ask of every child is answered with: run something that
+/// takes a moment. A child given two model calls makes two such asks and
+/// ends when its budget is spent.
+fn wait_a_moment() -> [serde_json::Value; 2] {
+    let wait = || {
+        call(
+            "exec",
+            serde_json::json!({ "argv": ["/bin/sh", "-c", "sleep 0.3"], "timeout_ms": 10_000 }),
+        )
+    };
+    [wait(), wait()]
+}
+
+/// Where each of the session's children started and ended, in ledger order.
+fn starts_and_ends(lab: &Lab, session_id: SessionId) -> Vec<(bool, oath_core::ids::AgentId)> {
+    lab.events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::AgentStarted(s) => Some((true, s.agent_id)),
+            DomainEvent::AgentEnded(e) => Some((false, e.agent_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+// Children admitted together run at once while their parent waits: each starts
+// before any of them ends.
+#[tokio::test]
+async fn children_admitted_together_run_at_once() {
+    let lab = Lab::new();
+    let mut turns = vec![
+        delegate(Some(2)),
+        delegate(Some(2)),
+        delegate(Some(2)),
+        join(),
+    ];
+    for _ in 0..3 {
+        turns.extend(wait_a_moment());
+    }
+    turns.push(answer("all three waited"));
+    let host = lab.host(&turns, |_| {});
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "wait three times", Cancellation::new())
+        .await
+        .unwrap();
+    let order = starts_and_ends(&lab, session_id);
+    let first_end = order.iter().position(|(start, _)| !start).unwrap();
+    let starts_before: usize = order[..first_end]
+        .iter()
+        .filter(|(start, _)| *start)
+        .count();
+    assert_eq!(
+        starts_before, 3,
+        "all three started before one ended: {order:?}"
+    );
+    assert_eq!(lab.children(session_id).len(), 3);
+}
+
+// At most three of a task's children run at once; a fourth admitted with them
+// is queued, and starts as soon as one of the three ends, while the other two
+// still run. The first is given one call and the next two three, so the first
+// ends well before the others.
+#[tokio::test]
+async fn a_fourth_child_is_queued_and_starts_as_soon_as_one_of_three_ends() {
+    let lab = Lab::new();
+    let mut turns = vec![
+        delegate(Some(1)),
+        delegate(Some(3)),
+        delegate(Some(3)),
+        delegate(Some(2)),
+        join(),
+    ];
+    for _ in 0..5 {
+        turns.extend(wait_a_moment());
+    }
+    turns.push(answer("all four waited"));
+    let host = lab.host(&turns, |limits| limits.resources.max_calls = Some(24));
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "wait four times", Cancellation::new())
+        .await
+        .unwrap();
+    let children = lab.children(session_id);
+    assert_eq!(children.len(), 4);
+    let order = starts_and_ends(&lab, session_id);
+    let at = |start: bool, agent: oath_core::ids::AgentId| {
+        order
+            .iter()
+            .position(|(s, a)| *s == start && *a == agent)
+            .unwrap_or_else(|| panic!("{start} {agent}: {order:?}"))
+    };
+    let fourth_starts = at(true, children[3].id);
+    let first_end = order.iter().position(|(start, _)| !start).unwrap();
+    assert!(
+        first_end < fourth_starts,
+        "the fourth waited for a slot: {order:?}"
+    );
+    let first_three_started = order[..first_end]
+        .iter()
+        .filter(|(start, _)| *start)
+        .count();
+    assert_eq!(first_three_started, 3, "{order:?}");
+    // It took the first free slot: the two longer siblings were still running.
+    assert!(fourth_starts < at(false, children[1].id), "{order:?}");
+    assert!(fourth_starts < at(false, children[2].id), "{order:?}");
+}
+
+// A delegation that names no budget is given a share of what its parent's turn
+// has left, divided by the task's three running slots, not all of it.
+#[tokio::test]
+async fn a_delegation_without_a_budget_is_given_a_share_of_what_is_left() {
+    let lab = Lab::new();
+    let mut turns = vec![delegate(None), join()];
+    turns.extend(wait_a_moment());
+    turns.push(answer("done"));
+    let host = lab.host(&turns, |limits| limits.resources.max_calls = Some(10));
+    let session_id = host.create_session("share").await.unwrap();
+    host.prompt(session_id, "delegate", Cancellation::new())
+        .await
+        .unwrap();
+    let child = &lab.children(session_id)[0];
+    let given = budget::get(&lab.db.reader().unwrap(), child.budget_id.unwrap())
+        .unwrap()
+        .unwrap();
+    // Ten, less the delegating call: nine left, a third of it.
+    assert_eq!(given.limits.max_calls, Some(3));
+}
+
+// Siblings that start together reserve against each other, so a sibling whose
+// share is already held by those started before it is capped at nothing, does
+// not start, and ends saying why; the turn is never overrun.
+#[tokio::test]
+async fn siblings_reserve_against_each_other_and_one_left_nothing_does_not_start() {
+    let lab = Lab::new();
+    let mut turns = vec![
+        delegate(Some(2)),
+        delegate(Some(2)),
+        delegate(Some(2)),
+        join(),
+    ];
+    turns.extend(wait_a_moment());
+    turns.push(answer("one ran"));
+    // Six: three delegations and the join leave two, which the first child
+    // to start, given two, holds whole.
+    let host = lab.host(&turns, |limits| limits.resources.max_calls = Some(6));
+    let session_id = host.create_session("reserve").await.unwrap();
+    let _ = host
+        .prompt(session_id, "delegate three", Cancellation::new())
+        .await;
+    let children = lab.children(session_id);
+    assert_eq!(children.len(), 3);
+    let events = lab.events(session_id);
+    let invoked = |child: oath_core::ids::AgentId| {
+        events
+            .iter()
+            .filter(|e| {
+                e.agent_id == Some(child) && e.event_type.as_str() == "inference.invocation.started"
+            })
+            .count()
+    };
+    let ran: Vec<_> = children.iter().filter(|c| invoked(c.id) > 0).collect();
+    assert_eq!(ran.len(), 1, "only the first to start had anything left");
+    let total: usize = children.iter().map(|c| invoked(c.id)).sum();
+    assert!(total <= 2, "never more than the turn had left: {total}");
+    for child in children.iter().filter(|c| invoked(c.id) == 0) {
+        let result = agent::result_for_agent(&lab.db.reader().unwrap(), child.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, AgentResultStatus::Failed);
+        assert!(
+            result.summary.contains("exhausted before it began"),
+            "{}",
+            result.summary
+        );
+    }
+}

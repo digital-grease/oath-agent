@@ -432,6 +432,18 @@ fn explore_unbounded() -> serde_json::Value {
     )
 }
 
+/// A delegation that asks for `calls` model calls by name. A delegation that
+/// names no budget is given a share of the parent's remainder, divided by its
+/// running slots, so a test of what a child is charged or capped names what it
+/// is given.
+fn explore_with(calls: u64) -> serde_json::Value {
+    call(
+        "agents.delegate",
+        serde_json::json!({ "profile": "explorer", "objective": "find where add is defined",
+                            "budget": { "max_calls": calls } }),
+    )
+}
+
 fn denials_of(
     lab: &Lab,
     session_id: SessionId,
@@ -708,7 +720,7 @@ async fn a_child_whose_turn_ended_before_its_host_stopped_is_not_lost() {
 #[tokio::test]
 async fn a_turn_is_charged_what_its_children_spent() {
     let turns = |child_task: TaskId, _| {
-        let mut turns = vec![explore_unbounded(), join()];
+        let mut turns = vec![explore_with(3), join()];
         turns.extend(complete(child_task));
         turns.push(answer("one call too many"));
         turns
@@ -747,7 +759,7 @@ async fn a_child_is_capped_at_start_by_what_its_parents_turn_has_left() {
     let lab = Lab::without_rules();
     let task: TaskId = "task_00000000-0000-7000-8000-000000000000".parse().unwrap();
     let mut turns = vec![
-        explore_unbounded(),
+        explore_with(4),
         answer("a child is looking"),
         search(),
         search(),

@@ -1969,6 +1969,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "futures-util",
  "oath-cognition",
  "oath-core",
  "oath-execution",

@@ -364,16 +364,17 @@ async fn admission_refuses_with_its_own_reason_and_records_no_child() {
     }
 }
 
-// (provisional bounds): one child runs at a time, so a second delegation while
-// the first has not ended is refused.
+// A child delegated while another has not ended is admitted, not refused; the
+// running slots decide when it runs, not whether it is admitted. (refused it:
+// one child ran at a time.)
 #[tokio::test]
-async fn a_second_child_is_refused_while_the_first_has_not_ended() {
+async fn a_second_child_is_admitted_while_the_first_has_not_ended() {
     let lab = Lab::new();
     let host = lab.host(
         &[
             delegate(explore()),
             delegate(explore()),
-            answer("one at a time"),
+            answer("two at once"),
         ],
         true,
         true,
@@ -383,8 +384,14 @@ async fn a_second_child_is_refused_while_the_first_has_not_ended() {
         .await
         .unwrap();
     let (ok, said) = lab.delegated(session_id);
-    assert!(!ok);
-    assert!(said.contains("still running"), "{said}");
+    assert!(ok, "{said}");
+    let reader = lab.db.reader().unwrap();
+    let root = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .root_agent_id
+        .unwrap();
+    assert_eq!(agent::list_children(&reader, root).unwrap().len(), 2);
 }
 
 // A host that makes no views offers no delegation, and an agent without

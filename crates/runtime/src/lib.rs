@@ -70,11 +70,10 @@
 //!
 //! # What is deliberately absent
 //!
-//! * **More than one child at a time, and the rest of orchestration.** One
-//!   child runs at a time, only while its parent waits, at depth one;
-//!   publishing, concurrent
-//!   children, messages and what a delegation hands on are the rest, and retained
-//!   specialists have no milestone yet.
+//! * **The rest of orchestration.** Children run while their parent waits,
+//!   up to three of a task's at once and the rest queued, at depth one;
+//!   messages, what a delegation hands on, and a join that returns early
+//!   are the rest, and retained specialists have no milestone yet.
 //! * **A scheduler.** The design owns admission across sessions and concurrency.
 //!   [`budget`] bounds one turn, and a turn's children are charged to it; the
 //!   budgets themselves are stored.
