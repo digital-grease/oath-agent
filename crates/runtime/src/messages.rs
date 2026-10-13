@@ -57,6 +57,11 @@ pub struct MessageRequest {
     /// The question an answer answers.
     #[serde(default)]
     pub in_reply_to: Option<AgentMessageId>,
+    /// Whether a child asking a question waits for its answer: its turn waits
+    /// durably until its parent answers, or its parent's turn ends or joins
+    /// without answering.
+    #[serde(default)]
+    pub await_answer: bool,
 }
 
 /// Why a message was refused, said to the model as the call's failure.
@@ -73,6 +78,9 @@ pub struct Messages {
     writer: Arc<EventWriter>,
     events: Arc<dyn EventStore>,
     clock: Arc<dyn Clock>,
+    /// Told of every message sent, so a host running children hears of one
+    /// that may wake their parent.
+    sent: Option<Arc<tokio::sync::watch::Sender<u64>>>,
 }
 
 impl std::fmt::Debug for Messages {
@@ -95,7 +103,15 @@ impl Messages {
             writer,
             events,
             clock,
+            sent: None,
         }
+    }
+
+    /// The same, telling `sent` of every message it sends.
+    #[must_use]
+    pub fn signalling(mut self, sent: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
+        self.sent = Some(sent);
+        self
     }
 
     /// Check a message before it is authorized: its words pass the secret gate
@@ -162,6 +178,19 @@ impl Messages {
                 return Err(refused("only an answer names a message it replies to"));
             }
             (_, None) => {}
+        }
+        // Only a child waits for an answer, and only to a question; its
+        // recipient is then its parent, since it has no children.
+        if request.await_answer {
+            if request.kind != MessageType::Question {
+                return Err(refused("only a question waits for an answer"));
+            }
+            if !parent_of_sender {
+                return Err(refused(
+                    "only a delegated agent waits for its parent's answer; a parent hears \
+                     from its children through agents.join",
+                ));
+            }
         }
         for reference in &request.references {
             self.check_reference(session_id, *reference)?;
@@ -260,6 +289,9 @@ impl Messages {
             event.build(),
             vec![StateMutation::InsertAgentMessage(Box::new(message.clone()))],
         )?;
+        if let Some(sent) = &self.sent {
+            sent.send_modify(|n| *n = n.wrapping_add(1));
+        }
         let kind = serde_json::to_value(message.r#type)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
@@ -269,7 +301,11 @@ impl Messages {
                 "sent {kind} {} to agent {}",
                 message.id, message.to_agent_id
             ),
-            serde_json::json!({ "message_id": message.id, "to": message.to_agent_id }),
+            serde_json::json!({
+                "message_id": message.id,
+                "to": message.to_agent_id,
+                "await_answer": request.await_answer,
+            }),
         ))
     }
 }
@@ -389,4 +425,123 @@ pub fn mark_read(
         .collect();
     writer.commit_all(batch)?;
     Ok(())
+}
+
+/// The messages that end a join early: `recipient`'s unread `QUESTION`s and
+/// `BLOCKED`s from any of `from`, in the order they are compiled. A join that
+/// returns them marks them read, so they are not compiled again.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn wake_messages(
+    db: &Database,
+    recipient: AgentId,
+    from: &[AgentId],
+) -> oath_store::StoreResult<Vec<AgentMessage>> {
+    Ok(agent_message::unread_for(&db.reader()?, recipient)?
+        .into_iter()
+        .filter(|message| {
+            matches!(message.r#type, MessageType::Question | MessageType::Blocked)
+                && from.contains(&message.from_agent_id)
+        })
+        .collect())
+}
+
+/// Where a child's wait for an answer stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerWait {
+    /// Its parent may still answer.
+    Waiting,
+    /// Its parent answered.
+    Answered(Box<AgentMessage>),
+    /// Its parent will not answer, and why: its turn ended, or it joined
+    /// after seeing the question without answering it.
+    Unanswered(&'static str),
+}
+
+/// Whether the agent that asked `question` and waits for its answer may go
+/// on, read from the session's ledger, `all`: answered, or resolved unanswered
+/// because, since it was asked, its parent's turn ended, or its parent saw it
+/// and then joined the asker without answering, or its parent's model had
+/// already finished and the host's own join waits.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn answer_wait(
+    db: &Database,
+    all: &[oath_core::event::EventEnvelope],
+    question: AgentMessageId,
+) -> oath_store::StoreResult<AnswerWait> {
+    let reader = db.reader()?;
+    let Some(asked) = agent_message::get(&reader, question)? else {
+        return Ok(AnswerWait::Unanswered("the question is not recorded"));
+    };
+    if let Some(answer) = agent_message::answers_to(&reader, question)?
+        .into_iter()
+        .next()
+    {
+        return Ok(AnswerWait::Answered(Box::new(answer)));
+    }
+    let (parent, asker) = (asked.to_agent_id, asked.from_agent_id);
+    let at = |found: &dyn Fn(&DomainEvent) -> bool| all.iter().position(|e| found(&e.payload));
+    let Some(sent) =
+        at(&|p| matches!(p, DomainEvent::AgentMessageSent(m) if m.message_id == question))
+    else {
+        return Ok(AnswerWait::Waiting);
+    };
+    let seen = at(&|p| matches!(p, DomainEvent::AgentMessageRead(r) if r.message_id == question));
+    let joins = |e: &oath_core::event::EventEnvelope| match &e.payload {
+        DomainEvent::ToolCallRequested(r)
+            if r.tool_name == "agents.join" && e.agent_id == Some(parent) =>
+        {
+            Some((r.operation_id, join_of(&r.arguments)))
+        }
+        _ => None,
+    };
+    for (index, event) in all.iter().enumerate().skip(sent + 1) {
+        if event.agent_id == Some(parent) && matches!(event.payload, DomainEvent::TurnCompleted(_))
+        {
+            return Ok(AnswerWait::Unanswered(
+                "your parent's turn ended without answering",
+            ));
+        }
+        if let Some((_, (targets, _))) = joins(event) {
+            let joined_me = targets.is_empty() || targets.contains(&asker);
+            if joined_me && seen.is_some_and(|read| read < index) {
+                return Ok(AnswerWait::Unanswered(
+                    "your parent saw your question and joined without answering",
+                ));
+            }
+        }
+    }
+    // Its parent's model has finished: the host's own join waits for its
+    // children, and nothing will answer.
+    for event in all {
+        if let Some((operation, (_, at_turn_end))) = joins(event) {
+            let held = oath_store::repository::operation::get(&reader, operation)?
+                .is_some_and(|op| op.status == oath_core::operation::OperationStatus::Requested);
+            if at_turn_end && held {
+                return Ok(AnswerWait::Unanswered(
+                    "your parent's turn ended without answering",
+                ));
+            }
+        }
+    }
+    Ok(AnswerWait::Waiting)
+}
+
+/// The children a recorded join names and whether it is the host's own, at
+/// a turn's end. Arguments held apart in an artifact are a model's join of
+/// many children, never the host's.
+pub(crate) fn join_of(arguments: &oath_core::event::ContentRef) -> (Vec<AgentId>, bool) {
+    match arguments {
+        oath_core::event::ContentRef::Inline { text, .. } => {
+            serde_json::from_str::<crate::agents::JoinRequest>(text)
+                .map(|join| (join.agent_ids, join.at_turn_end))
+                .unwrap_or_default()
+        }
+        _ => (Vec::new(), false),
+    }
 }

@@ -448,6 +448,9 @@ pub struct InProcessSessionRuntime {
     /// The host's model slots: every model invocation, of every agent of
     /// every session this runtime hosts and of its curator, waits for one.
     model_slots: Arc<tokio::sync::Semaphore>,
+    /// Told of every message an agent sends, so a continuation running
+    /// children hears of one that may wake their parent.
+    messages_sent: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// The children a host is running now, by agent.
@@ -586,6 +589,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: false,
             model_slots: &self.model_slots,
+            pause: None,
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger.id)
@@ -678,7 +682,8 @@ impl InProcessSessionRuntime {
                     Arc::clone(&self.writer),
                     Arc::new(SqliteEventStore::from_writer(&self.writer)),
                     Arc::clone(&self.clock),
-                ),
+                )
+                .signalling(Arc::clone(&self.messages_sent)),
             )
         } else {
             catalog
@@ -805,18 +810,27 @@ impl InProcessSessionRuntime {
         })
     }
 
-    /// Run a child's first turn, ending it unless it waits. Run `admitted`
-    /// children, at most the root's running slots at once, the rest queued in
-    /// admission order. Every child is driven to the end of its turn even when
-    /// another fails, so none is left with a turn marked running; the first
-    /// failure is returned after.
+    /// Run a session's children: at most the root's running slots at once, each
+    /// slot as it frees taken first by a child whose wait for an approval or an
+    /// answer is over, then by the next admitted in admission order, read
+    /// afresh so a child its parent delegated meanwhile is run too. Every child
+    /// is driven to the end of its turn even when another fails, so none is
+    /// left with a turn marked running; the first failure is returned after.
+    ///
+    /// When a child's `QUESTION` or `BLOCKED` wakes its parent's join, the
+    /// running children pause at their next step boundary, the parent's
+    /// turn runs, and they go on when it waits again; a parent's turn that
+    /// ends instead takes its children with it. Returns whether any child
+    /// moved and the root's outcome, if it was woken.
     async fn run_children(
         &self,
         identity: &SessionIdentity,
-        admitted: &[AgentInstance],
         cancellation: &Cancellation,
-    ) -> RuntimeResult<()> {
+    ) -> RuntimeResult<(bool, Option<TurnOutcome>)> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
+        type Running<'r> = std::pin::Pin<
+            Box<dyn std::future::Future<Output = (AgentId, RuntimeResult<()>)> + Send + 'r>,
+        >;
         let reader = self.db.reader()?;
         let slots = agent_repo::get_agent(&reader, identity.agent_id)?
             .and_then(|root| root.budget_id)
@@ -827,28 +841,247 @@ impl InProcessSessionRuntime {
             .unwrap_or(crate::budget::ROOT_MAX_RUNNING_CHILDREN)
             .max(1) as usize;
         drop(reader);
-        let mut queue = admitted.iter();
-        let mut running = FuturesUnordered::new();
-        for child in queue.by_ref().take(slots) {
-            running.push(self.run_child(identity, child, cancellation));
-        }
+        let gate = crate::pause::PauseGate::new();
+        let gate = &gate;
+        let mut sent = self.messages_sent.subscribe();
+        sent.mark_unchanged();
+        let mut active: Vec<AgentId> = Vec::new();
+        let mut running: FuturesUnordered<Running<'_>> = FuturesUnordered::new();
+        let mut moved = false;
+        let mut root_outcome = None;
         let mut first_failure = None;
-        while let Some(done) = running.next().await {
-            if let Err(error) = done {
+        // The messages that have woken the parent: each wakes it once, so a
+        // join that waited again with one still unread is not woken for it
+        // again and again.
+        let mut woke_for: Vec<oath_core::ids::AgentMessageId> = Vec::new();
+        let finished = |done: (AgentId, RuntimeResult<()>),
+                        active: &mut Vec<AgentId>,
+                        first_failure: &mut Option<RuntimeError>| {
+            let (agent, result) = done;
+            active.retain(|a| *a != agent);
+            if let Err(error) = result {
                 first_failure.get_or_insert(error);
             }
-            if let Some(next) = queue.next() {
-                running.push(self.run_child(identity, next, cancellation));
+        };
+        loop {
+            while running.len() < slots {
+                let Some(next) = self.next_child(identity, &active)? else {
+                    break;
+                };
+                moved = true;
+                let future: Running<'_> = match next {
+                    NextChild::Resume(turn) => {
+                        let agent = turn.agent_id.unwrap_or(identity.agent_id);
+                        active.push(agent);
+                        Box::pin(async move {
+                            let resumed = self
+                                .resume_turn(identity, &turn, cancellation, Some(gate))
+                                .await
+                                .map(|_| ());
+                            (agent, resumed)
+                        })
+                    }
+                    NextChild::Start(child) => {
+                        active.push(child.id);
+                        Box::pin(async move {
+                            let ran = self.run_child(identity, &child, cancellation, gate).await;
+                            (child.id, ran)
+                        })
+                    }
+                };
+                running.push(future);
             }
+            if running.is_empty() {
+                break;
+            }
+            // A message is heard before another step is taken.
+            tokio::select! {
+                biased;
+                Ok(()) = sent.changed() => {}
+                Some(done) = running.next() => finished(done, &mut active, &mut first_failure),
+            }
+            // A child's question or block wakes its parent's join: the children
+            // pause, each once its step is done, and the parent works.
+            let Some((parent, wake)) = self.woken_parent(identity, &woke_for)? else {
+                continue;
+            };
+            woke_for.extend(wake);
+            gate.pause();
+            let mut parked = gate.watch();
+            while gate.parked() < running.len() {
+                tokio::select! {
+                    Some(done) = running.next() => finished(done, &mut active, &mut first_failure),
+                    _ = parked.changed() => {}
+                }
+            }
+            match self
+                .resume_turn(identity, &parent, cancellation, None)
+                .await
+            {
+                Ok(outcome) => {
+                    // A parent's turn that ends, rather than waiting again,
+                    // takes its children with it.
+                    if outcome.outcome != LoopOutcome::Waiting {
+                        self.stop_children(identity, &active)?;
+                    }
+                    root_outcome = Some(outcome);
+                }
+                Err(RuntimeError::Refused(_)) => {}
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                    self.stop_children(identity, &active)?;
+                }
+            }
+            sent.mark_unchanged();
+            gate.resume();
         }
-        first_failure.map_or(Ok(()), Err)
+        first_failure.map_or(Ok((moved, root_outcome)), Err)
     }
 
+    /// The next child a free running slot takes: one whose wait is over, ahead
+    /// of one not yet started, then the first admitted.
+    fn next_child(
+        &self,
+        identity: &SessionIdentity,
+        active: &[AgentId],
+    ) -> RuntimeResult<Option<NextChild>> {
+        let reader = self.db.reader()?;
+        let waiting: Vec<oath_core::session::Turn> =
+            session_repo::list_turns(&reader, identity.session_id)?
+                .into_iter()
+                .filter(|turn| {
+                    turn.status == TurnStatus::Waiting
+                        && turn
+                            .agent_id
+                            .is_some_and(|a| a != identity.agent_id && !active.contains(&a))
+                })
+                .collect();
+        let mut admitted: Vec<AgentInstance> =
+            agent_repo::list_for_session(&reader, identity.session_id)?
+                .into_iter()
+                .filter(|agent| {
+                    agent.lineage.depth > 0
+                        && agent.status == AgentStatus::Admitted
+                        && !active.contains(&agent.id)
+                })
+                .collect();
+        drop(reader);
+        for turn in waiting {
+            if self.wait_over(identity, &turn)? {
+                return Ok(Some(NextChild::Resume(turn)));
+            }
+        }
+        admitted.sort_by_key(|agent| agent.created_at);
+        Ok(admitted.into_iter().next().map(NextChild::Start))
+    }
+
+    /// Whether a waiting turn can resume now: its question withdrawn, or
+    /// what it waits for given.
+    fn wait_over(
+        &self,
+        identity: &SessionIdentity,
+        turn: &oath_core::session::Turn,
+    ) -> RuntimeResult<bool> {
+        if self.withdrew_a_question(turn)? {
+            return Ok(true);
+        }
+        let reader = self.db.reader()?;
+        let Some(task_id) = turn.task_id else {
+            return Ok(false);
+        };
+        let (Some(task), Some(state)) = (
+            task_repo::get(&reader, task_id)?,
+            task_repo::get_state(&reader, task_id)?,
+        ) else {
+            return Ok(false);
+        };
+        drop(reader);
+        match self.resumption(identity.session_id, turn, task, state) {
+            Ok(_) => Ok(true),
+            Err(RuntimeError::Refused(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The root's turn, when a child's unread `QUESTION` or `BLOCKED` ends
+    /// the model's join it waits on, with the messages that woke it: only when
+    /// the turn could then resume, which the host's own join at a turn's end
+    /// cannot while its children run, and only for a message that has not woken
+    /// it before.
+    fn woken_parent(
+        &self,
+        identity: &SessionIdentity,
+        woke_for: &[oath_core::ids::AgentMessageId],
+    ) -> RuntimeResult<
+        Option<(
+            oath_core::session::Turn,
+            Vec<oath_core::ids::AgentMessageId>,
+        )>,
+    > {
+        use oath_store::EventStore as _;
+        let Some(turn) = session_repo::list_turns(&self.db.reader()?, identity.session_id)?
+            .into_iter()
+            .rfind(|turn| turn.agent_id.is_none_or(|a| a == identity.agent_id))
+            .filter(|turn| turn.status == TurnStatus::Waiting)
+        else {
+            return Ok(None);
+        };
+        let all = self
+            .events
+            .read(&oath_store::EventQuery::for_session(identity.session_id))?;
+        let waited_for: Vec<AgentId> = all
+            .iter()
+            .rev()
+            .find_map(|event| match &event.payload {
+                DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn.id => {
+                    Some(waiting.agent_ids.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let wake: Vec<oath_core::ids::AgentMessageId> =
+            crate::messages::wake_messages(&self.db, identity.agent_id, &waited_for)?
+                .into_iter()
+                .map(|message| message.id)
+                .collect();
+        if wake.iter().all(|id| woke_for.contains(id)) {
+            return Ok(None);
+        }
+        // A turn waiting in the host's own join, at its end, could not
+        // resume while its children run, so is never woken.
+        if !self.wait_over(identity, &turn)? {
+            return Ok(None);
+        }
+        Ok(Some((turn, wake)))
+    }
+
+    /// Stop `running` children, which their parent's turn ended without
+    /// waiting for, and every other child of the session still waiting or
+    /// not yet run: a turn that ends takes its children with it.
+    fn stop_children(&self, identity: &SessionIdentity, running: &[AgentId]) -> RuntimeResult<()> {
+        {
+            let registry = self
+                .running_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for agent in running {
+                if let Some(asked) = registry.get(agent) {
+                    asked.cancel();
+                }
+            }
+        }
+        self.cancel_children(identity)?;
+        Ok(())
+    }
+
+    /// Run a child's first turn, ending it unless it waits, passing `pause` at
+    /// each step boundary.
     async fn run_child(
         &self,
         identity: &SessionIdentity,
         child: &AgentInstance,
         parent: &Cancellation,
+        pause: &crate::pause::PauseGate,
     ) -> RuntimeResult<()> {
         use oath_store::EventStore as _;
         // Entered as running before anything else, then read again: a
@@ -911,6 +1144,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: true,
             model_slots: &self.model_slots,
+            pause: Some(pause),
         };
         let outcome = within_grace(
             runner.run(
@@ -1203,6 +1437,7 @@ impl InProcessSessionRuntime {
         identity: &SessionIdentity,
         turn: &oath_core::session::Turn,
         cancellation: &Cancellation,
+        pause: Option<&crate::pause::PauseGate>,
     ) -> RuntimeResult<TurnOutcome> {
         let agent = turn.agent_id.unwrap_or(identity.agent_id);
         let is_root = agent == identity.agent_id;
@@ -1249,6 +1484,7 @@ impl InProcessSessionRuntime {
                 memory: Some(&self.memory),
                 starts_agent: false,
                 model_slots: &self.model_slots,
+                pause: None,
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -1289,6 +1525,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: false,
             model_slots: &self.model_slots,
+            pause,
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),
@@ -1328,17 +1565,10 @@ impl InProcessSessionRuntime {
         // turn resumed under a cancellation ends cancelled, and so does a
         // child run under one, so the loop ends when nothing is left waiting.
         loop {
-            let mut moved = false;
-            let admitted: Vec<AgentInstance> =
-                agent_repo::list_for_session(&self.db.reader()?, session_id)?
-                    .into_iter()
-                    .filter(|agent| {
-                        agent.lineage.depth > 0 && agent.status == AgentStatus::Admitted
-                    })
-                    .collect();
-            if !admitted.is_empty() {
-                self.run_children(&identity, &admitted, &cancellation)
-                    .await?;
+            let (mut moved, woken) = self.run_children(&identity, &cancellation).await?;
+            if let Some(outcome) = woken {
+                root_outcome = Some(outcome);
+                refusal = None;
                 moved = true;
             }
             let waiting: Vec<oath_core::session::Turn> =
@@ -1347,7 +1577,7 @@ impl InProcessSessionRuntime {
                     .filter(|turn| turn.status == TurnStatus::Waiting)
                     .collect();
             for turn in &waiting {
-                match self.resume_turn(&identity, turn, &cancellation).await {
+                match self.resume_turn(&identity, turn, &cancellation, None).await {
                     Ok(outcome) => {
                         if turn.agent_id.is_none_or(|agent| agent == identity.agent_id) {
                             root_outcome = Some(outcome);
@@ -1366,6 +1596,14 @@ impl InProcessSessionRuntime {
         }
         Ok((root_outcome, refusal))
     }
+}
+
+/// What a free running slot takes next.
+enum NextChild {
+    /// A child's turn whose wait is over.
+    Resume(oath_core::session::Turn),
+    /// A child admitted and not yet run.
+    Start(AgentInstance),
 }
 
 /// What a child's turn runs.
@@ -1651,6 +1889,7 @@ impl InProcessSessionRuntime {
             policy_warnings,
             running_children: RunningChildren::default(),
             model_slots,
+            messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
         };
         built.python = built.python_host();
         Ok(built)
@@ -2772,11 +3011,21 @@ impl InProcessSessionRuntime {
             })
             .unwrap_or_default();
         let events: Vec<_> = all
-            .into_iter()
+            .iter()
             .filter(|event| event.turn_id == Some(turn.id))
+            .cloned()
             .collect();
+        let agent = turn.agent_id.unwrap_or(turn.root_agent_id);
+        // The question its last wait waits to have answered.
+        let awaiting = all.iter().rev().find_map(|event| match &event.payload {
+            E::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting.message_id),
+            _ => None,
+        });
         let reader = self.db.reader()?;
         let approvals = oath_store::repository::approval::list_for_task(&reader, task.id)?;
+        // What ends a model's join early: its children's unread questions and
+        // blocks.
+        let wake = crate::messages::wake_messages(&self.db, agent, &waited_for)?;
 
         let mut history = crate::turn::TurnHistory::default();
         let mut names = std::collections::HashMap::new();
@@ -2796,20 +3045,32 @@ impl InProcessSessionRuntime {
                     // A join held for children: resumable once each has a
                     // recorded result, and run against exactly those.
                     if requested.tool_name == "agents.join" && still_requested {
-                        for agent in &waited_for {
-                            if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
-                                return Err(RuntimeError::Refused(format!(
-                                    "the turn is still waiting on child agent {agent}"
-                                )));
+                        // The host's own join, at a turn's end, never returns
+                        // early.
+                        let (_, at_turn_end) = crate::messages::join_of(&requested.arguments);
+                        if at_turn_end || wake.is_empty() {
+                            for agent in &waited_for {
+                                if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
+                                    return Err(RuntimeError::Refused(format!(
+                                        "the turn is still waiting on child agent {agent}"
+                                    )));
+                                }
                             }
                         }
                         held_joins.push((
                             requested.operation_id,
                             oath_inference::contract::ToolCall {
-                                call_id: requested.operation_id.to_string(),
+                                call_id: if at_turn_end {
+                                    crate::tools::HOST_JOIN.to_owned()
+                                } else {
+                                    requested.operation_id.to_string()
+                                },
                                 name: requested.tool_name.clone(),
-                                arguments: serde_json::json!({ "agent_ids": waited_for })
-                                    .to_string(),
+                                arguments: serde_json::to_string(&crate::agents::JoinRequest {
+                                    agent_ids: waited_for.clone(),
+                                    at_turn_end,
+                                })
+                                .map_err(|e| RuntimeError::Refused(e.to_string()))?,
                             },
                         ));
                         continue;
@@ -2884,11 +3145,57 @@ impl InProcessSessionRuntime {
                 _ => {}
             }
         }
-        if held.is_empty() && held_joins.is_empty() {
+        // A child waiting for its parent's answer goes on once it is given,
+        // or once its parent will not give it.
+        let mut answer = None;
+        let mut answered_by = None;
+        if let Some(Some(question)) = awaiting {
+            match crate::messages::answer_wait(&self.db, &all, question)? {
+                crate::messages::AnswerWait::Waiting => {
+                    return Err(RuntimeError::Refused(format!(
+                        "the turn is still waiting for an answer to {question}"
+                    )));
+                }
+                crate::messages::AnswerWait::Answered(reply) => {
+                    answered_by = all
+                        .iter()
+                        .find(|e| {
+                            matches!(&e.payload,
+                                E::AgentMessageSent(m) if m.message_id == reply.id)
+                        })
+                        .map(|e| e.id);
+                    answer = Some(crate::turn::AwaitedAnswer {
+                        text: format!(
+                            "your parent, agent {}, answered your question {question} \
+                             (message {}): {}",
+                            reply.from_agent_id, reply.id, reply.body
+                        ),
+                        read: Some(reply.id),
+                    });
+                }
+                crate::messages::AnswerWait::Unanswered(why) => {
+                    answer = Some(crate::turn::AwaitedAnswer {
+                        text: format!("your question {question} was not answered: {why}; go on"),
+                        read: None,
+                    });
+                }
+            }
+        }
+        if held.is_empty() && held_joins.is_empty() && answer.is_none() {
             return Err(RuntimeError::Refused(
                 "the waiting turn holds no call to resume".to_owned(),
             ));
         }
+        // Woken early by a child's message, the turn is caused by the last of
+        // them.
+        let woke_by = all
+            .iter()
+            .filter(|event| {
+                matches!(&event.payload,
+                    E::AgentMessageSent(m) if wake.iter().any(|w| w.id == m.message_id))
+            })
+            .map(|event| event.id)
+            .next_back();
 
         // Caused by the last answer to its questions.
         let caused_by = self
@@ -2907,6 +3214,8 @@ impl InProcessSessionRuntime {
             })
             .map(|event| event.id)
             .next_back()
+            .or(answered_by)
+            .or(woke_by)
             // Or by the last awaited child's recorded result.
             .or_else(|| {
                 self.events
@@ -2943,6 +3252,7 @@ impl InProcessSessionRuntime {
             history,
             held,
             held_joins,
+            answer,
             caused_by,
         })
     }

@@ -227,6 +227,9 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) starts_agent: bool,
     /// The host's model slots, one held for each invocation in flight.
     pub(crate) model_slots: &'a tokio::sync::Semaphore,
+    /// The gate a child passes at each step boundary, closed while its
+    /// parent works after an early wake. A root's turn has none.
+    pub(crate) pause: Option<&'a crate::pause::PauseGate>,
 }
 
 /// State carried between iterations of one turn.
@@ -262,6 +265,9 @@ struct TurnProgress {
     held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
     /// Joins held until their children end, with the children each waits for.
     held_joins: Vec<(OperationId, Vec<oath_core::ids::AgentId>)>,
+    /// The question this turn asked its parent and waits to have answered: what
+    /// `turn.waiting` names.
+    awaiting: Option<oath_core::ids::AgentMessageId>,
     /// The state's version just before this answer delivered a value, when
     /// it did: a `task.update` in the same answer proposed against it is not
     /// stale for the delivery alone.
@@ -437,6 +443,7 @@ impl TurnRunner<'_> {
             delivered: false,
             held: Vec::new(),
             held_joins: Vec::new(),
+            awaiting: None,
             delivered_from: None,
             ambient: None,
             recalled: Vec::new(),
@@ -510,7 +517,7 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
-                        message_id: None,
+                        message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
@@ -905,7 +912,15 @@ impl TurnRunner<'_> {
     }
 
     /// The children of this turn's agent still running, if any, which the
-    /// loop joins before it ends.
+    /// loop joins before it ends. Pass the pause gate, if this is a child's
+    /// turn: a step boundary, where a paused child parks until its parent joins
+    /// again.
+    async fn pass_gate(&self) {
+        if let Some(gate) = self.pause {
+            gate.pass(&self.cancellation).await;
+        }
+    }
+
     fn running_children(
         &self,
         handle: &SessionHandle,
@@ -1025,6 +1040,7 @@ impl TurnRunner<'_> {
             history,
             held,
             held_joins,
+            answer,
             caused_by,
         } = resumption;
         let resumed = self.commit(
@@ -1056,6 +1072,7 @@ impl TurnRunner<'_> {
             delivered: history.delivered,
             held: Vec::new(),
             held_joins: Vec::new(),
+            awaiting: None,
             delivered_from: None,
             ambient: None,
             recalled: Vec::new(),
@@ -1070,6 +1087,28 @@ impl TurnRunner<'_> {
         }
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
+        // The answer it waited for, or why there is none, is what it goes on
+        // with; an answer is read now, and not compiled again as unread.
+        if let Some(answer) = answer {
+            progress.observations.push(situation::observation_fragment(
+                "agent:answer",
+                &answer.text,
+            ));
+            if let Some(read) = answer.read {
+                crate::messages::mark_read(
+                    self.writer,
+                    self.clock,
+                    crate::messages::Reader {
+                        agent_id: handle.agent_id,
+                        session_id: handle.session_id,
+                        task_id: progress.task.id,
+                        principal_id: handle.principal_id,
+                    },
+                    &[read],
+                    resumed.id,
+                )?;
+            }
+        }
 
         let mut stop = None;
         let mut held = held.into_iter();
@@ -1228,6 +1267,7 @@ impl TurnRunner<'_> {
         let mut attempt_index;
 
         loop {
+            self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
             }
@@ -1771,7 +1811,7 @@ impl TurnRunner<'_> {
             // A call waits on a principal's answer. The turn stops here holding
             // no model slot, and resumes the same call once every question it
             // raised is answered.
-            if acted.held {
+            if acted.held || progress.awaiting.is_some() {
                 return Ok(LoopOutcome::Waiting);
             }
 
@@ -1799,9 +1839,13 @@ impl TurnRunner<'_> {
                 // results.
                 if let Some(running) = self.running_children(handle)? {
                     let call = oath_inference::contract::ToolCall {
-                        call_id: "host-join".to_owned(),
+                        call_id: crate::tools::HOST_JOIN.to_owned(),
                         name: "agents.join".to_owned(),
-                        arguments: serde_json::json!({ "agent_ids": running }).to_string(),
+                        arguments: serde_json::to_string(&crate::agents::JoinRequest {
+                            agent_ids: running,
+                            at_turn_end: true,
+                        })
+                        .map_err(|e| StopReason::Failed(e.to_string()))?,
                     };
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     if self
@@ -1859,6 +1903,7 @@ impl TurnRunner<'_> {
         };
 
         for action in &interpreted.actions {
+            self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 break;
             }
@@ -2113,17 +2158,20 @@ impl TurnRunner<'_> {
 
         // A join whose children have not all ended is held, as a call that
         // needs an answer is: the turn waits for them, holding nothing, and
-        // runs the join when they have.
+        // runs the join when they have. A child's unread question or block ends
+        // it at once, without waiting.
         if let Some(targets) = prepared.join_targets() {
             let pending = self
                 .catalog
                 .pending_children(targets)
                 .map_err(|e| StopReason::Failed(e.to_string()))?;
-            if !pending.is_empty() {
+            if !pending.is_empty() && prepared.join_wake().is_empty() {
                 progress.held_joins.push((operation_id, targets.to_vec()));
                 return Ok(None);
             }
         }
+        let returned: Vec<oath_core::ids::AgentMessageId> =
+            prepared.join_wake().iter().map(|m| m.id).collect();
 
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
 
@@ -2136,6 +2184,36 @@ impl TurnRunner<'_> {
                 .await
         };
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
+        // The messages a join returned are read with it, and not compiled
+        // again as unread.
+        if outcome.status == OperationStatus::Completed {
+            crate::messages::mark_read(
+                self.writer,
+                self.clock,
+                crate::messages::Reader {
+                    agent_id: handle.agent_id,
+                    session_id: handle.session_id,
+                    task_id: progress.task.id,
+                    principal_id: handle.principal_id,
+                },
+                &returned,
+                progress.last_event,
+            )
+            .map_err(StopReason::Host)?;
+            // A child that asked and waits for the answer: its turn waits
+            // once this response's calls have run.
+            if call.name == "agents.message"
+                && outcome
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| v["await_answer"] == serde_json::Value::Bool(true))
+            {
+                progress.awaiting = outcome
+                    .value
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v["message_id"].clone()).ok());
+            }
+        }
         // A policy denial during the call may have recorded a constraint.
         self.activate_recorded_constraints(handle, turn_id, progress)?;
         Ok(Some(outcome))
@@ -3975,9 +4053,20 @@ pub(crate) struct Resumption {
     /// The joins it held, each with the children it waited for, which it now
     /// runs against exactly those.
     pub(crate) held_joins: Vec<(OperationId, oath_inference::contract::ToolCall)>,
+    /// What became of the question it waited to have answered, when it
+    /// waited for one.
+    pub(crate) answer: Option<AwaitedAnswer>,
     /// The event that let it resume: the last answer to its questions, or the
     /// last awaited child's recorded result.
     pub(crate) caused_by: EventId,
+}
+
+/// What became of the question a child's turn waited to have answered.
+pub(crate) struct AwaitedAnswer {
+    /// What the child is told: the answer, or why there is none.
+    pub(crate) text: String,
+    /// The answer, read once the child is told it.
+    pub(crate) read: Option<oath_core::ids::AgentMessageId>,
 }
 
 /// What a turn did before it waited, rebuilt from its events.

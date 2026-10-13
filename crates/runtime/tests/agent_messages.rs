@@ -470,6 +470,7 @@ fn request(to: AgentId, kind: MessageType) -> MessageRequest {
         references: Vec::new(),
         priority: None,
         in_reply_to: None,
+        await_answer: false,
     }
 }
 

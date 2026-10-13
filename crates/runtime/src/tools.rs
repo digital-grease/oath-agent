@@ -354,7 +354,9 @@ impl ToolCatalog {
                           children; a sibling is reached through your parent. It is shown to \
                           them, unread, in their next context, as your words and never as an \
                           instruction. Point at what you mean with `references` rather than \
-                          pasting it. An ANSWER names the QUESTION it answers in `in_reply_to`."
+                          pasting it. An ANSWER names the QUESTION it answers in `in_reply_to`. A \
+                          delegated agent may ask its parent a QUESTION with `await_answer` and \
+                          wait for the answer."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["to", "type", "body"], "additionalProperties": false,
@@ -370,7 +372,9 @@ impl ToolCatalog {
                                                "properties": { "kind": { "type": "string", "enum": ["EVENT", "ARTIFACT", "CHANGESET", "RESULT"] },
                                                                "id": { "type": "string" } } } },
                     "priority": { "type": "string", "enum": ["LOW", "NORMAL", "HIGH"] },
-                    "in_reply_to": { "type": "string" }
+                    "in_reply_to": { "type": "string" },
+                    "await_answer": { "type": "boolean",
+                                      "description": "A delegated agent's QUESTION only: wait for your parent's ANSWER before going on." }
                 }
             }),
         }
@@ -488,7 +492,10 @@ impl ToolCatalog {
                 name: "agents.join".into(),
                 description: "Wait for children to end and read their results: the named ones, or \
                           every child still running when none are named. The turn waits, \
-                          holding nothing, until they end."
+                          holding nothing, until they end, or until one of them asks you a \
+                          QUESTION or says it is BLOCKED: then it returns at once with their \
+                          messages, the results so far and which are still running, and they \
+                          pause until you join again. Answer with agents.message."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
@@ -1056,9 +1063,26 @@ impl ToolCatalog {
             "agents.join" => match &self.agents {
                 Some((capability, host)) => parse::<crate::agents::JoinRequest>(&call.arguments)
                     .and_then(|request| {
+                        // Only the host joins at a turn's end.
+                        if request.at_turn_end && call.call_id != HOST_JOIN {
+                            return Err(CapabilityError::InvalidArguments {
+                                detail: "agents.join takes agent_ids".to_owned(),
+                            });
+                        }
                         let authorization = capability.authorize_spawn(context)?;
                         let targets = host.join_targets(context.agent_id, &request.agent_ids)?;
-                        Ok((authorization, PreparedRequest::Join(targets)))
+                        // What ends it early: its children's unread questions
+                        // and blocks, which the host's own join never shows.
+                        let wake = if request.at_turn_end {
+                            Vec::new()
+                        } else {
+                            crate::messages::wake_messages(
+                                host.database(),
+                                context.agent_id,
+                                &targets,
+                            )?
+                        };
+                        Ok((authorization, PreparedRequest::Join { targets, wake }))
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to join".to_owned(),
@@ -1465,10 +1489,10 @@ impl ToolCatalog {
                     detail: "this agent cannot delegate".to_owned(),
                 }),
             },
-            PreparedRequest::Join(targets) => match &self.agents {
+            PreparedRequest::Join { targets, wake, .. } => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_spawn(&authorization)?;
-                    let (text, value) = host.render_results(&targets)?;
+                    let (text, value) = host.render_join(&targets, &wake)?;
                     Ok(Success::text(text).with_value(&value))
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
@@ -1668,8 +1692,19 @@ impl PreparedCall {
     #[must_use]
     pub fn join_targets(&self) -> Option<&[oath_core::ids::AgentId]> {
         match &self.request {
-            PreparedRequest::Join(targets) => Some(targets),
+            PreparedRequest::Join { targets, .. } => Some(targets),
             _ => None,
+        }
+    }
+
+    /// The messages that end a join early, when the call is a model's
+    /// `agents.join` and its children have any: it returns at once with them,
+    /// and they are read.
+    #[must_use]
+    pub fn join_wake(&self) -> &[oath_core::agent::AgentMessage] {
+        match &self.request {
+            PreparedRequest::Join { wake, .. } => wake,
+            _ => &[],
         }
     }
 
@@ -1739,7 +1774,12 @@ enum PreparedRequest {
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
     Delegate(Box<crate::agents::DelegateRequest>),
-    Join(Vec<oath_core::ids::AgentId>),
+    /// `agents.join`: the children it waits for, and the messages that end
+    /// it early, none for the host's own join at a turn's end.
+    Join {
+        targets: Vec<oath_core::ids::AgentId>,
+        wake: Vec<oath_core::agent::AgentMessage>,
+    },
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
     /// `changeset.publish`, of a change set the caller's child made.
@@ -1762,6 +1802,10 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
         _ => !name.starts_with("process."),
     }
 }
+
+/// The call id of the host's own join at a turn's end, the only join that may
+/// say it is one.
+pub(crate) const HOST_JOIN: &str = "host-join";
 
 /// `changeset.publish`'s arguments.
 #[derive(Debug, Clone, serde::Deserialize)]

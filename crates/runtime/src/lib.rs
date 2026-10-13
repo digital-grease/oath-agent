@@ -101,6 +101,7 @@ pub mod memory;
 pub mod memory_tools;
 pub mod messages;
 pub mod observation;
+mod pause;
 pub mod policy_files;
 pub mod python;
 pub mod recall;
