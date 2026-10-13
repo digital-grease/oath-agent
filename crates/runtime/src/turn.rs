@@ -3282,11 +3282,11 @@ impl TurnRunner<'_> {
     ) -> Vec<FragmentSource> {
         results
             .iter()
-            .map(|result| {
+            .flat_map(|result| {
                 let stale = result
                     .stale_source(|path| self.catalog.current_hash(path))
                     .cloned();
-                result.fragment(standing, stale.as_ref())
+                result.fragments(standing, stale.as_ref())
             })
             .collect()
     }

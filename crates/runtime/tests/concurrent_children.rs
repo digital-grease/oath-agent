@@ -312,3 +312,102 @@ async fn siblings_reserve_against_each_other_and_one_left_nothing_does_not_start
         );
     }
 }
+
+// A join that shows more than two children shows each as one line, its status,
+// the start of its summary, its change sets and its result's artifact; and the
+// parent's later turns carry each child's result as its own `AGENT_RESULT`
+// fragment, at the earlier-turn standing.
+#[tokio::test]
+async fn a_join_of_three_is_compact_and_later_turns_carry_each_result_apart() {
+    let lab = Lab::new();
+    let mut turns = vec![
+        delegate(Some(2)),
+        delegate(Some(2)),
+        delegate(Some(2)),
+        join(),
+    ];
+    for _ in 0..3 {
+        turns.extend(wait_a_moment());
+    }
+    turns.push(answer("all three waited"));
+    turns.push(answer("they each ran out of calls"));
+    let host = lab.host(&turns, |_| {});
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "wait three times", Cancellation::new())
+        .await
+        .unwrap();
+    let children = lab.children(session_id);
+    assert_eq!(children.len(), 3);
+
+    let events = lab.events(session_id);
+    let joined = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "agents.join" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let shown = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(c) if c.operation_id == joined => {
+                Some(format!("{:?}", c.observation))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let shown = shown.replace("\\n", "\n");
+    let lines: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.contains("child agent "))
+        .collect();
+    assert_eq!(lines.len(), 3, "{shown}");
+    for (line, child) in lines.iter().zip(&children) {
+        assert!(line.contains(&child.id.to_string()), "{line}");
+        assert!(
+            line.contains("whole result: artifact "),
+            "one line each: {line}"
+        );
+    }
+    assert!(
+        !shown.contains("  whole result"),
+        "nothing on a line of its own: {shown}"
+    );
+
+    // A later turn carries each result apart.
+    host.prompt(session_id, "what did they find?", Cancellation::new())
+        .await
+        .unwrap();
+    let events = lab.events(session_id);
+    let root = lab.children(session_id)[0].lineage.parent_agent_id.unwrap();
+    let last = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ContextCompiled(c) if e.agent_id == Some(root) => {
+                Some(c.context_manifest_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let manifest = oath_store::repository::inference::get_manifest(&lab.db.reader().unwrap(), last)
+        .unwrap()
+        .unwrap();
+    let carried: Vec<_> = manifest
+        .selected_fragments
+        .iter()
+        .filter(|f| f.kind == oath_core::context::FragmentKind::AgentResult)
+        .collect();
+    for child in &children {
+        let one = carried
+            .iter()
+            .find(|f| f.source_ref.ends_with(&format!("child {}", child.id)))
+            .unwrap_or_else(|| panic!("{} carried: {carried:?}", child.id));
+        assert_eq!(
+            one.priority,
+            Some(oath_core::context::ContextPriority::RecentTail)
+        );
+    }
+}

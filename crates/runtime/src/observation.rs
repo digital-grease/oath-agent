@@ -88,6 +88,90 @@ impl Observation {
             .find(|source| current(&source.path).as_deref() != Some(&source.content_hash))
     }
 
+    /// The fragments it becomes, standing as `standing`, stale when `stale`
+    /// names the file that changed: one, except for a join an earlier turn
+    /// made, which becomes one `AGENT_RESULT` per child it showed, each
+    /// rendered `GIST` or `POINTER` under pressure, and one for what else it
+    /// said, so a parent's later turns never carry every result whole.
+    #[must_use]
+    pub fn fragments(&self, standing: Standing, stale: Option<&SourceFile>) -> Vec<FragmentSource> {
+        if standing == Standing::EarlierTurn
+            && self.tool == "agents.join"
+            && !self.failed
+            && stale.is_none()
+        {
+            let (rest, children) = split_join(&self.text);
+            if !children.is_empty() {
+                let mut fragments: Vec<FragmentSource> = children
+                    .iter()
+                    .map(|block| self.child_fragment(block))
+                    .collect();
+                if !rest.trim().is_empty() {
+                    let mut said = self.clone();
+                    said.text = rest;
+                    fragments.push(said.fragment(standing, None));
+                }
+                return fragments;
+            }
+        }
+        vec![self.fragment(standing, stale)]
+    }
+
+    /// One child's result, from a join an earlier turn made: in full as the
+    /// join showed it, as its first line, or as where its whole result is.
+    fn child_fragment(&self, block: &str) -> FragmentSource {
+        let first = block.lines().next().unwrap_or_default();
+        let agent = first
+            .strip_prefix(crate::agents::CHILD_RESULT_PREFIX)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        let status = first
+            .split_whitespace()
+            .nth(4)
+            .map(|word| word.trim_end_matches(':'))
+            .unwrap_or_default();
+        let artifact = block
+            .split(crate::agents::WHOLE_RESULT)
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| c == ';' || c.is_whitespace()).next())
+            .unwrap_or_default();
+        let pointer = format!(
+            "{}{agent} ended {status}; {}{artifact}, read it with artifact.read",
+            crate::agents::CHILD_RESULT_PREFIX,
+            crate::agents::WHOLE_RESULT
+        );
+        // Its first line as a compact join shows one: who, how it ended,
+        // and the start of what it found.
+        let gist: String = match first.split_once(": ") {
+            Some((head, summary)) => format!(
+                "{head}: {}",
+                summary
+                    .chars()
+                    .take(crate::agents::COMPACT_SUMMARY_CHARS)
+                    .collect::<String>()
+            ),
+            None => first.to_owned(),
+        };
+        let gist = if first.contains(crate::agents::WHOLE_RESULT) {
+            gist
+        } else {
+            format!("{gist}\n({pointer})")
+        };
+        let mut fragment = self.base(
+            ContextPriority::RecentTail,
+            Fidelity::Full,
+            block.to_owned(),
+        );
+        fragment.source_ref = format!("{} child {agent}", self.source_ref());
+        if gist.len() < block.len() {
+            fragment = fragment.with_rendering(Fidelity::Gist, gist);
+        }
+        if pointer.len() < block.len() {
+            fragment = fragment.with_rendering(Fidelity::Pointer, pointer);
+        }
+        fragment
+    }
+
     /// The fragment it becomes, standing as `standing`, stale when `stale`
     /// names the file that changed.
     #[must_use]
@@ -253,6 +337,33 @@ impl Observation {
     }
 }
 
+/// A join's observation split into what else it said and each child's
+/// result, by the lines that begin one. The line naming the children it showed,
+/// which a client reads, is in neither.
+fn split_join(text: &str) -> (String, Vec<String>) {
+    let mut rest = String::new();
+    let mut children: Vec<String> = Vec::new();
+    let mut in_child = false;
+    for line in text.lines() {
+        if line.starts_with(crate::agents::CHILD_RESULT_PREFIX) {
+            children.push(format!("{line}\n"));
+            in_child = true;
+        } else if line.starts_with(crate::agents::JOINED_HEADER) {
+            in_child = false;
+        } else if in_child && line.starts_with("  ") {
+            if let Some(block) = children.last_mut() {
+                block.push_str(line);
+                block.push('\n');
+            }
+        } else {
+            in_child = false;
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    (rest, children)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +520,106 @@ mod tests {
         other.sources = vec![b, a];
         assert_eq!(one.freshness_hash(), other.freshness_hash());
         assert!(one.freshness_hash().unwrap().starts_with("blake3:"));
+    }
+
+    fn join_of(text: &str) -> Observation {
+        observation("agents.join", text)
+    }
+
+    // A join an earlier turn made is carried as one `AGENT_RESULT` per child,
+    // each with a gist and a pointer to its whole result, and what else it said
+    // apart; the line naming the children, which a client reads, is in none of
+    // them.
+    #[test]
+    fn an_earlier_join_is_carried_as_one_result_per_child() {
+        let a = "agent_00000000-0000-7000-8000-00000000000a";
+        let b = "agent_00000000-0000-7000-8000-00000000000b";
+        let summary = "x".repeat(300);
+        let text = format!(
+            "the join returned early: a child asked you something.\n\
+             - message m from child agent {b} [QUESTION]: which file?\n\
+             results of: {a}\n\
+             child agent {a} ended COMPLETED: {summary}\n\
+             \x20 - FACT: add is in src/lib.rs (1 cited)\n\
+             \x20 whole result: artifact artifact_1; read it with artifact.read\n\
+             still running, paused until you join again: {b}\n"
+        );
+        let fragments = join_of(&text).fragments(Standing::EarlierTurn, None);
+        assert_eq!(fragments.len(), 2, "one child, and what else it said");
+        let child = &fragments[0];
+        assert_eq!(child.kind, FragmentKind::AgentResult);
+        assert_eq!(child.semantic_role, SemanticRole::AgentResult);
+        assert_eq!(child.priority, ContextPriority::RecentTail);
+        assert!(
+            child.source_ref.ends_with(&format!("child {a}")),
+            "{}",
+            child.source_ref
+        );
+        assert_eq!(
+            fidelities(child),
+            vec![Fidelity::Pointer, Fidelity::Gist, Fidelity::Full]
+        );
+        let text_of = |fragment: &FragmentSource, fidelity| {
+            fragment
+                .renderings
+                .iter()
+                .find(|r| r.fidelity == fidelity)
+                .unwrap()
+                .text
+                .clone()
+        };
+        let full = text_of(child, Fidelity::Full);
+        assert!(full.contains("add is in src/lib.rs") && !full.contains("results of:"));
+        let gist = text_of(child, Fidelity::Gist);
+        assert!(gist.starts_with(&format!("child agent {a} ended COMPLETED: ")));
+        assert!(
+            gist.contains(&"x".repeat(120)) && !gist.contains(&"x".repeat(121)),
+            "{gist}"
+        );
+        assert!(gist.contains("artifact_1"), "{gist}");
+        let pointer = text_of(child, Fidelity::Pointer);
+        assert_eq!(
+            pointer,
+            format!(
+                "child agent {a} ended COMPLETED; whole result: artifact artifact_1, read it with artifact.read"
+            )
+        );
+        let said = text_of(&fragments[1], Fidelity::Full);
+        assert!(
+            said.contains("which file?") && said.contains("still running"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("results of:") && !said.contains("add is in"),
+            "{said}"
+        );
+    }
+
+    // A compact join is split the same way, a line per child.
+    #[test]
+    fn a_compact_join_is_carried_as_one_result_per_child() {
+        let text = "results of: a, b, c\n\
+                    child agent a ended COMPLETED: found it; whole result: artifact x\n\
+                    child agent b ended FAILED: ran out; change sets: cs; whole result: artifact y\n\
+                    child agent c ended CANCELLED: ; whole result: artifact z\n";
+        let fragments = join_of(text).fragments(Standing::EarlierTurn, None);
+        assert_eq!(fragments.len(), 3);
+        for (fragment, agent) in fragments.iter().zip(["a", "b", "c"]) {
+            assert!(fragment.source_ref.ends_with(&format!("child {agent}")));
+        }
+    }
+
+    // In its own turn a join is one fragment, as it was shown, and a failed
+    // join is an ordinary tool's failure.
+    #[test]
+    fn a_join_in_its_own_turn_or_failed_is_one_fragment() {
+        let text = "results of: a\nchild agent a ended COMPLETED: found it\n";
+        assert_eq!(
+            join_of(text).fragments(Standing::CurrentTurn, None).len(),
+            1
+        );
+        let mut failed = join_of(text);
+        failed.failed = true;
+        assert_eq!(failed.fragments(Standing::EarlierTurn, None).len(), 1);
     }
 }

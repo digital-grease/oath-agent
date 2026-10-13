@@ -1371,6 +1371,27 @@ pub const JOINED_HEADER: &str = "results of: ";
 /// result's artifact. **Provisional**: enough to say what was found.
 pub const SUMMARY_CHARS: usize = 400;
 
+/// How each child's result begins in a join: what a later turn splits a
+/// join's observation on, to carry each child's result as its own fragment.
+pub const CHILD_RESULT_PREFIX: &str = "child agent ";
+
+/// What precedes a result's artifact in a join.
+pub const WHOLE_RESULT: &str = "whole result: artifact ";
+
+/// A join shows more children than this compactly, one line each.
+/// **Provisional**: two are read in full at a glance; a fan-out of more is read
+/// as a list.
+pub const COMPACT_ABOVE: usize = 2;
+
+/// The most of a summary's first line a compact join shows. **Provisional**:
+/// enough to tell children apart, short enough that six fit in a glance.
+pub const COMPACT_SUMMARY_CHARS: usize = 120;
+
+/// `text` on one line: its line breaks as spaces.
+fn one_line(text: &str) -> String {
+    text.split(['\n', '\r']).collect::<Vec<_>>().join(" ")
+}
+
 /// How a child ended, before its result is composed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEnd {
@@ -1624,7 +1645,7 @@ impl AgentHost {
                 message.id,
                 message.from_agent_id,
                 word(serde_json::to_value(message.r#type).unwrap_or_default()),
-                message.body
+                one_line(&message.body)
             ));
             if !message.references.is_empty() {
                 text.push_str(&format!(
@@ -1707,18 +1728,54 @@ impl AgentHost {
             .collect();
         let mut text = format!("{JOINED_HEADER}{}\n", shown.join(", "));
         let mut values = Vec::new();
+        // More than two are shown one line each: status, the first line of
+        // the summary, change sets and where the whole result is.
+        let compact = shown.len() > COMPACT_ABOVE;
         for id in targets {
             let Some(result) = agent_repo::result_for_agent(&reader, *id)? else {
                 continue;
             };
-            let summary: String = result.summary.chars().take(SUMMARY_CHARS).collect();
-            text.push_str(&format!(
-                "child agent {} ended {}: {summary}\n",
-                result.agent_id,
-                serde_json::to_value(result.status)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
+            let status = serde_json::to_value(result.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            values.push(serde_json::json!({
+                "agent_id": result.agent_id,
+                "result_id": result.id,
+                "status": result.status,
+                "artifact_id": result.artifact_id,
+                "changesets": result.changesets,
+            }));
+            if compact {
+                let first: String = result
+                    .summary
+                    .lines()
+                    .next()
                     .unwrap_or_default()
+                    .chars()
+                    .take(COMPACT_SUMMARY_CHARS)
+                    .collect();
+                text.push_str(&format!(
+                    "{CHILD_RESULT_PREFIX}{} ended {status}: {first}",
+                    result.agent_id
+                ));
+                if !result.changesets.is_empty() {
+                    let named: Vec<String> =
+                        result.changesets.iter().map(ToString::to_string).collect();
+                    text.push_str(&format!("; change sets: {}", named.join(", ")));
+                }
+                text.push_str(&format!("; {WHOLE_RESULT}{}\n", result.artifact_id));
+                continue;
+            }
+            // A child's words are kept to their own lines, so none of them
+            // can begin a line a later turn reads as another child's result.
+            let summary: String = one_line(&result.summary)
+                .chars()
+                .take(SUMMARY_CHARS)
+                .collect();
+            text.push_str(&format!(
+                "{CHILD_RESULT_PREFIX}{} ended {status}: {summary}\n",
+                result.agent_id
             ));
             for finding in &result.findings {
                 text.push_str(&format!(
@@ -1727,7 +1784,7 @@ impl AgentHost {
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_default(),
-                    finding.claim,
+                    one_line(&finding.claim),
                     finding.evidence_refs.len(),
                     if finding.unresolved_evidence > 0 {
                         format!(", {} could not be found", finding.unresolved_evidence)
@@ -1737,7 +1794,7 @@ impl AgentHost {
                 ));
             }
             for open in &result.unresolved {
-                text.push_str(&format!("  unresolved: {open}\n"));
+                text.push_str(&format!("  unresolved: {}\n", one_line(open)));
             }
             // An implementer's change set: what it changed, waiting to be
             // verified before it can be published.
@@ -1747,16 +1804,9 @@ impl AgentHost {
                 ));
             }
             text.push_str(&format!(
-                "  whole result: artifact {}; read it with artifact.read\n",
+                "  {WHOLE_RESULT}{}; read it with artifact.read\n",
                 result.artifact_id
             ));
-            values.push(serde_json::json!({
-                "agent_id": result.agent_id,
-                "result_id": result.id,
-                "status": result.status,
-                "artifact_id": result.artifact_id,
-                "changesets": result.changesets,
-            }));
         }
         Ok((text, serde_json::Value::Array(values)))
     }
