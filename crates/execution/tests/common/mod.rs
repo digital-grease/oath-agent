@@ -396,6 +396,7 @@ impl World {
             resolved_at: None,
             resolution: None,
             resolved_by: None,
+            extension_id: None,
         };
         self.writer
             .commit(

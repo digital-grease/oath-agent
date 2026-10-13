@@ -245,6 +245,13 @@ pub enum ResourceScope {
         /// The task.
         task_id: TaskId,
     },
+    /// Applies to one MCP integration, or one of its tools.
+    Integration {
+        /// The integration, by its extension's identity.
+        integration_id: crate::ids::ExtensionId,
+        /// One of its tools, by its remote name; every tool when absent.
+        tool: Option<String>,
+    },
 }
 
 /// How long a grant remains usable.
@@ -318,15 +325,28 @@ pub const BUILT_IN_PUBLISH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uu
     0x6f61_7468_0000_4000_8000_7075_626c_0001,
 ));
 
+/// The host's built-in rule that every MCP tool call is asked about:
+/// `REQUIRE_APPROVAL` for `integration.mcp.read` and `integration.mcp.write` at
+/// the profile layer, as [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a
+/// person's standing answer for a server or a tool waives it and a policy
+/// file's `DENY` still denies.
+pub const BUILT_IN_INTEGRATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_6d63_7000_0001,
+));
+
 /// The rules the host evaluates for `capability` without storing them:
-/// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`, and nothing else.
+/// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
+/// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities, and nothing
+/// else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
-    if capability.to_string() != "workspace.publish" {
-        return Vec::new();
-    }
+    let id = match capability.to_string().as_str() {
+        "workspace.publish" => BUILT_IN_PUBLISH_RULE,
+        "integration.mcp.read" | "integration.mcp.write" => BUILT_IN_INTEGRATION_RULE,
+        _ => return Vec::new(),
+    };
     vec![PolicyRule {
-        id: BUILT_IN_PUBLISH_RULE,
+        id,
         scope: PolicyScope::Global,
         effect: PolicyEffect::RequireApproval,
         matcher: PolicyMatcher::Capability {
@@ -367,6 +387,17 @@ pub enum GrantSubject {
     Agent(AgentId),
     /// One supervised process.
     Process(ProcessId),
+    /// One invocation of an executable skill, named by its operation.
+    SkillInvocation(OperationId),
+    /// One MCP integration within one session: what a local server's
+    /// sandbox is derived from, and what a remote one's credential is used
+    /// for.
+    IntegrationSession {
+        /// The integration.
+        integration_id: crate::ids::ExtensionId,
+        /// The session.
+        session_id: crate::ids::SessionId,
+    },
 }
 
 /// Who issued a grant.
@@ -1113,6 +1144,10 @@ pub struct ApprovalRequest {
     /// client protocol takes it from the connection's peer identity, never from
     /// anything the client says.
     pub resolved_by: Option<PrincipalId>,
+    /// The executable skill whose invocation asked, so a person is shown its
+    /// identity and version. Absent for every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<crate::ids::ExtensionId>,
 }
 
 #[cfg(test)]

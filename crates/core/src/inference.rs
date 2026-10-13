@@ -193,18 +193,41 @@ pub struct DeploymentDescriptor {
 pub struct CredentialBinding {
     /// Stable identity.
     pub id: CredentialBindingId,
+    /// The unique name configuration refers to it.
+    pub name: String,
     /// What kind of credential this is.
     pub credential_type: CredentialType,
     /// Which provider or integration it authenticates to.
     pub provider_or_integration: String,
     /// Whose credential it is.
     pub principal_id: PrincipalId,
-    /// Opaque handle into the host credential store. **Never** the secret itself.
-    pub storage_ref: String,
+    /// Where the host reads its material, in the order to try. **Never** the
+    /// secret itself.
+    pub storage_ref: Vec<CredentialSource>,
     /// Policy labels used by privacy and residency rules.
     pub policy_tags: Vec<String>,
     /// Whether it may currently be used.
     pub status: CredentialStatus,
+}
+
+/// Where a credential's material may be read from (`storage_ref`). A name,
+/// never the material.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum CredentialSource {
+    /// An entry in the operating system's keyring.
+    Keyring {
+        /// The keyring service.
+        service: String,
+        /// The account within it.
+        account: String,
+    },
+    /// An environment variable of the host's.
+    Environment {
+        /// Its name.
+        variable: String,
+    },
 }
 
 /// What kind of credential a binding refers to.
@@ -215,7 +238,9 @@ pub struct CredentialBinding {
 pub enum CredentialType {
     /// A long-lived API key.
     ApiKey,
-    /// An OAuth token pair requiring refresh.
+    /// An OAuth token pair requiring refresh. Spelled `OAUTH`, not the
+    /// `O_AUTH` the rename rule would make of it, as it is first stored.
+    #[serde(rename = "OAUTH")]
     OAuth,
     /// A cloud provider's ambient identity.
     CloudIdentity,

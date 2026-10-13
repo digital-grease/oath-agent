@@ -2693,6 +2693,11 @@
           "description": "`AgentMessage`.",
           "type": "string",
           "const": "AGENT_MESSAGE"
+        },
+        {
+          "description": "`ExtensionCatalog`.",
+          "type": "string",
+          "const": "EXTENSION_CATALOG"
         }
       ]
     },
@@ -2758,6 +2763,11 @@
           "description": "`AgentMessage`.",
           "type": "string",
           "const": "AGENT_MESSAGE"
+        },
+        {
+          "description": "`ExtensionCatalog`.",
+          "type": "string",
+          "const": "EXTENSION_CATALOG"
         }
       ]
     },

@@ -1,0 +1,760 @@
+//! The records adds: extensions, integrations and their catalogs, an agent's
+//! selections and activations, credential bindings, and the extension an
+//! approval names. Each is written through the event writer and read back whole.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Bootstrap, Harness};
+
+use oath_core::artifact::{ContentDigest, DigestAlgorithm};
+use oath_core::capability::{
+    ApprovalRequest, ApprovalRisk, ApprovalStatus, Capability, ResourceScope,
+};
+use oath_core::event::{
+    ApprovalRequested, CredentialBindingRecorded, CredentialBindingRevoked, DisableCause,
+    DomainEvent, ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, InstallCause,
+    IntegrationCatalogUpdated, NewEvent, SkillActivated, SkillReferenceLoaded, StreamRef,
+    WorkspaceCreated,
+};
+use oath_core::extension::{
+    Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus, Integration,
+    IntegrationConfig, IntegrationSelection, IntegrationTool, IntegrationTransport,
+    SkillActivation, ToolClassification, WorkspaceRequest,
+};
+use oath_core::ids::{CredentialBindingId, ExtensionId, WorkspaceId};
+use oath_core::inference::{CredentialBinding, CredentialSource, CredentialStatus, CredentialType};
+use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
+use oath_store::repository::{approval, credential, extension};
+use oath_store::{StateMutation, StoreError};
+
+fn hash(byte: u8) -> ContentDigest {
+    ContentDigest::new(DigestAlgorithm::Blake3, vec![byte; 32]).unwrap()
+}
+
+fn commit(
+    h: &Harness,
+    stream: StreamRef,
+    payload: DomainEvent,
+    mutations: Vec<StateMutation>,
+) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(stream, h.now(), payload)
+                .id(h.world.next_id())
+                .build(),
+            mutations,
+        )
+        .map(|_| ())
+}
+
+fn root(h: &Harness) -> WorkspaceId {
+    let workspace = Workspace {
+        id: h.world.next_id(),
+        backend: WorkspaceBackendKind::HostDirectory,
+        host_path: Some("/repo".into()),
+        base_ref: None,
+        base_manifest_artifact_id: None,
+        parent_workspace_id: None,
+        mode: WorkspaceMode::LiveRw,
+        owner_agent_id: None,
+        status: WorkspaceStatus::Ready,
+        created_at: h.now(),
+        ended_at: None,
+    };
+    commit(
+        h,
+        StreamRef::workspace(workspace.id),
+        DomainEvent::WorkspaceCreated(WorkspaceCreated::from(&workspace)),
+        vec![StateMutation::InsertWorkspace(Box::new(workspace.clone()))],
+    )
+    .unwrap();
+    workspace.id
+}
+
+fn identity(class: ExtensionClass, name: &str, digest: u8) -> ExtensionIdentity {
+    ExtensionIdentity {
+        class,
+        publisher: "user".into(),
+        name: name.into(),
+        version: "0.0.0".into(),
+        digest: hash(digest),
+    }
+}
+
+fn found(
+    h: &Harness,
+    class: ExtensionClass,
+    name: &str,
+    source: ExtensionSource,
+    workspace_id: Option<WorkspaceId>,
+) -> Extension {
+    Extension {
+        id: h.world.next_id(),
+        identity: identity(class, name, 1),
+        source,
+        location: format!("/config/{name}"),
+        workspace_id,
+        status: ExtensionStatus::Available,
+        enabled_digest: None,
+        installed_identity: None,
+        created_at: h.now(),
+        updated_at: h.now(),
+    }
+}
+
+fn install(h: &Harness, extension: &Extension) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::ExtensionInstalled(ExtensionInstalled {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            source: extension.source,
+            cause: InstallCause::Discovered,
+        }),
+        vec![StateMutation::RecordExtension(Box::new(extension.clone()))],
+    )
+}
+
+fn config() -> IntegrationConfig {
+    IntegrationConfig {
+        transport: IntegrationTransport::Stdio,
+        command: vec!["/usr/bin/github-mcp".into()],
+        directory: None,
+        url: None,
+        credential: None,
+        header: None,
+        description: None,
+        workspace: WorkspaceRequest::None,
+        read: vec!["get_issue".into()],
+        include: vec!["*".into()],
+        exclude: Vec::new(),
+    }
+}
+
+/// A user integration, recorded with its configuration.
+fn integration(h: &Harness, name: &str) -> Extension {
+    let extension = found(
+        h,
+        ExtensionClass::ExternalIntegration,
+        name,
+        ExtensionSource::User,
+        None,
+    );
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::ExtensionInstalled(ExtensionInstalled {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            source: extension.source,
+            cause: InstallCause::Discovered,
+        }),
+        vec![
+            StateMutation::RecordExtension(Box::new(extension.clone())),
+            StateMutation::RecordIntegration(Box::new(Integration {
+                extension_id: extension.id,
+                name: name.into(),
+                config: config(),
+                catalog_version: 0,
+                protocol_version: None,
+                server_description: None,
+            })),
+        ],
+    )
+    .unwrap();
+    extension
+}
+
+fn tool(extension_id: ExtensionId, integration: &str, remote: &str) -> IntegrationTool {
+    IntegrationTool {
+        extension_id,
+        remote_name: remote.into(),
+        local_name: oath_core::extension::mcp_tool_name(integration, remote).unwrap(),
+        description: format!("{remote} does a thing"),
+        input_schema: serde_json::json!({"type": "object"}),
+        annotations: serde_json::json!({"readOnlyHint": true}),
+        classification: config().classify(remote),
+        catalog_version: 0,
+        available: true,
+    }
+}
+
+fn list_catalog(
+    h: &Harness,
+    extension: &Extension,
+    version: u64,
+    tools: Vec<IntegrationTool>,
+) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            catalog_version: version,
+            listed: u32::try_from(tools.len()).unwrap(),
+            added: 0,
+            removed: 0,
+        }),
+        vec![StateMutation::ReplaceIntegrationCatalog {
+            extension_id: extension.id,
+            catalog_version: version,
+            protocol_version: Some("2025-06-18".into()),
+            server_description: Some("GitHub".into()),
+            tools,
+        }],
+    )
+}
+
+// One source and location has one record; what is found again there updates it,
+// keeping its first `created_at`, and it reads back whole.
+#[test]
+fn an_extension_is_one_record_per_source_and_location() {
+    let h = Harness::new();
+    let first = found(
+        &h,
+        ExtensionClass::DeclarativeSkill,
+        "release-review",
+        ExtensionSource::User,
+        None,
+    );
+    install(&h, &first).unwrap();
+
+    let mut again = first.clone();
+    again.identity.digest = hash(2);
+    again.identity.version = "1.1.0".into();
+    again.created_at = h.now().saturating_add(Duration::from_secs(60));
+    again.updated_at = h.now().saturating_add(Duration::from_secs(60));
+    install(&h, &again).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    let stored = extension::get(&connection, first.id).unwrap().unwrap();
+    assert_eq!(stored.identity, again.identity);
+    assert_eq!(stored.created_at, first.created_at, "created_at is kept");
+    assert_eq!(stored.updated_at, again.updated_at);
+    assert_eq!(
+        extension::find(&connection, ExtensionSource::User, &first.location)
+            .unwrap()
+            .map(|e| e.id),
+        Some(first.id)
+    );
+
+    let mut second = first.clone();
+    second.id = h.world.next_id();
+    assert!(
+        matches!(install(&h, &second), Err(StoreError::AlreadyExists { .. })),
+        "a second record of one place is refused"
+    );
+
+    let mut moved = first.clone();
+    moved.location = "/elsewhere".into();
+    assert!(
+        matches!(
+            install(&h, &moved),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "a record does not move to another place"
+    );
+    assert_eq!(extension::list(&connection).unwrap().len(), 1);
+}
+
+// The table holds the record's rules, so a row the domain would refuse cannot
+// be stored by a writer that skipped the check.
+#[test]
+fn the_extensions_table_refuses_what_the_domain_refuses() {
+    let h = Harness::new();
+    let root = root(&h);
+    let raw = |sql: &str| {
+        rusqlite::Connection::open(h.dir.path().join("state.db"))
+            .unwrap()
+            .execute(sql, [])
+    };
+    let insert = |source: &str, workspace: &str, class: &str, status: &str, extra: &str| {
+        format!(
+            "INSERT INTO extensions (id, class, publisher, name, version, digest, source, \
+             location, workspace_id, status, enabled_digest, installed_identity, created_at, \
+             updated_at) VALUES ('{}', '{class}', 'p', 'n', '0.0.0', '{}', '{source}', \
+             '/x/{}', {workspace}, '{status}', {extra}, '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+            ExtensionId::generate(),
+            hash(1),
+            ExtensionId::generate(),
+        )
+    };
+    let root = format!("'{root}'");
+    assert!(
+        raw(&insert(
+            "USER",
+            "NULL",
+            "EXTERNAL_INTEGRATION",
+            "AVAILABLE",
+            "NULL, NULL"
+        ))
+        .is_ok()
+    );
+    for (why, sql) in [
+        (
+            "a project's extension names its root",
+            insert(
+                "PROJECT",
+                "NULL",
+                "EXTERNAL_INTEGRATION",
+                "AVAILABLE",
+                "NULL, NULL",
+            ),
+        ),
+        (
+            "only a project's extension names a root",
+            insert(
+                "USER",
+                &root,
+                "EXTERNAL_INTEGRATION",
+                "AVAILABLE",
+                "NULL, NULL",
+            ),
+        ),
+        (
+            "a project's enabled extension keeps its digest",
+            insert(
+                "PROJECT",
+                &root,
+                "EXTERNAL_INTEGRATION",
+                "ENABLED",
+                "NULL, NULL",
+            ),
+        ),
+        (
+            "only an executable skill is installed",
+            insert(
+                "USER",
+                "NULL",
+                "DECLARATIVE_SKILL",
+                "AVAILABLE",
+                "NULL, '{}'",
+            ),
+        ),
+        (
+            "a runtime plugin is not stored yet",
+            insert("USER", "NULL", "RUNTIME_PLUGIN", "AVAILABLE", "NULL, NULL"),
+        ),
+    ] {
+        assert!(raw(&sql).is_err(), "{why}");
+    }
+}
+
+// A person's enable and disable are recorded on the extension, with the digest
+// enabled, and read back.
+#[test]
+fn a_persons_enable_and_disable_are_recorded() {
+    let h = Harness::new();
+    let b: Bootstrap = h.bootstrap();
+    let root = root(&h);
+    let mut project = found(
+        &h,
+        ExtensionClass::ExternalIntegration,
+        "tracker",
+        ExtensionSource::Project,
+        Some(root),
+    );
+    install(&h, &project).unwrap();
+    assert!(!project.takes_part());
+
+    project.status = ExtensionStatus::Enabled;
+    project.enabled_digest = Some(project.identity.digest.clone());
+    commit(
+        &h,
+        StreamRef::extension(project.id),
+        DomainEvent::ExtensionEnabled(ExtensionEnabled {
+            extension_id: project.id,
+            identity: project.identity.clone(),
+            enabled_by: b.principal_id,
+        }),
+        vec![StateMutation::RecordExtension(Box::new(project.clone()))],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    let stored = extension::get(&connection, project.id).unwrap().unwrap();
+    assert!(stored.takes_part());
+
+    project.status = ExtensionStatus::Disabled;
+    commit(
+        &h,
+        StreamRef::extension(project.id),
+        DomainEvent::ExtensionDisabled(ExtensionDisabled {
+            extension_id: project.id,
+            identity: project.identity.clone(),
+            cause: DisableCause::Person,
+            disabled_by: Some(b.principal_id),
+        }),
+        vec![StateMutation::RecordExtension(Box::new(project.clone()))],
+    )
+    .unwrap();
+    let stored = extension::get(&connection, project.id).unwrap().unwrap();
+    assert_eq!(stored.status, ExtensionStatus::Disabled);
+    assert!(!stored.takes_part());
+}
+
+// An executable skill's installed identity is kept apart from what was last
+// found, and reads back.
+#[test]
+fn an_executable_skills_installed_identity_is_kept_apart() {
+    let h = Harness::new();
+    let mut skill = found(
+        &h,
+        ExtensionClass::ExecutableSkill,
+        "release-audit",
+        ExtensionSource::User,
+        None,
+    );
+    skill.installed_identity = Some(skill.identity.clone());
+    install(&h, &skill).unwrap();
+    skill.identity = identity(ExtensionClass::ExecutableSkill, "release-audit", 3);
+    install(&h, &skill).unwrap();
+    let connection = h.db.reader().unwrap();
+    let stored = extension::get(&connection, skill.id).unwrap().unwrap();
+    assert_eq!(stored.identity.digest, hash(3));
+    assert_eq!(stored.installed_identity.unwrap().digest, hash(1));
+}
+
+// A catalog is replaced whole; a tool its server no longer lists is kept
+// unavailable; an older listing never replaces a newer one; the server's
+// revision and description are recorded.
+#[test]
+fn a_catalog_is_replaced_whole_and_keeps_what_disappeared() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    list_catalog(
+        &h,
+        &github,
+        1,
+        vec![
+            tool(github.id, "github", "get_issue"),
+            tool(github.id, "github", "create_issue"),
+        ],
+    )
+    .unwrap();
+    list_catalog(&h, &github, 2, vec![tool(github.id, "github", "get_issue")]).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    let all = extension::tools(&connection, github.id, false).unwrap();
+    assert_eq!(all.len(), 2);
+    let available = extension::tools(&connection, github.id, true).unwrap();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].remote_name, "get_issue");
+    assert_eq!(available[0].catalog_version, 2);
+    assert_eq!(available[0].classification, ToolClassification::Read);
+    assert_eq!(available[0].annotations["readOnlyHint"], true);
+
+    let gone = extension::find_tool(&connection, "mcp.github.create_issue")
+        .unwrap()
+        .unwrap();
+    assert!(!gone.available, "a disappeared tool is found, unavailable");
+    assert_eq!(gone.classification, ToolClassification::Write);
+
+    let stored = extension::get_integration(&connection, github.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.catalog_version, 2);
+    assert_eq!(stored.protocol_version.as_deref(), Some("2025-06-18"));
+    assert_eq!(stored.server_description.as_deref(), Some("GitHub"));
+    assert_eq!(stored.config, config());
+    assert_eq!(
+        extension::find_integration(&connection, "github")
+            .unwrap()
+            .map(|i| i.extension_id),
+        Some(github.id)
+    );
+
+    assert!(
+        matches!(
+            list_catalog(&h, &github, 2, Vec::new()),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "a catalog version is never reused"
+    );
+    assert_eq!(
+        extension::tools(&connection, github.id, true)
+            .unwrap()
+            .len(),
+        1,
+        "the refused listing changed nothing"
+    );
+}
+
+// Two available tools never share a local name, across integrations; a tool of
+// a catalog names its own integration.
+#[test]
+fn available_tools_never_share_a_local_name() {
+    let h = Harness::new();
+    let a = integration(&h, "github");
+    let b = integration(&h, "git-hub");
+    list_catalog(&h, &a, 1, vec![tool(a.id, "github", "get_issue")]).unwrap();
+    let mut clash = tool(b.id, "git-hub", "get_issue");
+    clash.local_name = "mcp.github.get_issue".into();
+    assert!(matches!(
+        list_catalog(&h, &b, 1, vec![clash]),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(
+        list_catalog(&h, &b, 1, vec![tool(a.id, "github", "x")]).is_err(),
+        "a catalog lists only its own integration's tools"
+    );
+}
+
+// A selection is kept per agent and task, moves its `last_used_at` when used
+// again and keeps its `selected_at`, reads back least recently used first, and
+// can be dropped.
+#[test]
+fn selections_are_kept_least_recently_used_first() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let github = integration(&h, "github");
+    let base = h.now();
+    // A selection commits with the operation that made it; any event carries
+    // it here, since what is under test is the row.
+    let select = |name: &str, at: u64| {
+        let when = base.saturating_add(Duration::from_secs(at));
+        commit(
+            &h,
+            StreamRef::task(b.task_id),
+            DomainEvent::SkillActivated(SkillActivated {
+                extension_id: github.id,
+                identity: github.identity.clone(),
+                agent_id: b.agent_id,
+                task_id: b.task_id,
+            }),
+            vec![StateMutation::RecordIntegrationSelection(Box::new(
+                IntegrationSelection {
+                    agent_id: b.agent_id,
+                    task_id: b.task_id,
+                    extension_id: github.id,
+                    local_name: name.into(),
+                    selected_at: when,
+                    last_used_at: when,
+                },
+            ))],
+        )
+        .unwrap();
+    };
+    select("mcp.github.get_issue", 1);
+    select("mcp.github.create_issue", 2);
+    select("mcp.github.get_issue", 3);
+
+    let connection = h.db.reader().unwrap();
+    let held = extension::selections(&connection, b.agent_id, b.task_id).unwrap();
+    let names: Vec<&str> = held.iter().map(|s| s.local_name.as_str()).collect();
+    assert_eq!(names, ["mcp.github.create_issue", "mcp.github.get_issue"]);
+    assert_eq!(
+        held[1].selected_at,
+        base.saturating_add(Duration::from_secs(1))
+    );
+    assert_eq!(
+        held[1].last_used_at,
+        base.saturating_add(Duration::from_secs(3))
+    );
+
+    commit(
+        &h,
+        StreamRef::task(b.task_id),
+        DomainEvent::SkillActivated(SkillActivated {
+            extension_id: github.id,
+            identity: github.identity.clone(),
+            agent_id: b.agent_id,
+            task_id: b.task_id,
+        }),
+        vec![StateMutation::DropIntegrationSelection {
+            agent_id: b.agent_id,
+            task_id: b.task_id,
+            local_name: "mcp.github.create_issue".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        extension::selections(&connection, b.agent_id, b.task_id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// A skill is activated once per task, at the digest activated; each file loaded
+// is a row of its own, also once.
+#[test]
+fn a_skill_is_activated_once_and_each_file_loaded_once() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let skill = found(
+        &h,
+        ExtensionClass::DeclarativeSkill,
+        "release-review",
+        ExtensionSource::User,
+        None,
+    );
+    install(&h, &skill).unwrap();
+    let activate = |reference: Option<&str>| {
+        let activation = SkillActivation {
+            agent_id: b.agent_id,
+            task_id: b.task_id,
+            extension_id: skill.id,
+            digest: skill.identity.digest.clone(),
+            reference: reference.map(str::to_owned),
+            activated_at: h.now(),
+        };
+        let payload = match reference {
+            None => DomainEvent::SkillActivated(SkillActivated {
+                extension_id: skill.id,
+                identity: skill.identity.clone(),
+                agent_id: b.agent_id,
+                task_id: b.task_id,
+            }),
+            Some(path) => DomainEvent::SkillReferenceLoaded(SkillReferenceLoaded {
+                extension_id: skill.id,
+                identity: skill.identity.clone(),
+                agent_id: b.agent_id,
+                task_id: b.task_id,
+                path: path.into(),
+            }),
+        };
+        commit(
+            &h,
+            StreamRef::agent(b.agent_id),
+            payload,
+            vec![StateMutation::InsertSkillActivation(Box::new(activation))],
+        )
+    };
+    activate(None).unwrap();
+    activate(Some("references/checklist.md")).unwrap();
+    assert!(matches!(
+        activate(None),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        activate(Some("references/checklist.md")),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let connection = h.db.reader().unwrap();
+    let held = extension::activations(&connection, b.agent_id, b.task_id).unwrap();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].reference, None);
+    assert_eq!(held[0].digest, skill.identity.digest);
+    assert_eq!(
+        held[1].reference.as_deref(),
+        Some("references/checklist.md")
+    );
+}
+
+// A binding names where its material is read from, in order, and never the
+// material; its name is unique; revoked, it is kept.
+#[test]
+fn a_credential_binding_names_its_sources_and_is_kept_when_revoked() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let binding = CredentialBinding {
+        id: h.world.next_id(),
+        name: "github".into(),
+        credential_type: CredentialType::ApiKey,
+        provider_or_integration: "github".into(),
+        principal_id: b.principal_id,
+        storage_ref: vec![
+            CredentialSource::Keyring {
+                service: "oath".into(),
+                account: "github".into(),
+            },
+            CredentialSource::Environment {
+                variable: "GITHUB_TOKEN".into(),
+            },
+        ],
+        policy_tags: Vec::new(),
+        status: CredentialStatus::Active,
+    };
+    let record = |binding: &CredentialBinding| {
+        commit(
+            &h,
+            StreamRef::system(),
+            DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
+                binding: binding.clone(),
+            }),
+            vec![StateMutation::RecordCredentialBinding(Box::new(
+                binding.clone(),
+            ))],
+        )
+    };
+    record(&binding).unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        credential::find(&connection, "github").unwrap().as_ref(),
+        Some(&binding)
+    );
+
+    let mut other = binding.clone();
+    other.id = h.world.next_id::<CredentialBindingId>();
+    assert!(
+        matches!(record(&other), Err(StoreError::AlreadyExists { .. })),
+        "a name is one binding's"
+    );
+
+    commit(
+        &h,
+        StreamRef::system(),
+        DomainEvent::CredentialBindingRevoked(CredentialBindingRevoked {
+            binding_id: binding.id,
+            name: binding.name.clone(),
+        }),
+        vec![StateMutation::RevokeCredentialBinding(binding.id)],
+    )
+    .unwrap();
+    let kept = credential::list(&connection).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].status, CredentialStatus::Revoked);
+}
+
+// An approval an executable skill raised names it.
+#[test]
+fn an_approval_names_the_extension_that_raised_it() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let skill = found(
+        &h,
+        ExtensionClass::ExecutableSkill,
+        "release-audit",
+        ExtensionSource::User,
+        None,
+    );
+    install(&h, &skill).unwrap();
+    let request = ApprovalRequest {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        requesting_agent_id: b.agent_id,
+        task_id: b.task_id,
+        operation_id: None,
+        capability: "filesystem.write".parse::<Capability>().unwrap(),
+        resource_scope: ResourceScope::Integration {
+            integration_id: skill.id,
+            tool: None,
+        },
+        reason: "the skill asks to write".into(),
+        risk: ApprovalRisk::Medium,
+        status: ApprovalStatus::Pending,
+        created_at: h.now(),
+        expires_at: None,
+        resolved_at: None,
+        resolution: None,
+        resolved_by: None,
+        extension_id: Some(skill.id),
+    };
+    commit(
+        &h,
+        StreamRef::task(b.task_id),
+        DomainEvent::ApprovalRequested(ApprovalRequested::from(&request)),
+        vec![StateMutation::InsertApprovalRequest(Box::new(
+            request.clone(),
+        ))],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    let stored = approval::get(&connection, request.id).unwrap().unwrap();
+    assert_eq!(stored, request);
+}

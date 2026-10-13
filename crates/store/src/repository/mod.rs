@@ -23,6 +23,8 @@ pub mod budget;
 pub mod changeset;
 pub mod constraint;
 pub mod context;
+pub mod credential;
+pub mod extension;
 pub mod grant;
 pub mod inference;
 pub mod kernel;

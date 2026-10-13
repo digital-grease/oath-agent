@@ -418,6 +418,11 @@ define_id!(
     AgentMessageId => "message"
 );
 define_id!(
+    /// A stored extension: a skill or an integration. Opaque, since an
+    /// extension's identity names a version that changes.
+    ExtensionId => "extension"
+);
+define_id!(
     /// A typed child-agent deliverable.
     AgentResultId => "result"
 );

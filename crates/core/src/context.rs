@@ -62,6 +62,9 @@ pub enum FragmentKind {
     ArtifactGist,
     /// An agent's unread messages from its parent or children.
     AgentMessage,
+    /// The names and descriptions of the MCP servers and skills an agent may
+    /// use, never a schema or a skill's body.
+    ExtensionCatalog,
 }
 
 /// The role a fragment plays for the provider renderer.
@@ -102,6 +105,9 @@ pub enum SemanticRole {
     WorkingMemory,
     /// Another agent's words, rendered as theirs and never as instruction.
     AgentMessage,
+    /// Third parties' descriptions of what an agent may use, with the
+    /// standing of external evidence.
+    ExtensionCatalog,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -595,6 +601,7 @@ impl FragmentKind {
         Self::Checkpoint,
         Self::ArtifactGist,
         Self::AgentMessage,
+        Self::ExtensionCatalog,
     ];
 }
 
@@ -613,6 +620,7 @@ impl SemanticRole {
         Self::AgentResult,
         Self::WorkingMemory,
         Self::AgentMessage,
+        Self::ExtensionCatalog,
     ];
 }
 
@@ -680,10 +688,11 @@ mod every_value_is_listed {
             FragmentKind::Checkpoint => 13,
             FragmentKind::ArtifactGist => 14,
             FragmentKind::AgentMessage => 15,
+            FragmentKind::ExtensionCatalog => 16,
         };
         let listed: std::collections::BTreeSet<usize> =
             FragmentKind::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 16);
+        assert_eq!(listed.len(), 17);
     }
 
     #[test]
@@ -701,10 +710,11 @@ mod every_value_is_listed {
             SemanticRole::AgentResult => 9,
             SemanticRole::WorkingMemory => 10,
             SemanticRole::AgentMessage => 11,
+            SemanticRole::ExtensionCatalog => 12,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 13);
     }
 
     #[test]

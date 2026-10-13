@@ -226,6 +226,20 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), runtime.as_os_str(), target]);
                 }
+                MountSource::ExtensionPackage | MountSource::ExtensionEnvironment => {
+                    // Read-only whatever the spec's access says: an extension
+                    // never alters its own package or environment.
+                    let Some(host) = bindings.extensions.get(&mount.target) else {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!(
+                                "no extension directory is bound for the mount at {}",
+                                mount.target
+                            ),
+                        ));
+                    };
+                    push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
@@ -353,6 +367,7 @@ impl SandboxBackend for BubblewrapBackend {
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
+            extensions: Default::default(),
         };
         let prepared = self.prepared(&spec, &bindings)?;
         self.trial(&prepared).await.map_err(|(kind, detail)| {
@@ -578,6 +593,7 @@ mod tests {
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
+            extensions: Default::default(),
         }
     }
 
@@ -651,6 +667,7 @@ mod tests {
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
+            extensions: Default::default(),
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -674,6 +691,7 @@ mod tests {
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
+            extensions: Default::default(),
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?

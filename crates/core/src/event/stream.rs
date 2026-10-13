@@ -41,8 +41,7 @@ pub enum StreamKind {
     Capability,
     /// One model invocation.
     Inference,
-    /// One installed extension. No constructor exists at; extension identity
-    /// rendering is settled.
+    /// One extension, named by its opaque `ExtensionId`.
     Extension,
     /// Host-wide events with no narrower subject: startup, recovery, shutdown.
     System,
@@ -202,6 +201,10 @@ impl StreamRef {
         /// An inference-invocation stream.
         inference, invocation_id, StreamKind::Inference, InvocationId
     );
+    stream_ctor!(
+        /// An extension's stream, named by its opaque identity.
+        extension, extension_id, StreamKind::Extension, crate::ids::ExtensionId
+    );
 
     /// The host-wide system stream.
     #[must_use]
@@ -234,10 +237,8 @@ impl StreamRef {
             StreamKind::Capability => id.parse::<GrantId>().is_ok(),
             StreamKind::Inference => id.parse::<InvocationId>().is_ok(),
             StreamKind::System => id == SYSTEM_STREAM_ID,
-            // Extension streams have no identity grammar; accept the opaque form
-            // so a future writer's rows remain readable, rather than inventing
-            // one now.
-            StreamKind::Extension => true,
+            // Named by an extension's opaque identity.
+            StreamKind::Extension => id.parse::<crate::ids::ExtensionId>().is_ok(),
         };
         if !ok {
             return Err(DomainError::StreamKindMismatch {

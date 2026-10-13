@@ -41,6 +41,7 @@ pub mod checkpoint;
 pub mod context;
 pub mod error;
 pub mod event;
+pub mod extension;
 pub mod ids;
 pub mod inference;
 pub mod kernel;

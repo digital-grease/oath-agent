@@ -40,6 +40,20 @@ const TRANSIENT: &[PublicEvent] = &[PublicEvent::AgentOutputDelta, PublicEvent::
 /// Written out rather than generated: a sample is the thing that proves an event
 /// can actually be projected, and a generated one would prove only that the
 /// generator runs.
+fn extension_identity() -> oath_core::extension::ExtensionIdentity {
+    oath_core::extension::ExtensionIdentity {
+        class: oath_core::extension::ExtensionClass::ExternalIntegration,
+        publisher: "user".into(),
+        name: "github".into(),
+        version: "0.0.0".into(),
+        digest: oath_core::artifact::ContentDigest::new(
+            oath_core::artifact::DigestAlgorithm::Blake3,
+            vec![1; 32],
+        )
+        .unwrap(),
+    }
+}
+
 fn samples() -> Vec<DomainEvent> {
     vec![
         DomainEvent::SessionCreated(SessionCreated {
@@ -112,6 +126,32 @@ fn samples() -> Vec<DomainEvent> {
             )],
             in_reply_to: None,
             priority: oath_core::agent::MessagePriority::High,
+        }),
+        DomainEvent::ExtensionInstalled(oath_core::event::ExtensionInstalled {
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            identity: extension_identity(),
+            source: oath_core::extension::ExtensionSource::User,
+            cause: oath_core::event::InstallCause::Discovered,
+        }),
+        DomainEvent::ExtensionEnabled(oath_core::event::ExtensionEnabled {
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            identity: extension_identity(),
+            enabled_by: PrincipalId::generate(),
+        }),
+        DomainEvent::ExtensionDisabled(oath_core::event::ExtensionDisabled {
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            identity: extension_identity(),
+            cause: oath_core::event::DisableCause::Person,
+            disabled_by: Some(PrincipalId::generate()),
+        }),
+        DomainEvent::SkillActivated(oath_core::event::SkillActivated {
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            identity: oath_core::extension::ExtensionIdentity {
+                class: oath_core::extension::ExtensionClass::DeclarativeSkill,
+                ..extension_identity()
+            },
+            agent_id: oath_core::ids::AgentId::generate(),
+            task_id: TaskId::generate(),
         }),
         DomainEvent::MemoryScopeQuestionRaised(oath_core::event::MemoryScopeQuestionRaised {
             question_id: oath_core::ids::MemoryScopeQuestionId::generate(),

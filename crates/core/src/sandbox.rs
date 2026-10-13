@@ -58,6 +58,12 @@ pub enum MountSource {
     /// `/opt/oath/python`. Symbolic, like the workspace: where the runtime is
     /// on the host is not recorded.
     PythonRuntime,
+    /// An extension's own files, always read-only: a local MCP server's
+    /// install directory, an executable skill's package, or an active
+    /// declarative skill's directory.
+    ExtensionPackage,
+    /// An executable skill's environment, always read-only.
+    ExtensionEnvironment,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.

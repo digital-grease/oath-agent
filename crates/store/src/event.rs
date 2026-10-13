@@ -226,6 +226,48 @@ pub enum StateMutation {
     InsertAgentMessage(Box<oath_core::agent::AgentMessage>),
     /// Mark a message read. Commits with `agent.message.read`.
     MarkAgentMessageRead(oath_core::ids::AgentMessageId),
+    /// Record an extension, or what was found again at its place. Commits
+    /// with `extension.installed`, `extension.enabled` or
+    /// `extension.disabled`.
+    RecordExtension(Box<oath_core::extension::Extension>),
+    /// Record an integration's configuration as read. Commits with its
+    /// extension's `extension.installed`.
+    RecordIntegration(Box<oath_core::extension::Integration>),
+    /// Replace an integration's catalog with what its server listed. Commits
+    /// with `integration.catalog.updated`.
+    ReplaceIntegrationCatalog {
+        /// The integration.
+        extension_id: oath_core::ids::ExtensionId,
+        /// The catalog's new version, above the stored one.
+        catalog_version: u64,
+        /// The protocol revision its server agreed to.
+        protocol_version: Option<String>,
+        /// The description its server gave, cut.
+        server_description: Option<String>,
+        /// Every tool it listed and offers.
+        tools: Vec<oath_core::extension::IntegrationTool>,
+    },
+    /// Record a tool's selection, or its use again. Commits with the
+    /// operation that selected or called it.
+    RecordIntegrationSelection(Box<oath_core::extension::IntegrationSelection>),
+    /// Drop a selection, the least recently used past the bound.
+    DropIntegrationSelection {
+        /// The agent.
+        agent_id: oath_core::ids::AgentId,
+        /// Its task.
+        task_id: oath_core::ids::TaskId,
+        /// The tool's local name.
+        local_name: String,
+    },
+    /// Record a skill's activation, or one of its files loaded. Commits with
+    /// `skill.activated` or `skill.reference.loaded`.
+    InsertSkillActivation(Box<oath_core::extension::SkillActivation>),
+    /// Record a credential binding as declared. Commits with
+    /// `credential.binding.recorded`.
+    RecordCredentialBinding(Box<oath_core::inference::CredentialBinding>),
+    /// Mark a binding no longer declared `REVOKED`. Commits with
+    /// `credential.binding.revoked`.
+    RevokeCredentialBinding(oath_core::ids::CredentialBindingId),
     /// Record a model invocation.
     InsertInferenceInvocation(Box<oath_core::inference::InferenceInvocation>),
     /// Close a model invocation.
@@ -860,9 +902,9 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, agent_message, approval, budget, changeset, constraint, context, grant, inference,
-        kernel, memory, operation, policy, principal, process, projection, sandbox, session, task,
-        trust, working_memory, workspace,
+        agent, agent_message, approval, budget, changeset, constraint, context, credential,
+        extension, grant, inference, kernel, memory, operation, policy, principal, process,
+        projection, sandbox, session, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1138,6 +1180,31 @@ fn apply_mutation(
         StateMutation::RecordVerification(v) => changeset::record_verification(tx, v)?,
         StateMutation::InsertAgentMessage(m) => agent_message::insert(tx, m)?,
         StateMutation::MarkAgentMessageRead(id) => agent_message::mark_read(tx, *id, now)?,
+        StateMutation::RecordExtension(e) => extension::record(tx, e)?,
+        StateMutation::RecordIntegration(i) => extension::record_integration(tx, i)?,
+        StateMutation::ReplaceIntegrationCatalog {
+            extension_id,
+            catalog_version,
+            protocol_version,
+            server_description,
+            tools,
+        } => extension::replace_catalog(
+            tx,
+            *extension_id,
+            *catalog_version,
+            protocol_version.as_deref(),
+            server_description.as_deref(),
+            tools,
+        )?,
+        StateMutation::RecordIntegrationSelection(s) => extension::record_selection(tx, s)?,
+        StateMutation::DropIntegrationSelection {
+            agent_id,
+            task_id,
+            local_name,
+        } => extension::drop_selection(tx, *agent_id, *task_id, local_name)?,
+        StateMutation::InsertSkillActivation(a) => extension::insert_activation(tx, a)?,
+        StateMutation::RecordCredentialBinding(b) => credential::record(tx, b)?,
+        StateMutation::RevokeCredentialBinding(id) => credential::revoke(tx, *id)?,
         StateMutation::InsertInferenceInvocation(i) => inference::insert_invocation(tx, i)?,
         StateMutation::CompleteInferenceInvocation {
             invocation_id,

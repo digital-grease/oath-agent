@@ -338,6 +338,11 @@ pub struct HostBindings {
     /// The provisioned Python runtime, for [`MountSource::PythonRuntime`].
     /// `None` for a process that runs no kernel.
     pub python_runtime: Option<PathBuf>,
+    /// The host directories behind [`MountSource::ExtensionPackage`] and
+    /// [`MountSource::ExtensionEnvironment`] mounts, keyed by the mount's
+    /// target, so a spec names no host path. Empty for a process that mounts no
+    /// extension.
+    pub extensions: std::collections::BTreeMap<String, PathBuf>,
 }
 
 /// A signal a person or an agent may send a long-running process. Closed: these

@@ -157,6 +157,7 @@ fn an_approval(h: &Harness, b: &Bootstrap) -> ApprovalRequest {
         resolved_at: None,
         resolution: None,
         resolved_by: None,
+        extension_id: None,
     }
 }
 

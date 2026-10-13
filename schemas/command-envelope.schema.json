@@ -128,6 +128,21 @@
           "const": "changeset.reject"
         },
         {
+          "description": "The host's extensions, and an integration's tools.",
+          "type": "string",
+          "const": "extension.list"
+        },
+        {
+          "description": "Enable an extension at the digest it has: the person's act.",
+          "type": "string",
+          "const": "extension.enable"
+        },
+        {
+          "description": "Disable an extension: the person's act.",
+          "type": "string",
+          "const": "extension.disable"
+        },
+        {
           "description": "Fetch an artifact's metadata and a bounded view of its content.",
           "type": "string",
           "const": "artifact.get"

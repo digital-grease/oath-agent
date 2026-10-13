@@ -95,10 +95,13 @@ pub struct AgentProfile {
     pub created_at: Timestamp,
     // Domain model also gives a profile `instruction_refs`, `skill_refs`,
     // `delegation_policy`, `memory_policy`, and `context_policy`. Each waits on
-    // the milestone that defines what it points at: project instructions and
-    // skills in M10, memory policy in M6, context policy in M7. Delegation is
-    // already expressed, inside `capability_ceiling`, because delegability is an
-    // authority question rather than a behavioural one.
+    // the milestone that defines what it points at: memory policy in M6, context
+    // policy in M7. Project instructions, and skills for a profile, are not: it
+    // offers skills to the root agent from the host's catalog, never through a
+    // profile, and leaves project instructions and children's extensions for
+    // later. Delegation is already expressed, inside `capability_ceiling`,
+    // because delegability is an authority question rather than a behavioural
+    // one.
     //
     // All are absent rather than stubbed, so no code can start depending on a
     // guess about their shape.

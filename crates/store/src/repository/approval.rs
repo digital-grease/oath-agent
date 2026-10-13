@@ -21,7 +21,7 @@ use oath_core::Timestamp;
 use oath_core::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalStatus, Capability, ResourceScope,
 };
-use oath_core::ids::{AgentId, ApprovalRequestId, OperationId, PrincipalId, TaskId};
+use oath_core::ids::{AgentId, ApprovalRequestId, ExtensionId, OperationId, PrincipalId, TaskId};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -34,7 +34,7 @@ const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
                        resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
-                       resolved_by, expires_at";
+                       resolved_by, expires_at, extension_id";
 
 /// Record a request raised to a principal.
 ///
@@ -48,7 +48,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             request.id.to_string(),
@@ -66,6 +66,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.resolution.as_ref().map(enum_to_sql).transpose()?,
             request.resolved_by.map(|id| id.to_string()),
             request.expires_at.map(|at| at.to_rfc3339()),
+            request.extension_id.map(|id| id.to_string()),
         ],
     );
     result
@@ -307,5 +308,6 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
             .transpose()?,
         resolved_by: opt_id_from_sql::<PrincipalId>(TABLE, "resolved_by", opt_text(row, 13)?)?,
         expires_at: opt_timestamp_from_sql(TABLE, "expires_at", opt_text(row, 14)?)?,
+        extension_id: opt_id_from_sql::<ExtensionId>(TABLE, "extension_id", opt_text(row, 15)?)?,
     })
 }

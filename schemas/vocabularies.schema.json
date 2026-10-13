@@ -175,6 +175,26 @@
     "check": {
       "description": "See [`CheckResult`].",
       "$ref": "#/$defs/CheckResult"
+    },
+    "extension_class": {
+      "description": "See [`ExtensionKind`]: `extension.list` and the extension events.",
+      "$ref": "#/$defs/ExtensionKind"
+    },
+    "extension_source": {
+      "description": "See [`ExtensionOrigin`].",
+      "$ref": "#/$defs/ExtensionOrigin"
+    },
+    "extension_status": {
+      "description": "See [`ExtensionState`].",
+      "$ref": "#/$defs/ExtensionState"
+    },
+    "integration_transport": {
+      "description": "See [`IntegrationLink`].",
+      "$ref": "#/$defs/IntegrationLink"
+    },
+    "tool_classification": {
+      "description": "See [`ToolEffect`].",
+      "$ref": "#/$defs/ToolEffect"
     }
   },
   "required": [
@@ -220,7 +240,12 @@
     "verification",
     "changeset_state",
     "file_change",
-    "check"
+    "check",
+    "extension_class",
+    "extension_source",
+    "extension_status",
+    "integration_transport",
+    "tool_classification"
   ],
   "$defs": {
     "SessionState": {
@@ -669,7 +694,11 @@
         "agent.admitted",
         "agent.ended",
         "changeset.verified",
-        "agent.message.sent"
+        "agent.message.sent",
+        "extension.installed",
+        "extension.enabled",
+        "extension.disabled",
+        "skill.activated"
       ]
     },
     "ApprovalAnswer": {
@@ -1039,6 +1068,11 @@
           "description": "`AgentMessage`.",
           "type": "string",
           "const": "AGENT_MESSAGE"
+        },
+        {
+          "description": "`ExtensionCatalog`.",
+          "type": "string",
+          "const": "EXTENSION_CATALOG"
         }
       ]
     },
@@ -1104,6 +1138,11 @@
           "description": "`AgentMessage`.",
           "type": "string",
           "const": "AGENT_MESSAGE"
+        },
+        {
+          "description": "`ExtensionCatalog`.",
+          "type": "string",
+          "const": "EXTENSION_CATALOG"
         }
       ]
     },
@@ -1719,6 +1758,96 @@
           "description": "It could not be run or read.",
           "type": "string",
           "const": "NOT_RUN"
+        }
+      ]
+    },
+    "ExtensionKind": {
+      "description": "What an extension is (converted). A runtime plugin has no wire value: none\nis stored plugin host, and the conversion refuses to invent one.",
+      "oneOf": [
+        {
+          "description": "A `SKILL.md` and its files.",
+          "type": "string",
+          "const": "DECLARATIVE_SKILL"
+        },
+        {
+          "description": "A skill with typed exports run in its own environment.",
+          "type": "string",
+          "const": "EXECUTABLE_SKILL"
+        },
+        {
+          "description": "An MCP server.",
+          "type": "string",
+          "const": "EXTERNAL_INTEGRATION"
+        }
+      ]
+    },
+    "ExtensionOrigin": {
+      "description": "Where an extension was read from (converted).",
+      "oneOf": [
+        {
+          "description": "The system configuration.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The person's configuration.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "A trusted project.",
+          "type": "string",
+          "const": "PROJECT"
+        }
+      ]
+    },
+    "ExtensionState": {
+      "description": "Whether an extension takes part (converted).",
+      "oneOf": [
+        {
+          "description": "Found, and taking part where its source allows without an enable.",
+          "type": "string",
+          "const": "AVAILABLE"
+        },
+        {
+          "description": "A person enabled it.",
+          "type": "string",
+          "const": "ENABLED"
+        },
+        {
+          "description": "A person disabled it, or its digest changed.",
+          "type": "string",
+          "const": "DISABLED"
+        }
+      ]
+    },
+    "IntegrationLink": {
+      "description": "How an MCP server is reached (converted).",
+      "oneOf": [
+        {
+          "description": "A local server over its standard input and output.",
+          "type": "string",
+          "const": "STDIO"
+        },
+        {
+          "description": "A remote server over streamable HTTP.",
+          "type": "string",
+          "const": "HTTP"
+        }
+      ]
+    },
+    "ToolEffect": {
+      "description": "What an MCP tool may do, as a person classified it (converted).",
+      "oneOf": [
+        {
+          "description": "Reads only.",
+          "type": "string",
+          "const": "READ"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "WRITE"
         }
       ]
     }

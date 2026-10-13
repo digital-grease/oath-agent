@@ -39,6 +39,11 @@ pub use payload::{
     WorkspaceTrustRevoked,
 };
 pub use payload::{
+    CredentialBindingRecorded, CredentialBindingRevoked, DisableCause, ExtensionDisabled,
+    ExtensionEnabled, ExtensionInstalled, InstallCause, IntegrationCatalogUpdated, SkillActivated,
+    SkillReferenceLoaded,
+};
+pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,
     MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten, MemoryIndexRebuilt,
     MemoryProposalCreated, MemoryProposalRefused, MemoryRecalled, MemoryRelationAdded,

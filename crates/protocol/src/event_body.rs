@@ -193,10 +193,53 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "in_reply_to": sent.in_reply_to,
             "priority": crate::dto::MessageUrgency::from(sent.priority),
         })),
+        // An extension's identity, never its location: a project's is a host
+        // path. A class this build cannot name on the wire has no body, which
+        // the caller reports rather than inventing one.
+        DomainEvent::ExtensionInstalled(installed) => extension(
+            installed.extension_id,
+            &installed.identity,
+            json!({ "source": crate::dto::ExtensionOrigin::from(installed.source) }),
+        ),
+        DomainEvent::ExtensionEnabled(enabled) => {
+            extension(enabled.extension_id, &enabled.identity, json!({}))
+        }
+        DomainEvent::ExtensionDisabled(disabled) => {
+            extension(disabled.extension_id, &disabled.identity, json!({}))
+        }
+        // That an agent took up a skill; its body reaches the agent's context,
+        // never a client.
+        DomainEvent::SkillActivated(activated) => extension(
+            activated.extension_id,
+            &activated.identity,
+            json!({ "agent_id": activated.agent_id, "task_id": activated.task_id }),
+        ),
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.
         _ => None,
     }
+}
+
+/// An extension's id and identity, with `more` merged in, or `None` for a
+/// class with no wire value.
+fn extension(
+    extension_id: oath_core::ids::ExtensionId,
+    identity: &oath_core::extension::ExtensionIdentity,
+    more: Value,
+) -> Option<Value> {
+    let class = crate::dto::ExtensionKind::try_from(identity.class).ok()?;
+    let mut body = json!({
+        "extension_id": extension_id,
+        "class": class,
+        "publisher": identity.publisher,
+        "name": identity.name,
+        "version": identity.version,
+        "digest": identity.digest.to_string(),
+    });
+    if let (Value::Object(body), Value::Object(more)) = (&mut body, more) {
+        body.extend(more);
+    }
+    Some(body)
 }
 
 /// Content, inline or referenced.
@@ -312,5 +355,67 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["task_id", "status", "changed"]);
+    }
+
+    fn installed(class: oath_core::extension::ExtensionClass) -> DomainEvent {
+        DomainEvent::ExtensionInstalled(oath_core::event::ExtensionInstalled {
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            identity: oath_core::extension::ExtensionIdentity {
+                class,
+                publisher: "acme".into(),
+                name: "tracker".into(),
+                version: "1.0.0".into(),
+                digest: oath_core::artifact::ContentDigest::new(
+                    oath_core::artifact::DigestAlgorithm::Blake3,
+                    vec![3; 32],
+                )
+                .unwrap(),
+            },
+            source: oath_core::extension::ExtensionSource::Project,
+            cause: oath_core::event::InstallCause::Discovered,
+        })
+    }
+
+    // An extension event says what the extension is and never where it lives,
+    // since a project's location is a host path; and why it was found is the
+    // host's, not a client's.
+    #[test]
+    fn an_extension_event_names_its_identity_and_never_its_location() {
+        let body = body(&installed(
+            oath_core::extension::ExtensionClass::ExternalIntegration,
+        ))
+        .expect("an exposed event has a body");
+        let keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "extension_id",
+                "class",
+                "publisher",
+                "name",
+                "version",
+                "digest",
+                "source"
+            ]
+        );
+        assert_eq!(body["class"], "EXTERNAL_INTEGRATION");
+        assert_eq!(body["source"], "PROJECT");
+    }
+
+    // A runtime plugin has no wire class, so an event about one has no body
+    // rather than an invented class.
+    #[test]
+    fn a_class_with_no_wire_value_has_no_body() {
+        assert_eq!(
+            body(&installed(
+                oath_core::extension::ExtensionClass::RuntimePlugin
+            )),
+            None
+        );
     }
 }

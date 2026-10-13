@@ -335,6 +335,7 @@ impl ProcessSupervisor {
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),
+            extensions: Default::default(),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

@@ -142,6 +142,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0018_agent_message_bounds.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 19,
+        name: "extensions",
+        sql: include_str!("migrations/0019_extensions.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

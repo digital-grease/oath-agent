@@ -170,6 +170,7 @@ impl ApprovalDesk {
             resolved_at: None,
             resolution: None,
             resolved_by: None,
+            extension_id: None,
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),

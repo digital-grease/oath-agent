@@ -915,6 +915,8 @@ pub enum ContextFragmentKind {
     ArtifactGist,
     /// `AgentMessage`.
     AgentMessage,
+    /// `ExtensionCatalog`.
+    ExtensionCatalog,
 }
 
 impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
@@ -938,6 +940,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
             oath_core::context::FragmentKind::Checkpoint => Self::Checkpoint,
             oath_core::context::FragmentKind::ArtifactGist => Self::ArtifactGist,
             oath_core::context::FragmentKind::AgentMessage => Self::AgentMessage,
+            oath_core::context::FragmentKind::ExtensionCatalog => Self::ExtensionCatalog,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextFragmentKind",
@@ -976,6 +979,8 @@ pub enum ContextRole {
     WorkingMemory,
     /// `AgentMessage`.
     AgentMessage,
+    /// `ExtensionCatalog`.
+    ExtensionCatalog,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -995,6 +1000,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::AgentResult => Self::AgentResult,
             oath_core::context::SemanticRole::WorkingMemory => Self::WorkingMemory,
             oath_core::context::SemanticRole::AgentMessage => Self::AgentMessage,
+            oath_core::context::SemanticRole::ExtensionCatalog => Self::ExtensionCatalog,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",
@@ -2184,6 +2190,119 @@ pub struct ConsideredRule {
     pub file: Option<String>,
 }
 
+/// What an extension is (converted). A runtime plugin has no wire value: none
+/// is stored plugin host, and the conversion refuses to invent one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExtensionKind {
+    /// A `SKILL.md` and its files.
+    DeclarativeSkill,
+    /// A skill with typed exports run in its own environment.
+    ExecutableSkill,
+    /// An MCP server.
+    ExternalIntegration,
+}
+
+impl TryFrom<oath_core::extension::ExtensionClass> for ExtensionKind {
+    type Error = oath_core::extension::ExtensionClass;
+
+    fn try_from(class: oath_core::extension::ExtensionClass) -> Result<Self, Self::Error> {
+        use oath_core::extension::ExtensionClass as C;
+        match class {
+            C::DeclarativeSkill => Ok(Self::DeclarativeSkill),
+            C::ExecutableSkill => Ok(Self::ExecutableSkill),
+            C::ExternalIntegration => Ok(Self::ExternalIntegration),
+            C::RuntimePlugin => Err(class),
+        }
+    }
+}
+
+/// Where an extension was read from (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExtensionOrigin {
+    /// The system configuration.
+    System,
+    /// The person's configuration.
+    User,
+    /// A trusted project.
+    Project,
+}
+
+impl From<oath_core::extension::ExtensionSource> for ExtensionOrigin {
+    fn from(source: oath_core::extension::ExtensionSource) -> Self {
+        use oath_core::extension::ExtensionSource as S;
+        match source {
+            S::System => Self::System,
+            S::User => Self::User,
+            S::Project => Self::Project,
+        }
+    }
+}
+
+/// Whether an extension takes part (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExtensionState {
+    /// Found, and taking part where its source allows without an enable.
+    Available,
+    /// A person enabled it.
+    Enabled,
+    /// A person disabled it, or its digest changed.
+    Disabled,
+}
+
+impl From<oath_core::extension::ExtensionStatus> for ExtensionState {
+    fn from(status: oath_core::extension::ExtensionStatus) -> Self {
+        use oath_core::extension::ExtensionStatus as S;
+        match status {
+            S::Available => Self::Available,
+            S::Enabled => Self::Enabled,
+            S::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// How an MCP server is reached (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IntegrationLink {
+    /// A local server over its standard input and output.
+    Stdio,
+    /// A remote server over streamable HTTP.
+    Http,
+}
+
+impl From<oath_core::extension::IntegrationTransport> for IntegrationLink {
+    fn from(transport: oath_core::extension::IntegrationTransport) -> Self {
+        use oath_core::extension::IntegrationTransport as T;
+        match transport {
+            T::Stdio => Self::Stdio,
+            T::Http => Self::Http,
+        }
+    }
+}
+
+/// What an MCP tool may do, as a person classified it (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ToolEffect {
+    /// Reads only.
+    Read,
+    /// Anything else.
+    Write,
+}
+
+impl From<oath_core::extension::ToolClassification> for ToolEffect {
+    fn from(classification: oath_core::extension::ToolClassification) -> Self {
+        use oath_core::extension::ToolClassification as C;
+        match classification {
+            C::Read => Self::Read,
+            C::Write => Self::Write,
+        }
+    }
+}
+
 /// Every wire vocabulary this protocol publishes, in one place.
 ///
 /// Not sent: it exists so `schemas/vocabularies.schema.json` has a root that
@@ -2282,4 +2401,14 @@ pub struct Vocabularies {
     pub file_change: FileChangeState,
     /// See [`CheckResult`].
     pub check: CheckResult,
+    /// See [`ExtensionKind`]: `extension.list` and the extension events.
+    pub extension_class: ExtensionKind,
+    /// See [`ExtensionOrigin`].
+    pub extension_source: ExtensionOrigin,
+    /// See [`ExtensionState`].
+    pub extension_status: ExtensionState,
+    /// See [`IntegrationLink`].
+    pub integration_transport: IntegrationLink,
+    /// See [`ToolEffect`].
+    pub tool_classification: ToolEffect,
 }

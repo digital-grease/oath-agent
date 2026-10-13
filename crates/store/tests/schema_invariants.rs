@@ -584,3 +584,53 @@ fn a_repository_has_at_most_one_trust_in_force_and_keeps_the_ones_withdrawn() {
     );
     assert!(blank.is_err(), "a subject that names nothing");
 }
+
+#[test]
+fn a_credential_binding_has_nowhere_to_hold_material() {
+    // A binding names where its material is read from, a keyring entry or an
+    // environment variable, and the material stays outside the store. A column
+    // that could hold it would be the first place a secret is written.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    let columns = column_names(&connection, "credential_bindings");
+    assert!(columns.iter().any(|c| c == "storage_ref"));
+    for column in &columns {
+        let lowered = column.to_lowercase();
+        for needle in ["secret", "token", "material", "password", "value", "key"] {
+            assert!(
+                !lowered.contains(needle),
+                "credential_bindings.{column} looks like it holds material"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extension_record_carries_no_authority() {
+    // Repository, skill and MCP text grants no authority. Whether an extension
+    // takes part is a person's act, recorded as its status; what it may do is a
+    // grant's, in `capability_grants`. A grant-shaped column on an extension's
+    // tables would let a manifest or a server's annotations become authority by
+    // being stored.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    for table in [
+        "extensions",
+        "integrations",
+        "integration_tools",
+        "integration_selections",
+        "skill_activations",
+    ] {
+        let columns = column_names(&connection, table);
+        assert!(!columns.is_empty(), "{table} exists");
+        for column in columns {
+            let lowered = column.to_lowercase();
+            for needle in ["grant", "capabilit", "permission", "allow", "trusted"] {
+                assert!(
+                    !lowered.contains(needle),
+                    "{table}.{column} would make an extension's own words authority"
+                );
+            }
+        }
+    }
+}

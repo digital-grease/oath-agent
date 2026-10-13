@@ -119,6 +119,16 @@ pub enum Method {
     #[serde(rename = "changeset.reject")]
     ChangesetReject,
 
+    /// The host's extensions, and an integration's tools.
+    #[serde(rename = "extension.list")]
+    ExtensionList,
+    /// Enable an extension at the digest it has: the person's act.
+    #[serde(rename = "extension.enable")]
+    ExtensionEnable,
+    /// Disable an extension: the person's act.
+    #[serde(rename = "extension.disable")]
+    ExtensionDisable,
+
     /// Fetch an artifact's metadata and a bounded view of its content.
     #[serde(rename = "artifact.get")]
     ArtifactGet,
@@ -196,6 +206,9 @@ impl Method {
             Self::ChangesetInspect => "changeset.inspect",
             Self::ChangesetPublish => "changeset.publish",
             Self::ChangesetReject => "changeset.reject",
+            Self::ExtensionList => "extension.list",
+            Self::ExtensionEnable => "extension.enable",
+            Self::ExtensionDisable => "extension.disable",
             Self::ArtifactGet => "artifact.get",
             Self::ArtifactSearch => "artifact.search",
             Self::ContextInspect => "context.inspect",
@@ -238,6 +251,9 @@ impl Method {
             Self::ChangesetInspect,
             Self::ChangesetPublish,
             Self::ChangesetReject,
+            Self::ExtensionList,
+            Self::ExtensionEnable,
+            Self::ExtensionDisable,
             Self::ArtifactGet,
             Self::ArtifactSearch,
             Self::ContextInspect,
@@ -1351,6 +1367,9 @@ mod tests {
             "changeset.inspect",
             "changeset.publish",
             "changeset.reject",
+            "extension.list",
+            "extension.enable",
+            "extension.disable",
             "artifact.get",
             "artifact.search",
             "context.inspect",

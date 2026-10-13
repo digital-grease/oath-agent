@@ -99,7 +99,11 @@
         "agent.admitted",
         "agent.ended",
         "changeset.verified",
-        "agent.message.sent"
+        "agent.message.sent",
+        "extension.installed",
+        "extension.enabled",
+        "extension.disabled",
+        "skill.activated"
       ]
     },
     "SessionId": {

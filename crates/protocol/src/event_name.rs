@@ -117,6 +117,14 @@ pub enum PublicEvent {
     ChangeSetVerified,
     /// A message between a parent and one of its children.
     AgentMessageSent,
+    /// An extension was found, or a new version of one.
+    ExtensionInstalled,
+    /// A person enabled an extension.
+    ExtensionEnabled,
+    /// An extension was disabled.
+    ExtensionDisabled,
+    /// An agent took up a declarative skill for its task.
+    SkillActivated,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -165,6 +173,10 @@ impl PublicEvent {
             Self::AgentEnded => "agent.ended",
             Self::ChangeSetVerified => "changeset.verified",
             Self::AgentMessageSent => "agent.message.sent",
+            Self::ExtensionInstalled => "extension.installed",
+            Self::ExtensionEnabled => "extension.enabled",
+            Self::ExtensionDisabled => "extension.disabled",
+            Self::SkillActivated => "skill.activated",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -204,6 +216,10 @@ impl PublicEvent {
         Self::AgentEnded,
         Self::ChangeSetVerified,
         Self::AgentMessageSent,
+        Self::ExtensionInstalled,
+        Self::ExtensionEnabled,
+        Self::ExtensionDisabled,
+        Self::SkillActivated,
     ];
 }
 
@@ -410,6 +426,13 @@ pub const WITHHELD: &[&str] = &[
     "working_memory.item.expired",
     // A message's read state is its recipient's.
     "agent.message.read",
+    // A client reads an integration's tools through `extension.list`, and which
+    // files of a skill an agent loaded is the agent's working; a credential
+    // binding is the host's, and names where its material is kept.
+    "skill.reference.loaded",
+    "integration.catalog.updated",
+    "credential.binding.recorded",
+    "credential.binding.revoked",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -481,6 +504,12 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // Exposed: a client shows a verdict and a message as they happen.
         DomainEvent::ChangeSetVerified(_) => Some(PublicEvent::ChangeSetVerified),
         DomainEvent::AgentMessageSent(_) => Some(PublicEvent::AgentMessageSent),
+        // Exposed: a client shows what extensions a host has, which a person
+        // enabled, and when an agent took up a skill.
+        DomainEvent::ExtensionInstalled(_) => Some(PublicEvent::ExtensionInstalled),
+        DomainEvent::ExtensionEnabled(_) => Some(PublicEvent::ExtensionEnabled),
+        DomainEvent::ExtensionDisabled(_) => Some(PublicEvent::ExtensionDisabled),
+        DomainEvent::SkillActivated(_) => Some(PublicEvent::SkillActivated),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

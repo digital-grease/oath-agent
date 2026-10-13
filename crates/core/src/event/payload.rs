@@ -466,6 +466,138 @@ pub struct AgentMessageRead {
     pub message_id: crate::ids::AgentMessageId,
 }
 
+/// Why an extension was recorded as installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InstallCause {
+    /// The host found it, or a new version of it, where it reads extensions.
+    Discovered,
+    /// A person installed an executable skill.
+    Installed,
+}
+
+/// An extension was found, or a new version of one, or a person installed
+/// one. On the extension's stream; inserts or updates its row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionInstalled {
+    /// The extension.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// Where it was read from.
+    pub source: crate::extension::ExtensionSource,
+    /// Found, or installed by a person.
+    pub cause: InstallCause,
+}
+
+/// A person enabled an extension at the digest it had. On the extension's
+/// stream, attributed to the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionEnabled {
+    /// The extension.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity, whose digest is what was enabled.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// The person who enabled it.
+    pub enabled_by: PrincipalId,
+}
+
+/// Why an extension was disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DisableCause {
+    /// A person disabled it.
+    Person,
+    /// Its digest no longer matches the one a person enabled.
+    DigestChanged,
+}
+
+/// An extension was disabled. On its stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionDisabled {
+    /// The extension.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// By a person, or because its digest changed.
+    pub cause: DisableCause,
+    /// The person who disabled it, for [`DisableCause::Person`] only.
+    pub disabled_by: Option<PrincipalId>,
+}
+
+/// An agent activated a declarative skill for its task. On the agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SkillActivated {
+    /// The skill.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity, whose digest is what is compiled.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// The agent.
+    pub agent_id: crate::ids::AgentId,
+    /// Its task.
+    pub task_id: crate::ids::TaskId,
+}
+
+/// An agent loaded one of an active skill's files. On the agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SkillReferenceLoaded {
+    /// The skill.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// The agent.
+    pub agent_id: crate::ids::AgentId,
+    /// Its task.
+    pub task_id: crate::ids::TaskId,
+    /// The file, relative to the skill.
+    pub path: String,
+}
+
+/// An MCP server's tools were listed. On the integration's stream; replaces its
+/// tool rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationCatalogUpdated {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// The catalog's new version.
+    pub catalog_version: u64,
+    /// How many tools the server listed.
+    pub listed: u32,
+    /// How many were new.
+    pub added: u32,
+    /// How many it no longer lists.
+    pub removed: u32,
+}
+
+/// A credential binding declared in configuration was stored or changed. On the
+/// system stream; names where the material is read from, never the material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CredentialBindingRecorded {
+    /// The binding as stored.
+    pub binding: crate::inference::CredentialBinding,
+}
+
+/// A stored credential binding is no longer declared. On the system stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CredentialBindingRevoked {
+    /// The binding.
+    pub binding_id: crate::ids::CredentialBindingId,
+    /// Its name.
+    pub name: String,
+}
+
 /// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
 /// in place of the history it paged out.
 ///
@@ -1806,6 +1938,30 @@ pub enum DomainEvent {
     /// See [`AgentMessageRead`].
     #[serde(rename = "agent.message.read")]
     AgentMessageRead(AgentMessageRead),
+    /// See [`ExtensionInstalled`].
+    #[serde(rename = "extension.installed")]
+    ExtensionInstalled(ExtensionInstalled),
+    /// See [`ExtensionEnabled`].
+    #[serde(rename = "extension.enabled")]
+    ExtensionEnabled(ExtensionEnabled),
+    /// See [`ExtensionDisabled`].
+    #[serde(rename = "extension.disabled")]
+    ExtensionDisabled(ExtensionDisabled),
+    /// See [`SkillActivated`].
+    #[serde(rename = "skill.activated")]
+    SkillActivated(SkillActivated),
+    /// See [`SkillReferenceLoaded`].
+    #[serde(rename = "skill.reference.loaded")]
+    SkillReferenceLoaded(SkillReferenceLoaded),
+    /// See [`IntegrationCatalogUpdated`].
+    #[serde(rename = "integration.catalog.updated")]
+    IntegrationCatalogUpdated(IntegrationCatalogUpdated),
+    /// See [`CredentialBindingRecorded`].
+    #[serde(rename = "credential.binding.recorded")]
+    CredentialBindingRecorded(CredentialBindingRecorded),
+    /// See [`CredentialBindingRevoked`].
+    #[serde(rename = "credential.binding.revoked")]
+    CredentialBindingRevoked(CredentialBindingRevoked),
 }
 
 impl DomainEvent {
@@ -1908,6 +2064,14 @@ impl DomainEvent {
             Self::ChangeSetVerified(_) => "changeset.verified",
             Self::AgentMessageSent(_) => "agent.message.sent",
             Self::AgentMessageRead(_) => "agent.message.read",
+            Self::ExtensionInstalled(_) => "extension.installed",
+            Self::ExtensionEnabled(_) => "extension.enabled",
+            Self::ExtensionDisabled(_) => "extension.disabled",
+            Self::SkillActivated(_) => "skill.activated",
+            Self::SkillReferenceLoaded(_) => "skill.reference.loaded",
+            Self::IntegrationCatalogUpdated(_) => "integration.catalog.updated",
+            Self::CredentialBindingRecorded(_) => "credential.binding.recorded",
+            Self::CredentialBindingRevoked(_) => "credential.binding.revoked",
         }
     }
 
@@ -2509,7 +2673,73 @@ mod tests {
             DomainEvent::AgentMessageRead(AgentMessageRead {
                 message_id: crate::ids::AgentMessageId::generate(),
             }),
+            DomainEvent::ExtensionInstalled(ExtensionInstalled {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                source: crate::extension::ExtensionSource::User,
+                cause: InstallCause::Discovered,
+            }),
+            DomainEvent::ExtensionEnabled(ExtensionEnabled {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                enabled_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::ExtensionDisabled(ExtensionDisabled {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                cause: DisableCause::DigestChanged,
+                disabled_by: None,
+            }),
+            DomainEvent::SkillActivated(SkillActivated {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                agent_id: AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+            }),
+            DomainEvent::SkillReferenceLoaded(SkillReferenceLoaded {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                agent_id: AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                path: "references/checklist.md".into(),
+            }),
+            DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                catalog_version: 2,
+                listed: 100,
+                added: 3,
+                removed: 1,
+            }),
+            DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
+                binding: crate::inference::CredentialBinding {
+                    id: crate::ids::CredentialBindingId::generate(),
+                    name: "github".into(),
+                    credential_type: crate::inference::CredentialType::ApiKey,
+                    provider_or_integration: "github".into(),
+                    principal_id: crate::principal::LOCAL_USER,
+                    storage_ref: vec![crate::inference::CredentialSource::Environment {
+                        variable: "GITHUB_TOKEN".into(),
+                    }],
+                    policy_tags: Vec::new(),
+                    status: crate::inference::CredentialStatus::Active,
+                },
+            }),
+            DomainEvent::CredentialBindingRevoked(CredentialBindingRevoked {
+                binding_id: crate::ids::CredentialBindingId::generate(),
+                name: "github".into(),
+            }),
         ]
+    }
+
+    fn identity() -> crate::extension::ExtensionIdentity {
+        crate::extension::ExtensionIdentity {
+            class: crate::extension::ExtensionClass::ExternalIntegration,
+            publisher: "user".into(),
+            name: "github".into(),
+            version: "0.0.0".into(),
+            digest: digest(),
+        }
     }
 
     #[test]
@@ -2625,11 +2855,19 @@ mod tests {
                 DomainEvent::ChangeSetVerified(_) => 80,
                 DomainEvent::AgentMessageSent(_) => 81,
                 DomainEvent::AgentMessageRead(_) => 82,
+                DomainEvent::ExtensionInstalled(_) => 83,
+                DomainEvent::ExtensionEnabled(_) => 84,
+                DomainEvent::ExtensionDisabled(_) => 85,
+                DomainEvent::SkillActivated(_) => 86,
+                DomainEvent::SkillReferenceLoaded(_) => 87,
+                DomainEvent::IntegrationCatalogUpdated(_) => 88,
+                DomainEvent::CredentialBindingRecorded(_) => 89,
+                DomainEvent::CredentialBindingRevoked(_) => 90,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 83);
+        assert_eq!(listed.len(), 91);
     }
 
     #[test]
@@ -2677,8 +2915,9 @@ mod tests {
         // structured-output rows now writes, and the ten workspace, change-set,
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
         // kernel rows, the twenty-one memory and session-close rows context
-        // checkpoint, nine child-agent rows verdict and two message rows.
-        assert_eq!(all_variants().len(), 83);
+        // checkpoint, nine child-agent rows, verdict and two message rows, six
+        // extension rows and two credential-binding rows.
+        assert_eq!(all_variants().len(), 91);
     }
 
     #[test]
@@ -2738,10 +2977,16 @@ mod tests {
                 "context.compilation.started",
                 "context.compiled",
                 "context.demand.planned",
+                "credential.binding.recorded",
+                "credential.binding.revoked",
+                "extension.disabled",
+                "extension.enabled",
+                "extension.installed",
                 "inference.invocation.completed",
                 "inference.invocation.started",
                 "inference.output.rejected",
                 "inference.route.selected",
+                "integration.catalog.updated",
                 "kernel.ended",
                 "kernel.restored",
                 "kernel.snapshot.created",
@@ -2779,6 +3024,8 @@ mod tests {
                 "session.closed",
                 "session.created",
                 "session.user_message.received",
+                "skill.activated",
+                "skill.reference.loaded",
                 "task.created",
                 "task.deliverable.produced",
                 "task.state.updated",
@@ -2831,6 +3078,13 @@ mod tests {
                         | "agent"
                         | "budget"
                         | "working_memory"
+                        // `extension.*`; a skill's activation, an integration's
+                        // catalog and a credential binding are durable objects
+                        // of their own.
+                        | "extension"
+                        | "skill"
+                        | "integration"
+                        | "credential"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()
