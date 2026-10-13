@@ -1919,6 +1919,19 @@ dependencies = [
 [[package]]
 name = "oath-extensions"
 version = "0.0.0"
+dependencies = [
+ "blake3",
+ "oath-core",
+ "oath-execution",
+ "oath-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "toml",
+ "tracing",
+]
 
 [[package]]
 name = "oath-inference"

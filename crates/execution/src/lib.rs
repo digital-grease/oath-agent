@@ -73,6 +73,7 @@ mod denial;
 pub mod error;
 mod grant;
 pub mod isolation;
+pub mod package;
 pub mod policy;
 pub mod python;
 pub mod sandbox;
