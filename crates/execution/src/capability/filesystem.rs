@@ -19,10 +19,10 @@
 //! built the views and change sets (`crate::isolation`); a session working in a
 //! view arrives with the child agents that are given one.
 //!
-//! `workspace_revision` is not on a patch's result. A workspace's revision is
-//! its whole content manifest's digest, which would cost a scan of the workspace
-//! per patch, and nothing yet compares one; it is carried forward to the parent
-//! review that would.
+//! A patch's result carries `workspace_revision`: the workspace's revision after
+//! the patch, its whole content manifest's digest, which costs a scan of the
+//! workspace per patch. A scan that fails leaves it absent; the patch is done
+//! either way.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -223,9 +223,9 @@ pub struct PatchOutcome {
     pub changed_ranges: Vec<LineRange>,
     /// The unified diff, stored so it never travels inline.
     pub diff_artifact_id: Option<ArtifactId>,
-    // Also lists `workspace_revision`, carried forward: see the module
-    // documentation. A per-session counter invented here would be a number
-    // nothing else could interpret.
+    /// The workspace's revision after the patch: the digest of its content
+    /// manifest, absent when it could not be read.
+    pub workspace_revision: Option<String>,
 }
 
 /// Reading and writing workspace files, behind the broker.
@@ -876,6 +876,7 @@ impl FilesystemCapability for LocalFilesystem {
                 new_hash: None,
                 changed_ranges: Vec::new(),
                 diff_artifact_id: self.store_diff(&diff)?,
+                workspace_revision: self.workspace_revision(),
             });
         }
 
@@ -904,11 +905,23 @@ impl FilesystemCapability for LocalFilesystem {
             new_hash: Some(content_hash(after.as_bytes())),
             changed_ranges: diff.changed_ranges.clone(),
             diff_artifact_id: self.store_diff(&diff)?,
+            workspace_revision: self.workspace_revision(),
         })
     }
 }
 
 impl LocalFilesystem {
+    /// This workspace's revision now, or `None` when it cannot be scanned.
+    fn workspace_revision(&self) -> Option<String> {
+        match crate::isolation::manifest::scan(self.root.path()) {
+            Ok(manifest) => Some(crate::isolation::manifest::revision(&manifest).to_string()),
+            Err(error) => {
+                tracing::warn!(%error, "a workspace's revision could not be read");
+                None
+            }
+        }
+    }
+
     /// Whether `relative`, resolved through any link in the root, lands in a
     /// protected path ([`WorkspaceRoot::is_protected`]).
     fn resolves_protected(&self, relative: &str) -> CapabilityResult<bool> {

@@ -867,3 +867,70 @@ async fn a_childs_summary_cannot_forge_another_childs_result() {
         .count();
     assert_eq!(carried, 1, "{:?}", manifest.selected_fragments);
 }
+
+// A join is built to fit its bounded observation, never cut. One that returns
+// early with a question too long to fit beside the results still shows the
+// sibling that ended, and the question, not shown, stays unread and reaches the
+// parent whole in its next context.
+#[tokio::test]
+async fn an_early_join_with_a_long_question_still_shows_an_ended_siblings_result() {
+    let long = format!(
+        "{} which file?",
+        "please tell me more about add. ".repeat(120)
+    );
+    let script = |n: Named| {
+        vec![
+            explore(),
+            explore(),
+            join(),
+            answer("nothing to report"),
+            ask(n.root, &long, false),
+            join(),
+            answer("done"),
+            answer("both reported"),
+        ]
+    };
+    let (lab, session_id, named, _) = run_naming(None, script).await;
+    let shown = joins(&lab, session_id, named.root);
+    let early = &shown[0];
+    assert!(early.contains("returned early"), "{early}");
+    assert!(!early.contains("truncated"), "never cut: {early}");
+    let asker = agent_message::get(&lab.db.reader().unwrap(), named.question)
+        .unwrap()
+        .unwrap()
+        .from_agent_id;
+    let first = lab
+        .children(session_id)
+        .into_iter()
+        .find(|c| c.id != asker)
+        .unwrap()
+        .id;
+    assert!(
+        early.contains(&format!("child agent {first} ended")),
+        "{early}"
+    );
+    assert!(early.contains("whole result: artifact "), "{early}");
+    assert!(early.contains("1 more message(s)"), "{early}");
+    let question = agent_message::get(&lab.db.reader().unwrap(), named.question)
+        .unwrap()
+        .unwrap();
+    assert!(question.read_at.is_some(), "read once shown whole");
+    let read_by = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::AgentMessageRead(r) if r.message_id == named.question => e.causation_id,
+            _ => None,
+        })
+        .unwrap();
+    let cause = lab
+        .events(session_id)
+        .into_iter()
+        .find(|e| e.id == read_by)
+        .unwrap();
+    assert!(
+        matches!(cause.payload, DomainEvent::InferenceInvocationStarted(_)),
+        "read in the parent's next context, not by the join: {:?}",
+        cause.event_type
+    );
+}

@@ -676,11 +676,12 @@ async fn concurrent_childrens_results_do_not_flood_their_parent() {
     assert_eq!(lines.len(), 3, "{joined}");
     assert!(lines.iter().all(|l| l.contains("whole result: artifact ")));
     assert!(!joined.contains("END-OF-CONCLUSION"), "{joined}");
-    assert!(
-        joined.len() < long.len(),
-        "three results shown in less than one of them: {} bytes",
-        joined.len()
-    );
+    // Built to fit, never cut: each line is a child's status, the opening
+    // of its conclusion and where the rest is.
+    assert!(!joined.contains("truncated"), "{joined}");
+    for line in &lines {
+        assert!(line.len() <= 400, "one short line per child: {line}");
+    }
 
     // A later turn carries each result apart, small, at P4.
     host.prompt(session_id, "what did they find?", Cancellation::new())
@@ -711,10 +712,16 @@ async fn concurrent_childrens_results_do_not_flood_their_parent() {
             .unwrap_or_else(|| panic!("{} is carried: {carried:?}", child.id));
         assert_eq!(one.priority, Some(ContextPriority::RecentTail));
     }
-    let carried_tokens: u64 = carried.iter().map(|f| f.token_cost).sum();
-    let one_conclusion = (long.len() / 4) as u64;
-    assert!(
-        carried_tokens < one_conclusion,
-        "three results carried in less than one conclusion: {carried_tokens} tokens"
-    );
+    // Each is carried apart and small: a child's line, never the join
+    // whole and never a conclusion whole.
+    for fragment in &carried {
+        if fragment.source_ref.contains(" child ") {
+            assert!(
+                fragment.token_cost <= 128,
+                "{} costs {} tokens",
+                fragment.source_ref,
+                fragment.token_cost
+            );
+        }
+    }
 }

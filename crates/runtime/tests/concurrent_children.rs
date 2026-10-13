@@ -411,3 +411,157 @@ async fn a_join_of_three_is_compact_and_later_turns_carry_each_result_apart() {
         );
     }
 }
+
+// Siblings may each be given as many tokens as a budget can name where their
+// parent's are unlimited, and what they hold together saturates rather than
+// overflowing the charge.
+#[tokio::test]
+async fn siblings_given_the_largest_token_budgets_do_not_overflow_the_charge() {
+    let lab = Lab::new();
+    let huge = || {
+        call(
+            "agents.delegate",
+            serde_json::json!({ "profile": "implementer", "objective": "wait a moment",
+                                "budget": { "max_calls": 2,
+                                            "max_input_tokens": 9_223_372_036_854_775_807_u64 } }),
+        )
+    };
+    let mut turns = vec![huge(), huge(), huge(), join()];
+    for _ in 0..3 {
+        turns.extend(wait_a_moment());
+    }
+    turns.push(answer("all three waited"));
+    let host = lab.host(&turns, |_| {});
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "wait three times", Cancellation::new())
+        .await
+        .expect("the charge saturates");
+    assert_eq!(lab.children(session_id).len(), 3);
+}
+
+// A join of six children, each concluding at length, shows every one, its
+// status and where its whole result is, within its bounded observation, and is
+// never cut.
+#[tokio::test]
+async fn a_join_of_six_shows_every_child_and_is_never_cut() {
+    let lab = Lab::new();
+    let long = format!(
+        "{} END",
+        "the code is sound and the tests pass. ".repeat(60)
+    );
+    let mut turns = Vec::new();
+    for _ in 0..6 {
+        turns.push(call(
+            "agents.delegate",
+            serde_json::json!({ "profile": "explorer", "objective": "review",
+                                "budget": { "max_calls": 1 } }),
+        ));
+    }
+    turns.push(join());
+    for _ in 0..6 {
+        turns.push(serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "STRUCTURED_OUTPUT", "value": {
+                "summary": long, "findings": [], "unresolved": [] } }]
+        }));
+    }
+    turns.push(answer("all six reviewed"));
+    let host = lab.host(&turns, |limits| limits.resources.max_calls = Some(24));
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "review six times", Cancellation::new())
+        .await
+        .unwrap();
+    let children = lab.children(session_id);
+    assert_eq!(children.len(), 6);
+    let joined = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::OperationCompleted(c) => Some(format!("{:?}", c.observation)),
+            _ => None,
+        })
+        .into_iter()
+        .chain(
+            lab.events(session_id)
+                .into_iter()
+                .filter_map(|e| match e.payload {
+                    DomainEvent::OperationCompleted(c) => Some(format!("{:?}", c.observation)),
+                    _ => None,
+                }),
+        )
+        .find(|o| o.contains("results of: "))
+        .expect("the join");
+    assert!(!joined.contains("truncated"), "never cut: {joined}");
+    for child in &children {
+        assert!(
+            joined.contains(&format!("child agent {} ended", child.id)),
+            "{joined}"
+        );
+    }
+    assert_eq!(
+        joined.matches("whole result: artifact ").count(),
+        6,
+        "{joined}"
+    );
+}
+
+// Two results are shown in full only when they fit; two that would not, each
+// with many findings, are shown a line each, both still there and nothing cut.
+#[tokio::test]
+async fn two_results_that_would_not_fit_in_full_are_shown_a_line_each() {
+    let lab = Lab::new();
+    let findings: Vec<serde_json::Value> = (0..30)
+        .map(|n| {
+            serde_json::json!({ "claim": format!("finding {n}: the parser accepts this input and keeps going"),
+                                "epistemic_type": "INFERENCE", "evidence": [] })
+        })
+        .collect();
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        turns.push(call(
+            "agents.delegate",
+            serde_json::json!({ "profile": "explorer", "objective": "review",
+                                "budget": { "max_calls": 1 } }),
+        ));
+    }
+    turns.push(join());
+    for _ in 0..2 {
+        turns.push(serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "STRUCTURED_OUTPUT", "value": {
+                "summary": "many findings", "findings": findings, "unresolved": [] } }]
+        }));
+    }
+    turns.push(answer("both reviewed"));
+    let host = lab.host(&turns, |_| {});
+    let session_id = host.create_session("fan out").await.unwrap();
+    host.prompt(session_id, "review twice", Cancellation::new())
+        .await
+        .unwrap();
+    let children = lab.children(session_id);
+    let joined = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationCompleted(c) => Some(format!("{:?}", c.observation)),
+            _ => None,
+        })
+        .find(|o| o.contains("results of: "))
+        .expect("the join");
+    assert!(!joined.contains("truncated"), "never cut: {joined}");
+    assert!(
+        !joined.contains("finding 29"),
+        "a line each, not in full: {joined}"
+    );
+    for child in &children {
+        assert!(
+            joined.contains(&format!("child agent {} ended", child.id)),
+            "{joined}"
+        );
+    }
+    assert_eq!(
+        joined.matches("whole result: artifact ").count(),
+        2,
+        "{joined}"
+    );
+}

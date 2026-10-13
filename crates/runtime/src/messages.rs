@@ -192,8 +192,18 @@ impl Messages {
                 ));
             }
         }
+        // Bounded before anything is read, and the session's ledger read once
+        // for every reference.
+        if request.references.len() > AgentMessage::MAX_REFERENCES {
+            return Err(refused(format!(
+                "a message carries at most {} references: point at fewer, or at an artifact \
+                 that lists them",
+                AgentMessage::MAX_REFERENCES
+            )));
+        }
+        let mut ledger = None;
         for reference in &request.references {
-            self.check_reference(session_id, *reference)?;
+            self.check_reference(session_id, *reference, &mut ledger)?;
         }
         Ok(())
     }
@@ -202,11 +212,15 @@ impl Messages {
         &self,
         session_id: SessionId,
         reference: MessageReference,
+        ledger: &mut Option<Vec<oath_core::event::EventEnvelope>>,
     ) -> Result<(), CapabilityError> {
         let reader = &self.db.reader()?;
-        let in_ledger = |evidence| -> Result<bool, CapabilityError> {
-            let all = self.events.read(&EventQuery::for_session(session_id))?;
-            Ok(crate::agents::resolves_in_ledger(&self.db, &all, evidence))
+        let mut in_ledger = |evidence| -> Result<bool, CapabilityError> {
+            if ledger.is_none() {
+                *ledger = Some(self.events.read(&EventQuery::for_session(session_id))?);
+            }
+            let all = ledger.as_deref().unwrap_or_default();
+            Ok(crate::agents::resolves_in_ledger(&self.db, all, evidence))
         };
         let in_session = match reference {
             MessageReference::Event(id) => in_ledger(EvidenceRef::Event(id))?,
@@ -344,7 +358,9 @@ pub fn fragment(
         if let Some(question) = message.in_reply_to {
             text.push_str(&format!(" answering {question}"));
         }
-        text.push_str(&format!(": {}\n", message.body));
+        // Its words on one line, so a body cannot begin a line that reads
+        // as another message.
+        text.push_str(&format!(": {}\n", crate::agents::one_line(&message.body)));
         if !message.references.is_empty() {
             text.push_str(&format!(
                 "  it points at: {}\n",

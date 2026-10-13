@@ -118,8 +118,14 @@ pub fn scan(root: &Path) -> std::io::Result<WorkspaceManifest> {
 }
 
 fn walk(directory: &Path, prefix: &str, manifest: &mut WorkspaceManifest) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
+    // An error says which path it met, so a view that cannot be read can be
+    // told which of its files to fix.
+    let at = |path: &str| {
+        let path = if path.is_empty() { "." } else { path }.to_owned();
+        move |error: std::io::Error| std::io::Error::new(error.kind(), format!("{path}: {error}"))
+    };
+    for entry in std::fs::read_dir(directory).map_err(at(prefix))? {
+        let entry = entry.map_err(at(prefix))?;
         let name = entry.file_name();
         if skipped(&name) {
             continue;
@@ -133,17 +139,18 @@ fn walk(directory: &Path, prefix: &str, manifest: &mut WorkspaceManifest) -> std
         } else {
             format!("{prefix}/{name}")
         };
-        let kind = entry.file_type()?;
+        let kind = entry.file_type().map_err(at(&path))?;
         if !readable || check_workspace_path(&path).is_err() {
             manifest.others.insert(path);
         } else if kind.is_dir() {
             walk(&entry.path(), &path, manifest)?;
         } else if kind.is_file() {
-            let metadata = entry.metadata()?;
+            let metadata = entry.metadata().map_err(at(&path))?;
+            let hash = hash_file(&entry.path()).map_err(at(&path))?;
             manifest.files.insert(
                 path,
                 ManifestEntry {
-                    hash: hash_file(&entry.path())?,
+                    hash,
                     executable: metadata.permissions().mode() & 0o111 != 0,
                 },
             );

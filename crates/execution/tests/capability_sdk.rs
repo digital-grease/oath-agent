@@ -1313,3 +1313,38 @@ fn a_fifo_in_place_of_a_file_is_refused_at_once_never_read() {
         "a FIFO has no content hash: it reads as stale"
     );
 }
+
+// A patch's result carries the workspace's revision after it, the digest of its
+// content manifest, which moves with every change the patch makes.
+#[test]
+fn a_patch_reports_the_workspace_revision_it_left() {
+    let f = Fixture::with(&["filesystem.read", "filesystem.write", "filesystem.create"]);
+    let fs = f.filesystem();
+    let patch = |path: &str, content: &str| {
+        runtime()
+            .block_on(fs.patch(
+                &f.context,
+                &PatchRequest {
+                    path: path.into(),
+                    expected_hash: None,
+                    operations: vec![PatchOperation::CreateFile {
+                        content: content.into(),
+                    }],
+                },
+            ))
+            .unwrap()
+    };
+    let first = patch("notes.txt", "one\n");
+    let revision = first.workspace_revision.clone().expect("a revision");
+    assert!(revision.starts_with("blake3:"), "{revision}");
+    let scanned = oath_execution::isolation::manifest::revision(
+        &oath_execution::isolation::manifest::scan(f.root.path()).unwrap(),
+    );
+    assert_eq!(
+        revision,
+        scanned.to_string(),
+        "the workspace as the patch left it"
+    );
+    let second = patch("more.txt", "two\n");
+    assert_ne!(second.workspace_revision, first.workspace_revision);
+}

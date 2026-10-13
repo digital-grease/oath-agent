@@ -1869,3 +1869,309 @@ async fn another_sessions_childs_result_is_not_handed_on() {
     );
     assert!(children(&lab, second).is_empty());
 }
+
+// A one-use answer is for the call it was raised for. A held publish whose
+// change set the person published meanwhile is refused when it resumes, and the
+// grant its answer minted is revoked rather than left for the root's next
+// publish, of another change set, to spend without anyone being asked.
+#[tokio::test]
+async fn an_unspent_publish_approval_does_not_outlive_its_refused_call() {
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = run_naming_host(
+        |_| {},
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.push(publish(named.changeset));
+            turns.push(answer("it was published already"));
+            turns
+        },
+    )
+    .await;
+    let reader = lab.db.reader().unwrap();
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let asked = oath_store::repository::approval::list_for_task(&reader, root_task).unwrap();
+    assert_eq!(asked.len(), 1, "the root's publish waits on the person");
+    drop(reader);
+
+    // The person publishes it from a client, then answers the root's
+    // question once.
+    assert_eq!(
+        host.publish_changeset(PERSON, session_id, named.changeset)
+            .await
+            .unwrap(),
+        oath_runtime::ChangesetPublication::Published
+    );
+    desk(&lab)
+        .resolve(
+            asked[0].id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            PERSON,
+        )
+        .unwrap();
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+    let failures = root_failures(&lab, session_id);
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("changeset.publish") || f.contains("verif")),
+        "the held publish is refused: {failures:?}"
+    );
+
+    let root = lab.root(session_id);
+    let reader = lab.db.reader().unwrap();
+    let left: Vec<_> =
+        grant::list_active_for_subject(&reader, oath_core::capability::GrantSubject::Agent(root))
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.capability.to_string() == "workspace.publish")
+            .collect();
+    assert!(left.is_empty(), "nothing left to spend: {left:?}");
+}
+
+// A file an implementer made unreadable in its view is the implementer's to
+// fix: its completion is refused naming the file, and once it fixes it, it
+// completes with its change set. It is never left running for its parent to
+// wait on.
+#[tokio::test]
+async fn an_implementers_unreadable_file_refuses_its_completion_until_it_fixes_it() {
+    let (lab, session_id) = run_with_task(
+        |_| {},
+        |task| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                shell("chmod 000 notes.txt"),
+                complete(task, 2),
+                shell("chmod 644 notes.txt"),
+                // Its refused completion still delivered its value, which
+                // moved its task's state on.
+                complete(task, 3),
+                answer("done"),
+                answer("the child finished"),
+            ]
+        },
+    )
+    .await;
+    let child = lab.only_child(session_id);
+    let result = result_of(&lab, child.id);
+    assert_eq!(
+        result.status,
+        oath_core::agent::AgentResultStatus::Completed,
+        "{}",
+        result.summary
+    );
+    assert_eq!(result.changesets.len(), 1);
+    // Its first completion was refused, not the host's failure: the change
+    // set it made is the one after it fixed the file, which it carries.
+    let made = changeset(&lab, result.changesets[0]);
+    assert!(
+        made.file_changes.iter().any(|f| f.path == "notes.txt"),
+        "{:?}",
+        made.file_changes
+    );
+}
+
+// A child that cannot start, here because its view's directory went missing
+// while it was queued, is ended FAILED saying why; it is not taken again, its
+// siblings run, and its parent's turn ends.
+#[tokio::test]
+async fn a_child_that_cannot_start_is_ended_and_not_taken_again() {
+    let lab = Lab::new();
+    let wait = shell("sleep 0.5");
+    let one_call = || {
+        call(
+            "agents.delegate",
+            serde_json::json!({ "profile": "implementer", "objective": "wait",
+                                "budget": { "max_calls": 1 } }),
+        )
+    };
+    let mut turns = vec![one_call(), one_call(), one_call(), one_call(), join()];
+    turns.extend(std::iter::repeat_n(wait, 12));
+    turns.push(answer("as far as they got"));
+    let host = lab.host(&turns);
+    let session_id = host.create_session("four").await.unwrap();
+    let db = Arc::clone(&lab.db);
+    let views = lab.dir.path().join("state/workspaces");
+    let saboteur = tokio::spawn(async move {
+        // Once the fourth is admitted, remove its view's directory.
+        for _ in 0..400 {
+            let reader = db.reader().unwrap();
+            let root = session::get(&reader, session_id)
+                .unwrap()
+                .and_then(|s| s.root_agent_id);
+            if let Some(root) = root {
+                let mut admitted = agent::list_children(&reader, root).unwrap();
+                admitted.sort_by_key(|c| c.created_at);
+                if let Some(fourth) = admitted.get(3) {
+                    // Its view is the one it owns; its turns name the
+                    // session's workspace.
+                    let Some(view) = workspace::list_live_views(&reader)
+                        .unwrap()
+                        .into_iter()
+                        .find(|v| v.owner_agent_id == Some(fourth.id))
+                    else {
+                        drop(reader);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        continue;
+                    };
+                    let dir = view
+                        .host_path
+                        .map_or_else(|| views.join(view.id.to_string()), Into::into);
+                    // Recorded before its directory is moved into place.
+                    if std::fs::remove_dir_all(&dir).is_ok() {
+                        return true;
+                    }
+                }
+            }
+            drop(reader);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    });
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        host.prompt(session_id, "add notes four times", Cancellation::new()),
+    )
+    .await
+    .expect("the session does not hang");
+    assert!(saboteur.await.unwrap(), "the fourth's view was removed");
+    let _ = outcome;
+    let mut admitted = children(&lab, session_id);
+    admitted.sort_by_key(|c| c.created_at);
+    assert_eq!(admitted.len(), 4);
+    let fourth = result_of(&lab, admitted[3].id);
+    assert_eq!(fourth.status, oath_core::agent::AgentResultStatus::Failed);
+    assert!(fourth.summary.contains("host failed"), "{}", fourth.summary);
+    for sibling in &admitted[..3] {
+        assert!(
+            result_of(&lab, sibling.id)
+                .status
+                .agent_status()
+                .is_terminal()
+        );
+    }
+}
+
+// A verifier's ephemeral view is mounted read-write, so its builds and checks
+// can write there, and only there: what it writes is in its own copy, and the
+// workspace it verified is as it was.
+#[tokio::test]
+async fn a_verifiers_writes_land_in_its_copy_and_never_in_the_workspace() {
+    let (lab, session_id, _named) = run_naming(
+        |_| {},
+        |named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                delegate_verifier(named.changeset),
+                join(),
+                shell("touch built && echo overwritten > notes.txt && cat notes.txt && ls built"),
+                verdict(named.verifier, "PASS"),
+                answer("checked"),
+                answer("verified"),
+            ]
+        },
+    )
+    .await;
+    let verifier = the_child(&lab, session_id, "verifier");
+    let ran = lab
+        .outcome(session_id, verifier.id, "exec")
+        .expect("its command ran");
+    assert!(ran.contains("overwritten"), "it wrote in its copy: {ran}");
+    assert!(ran.contains("built"), "{ran}");
+    assert!(
+        !lab.workspace_path("built").exists(),
+        "nothing reached the workspace"
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace_path("src/lib.rs")).unwrap(),
+        "pub fn add() {}\n"
+    );
+}
+
+// Where a trusted project asks before any write, an implementer holds no
+// standing authority to write, so its view is mounted read-only to the
+// processes it runs: a build that writes fails, and its view gains nothing. (An
+// untrusted project's request for approval is ignored, so the project is
+// trusted first.)
+#[tokio::test]
+async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
+    use oath_core::time::Clock as _;
+    let lab = Lab::new();
+    let root_path = std::fs::canonicalize(lab.workspace_path("")).unwrap();
+    let record = oath_core::workspace::WorkspaceTrust {
+        id: lab.writer.ids().next(),
+        subject: oath_core::workspace::WorkspaceTrustSubject::repository_path(
+            root_path.to_string_lossy().into_owned(),
+        )
+        .unwrap(),
+        granted_by: oath_core::principal::LOCAL_USER,
+        granted_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::WorkspaceTrustGranted(oath_core::event::WorkspaceTrustGranted::from(
+                    &record,
+                )),
+            )
+            .build(),
+            vec![
+                oath_store::StateMutation::InsertPrincipal(Box::new(
+                    oath_core::principal::Principal {
+                        id: oath_core::principal::LOCAL_USER,
+                        kind: oath_core::principal::PrincipalKind::User,
+                        display_name: None,
+                        tenant_scope: None,
+                        status: oath_core::principal::PrincipalStatus::Active,
+                        created_at: lab.clock.now(),
+                    },
+                )),
+                oath_store::StateMutation::InsertWorkspaceTrust(Box::new(record)),
+            ],
+        )
+        .unwrap();
+    std::fs::create_dir_all(lab.workspace_path(".oath/policies")).unwrap();
+    std::fs::write(
+        lab.workspace_path(".oath/policies/ask-to-write.toml"),
+        "schema_version = 1\n\n[[rule]]\neffect = \"require_approval\"\ncapability = \"filesystem.write\"\n",
+    )
+    .unwrap();
+    let host = lab.host_reading(
+        &[
+            delegate("implementer"),
+            join(),
+            shell("touch built; echo status=$?"),
+            answer("could not write"),
+            answer("done"),
+        ],
+        oath_runtime::policy_files::PolicyDirectories {
+            project: true,
+            ..oath_runtime::policy_files::PolicyDirectories::none()
+        },
+    );
+    let session_id = host.create_session("write notes").await.unwrap();
+    host.prompt(session_id, "add notes", Cancellation::new())
+        .await
+        .unwrap();
+    let child = lab.only_child(session_id);
+    let ran = lab
+        .outcome(session_id, child.id, "exec")
+        .expect("its command ran");
+    assert!(ran.contains("Read-only file system"), "{ran}");
+    assert!(!ran.contains("status=0"), "{ran}");
+    assert!(!lab.workspace_path("built").exists());
+}

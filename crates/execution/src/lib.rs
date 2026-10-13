@@ -52,14 +52,14 @@
 //!
 //! # What is still deliberately absent
 //!
-//! Workspace views, change sets and publishing are built ([`isolation`]), but
-//! nothing yet mounts a view into a sandbox or publishes on an agent's
-//! behalf: that is the parent-review flow of later work. There is no presenter
-//! that puts an approval in front of a person, no secret broker, no egress
-//! gateway, no seccomp filter and no cgroups. The presenter is later work; the
-//! rest are recorded as not yet built. None of them is stubbed permissively:
-//! warns against "an unsandboxed shortcut", and a host that cannot build a
-//! sandbox runs no process at all.
+//! Workspace views, change sets and publishing are built ([`isolation`]); a
+//! child's view is mounted into its sandbox, and a change set a verifier
+//! passed is published for a parent or a person. There is no presenter that puts
+//! an approval in front of a person, no secret broker, no egress gateway, no
+//! seccomp filter and no cgroups. The presenter is later work; the rest are
+//! recorded as not yet built. None of them is stubbed permissively: warns
+//! against "an unsandboxed shortcut", and a host that cannot build a sandbox
+//! runs no process at all.
 
 #![forbid(unsafe_code)]
 

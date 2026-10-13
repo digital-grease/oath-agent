@@ -522,3 +522,64 @@ fn a_malformed_message_is_refused_before_it_is_stored() {
         Err(StoreError::MissingReference { .. })
     ));
 }
+
+// The table holds the message rules the domain holds, so a row the domain
+// refuses cannot be stored even by a writer that skips the domain: a body of
+// white space alone, and more than sixteen references.
+#[test]
+fn the_table_refuses_a_blank_body_and_too_many_references() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let (child, _) = verifier(&h, b);
+    let mut blank = message(
+        &h,
+        b,
+        child.id,
+        b.agent_id,
+        MessageType::Status,
+        MessagePriority::Low,
+    );
+    blank.body = " \n\t ".to_owned();
+    assert!(matches!(send(&h, &blank), Err(StoreError::Domain(_))));
+    let mut crowded = message(
+        &h,
+        b,
+        child.id,
+        b.agent_id,
+        MessageType::Status,
+        MessagePriority::Low,
+    );
+    crowded.references = (0..=AgentMessage::MAX_REFERENCES)
+        .map(|_| MessageReference::Event(h.world.next_id()))
+        .collect();
+    assert!(matches!(send(&h, &crowded), Err(StoreError::Domain(_))));
+
+    let raw = rusqlite::Connection::open(h.dir.path().join("state.db")).unwrap();
+    let insert = |body: &str, refs: &str| {
+        raw.execute(
+            "INSERT INTO agent_messages (id, from_agent_id, to_agent_id, task_id, type, body,
+                                         refs, priority, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'STATUS', ?5, ?6, 'LOW', '2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                h.world.next_id::<AgentMessageId>().to_string(),
+                child.id.to_string(),
+                b.agent_id.to_string(),
+                b.task_id.to_string(),
+                body,
+                refs
+            ],
+        )
+    };
+    let refused = |result: rusqlite::Result<usize>| matches!(result, Err(e) if e.to_string().contains("CHECK constraint failed"));
+    assert!(refused(insert(" \t\r\n ", "[]")), "a blank body");
+    let seventeen = format!(
+        "[{}]",
+        vec!["{\"kind\":\"EVENT\",\"id\":\"e\"}"; 17].join(",")
+    );
+    assert!(refused(insert("words", &seventeen)), "seventeen references");
+    let sixteen = format!(
+        "[{}]",
+        vec!["{\"kind\":\"EVENT\",\"id\":\"e\"}"; 16].join(",")
+    );
+    assert!(insert("words", &sixteen).is_ok(), "sixteen fit");
+}

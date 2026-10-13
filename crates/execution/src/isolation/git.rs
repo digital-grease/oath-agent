@@ -366,8 +366,12 @@ impl Git {
             .spawn()
             .map_err(|_| GitError::Failed { step: STEP })?;
         let mut stdin = child.stdin.take().ok_or(GitError::Failed { step: STEP })?;
+        // Each path is a pathspec to `check-ignore`, so one beginning with
+        // `:` would be read as pathspec magic, which it refuses for every
+        // path: written from `./`, a path is only ever itself.
         let mut request = Vec::new();
         for path in paths {
+            request.extend_from_slice(b"./");
             request.extend_from_slice(path.as_bytes());
             request.push(0);
         }
@@ -386,11 +390,15 @@ impl Git {
         if !matches!(status.code(), Some(0 | 1)) {
             return Err(GitError::Failed { step: STEP });
         }
+        // Looked up in a set: a build's output can be tens of thousands of
+        // paths.
+        let asked: std::collections::HashSet<&str> = paths.iter().copied().collect();
         Ok(answer
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
             .map(|path| String::from_utf8_lossy(path).into_owned())
-            .filter(|path| paths.contains(&path.as_str()))
+            .map(|path| path.strip_prefix("./").map(str::to_owned).unwrap_or(path))
+            .filter(|path| asked.contains(path.as_str()))
             .collect())
     }
 

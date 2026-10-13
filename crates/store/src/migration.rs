@@ -136,6 +136,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0017_orchestration.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 18,
+        name: "agent_message_bounds",
+        sql: include_str!("migrations/0018_agent_message_bounds.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.

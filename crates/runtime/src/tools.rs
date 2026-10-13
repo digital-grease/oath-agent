@@ -106,6 +106,9 @@ pub struct ToolOutcome {
     /// The files the result was sourced from, with the hash each read
     /// observed, so the fragment it becomes can be found stale.
     pub sources: Vec<oath_core::context::SourceFile>,
+    /// The messages the call showed whole, read once it completes: a join's
+    /// that ended it early.
+    pub read_messages: Vec<oath_core::ids::AgentMessageId>,
 }
 
 impl ToolOutcome {
@@ -367,7 +370,7 @@ impl ToolCatalog {
                         "EVIDENCE_RESPONSE", "COORDINATION"
                     ] },
                     "body": { "type": "string", "maxLength": oath_core::agent::AgentMessage::MAX_BODY_BYTES },
-                    "references": { "type": "array",
+                    "references": { "type": "array", "maxItems": oath_core::agent::AgentMessage::MAX_REFERENCES,
                                     "items": { "type": "object", "required": ["kind", "id"], "additionalProperties": false,
                                                "properties": { "kind": { "type": "string", "enum": ["EVENT", "ARTIFACT", "CHANGESET", "RESULT"] },
                                                                "id": { "type": "string" } } } },
@@ -1240,6 +1243,7 @@ impl ToolCatalog {
                 value: success.value,
                 error_kind: None,
                 sources: success.sources,
+                read_messages: success.read_messages,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1412,7 +1416,7 @@ impl ToolCatalog {
                     .filesystem
                     .patch_authorized(authorization, &request)
                     .await?;
-                let rendered = match &outcome.new_hash {
+                let mut rendered = match &outcome.new_hash {
                     Some(hash) => format!(
                         "patched {} ({} changed range(s)); new hash {hash}",
                         outcome.path,
@@ -1420,11 +1424,15 @@ impl ToolCatalog {
                     ),
                     None => format!("deleted {}", outcome.path),
                 };
+                if let Some(revision) = &outcome.workspace_revision {
+                    rendered.push_str(&format!("; workspace revision {revision}"));
+                }
                 Ok(Success {
                     observation: rendered,
                     artifacts: outcome.diff_artifact_id.into_iter().collect(),
                     value: None,
                     sources: Vec::new(),
+                    read_messages: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -1443,6 +1451,7 @@ impl ToolCatalog {
                     artifacts,
                     value: None,
                     sources: Vec::new(),
+                    read_messages: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -1492,8 +1501,8 @@ impl ToolCatalog {
             PreparedRequest::Join { targets, wake, .. } => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_spawn(&authorization)?;
-                    let (text, value) = host.render_join(&targets, &wake)?;
-                    Ok(Success::text(text).with_value(&value))
+                    let (text, value, shown) = host.render_join(&targets, &wake)?;
+                    Ok(Success::text(text).with_value(&value).reading(shown))
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to join".to_owned(),
@@ -1629,6 +1638,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 artifacts: report.artifacts,
                 value: Some(value),
                 sources: Vec::new(),
+                read_messages: Vec::new(),
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -1638,6 +1648,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             value: Some(report_value(&report)),
             artifacts: report.artifacts,
             sources: Vec::new(),
+            read_messages: Vec::new(),
         },
     }
 }
@@ -1835,6 +1846,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         value: None,
         error_kind: Some(error.sdk_kind()),
         sources: Vec::new(),
+        read_messages: Vec::new(),
     }
 }
 
@@ -1843,6 +1855,7 @@ struct Success {
     artifacts: Vec<ArtifactId>,
     value: Option<serde_json::Value>,
     sources: Vec<oath_core::context::SourceFile>,
+    read_messages: Vec<oath_core::ids::AgentMessageId>,
 }
 
 impl Success {
@@ -1852,6 +1865,7 @@ impl Success {
             artifacts: Vec::new(),
             value: None,
             sources: Vec::new(),
+            read_messages: Vec::new(),
         }
     }
 
@@ -1862,6 +1876,11 @@ impl Success {
 
     fn with_value(mut self, value: &impl serde::Serialize) -> Self {
         self.value = serde_json::to_value(value).ok();
+        self
+    }
+
+    fn reading(mut self, messages: Vec<oath_core::ids::AgentMessageId>) -> Self {
+        self.read_messages = messages;
         self
     }
 }

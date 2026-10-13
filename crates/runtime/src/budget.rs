@@ -202,7 +202,10 @@ impl TurnBudget {
     ///
     /// Returns [`BudgetExhausted`] when the model-call limit is reached.
     pub fn charge_model_call(&mut self) -> Result<(), BudgetExhausted> {
-        let spent = self.spend.model_calls + self.delegated.model_calls;
+        let spent = self
+            .spend
+            .model_calls
+            .saturating_add(self.delegated.model_calls);
         if let Some(limit) = self.limits.resources.max_calls
             && spent >= limit
         {
@@ -222,7 +225,10 @@ impl TurnBudget {
     ///
     /// Returns [`BudgetExhausted`] when the tool-call limit is reached.
     pub fn charge_tool_call(&mut self) -> Result<(), BudgetExhausted> {
-        let spent = self.spend.tool_calls + self.delegated.tool_calls;
+        let spent = self
+            .spend
+            .tool_calls
+            .saturating_add(self.delegated.tool_calls);
         if let Some(limit) = self.limits.max_tool_calls
             && spent >= limit
         {
@@ -248,25 +254,34 @@ impl TurnBudget {
         &mut self,
         usage: &oath_core::inference::Usage,
     ) -> Result<(), BudgetExhausted> {
-        self.spend.input_tokens += usage.input_tokens;
-        self.spend.output_tokens += usage.output_tokens;
-        self.spend.cost_micros += usage.cost_micros.unwrap_or(0);
+        self.spend.input_tokens = self.spend.input_tokens.saturating_add(usage.input_tokens);
+        self.spend.output_tokens = self.spend.output_tokens.saturating_add(usage.output_tokens);
+        self.spend.cost_micros = self
+            .spend
+            .cost_micros
+            .saturating_add(usage.cost_micros.unwrap_or(0));
 
         for (bound, limit, spent) in [
             (
                 "input tokens",
                 self.limits.resources.max_input_tokens,
-                self.spend.input_tokens + self.delegated.input_tokens,
+                self.spend
+                    .input_tokens
+                    .saturating_add(self.delegated.input_tokens),
             ),
             (
                 "output tokens",
                 self.limits.resources.max_output_tokens,
-                self.spend.output_tokens + self.delegated.output_tokens,
+                self.spend
+                    .output_tokens
+                    .saturating_add(self.delegated.output_tokens),
             ),
             (
                 "cost",
                 self.limits.resources.max_cost_micros,
-                self.spend.cost_micros + self.delegated.cost_micros,
+                self.spend
+                    .cost_micros
+                    .saturating_add(self.delegated.cost_micros),
             ),
         ] {
             if let Some(limit) = limit

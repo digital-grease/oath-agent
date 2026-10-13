@@ -764,3 +764,190 @@ async fn agents_cancel_needs_the_cancel_capability() {
     let child = lab.only_child(session_id).id;
     lab.assert_ended(child, AgentResultStatus::Failed, TaskStatus::Failed);
 }
+
+// (fault injection): children admitted and never started when their host stops
+// are lost at the next start, each with its result, so a parent waiting on them
+// is never left waiting.
+#[tokio::test]
+async fn children_admitted_and_never_started_when_their_host_stopped_are_lost() {
+    let lab = Lab::new();
+    // The root delegates twice and then waits on its own question, so its
+    // children are admitted and never run before the host stops.
+    let host = lab.host(&[explore(), explore(), read()]);
+    let session_id = host.create_session("understand add").await.unwrap();
+    let outcome = host
+        .prompt(session_id, "find add", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::Waiting, "{outcome:?}");
+    let reader = lab.db.reader().unwrap();
+    let mut children = agent::list_children(&reader, lab.root(session_id)).unwrap();
+    drop(reader);
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|c| c.status == AgentStatus::Admitted));
+    children.sort_by_key(|c| c.id);
+
+    let next = lab.host(&[]);
+    let mut lost = next.recover_children().unwrap();
+    lost.sort();
+    assert_eq!(lost, children.iter().map(|c| c.id).collect::<Vec<_>>());
+    for child in &children {
+        let result = agent::result_for_agent(&lab.db.reader().unwrap(), child.id)
+            .unwrap()
+            .expect("a result");
+        assert_eq!(result.status, AgentResultStatus::Lost);
+    }
+}
+
+// (fault injection): two children whose turns are in flight together when their
+// host stops are both lost at the next start, and their parent resumes with
+// both results.
+#[tokio::test]
+async fn children_running_together_when_their_host_stopped_are_all_lost() {
+    let lab = Lab::new();
+    // Each child asks to read, and waits on the person; answered, each is
+    // resumed by a host that stops part way.
+    let host = lab.host(&[explore(), explore(), join(), read(), read()]);
+    let session_id = host.create_session("understand add").await.unwrap();
+    let outcome = host
+        .prompt(session_id, "find add", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::Waiting, "{outcome:?}");
+    let children = agent::list_children(&lab.db.reader().unwrap(), lab.root(session_id)).unwrap();
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        lab.desk()
+            .resolve(
+                lab.childs_question(child.id).id,
+                ApprovalResolution::AllowedOnce,
+                LOCAL_USER,
+            )
+            .unwrap();
+        let turn_id = lab.turns_of(session_id, child.id)[0].id;
+        lab.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    lab.clock.now(),
+                    DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id }),
+                )
+                .session(session_id)
+                .task(child.task_id)
+                .agent(child.id)
+                .build(),
+                vec![StateMutation::ResumeTurn { turn_id }],
+            )
+            .unwrap();
+    }
+
+    let next = lab.host(&[answer("both were lost")]);
+    let mut lost = next.recover_children().unwrap();
+    lost.sort();
+    let mut expected: Vec<AgentId> = children.iter().map(|c| c.id).collect();
+    expected.sort();
+    assert_eq!(lost, expected);
+    for child in &children {
+        lab.assert_ended(child.id, AgentResultStatus::Lost, TaskStatus::Failed);
+    }
+    let resumed = next.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.assistant_message.as_deref(), Some("both were lost"));
+    let seen = lab.observation(session_id, lab.root(session_id), "agents.join");
+    assert_eq!(seen.matches("ended LOST").count(), 2, "{seen}");
+}
+
+// (fault injection): a child waiting durably for its parent's answer is not
+// lost when its host stops; the next host leaves it waiting, and once its
+// parent, resumed there, answers and joins again, it resumes with the answer
+// and finishes.
+#[tokio::test]
+async fn a_child_waiting_for_an_answer_survives_its_host_and_resumes_when_answered() {
+    let ask = |root: AgentId| {
+        call(
+            "agents.message",
+            serde_json::json!({ "to": root.to_string(), "type": "QUESTION",
+                                "body": "which file should I read?", "await_answer": true }),
+        )
+    };
+    let reply = |child: AgentId, question: oath_core::ids::AgentMessageId| {
+        call(
+            "agents.message",
+            serde_json::json!({ "to": child.to_string(), "type": "ANSWER",
+                                "body": "src/lib.rs", "in_reply_to": question.to_string() }),
+        )
+    };
+    // The root, woken by its child's question, asks to read and waits on the
+    // person; its host stops there.
+    let first = |root: AgentId| vec![explore(), join(), ask(root), read()];
+    // What the next host answers with once the person has.
+    let then = |child: AgentId, task: TaskId, question| {
+        let mut turns = vec![reply(child, question), join()];
+        turns.extend(complete(task));
+        turns.push(answer("it read src/lib.rs"));
+        turns
+    };
+    let mut root: AgentId = AgentId::generate();
+    let mut found = None;
+    for _ in 0..4 {
+        let lab = Lab::new();
+        let host = lab.host(&first(root));
+        let session_id = host.create_session("understand add").await.unwrap();
+        let _ = host
+            .prompt(session_id, "find add", Cancellation::new())
+            .await;
+        let learned = lab.root(session_id);
+        if learned == root {
+            found = Some((lab, session_id));
+            break;
+        }
+        root = learned;
+    }
+    let (lab, session_id) = found.expect("the root's identity settled");
+    let child = lab.only_child(session_id);
+    let waiting = lab.turns_of(session_id, child.id);
+    assert_eq!(
+        waiting[0].status,
+        TurnStatus::Waiting,
+        "it waits for its answer"
+    );
+    let question = lab
+        .events(session_id)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::TurnWaiting(w) if e.agent_id == Some(child.id) => w.message_id,
+            _ => None,
+        })
+        .expect("its wait names its question");
+
+    // A host starting now loses nothing.
+    let next = lab.host(&then(child.id, child.task_id, question));
+    assert!(next.recover_children().unwrap().is_empty());
+    assert_eq!(
+        lab.turns_of(session_id, child.id)[0].status,
+        TurnStatus::Waiting
+    );
+
+    // The person answers the root; the root answers its child and joins; the
+    // child resumes with the answer and finishes.
+    let reader = lab.db.reader().unwrap();
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let asked = approval::list_for_task(&reader, root_task).unwrap();
+    drop(reader);
+    lab.desk()
+        .resolve(asked[0].id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+        .unwrap();
+    let resumed = next.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(
+        resumed.assistant_message.as_deref(),
+        Some("it read src/lib.rs")
+    );
+    lab.assert_ended(
+        child.id,
+        AgentResultStatus::Completed,
+        TaskStatus::Completed,
+    );
+}

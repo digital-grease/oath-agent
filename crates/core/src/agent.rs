@@ -456,6 +456,12 @@ impl AgentMessage {
     /// always).
     pub const MAX_BODY_BYTES: usize = 4_000;
 
+    /// The most references one message carries (provisional: a message
+    /// points at a few things; sixteen references and the largest body still
+    /// fit the event that carries them inline bound, and each is checked
+    /// against the session's ledger before it is sent).
+    pub const MAX_REFERENCES: usize = 16;
+
     /// Refuse a message that is empty, too long, sent to its own sender, or an
     /// answer that names no question.
     ///
@@ -471,6 +477,12 @@ impl AgentMessage {
             return malformed(
                 "agent_message.body",
                 "a message body is at most 4,000 bytes",
+            );
+        }
+        if self.references.len() > Self::MAX_REFERENCES {
+            return malformed(
+                "agent_message.references",
+                "a message carries at most 16 references",
             );
         }
         if self.from_agent_id == self.to_agent_id {

@@ -236,6 +236,24 @@ impl Lab {
     fn read(&self, path: &str) -> String {
         std::fs::read_to_string(self.host.join(path)).unwrap()
     }
+
+    /// What [`Lab::publish`] runs, made ready here: a service, its
+    /// authorization and the event that journaled it, for another thread to
+    /// publish with.
+    fn ready_to_publish(
+        &self,
+        root: &Workspace,
+    ) -> (WorkspaceService, oath_execution::Authorization, EventId) {
+        let service = self.service_for(Some(root.id)).without_git();
+        let auth = service
+            .authorize_publish(
+                &self.broker(Some(root.id)),
+                &self.context(root.id, Some(self.operation())),
+            )
+            .unwrap();
+        let authorized = self.journal_authorized(&auth);
+        (service, auth, authorized)
+    }
 }
 
 fn status(lab: &Lab, id: oath_core::ids::ChangeSetId) -> ChangeSetStatus {
@@ -1773,4 +1791,221 @@ fn a_change_set_that_no_longer_applies_or_is_not_waiting_is_not_verified() {
         service.create_verification_view(rejected.id, owner, &lab.by()),
         Err(WorkspaceError::Refused { .. })
     ));
+}
+
+// A path is only ever itself to Git, so an untracked file whose name Git would
+// read as pathspec magic, `:!x` or `:(exclude)y`, neither stops the target from
+// being judged nor escapes it, while what the rules ignore is still left out.
+#[test]
+fn a_file_named_like_pathspec_magic_is_judged_as_any_other() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let before = service.judged_revision(root.id).unwrap();
+    std::fs::write(lab.host.join(":!x"), "a file\n").unwrap();
+    let with_magic = service
+        .judged_revision(root.id)
+        .expect("judged, not refused");
+    assert_ne!(with_magic, before, "it is a change like any other");
+    std::fs::write(lab.host.join(":(exclude)y"), "another\n").unwrap();
+    std::fs::create_dir_all(lab.host.join("target")).unwrap();
+    std::fs::write(lab.host.join("target/app"), "binary").unwrap();
+    let with_both = service.judged_revision(root.id).unwrap();
+    assert_ne!(with_both, with_magic);
+    std::fs::remove_dir_all(lab.host.join("target")).unwrap();
+    assert_eq!(
+        service.judged_revision(root.id).unwrap(),
+        with_both,
+        "what Git ignores is still left out"
+    );
+}
+
+// A publish takes its target's lock, so one that starts while another holds it
+// waits, writing nothing, until it is released.
+#[test]
+fn a_publish_waits_while_another_holds_its_targets_lock() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    std::fs::write(
+        service.directory(&view).join("src/lib.rs"),
+        "pub fn a() {}\n",
+    )
+    .unwrap();
+    let made = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(
+            lab.state
+                .join("publish-locks")
+                .join(format!("{}.lock", root.id)),
+        )
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (publisher, auth, authorized) = lab.ready_to_publish(&root);
+    std::thread::scope(|scope| {
+        let publishing = scope.spawn(move || publisher.publish(auth, made.id, authorized).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!publishing.is_finished(), "it waits for the lock");
+        assert_eq!(
+            lab.read("src/lib.rs"),
+            "pub fn one() {}\n",
+            "and writes nothing"
+        );
+        drop(lock);
+        assert_eq!(publishing.join().unwrap(), PublishOutcome::Published);
+    });
+    assert_eq!(lab.read("src/lib.rs"), "pub fn a() {}\n");
+}
+
+// Two change sets made from one base and published at once, as two sessions
+// over one project can, never overwrite each other: one publishes, and the
+// other, judged after it, conflicts.
+#[test]
+fn concurrent_publishes_from_one_base_never_overwrite_each_other() {
+    for _ in 0..5 {
+        let lab = Lab::new();
+        let service = lab.service();
+        let root = lab.root(&service);
+        let mut made = Vec::new();
+        for body in ["pub fn a() {}\n", "pub fn b() {}\n"] {
+            let view = service
+                .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+                .unwrap();
+            std::fs::write(service.directory(&view).join("src/lib.rs"), body).unwrap();
+            made.push((
+                service.finalize(view.id, Vec::new(), &lab.by()).unwrap(),
+                body,
+            ));
+        }
+        let ready: Vec<_> = made
+            .iter()
+            .map(|(changeset, _)| (changeset.id, lab.ready_to_publish(&root)))
+            .collect();
+        let outcomes: Vec<PublishOutcome> = std::thread::scope(|scope| {
+            let running: Vec<_> = ready
+                .into_iter()
+                .map(|(id, (publisher, auth, authorized))| {
+                    scope.spawn(move || publisher.publish(auth, id, authorized).unwrap())
+                })
+                .collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let published: Vec<usize> = outcomes
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| **o == PublishOutcome::Published)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(published.len(), 1, "{outcomes:?}");
+        assert_eq!(lab.read("src/lib.rs"), made[published[0]].1);
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| matches!(o, PublishOutcome::Conflicted { .. })),
+            "{outcomes:?}"
+        );
+    }
+}
+
+// What a change set holds in memory while it is made is bounded; one over the
+// bound is refused as unpublishable, saying so.
+#[test]
+fn a_change_set_larger_than_its_bound_is_refused_as_unpublishable() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let half = vec![b'x'; oath_execution::isolation::MAX_CHANGESET_BYTES / 2 + 1];
+    std::fs::write(service.directory(&view).join("one.bin"), &half).unwrap();
+    std::fs::write(service.directory(&view).join("two.bin"), &half).unwrap();
+    let refused = service
+        .finalize(view.id, Vec::new(), &lab.by())
+        .expect_err("over the bound");
+    assert!(
+        matches!(&refused, oath_execution::isolation::WorkspaceError::Unpublishable { reason }
+            if reason.contains("MiB")),
+        "{refused:?}"
+    );
+}
+
+// Fault injection: a publish looks at each target again immediately before
+// writing it, so a file a person edits after the publish judged it, and before
+// its write, is not overwritten: the publish is undone as a conflict over that
+// path, and what it had written goes back.
+#[test]
+fn a_path_edited_after_it_was_judged_is_not_overwritten() {
+    let lab = Lab::new();
+    let (root, changeset) = three_file_changeset(&lab);
+    let (publisher, auth, authorized) = lab.ready_to_publish(&root);
+    let person = lab.host.join("src/lib.rs");
+    let meddle = |path: &str| {
+        if path == "src/lib.rs" {
+            std::fs::write(&person, "pub fn person() {}\n").unwrap();
+        }
+    };
+    let outcome = publisher
+        .publish_meddled(auth, changeset.id, authorized, &meddle)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PublishOutcome::Conflicted {
+            paths: vec!["src/lib.rs".into()]
+        }
+    );
+    assert_eq!(
+        lab.read("src/lib.rs"),
+        "pub fn person() {}\n",
+        "not overwritten"
+    );
+    assert_eq!(
+        lab.read("README.md"),
+        "# project\n",
+        "what it wrote went back"
+    );
+    assert_eq!(status(&lab, changeset.id), ChangeSetStatus::Conflicted);
+}
+
+// Fault injection: a change set reads each of its view's files from one handle,
+// never through a link, so a file a process still running in the view swaps for
+// a link after the scan is refused, and what the link points at is never read
+// into the change set.
+#[test]
+fn a_view_file_swapped_for_a_link_after_the_scan_is_not_followed() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("notes.txt"), "changed\n").unwrap();
+    let secret = lab.w.dir.path().join("secret.txt");
+    std::fs::write(&secret, "not the view's\n").unwrap();
+    let meddle = |path: &str| {
+        if path == "notes.txt" {
+            std::fs::remove_file(dir.join("notes.txt")).unwrap();
+            std::os::unix::fs::symlink(&secret, dir.join("notes.txt")).unwrap();
+        }
+    };
+    let refused = service
+        .prepare_changeset_meddled(view.id, &meddle)
+        .expect_err("refused");
+    assert!(
+        matches!(&refused, oath_execution::isolation::WorkspaceError::Unpublishable { reason }
+            if reason.contains("notes.txt")),
+        "{refused:?}"
+    );
 }

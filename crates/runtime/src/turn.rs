@@ -936,7 +936,55 @@ impl TurnRunner<'_> {
 
     /// Withdraw every question this turn still waits on, and record the call
     /// each held as cancelled: the turn is ending without them. No question
-    /// outlives the turn that asked it.
+    /// outlives the turn that asked it. Revoke what a held call's own answer
+    /// minted for it once, if the call is settled without spending it: refused
+    /// before it was authorized, denied, unanswered, or ended with its turn. A
+    /// one-use grant is for the request it was raised for, and one left behind
+    /// would authorize the next call that asks for the same capability over the
+    /// same resource, a publish of another change set among them. A grant for
+    /// the session, which the person chose, is kept.
+    fn revoke_unspent_answer(
+        &self,
+        handle: &SessionHandle,
+        progress: &mut TurnProgress,
+        approval_id: oath_core::ids::ApprovalRequestId,
+    ) -> RuntimeResult<()> {
+        use oath_core::capability::{GrantIssuer, GrantLifetime, GrantSubject};
+        let unspent: Vec<_> = oath_store::repository::grant::list_active_for_subject(
+            &self.writer.database().reader()?,
+            GrantSubject::Agent(handle.agent_id),
+        )?
+        .into_iter()
+        .filter(|grant| {
+            grant.lifetime == GrantLifetime::OneUse
+                && grant.issued_by == GrantIssuer::Approval { approval_id }
+        })
+        .collect();
+        for grant in unspent {
+            progress.last_event = self
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::capability(grant.id),
+                        self.clock.now(),
+                        DomainEvent::CapabilityGrantRevoked(
+                            oath_core::event::CapabilityGrantRevoked {
+                                grant_id: grant.id,
+                                reason: "the call it was answered for did not spend it".to_owned(),
+                            },
+                        ),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(progress.last_event),
+                    vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+                )?
+                .id;
+        }
+        Ok(())
+    }
+
     fn withdraw_held(
         &self,
         handle: &SessionHandle,
@@ -973,6 +1021,7 @@ impl TurnRunner<'_> {
                 .id;
         }
         for (approval_id, operation_id) in std::mem::take(&mut progress.held) {
+            self.revoke_unspent_answer(handle, progress, approval_id)?;
             match self.approvals.cancel(approval_id) {
                 // Answered, expired or withdrawn by someone else meanwhile:
                 // either way it no longer waits.
@@ -1149,7 +1198,17 @@ impl TurnRunner<'_> {
                     )
                     .await
                 {
-                    Ok(Some(_)) => {}
+                    // Settled: whatever its answer minted and it did not
+                    // spend, because it was refused before it was
+                    // authorized, is revoked.
+                    Ok(Some(_)) => {
+                        if let Err(error) =
+                            self.revoke_unspent_answer(handle, &mut progress, call.approval_id)
+                        {
+                            stop = Some(Err(StopReason::Host(error)));
+                            break;
+                        }
+                    }
                     // Asked again: the answer covered one capability and the
                     // call needs another, which is a new question.
                     Ok(None) => {
@@ -1175,9 +1234,14 @@ impl TurnRunner<'_> {
                     value: None,
                     error_kind: Some("denied"),
                     sources: Vec::new(),
+                    read_messages: Vec::new(),
                 };
-                if let Err(reason) =
-                    self.record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
+                if let Err(reason) = self
+                    .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
+                    .and_then(|()| {
+                        self.revoke_unspent_answer(handle, &mut progress, call.approval_id)
+                            .map_err(StopReason::Host)
+                    })
                 {
                     stop = Some(Err(reason));
                     break;
@@ -2170,8 +2234,6 @@ impl TurnRunner<'_> {
                 return Ok(None);
             }
         }
-        let returned: Vec<oath_core::ids::AgentMessageId> =
-            prepared.join_wake().iter().map(|m| m.id).collect();
 
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
 
@@ -2184,8 +2246,8 @@ impl TurnRunner<'_> {
                 .await
         };
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
-        // The messages a join returned are read with it, and not compiled
-        // again as unread.
+        // The messages a join showed whole are read with it, and not
+        // compiled again as unread; one it had no room for is.
         if outcome.status == OperationStatus::Completed {
             crate::messages::mark_read(
                 self.writer,
@@ -2196,7 +2258,7 @@ impl TurnRunner<'_> {
                     task_id: progress.task.id,
                     principal_id: handle.principal_id,
                 },
-                &returned,
+                &outcome.read_messages,
                 progress.last_event,
             )
             .map_err(StopReason::Host)?;
@@ -3880,6 +3942,7 @@ fn python_outcome(
         value: None,
         error_kind: None,
         sources: Vec::new(),
+        read_messages: Vec::new(),
     })
 }
 

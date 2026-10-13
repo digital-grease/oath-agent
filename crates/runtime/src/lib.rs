@@ -70,17 +70,21 @@
 //!
 //! # What is deliberately absent
 //!
-//! * **The rest of orchestration.** Children run while their parent waits,
-//!   up to three of a task's at once and the rest queued, at depth one;
-//!   messages, a join that returns early, and a compact join over many
-//!   children are the rest, and retained specialists have no milestone yet.
+//! * **Orchestration past depth one.** Children run while their parent
+//!   waits, up to three of a task's at once and the rest queued, and pause
+//!   while it works after a child's question or block wakes it; [`messages`]
+//!   pass between a parent and its own children, never between siblings; a
+//!   join over more than two children is compact. Recursion past depth one,
+//!   retained specialists and messages between siblings have no milestone
+//!   yet.
 //! * **A scheduler.** The design owns admission across sessions and concurrency.
 //!   [`budget`] bounds one turn, and a turn's children are charged to it; the
 //!   budgets themselves are stored.
 //! * **Waiting on background processes and callbacks.** Wake conditions are
 //!   approvals, child results, background processes, and callbacks. A turn waits on
-//!   the first two: an answer, or a child's result, resumes it. The rest arrive with
-//!   the work that produces them.
+//!   the first two, and a child's turn on its parent's answer too (`AGENT_MESSAGE`):
+//!   an answer, a child's result, or a parent's answer resumes it. The rest arrive
+//!   with the work that produces them.
 
 #![forbid(unsafe_code)]
 

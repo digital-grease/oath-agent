@@ -854,18 +854,25 @@ impl InProcessSessionRuntime {
         // join that waited again with one still unread is not woken for it
         // again and again.
         let mut woke_for: Vec<oath_core::ids::AgentMessageId> = Vec::new();
+        // A child whose run failed even to record its failure is not taken
+        // again: retried, it would fail the same way at once, and the loop
+        // would never yield.
+        let mut gave_up: Vec<AgentId> = Vec::new();
         let finished = |done: (AgentId, RuntimeResult<()>),
                         active: &mut Vec<AgentId>,
+                        gave_up: &mut Vec<AgentId>,
                         first_failure: &mut Option<RuntimeError>| {
             let (agent, result) = done;
             active.retain(|a| *a != agent);
             if let Err(error) = result {
+                gave_up.push(agent);
                 first_failure.get_or_insert(error);
             }
         };
         loop {
             while running.len() < slots {
-                let Some(next) = self.next_child(identity, &active)? else {
+                let taken: Vec<AgentId> = active.iter().chain(&gave_up).copied().collect();
+                let Some(next) = self.next_child(identity, &taken)? else {
                     break;
                 };
                 moved = true;
@@ -898,7 +905,7 @@ impl InProcessSessionRuntime {
             tokio::select! {
                 biased;
                 Ok(()) = sent.changed() => {}
-                Some(done) = running.next() => finished(done, &mut active, &mut first_failure),
+                Some(done) = running.next() => finished(done, &mut active, &mut gave_up, &mut first_failure),
             }
             // A child's question or block wakes its parent's join: the children
             // pause, each once its step is done, and the parent works.
@@ -910,7 +917,7 @@ impl InProcessSessionRuntime {
             let mut parked = gate.watch();
             while gate.parked() < running.len() {
                 tokio::select! {
-                    Some(done) = running.next() => finished(done, &mut active, &mut first_failure),
+                    Some(done) = running.next() => finished(done, &mut active, &mut gave_up, &mut first_failure),
                     _ = parked.changed() => {}
                 }
             }
@@ -1075,8 +1082,67 @@ impl InProcessSessionRuntime {
     }
 
     /// Run a child's first turn, ending it unless it waits, passing `pause` at
-    /// each step boundary.
+    /// each step boundary. A child that cannot start, or whose turn fails on
+    /// the host's side, is ended `FAILED` saying why, so its parent's join is
+    /// never left waiting for it.
     async fn run_child(
+        &self,
+        identity: &SessionIdentity,
+        child: &AgentInstance,
+        parent: &Cancellation,
+        pause: &crate::pause::PauseGate,
+    ) -> RuntimeResult<()> {
+        match self.run_child_turn(identity, child, parent, pause).await {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail_child(identity, child.id, &error).map(|_| ()),
+        }
+    }
+
+    /// End a child its host failed, if it has not ended: its turns still
+    /// marked running are ended `FAILED`, and it is ended `FAILED` with the
+    /// error as its reason. Only a failure to record that is the caller's.
+    fn fail_child(
+        &self,
+        identity: &SessionIdentity,
+        child_id: AgentId,
+        error: &RuntimeError,
+    ) -> RuntimeResult<TurnOutcome> {
+        tracing::error!(child = %child_id, %error, "a child's host failed; the child is ended");
+        let outcome = self
+            .end_running_turns(identity, child_id, TurnStatus::Failed, LoopOutcome::Failed)?
+            .unwrap_or_else(|| TurnOutcome {
+                turn_id: oath_core::ids::TurnId::generate(),
+                outcome: LoopOutcome::Failed,
+                status: TurnStatus::Failed,
+                assistant_message: None,
+                failure: None,
+                model_calls: 0,
+                tool_calls: 0,
+                task_status: TaskStatus::Failed,
+                waiting_on: Vec::new(),
+                waiting_on_agents: Vec::new(),
+            });
+        let ended = agent_repo::get_agent(&self.db.reader()?, child_id)?
+            .is_none_or(|agent| agent.status.is_terminal());
+        if !ended {
+            let host = self.agent_host().ok_or_else(|| {
+                RuntimeError::Configuration(
+                    "this host makes no views, so runs no children".to_owned(),
+                )
+            })?;
+            let why: String = format!("its host failed: {error}")
+                .chars()
+                .take(MAX_RECORDED_REASON_CHARS)
+                .collect();
+            host.end_child(child_id, crate::agents::ChildEnd::Ran, Some(&why))?;
+        }
+        Ok(TurnOutcome {
+            failure: Some(error.to_string()),
+            ..outcome
+        })
+    }
+
+    async fn run_child_turn(
         &self,
         identity: &SessionIdentity,
         child: &AgentInstance,
@@ -1367,9 +1433,9 @@ impl InProcessSessionRuntime {
     /// At host start: every child its predecessor left in flight, or admitted
     /// and never begun, is `LOST`, its turn ended and its result recorded, so a
     /// parent waiting on it resumes with a structured failure. A child waiting
-    /// on an approval is not lost: its wait is in the records, and it resumes
-    /// as a root turn does. And an ended child whose view its host stopped
-    /// before discarding has it discarded now.
+    /// on an approval or on its parent's answer is not lost: its wait is in the
+    /// records, and it resumes as a root turn does. And an ended child whose
+    /// view its host stopped before discarding has it discarded now.
     ///
     /// Run before any session does, as the other recoveries are; a host
     /// running a session's children is the only one that may.
@@ -1537,7 +1603,10 @@ impl InProcessSessionRuntime {
         let Some(outcome) = outcome else {
             return self.abandon_child(identity, child.id, &out_of_time, cancellation);
         };
-        let outcome = outcome?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return self.fail_child(identity, child.id, &error),
+        };
         self.end_child_after(child.id, &outcome, &out_of_time, cancellation)?;
         Ok(outcome)
     }
@@ -1616,6 +1685,11 @@ struct ChildScope {
     task: Task,
     state: TaskState,
 }
+
+/// The most of a reason or an error a person's act or a child's failure
+/// records, in characters. **Provisional**: enough to say what went wrong,
+/// short enough that a record is not a log.
+const MAX_RECORDED_REASON_CHARS: usize = 512;
 
 /// How long a child is given to stop once asked, before its host ends it.
 /// **Provisional**: enough to finish a write to the ledger, short enough that a
@@ -2339,7 +2413,7 @@ impl InProcessSessionRuntime {
                     DomainEvent::OperationFailed(oath_core::event::OperationFailed {
                         operation_id,
                         status: OperationStatus::Failed,
-                        error: said.chars().take(512).collect(),
+                        error: said.chars().take(MAX_RECORDED_REASON_CHARS).collect(),
                     }),
                     Err(RuntimeError::Refused(said)),
                 )
@@ -2574,7 +2648,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             task_id: None,
             agent_id: None,
         };
-        let reason: String = reason.chars().take(512).collect();
+        let reason: String = reason.chars().take(MAX_RECORDED_REASON_CHARS).collect();
         workspaces
             .reject(changeset_id, &reason, &by_attribution)
             .map_err(|e| RuntimeError::Refused(e.to_string()))
