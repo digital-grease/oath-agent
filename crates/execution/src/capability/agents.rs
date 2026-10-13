@@ -57,6 +57,22 @@ pub trait AgentsCapability: Send + Sync + std::fmt::Debug {
     ///
     /// The broker's refusal, or that an approval is required.
     fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize `agents.message` for `context`: a message between a parent
+    /// and one of its own children, the recipient checked by the host.
+    ///
+    /// # Errors
+    ///
+    /// The broker's refusal.
+    fn authorize_message(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+}
+
+/// The capability messaging needs.
+#[must_use]
+pub fn message_capability() -> Capability {
+    "agents.message"
+        .parse()
+        .expect("agents.message is a valid capability")
 }
 
 /// Refuse unless `authorization` covers delegating: what the runtime checks
@@ -76,6 +92,15 @@ pub fn require_spawn(authorization: &Authorization) -> CapabilityResult<()> {
 /// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
 pub fn require_cancel(authorization: &Authorization) -> CapabilityResult<()> {
     authorization.require(&[cancel_capability()])
+}
+
+/// Refuse unless `authorization` covers messaging.
+///
+/// # Errors
+///
+/// [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_message(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[message_capability()])
 }
 
 /// The broker's decision, and nothing else: the agents are the runtime's.
@@ -99,6 +124,10 @@ impl AgentsCapability for BrokeredAgents {
 
     fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[cancel_capability()])
+    }
+
+    fn authorize_message(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[message_capability()])
     }
 
     fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {

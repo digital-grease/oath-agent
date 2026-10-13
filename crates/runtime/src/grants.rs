@@ -45,6 +45,8 @@ pub const DELEGABLE: &[&str] = &[
     "history.read",
     "memory.propose",
     "memory.note",
+    // Messaging, so a child can ask its parent.
+    "agents.message",
     // Delegable only over the child's own view.
     "filesystem.create",
     "filesystem.write",

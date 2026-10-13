@@ -260,6 +260,8 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         // Delegating to, joining and cancelling a child agent.
         "agents.spawn",
         "agents.cancel",
+        // A message between a parent and one of its own children.
+        "agents.message",
     ]
 }
 
@@ -315,9 +317,9 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 15);
+        assert_eq!(config.granted_capabilities.len(), 16);
         // Every namespace the tools reach, and nothing else: no network and
-        // no secrets. Agents, to delegate, join and cancel.
+        // no secrets. Agents, to delegate, join and cancel, to message.
         for capability in &config.granted_capabilities {
             assert!(matches!(
                 capability.namespace(),

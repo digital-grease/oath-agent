@@ -57,7 +57,7 @@ pub const EXPLORER: &str = "explorer";
 pub const EXPLORER_VERSION: u32 = 1;
 
 /// The capabilities `explorer@1` may hold: the delegable read capabilities,
-/// proposing memory and noting its own working memory.
+/// proposing memory and noting its own working memory messaging its parent.
 pub const EXPLORER_CEILING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
@@ -65,6 +65,7 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "history.read",
     "memory.propose",
     "memory.note",
+    "agents.message",
 ];
 
 /// The built-in implementer's name.
@@ -88,6 +89,7 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "filesystem.delete",
     "filesystem.rename",
     "process.exec",
+    "agents.message",
 ];
 
 /// The built-in verifier's name.
@@ -106,6 +108,7 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "memory.propose",
     "memory.note",
     "process.exec",
+    "agents.message",
 ];
 
 /// Every built-in profile a child may be made from, by name.
@@ -1739,56 +1742,15 @@ impl AgentHost {
             .deliverable_ref
             .and_then(|artifact| self.artifacts.get(artifact).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        // A working-memory note is never evidence: its call, its operation's
-        // events and its own records do not resolve.
-        let note_calls: Vec<oath_core::ids::OperationId> = all
-            .iter()
-            .filter_map(|e| match &e.payload {
-                DomainEvent::ToolCallRequested(r) if r.tool_name == "memory.note" => {
-                    Some(r.operation_id)
-                }
-                _ => None,
-            })
-            .collect();
-        let of_a_note = |e: &EventEnvelope| match &e.payload {
-            DomainEvent::ToolCallRequested(r) => note_calls.contains(&r.operation_id),
-            DomainEvent::OperationAuthorized(o) => note_calls.contains(&o.operation_id),
-            DomainEvent::OperationStarted(o) => note_calls.contains(&o.operation_id),
-            DomainEvent::OperationCompleted(o) => note_calls.contains(&o.operation_id),
-            DomainEvent::OperationFailed(o) => note_calls.contains(&o.operation_id),
-            DomainEvent::WorkingMemoryItemCreated(_) | DomainEvent::WorkingMemoryItemExpired(_) => {
-                true
-            }
-            _ => false,
-        };
+        let note_calls = note_calls(&all);
+        let of_a_note = |e: &EventEnvelope| of_a_note(&note_calls, e);
         let resolves = |kind: &str, id: &str| -> Option<EvidenceRef> {
-            match kind {
-                "EVENT" => id
-                    .parse()
-                    .ok()
-                    .and_then(|event_id: oath_core::ids::EventId| {
-                        all.iter()
-                            .any(|e| e.id == event_id && !of_a_note(e))
-                            .then_some(EvidenceRef::Event(event_id))
-                    }),
-                "ARTIFACT" => id.parse().ok().and_then(|artifact_id: ArtifactId| {
-                    let note = self
-                        .db
-                        .reader()
-                        .ok()
-                        .and_then(|r| {
-                            oath_store::repository::working_memory::holds_note(&r, artifact_id).ok()
-                        })
-                        // A store that cannot say is taken to say yes.
-                        .unwrap_or(true);
-                    (!note
-                        && all
-                            .iter()
-                            .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id)))
-                    .then_some(EvidenceRef::Artifact(artifact_id))
-                }),
-                _ => None,
-            }
+            let reference = match kind {
+                "EVENT" => EvidenceRef::Event(id.parse().ok()?),
+                "ARTIFACT" => EvidenceRef::Artifact(id.parse().ok()?),
+                _ => return None,
+            };
+            resolves_in_ledger(&self.db, &all, reference).then_some(reference)
         };
         let mut findings = Vec::new();
         let mut evidence: Vec<EvidenceRef> = Vec::new();
@@ -2220,4 +2182,63 @@ pub fn render_contract(task: &Task) -> String {
          unresolved. Your task completes only with its result delivered.",
     );
     text
+}
+
+/// The `memory.note` calls among `all`.
+fn note_calls(all: &[EventEnvelope]) -> Vec<oath_core::ids::OperationId> {
+    all.iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "memory.note" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `e` is of a working-memory note: one of `note_calls`' events, or
+/// a note's own record.
+fn of_a_note(note_calls: &[oath_core::ids::OperationId], e: &EventEnvelope) -> bool {
+    match &e.payload {
+        DomainEvent::ToolCallRequested(r) => note_calls.contains(&r.operation_id),
+        DomainEvent::OperationAuthorized(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::OperationStarted(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::OperationCompleted(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::OperationFailed(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::WorkingMemoryItemCreated(_) | DomainEvent::WorkingMemoryItemExpired(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `reference` names something of the session whose events are
+/// `all`, as evidence may: an event of the session, or an artifact one of its
+/// events declares. A working-memory note is never evidence: its call, its
+/// operation's events, its own records and the artifact holding its words do
+/// not resolve.
+pub(crate) fn resolves_in_ledger(
+    db: &Database,
+    all: &[EventEnvelope],
+    reference: oath_core::memory::EvidenceRef,
+) -> bool {
+    use oath_core::memory::EvidenceRef;
+    let note_calls = note_calls(all);
+    let of_a_note = |e: &EventEnvelope| of_a_note(&note_calls, e);
+    match reference {
+        EvidenceRef::Event(event_id) => all.iter().any(|e| e.id == event_id && !of_a_note(e)),
+        EvidenceRef::Artifact(artifact_id) => {
+            let note = db
+                .reader()
+                .ok()
+                .and_then(|r| {
+                    oath_store::repository::working_memory::holds_note(&r, artifact_id).ok()
+                })
+                // A store that cannot say is taken to say yes.
+                .unwrap_or(true);
+            !note
+                && all
+                    .iter()
+                    .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id))
+        }
+        _ => false,
+    }
 }

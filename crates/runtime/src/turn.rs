@@ -1246,6 +1246,19 @@ impl TurnRunner<'_> {
                 self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
             );
             observations.extend(self.recent_fragments(handle, turn_id, progress));
+            // Its unread messages, and only its own. A store that cannot be
+            // read costs the turn its messages, never the turn.
+            let mut shown_messages = Vec::new();
+            if self.catalog.offers_messages() {
+                match crate::messages::fragment(self.writer.database(), handle.agent_id) {
+                    Ok(Some((fragment, shown))) => {
+                        observations.push(fragment);
+                        shown_messages = shown;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "messages could not be read"),
+                }
+            }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
@@ -1487,6 +1500,30 @@ impl TurnRunner<'_> {
                     ))],
                 )?
                 .id;
+
+            // A message is read once a context that holds it whole has been
+            // sent to its recipient's model: one the compiler left out, or cut
+            // short, is shown again.
+            if !shown_messages.is_empty()
+                && compiled.manifest.selected_fragments.iter().any(|f| {
+                    f.source_ref == crate::messages::SOURCE_REF
+                        && f.fidelity == oath_core::context::Fidelity::Full
+                })
+            {
+                crate::messages::mark_read(
+                    self.writer,
+                    self.clock,
+                    crate::messages::Reader {
+                        agent_id: handle.agent_id,
+                        session_id: handle.session_id,
+                        task_id: progress.task.id,
+                        principal_id: handle.principal_id,
+                    },
+                    &shown_messages,
+                    progress.last_event,
+                )
+                .map_err(StopReason::Host)?;
+            }
 
             if self.cancellation.is_cancelled() {
                 let _ = adapter.cancel(invocation_id).await;
@@ -1958,6 +1995,19 @@ impl TurnRunner<'_> {
         let operation_id: OperationId = self.writer.ids().next();
         let (arguments, input_ref) = if call.name == "memory.note" {
             note_arguments(self.artifacts, &call.arguments).map_err(StopReason::Host)?
+        } else if let Some(reason) = (call.name == "agents.message")
+            .then(|| crate::working_memory::screen(&call.arguments))
+            .flatten()
+        {
+            // A message's words pass the secret gate before anything records
+            // them, its call included; the tool then refuses it.
+            (
+                ContentRef::inline(format!(
+                    "withheld: the message holds {reason}, so its words were not recorded"
+                ))
+                .map_err(|e| StopReason::Host(e.into()))?,
+                None,
+            )
         } else {
             let arguments = externalize(
                 self.artifacts,
@@ -2171,6 +2221,9 @@ impl TurnRunner<'_> {
         }
         if self.catalog.offers_notes() {
             tools.push(ToolCatalog::note_descriptor());
+        }
+        if self.catalog.offers_messages() {
+            tools.push(ToolCatalog::message_descriptor());
         }
         if self.catalog.offers_agents() {
             tools.extend(ToolCatalog::agent_descriptors());

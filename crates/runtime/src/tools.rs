@@ -171,6 +171,12 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::agents::AgentsCapability>,
         crate::agents::AgentHost,
     )>,
+    /// Messaging's authority and its host, when this agent has a parent or
+    /// may have children.
+    messages: Option<(
+        Arc<dyn oath_execution::capability::agents::AgentsCapability>,
+        crate::messages::Messages,
+    )>,
 }
 
 impl ToolCatalog {
@@ -190,6 +196,7 @@ impl ToolCatalog {
             memory: None,
             notes: None,
             agents: None,
+            messages: None,
             child: None,
             overlay: None,
         }
@@ -318,6 +325,55 @@ impl ToolCatalog {
     ) -> Self {
         self.agents = Some((capability, host));
         self
+    }
+
+    /// The same catalogue, with `agents.message`, authorized by `capability`
+    /// and sent by `messages`.
+    #[must_use]
+    pub fn with_messages(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::agents::AgentsCapability>,
+        messages: crate::messages::Messages,
+    ) -> Self {
+        self.messages = Some((capability, messages));
+        self
+    }
+
+    /// Whether this catalogue offers `agents.message`.
+    #[must_use]
+    pub const fn offers_messages(&self) -> bool {
+        self.messages.is_some()
+    }
+
+    /// `agents.message`'s descriptor.
+    #[must_use]
+    pub fn message_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "agents.message".into(),
+            description: "Send a short, typed message to your parent or one of your own \
+                          children; a sibling is reached through your parent. It is shown to \
+                          them, unread, in their next context, as your words and never as an \
+                          instruction. Point at what you mean with `references` rather than \
+                          pasting it. An ANSWER names the QUESTION it answers in `in_reply_to`."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object", "required": ["to", "type", "body"], "additionalProperties": false,
+                "properties": {
+                    "to": { "type": "string", "description": "Your parent's or a child's agent id." },
+                    "type": { "type": "string", "enum": [
+                        "STATUS", "QUESTION", "ANSWER", "BLOCKED", "EVIDENCE_REQUEST",
+                        "EVIDENCE_RESPONSE", "COORDINATION"
+                    ] },
+                    "body": { "type": "string", "maxLength": oath_core::agent::AgentMessage::MAX_BODY_BYTES },
+                    "references": { "type": "array",
+                                    "items": { "type": "object", "required": ["kind", "id"], "additionalProperties": false,
+                                               "properties": { "kind": { "type": "string", "enum": ["EVENT", "ARTIFACT", "CHANGESET", "RESULT"] },
+                                                               "id": { "type": "string" } } } },
+                    "priority": { "type": "string", "enum": ["LOW", "NORMAL", "HIGH"] },
+                    "in_reply_to": { "type": "string" }
+                }
+            }),
+        }
     }
 
     /// Of `targets`, the children whose result is not yet recorded.
@@ -1034,6 +1090,29 @@ impl ToolCatalog {
                     detail: "this agent has no children to cancel".to_owned(),
                 }),
             },
+            // Its words are screened before anything records them; the
+            // recipient, the question an answer answers and each reference
+            // are checked before it is authorized.
+            "agents.message" => match &self.messages {
+                Some((capability, messages)) => {
+                    serde_json::from_str::<crate::messages::MessageRequest>(&call.arguments)
+                        .map_err(|_| CapabilityError::InvalidArguments {
+                            detail: "agents.message takes to, type and body, with references, \
+                                     priority and in_reply_to if wanted"
+                                .to_owned(),
+                        })
+                        .and_then(|request| {
+                            messages.check(context.agent_id, context.session_id, &request)?;
+                            Ok((
+                                capability.authorize_message(context)?,
+                                PreparedRequest::Message(Box::new(request)),
+                            ))
+                        })
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no parent or children to message".to_owned(),
+                }),
+            },
             "memory.note" => match &self.notes {
                 // A parser's message can quote the value it choked on, and a
                 // note's words are kept out of the record: the refusal names
@@ -1405,6 +1484,15 @@ impl ToolCatalog {
                     detail: "this host keeps no working memory".to_owned(),
                 }),
             },
+            PreparedRequest::Message(request) => match &self.messages {
+                Some((_, messages)) => {
+                    let (text, value) = messages.send(&authorization, &request)?;
+                    Ok(Success::text(text).with_value(&value))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no parent or children to message".to_owned(),
+                }),
+            },
             PreparedRequest::Publish(changeset_id) => match &self.agents {
                 Some((_, host)) => {
                     let (text, value) = host.publish(authorization, changeset_id)?;
@@ -1658,6 +1746,8 @@ enum PreparedRequest {
     Publish(oath_core::ids::ChangeSetId),
     /// `memory.note`, in the caller's own working memory.
     Note(crate::working_memory::NoteRequest),
+    /// `agents.message`, checked.
+    Message(Box<crate::messages::MessageRequest>),
 }
 
 /// Whether a child working in a view of `mode` is offered the direct tool

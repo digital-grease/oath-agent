@@ -664,14 +664,33 @@ impl InProcessSessionRuntime {
             )),
             self.working_memory(),
         );
-        match self.agent_host() {
-            Some(host) if delegates => catalog.with_agents(
+        let host = self.agent_host().filter(|_| delegates);
+        // A child messages its parent; a root that may have children
+        // messages them. A root with no children to have is offered nothing to
+        // send.
+        let catalog = if view.is_some() || host.is_some() {
+            catalog.with_messages(
+                Arc::new(oath_execution::capability::agents::BrokeredAgents::new(
+                    broker.clone(),
+                )),
+                crate::messages::Messages::new(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.writer),
+                    Arc::new(SqliteEventStore::from_writer(&self.writer)),
+                    Arc::clone(&self.clock),
+                ),
+            )
+        } else {
+            catalog
+        };
+        match host {
+            Some(host) => catalog.with_agents(
                 Arc::new(oath_execution::capability::agents::BrokeredAgents::new(
                     broker,
                 )),
                 host,
             ),
-            _ => catalog,
+            None => catalog,
         }
     }
 

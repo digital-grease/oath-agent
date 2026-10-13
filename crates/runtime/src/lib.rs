@@ -99,6 +99,7 @@ pub mod inspect;
 pub mod kernels;
 pub mod memory;
 pub mod memory_tools;
+pub mod messages;
 pub mod observation;
 pub mod policy_files;
 pub mod python;

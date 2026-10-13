@@ -101,6 +101,8 @@ impl SupportedCapabilities {
             // Delegating to, joining and cancelling a child agent.
             "agents.spawn",
             "agents.cancel",
+            // A message between a parent and one of its own children.
+            "agents.message",
         ])
     }
 
