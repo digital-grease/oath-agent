@@ -396,12 +396,12 @@ impl ToolCatalog {
                         "result_schema": { "type": "object",
                                            "description": "JSON Schema for task-specific fields the child returns under `details`. Not for a verifier, whose verdict and checks are its details." },
                         "inputs": { "type": "array",
-                                    "description": "What this child is handed from your other children: a verifier is handed exactly one change set to verify.",
+                                    "description": "What this child is handed from your ended children: their results and the change sets they made. A verifier is handed exactly one change set to verify.",
                                     "items": { "type": "object", "required": ["kind", "id"], "additionalProperties": false,
-                                               "properties": { "kind": { "type": "string", "enum": ["CHANGESET"] },
+                                               "properties": { "kind": { "type": "string", "enum": ["RESULT", "CHANGESET"] },
                                                                "id": { "type": "string" } } } },
                         "sibling_reasoning": { "type": "string", "enum": ["HIDDEN", "SUMMARY", "FULL"],
-                                               "description": "How much of a handed-on result's reasoning the child sees; a verifier sees only HIDDEN." }
+                                               "description": "How much of a handed-on result's reasoning the child sees: HIDDEN shows only what its commands printed and the change sets it made, SUMMARY adds its summary, FULL its whole result. The default is SUMMARY; a verifier sees only HIDDEN." }
                     }
                 }),
             },

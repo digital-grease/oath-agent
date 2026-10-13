@@ -523,6 +523,27 @@ pub fn result_for_agent(
     Ok(Some(result))
 }
 
+/// One result, by its identity.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_result(
+    connection: &Connection,
+    result_id: oath_core::ids::AgentResultId,
+) -> StoreResult<Option<oath_core::agent::AgentResult>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {RESULT_COLUMNS} FROM agent_results WHERE id = ?1"
+    ))?;
+    let mut rows = statement.query([result_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut result = result_from_row(row)?;
+    result.findings = findings(connection, result.id)?;
+    Ok(Some(result))
+}
+
 fn findings(
     connection: &Connection,
     result_id: oath_core::ids::AgentResultId,

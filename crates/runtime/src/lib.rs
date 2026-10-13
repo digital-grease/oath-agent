@@ -72,8 +72,8 @@
 //!
 //! * **The rest of orchestration.** Children run while their parent waits,
 //!   up to three of a task's at once and the rest queued, at depth one;
-//!   messages, what a delegation hands on, and a join that returns early
-//!   are the rest, and retained specialists have no milestone yet.
+//!   messages, a join that returns early, and a compact join over many
+//!   children are the rest, and retained specialists have no milestone yet.
 //! * **A scheduler.** The design owns admission across sessions and concurrency.
 //!   [`budget`] bounds one turn, and a turn's children are charged to it; the
 //!   budgets themselves are stored.

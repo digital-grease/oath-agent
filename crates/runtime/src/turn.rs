@@ -637,8 +637,174 @@ impl TurnRunner<'_> {
         }
         // A change set it is handed: its file list and its diff, as primary
         // evidence, never what its maker concluded.
+        let mut shown = std::collections::BTreeSet::new();
         for changeset_id in task.context_spec.changesets() {
-            fragments.push(self.handed_changeset(changeset_id));
+            if shown.insert(changeset_id) {
+                fragments.push(self.handed_changeset(changeset_id));
+            }
+        }
+        // A result it is handed, as much of it as its sibling reasoning allows:
+        // at `HIDDEN` its child's `exec` outputs and the change sets it made;
+        // at `SUMMARY` its summary as well; at `FULL` the whole result.
+        for result_id in task.context_spec.results() {
+            fragments.extend(self.handed_result(
+                handle,
+                result_id,
+                task.context_spec.sibling_reasoning,
+                &mut shown,
+            ));
+        }
+        fragments
+    }
+
+    /// The most `exec` outputs of one handed-on result shown. **Provisional**:
+    /// the last eight a sibling ran show what it ran without one sibling's
+    /// long session crowding out the rest; each is a tool's observation,
+    /// already bounded as every observation is.
+    const HANDED_EXEC_OUTPUTS: usize = 8;
+
+    /// One handed-on result as fragments.
+    fn handed_result(
+        &self,
+        handle: &SessionHandle,
+        result_id: oath_core::ids::AgentResultId,
+        reasoning: oath_core::task::SiblingReasoning,
+        shown: &mut std::collections::BTreeSet<oath_core::ids::ChangeSetId>,
+    ) -> Vec<FragmentSource> {
+        use oath_core::context::{
+            ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole,
+        };
+        use oath_core::task::SiblingReasoning;
+        let Some(result) = self.writer.database().reader().ok().and_then(|reader| {
+            oath_store::repository::agent::get_result(&reader, result_id)
+                .ok()
+                .flatten()
+        }) else {
+            let missing = format!("result {result_id} could not be read");
+            return vec![FragmentSource::full(
+                FragmentKind::ArtifactGist,
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                ContextPriority::WorkingSet,
+                format!("handed:{result_id}"),
+                missing,
+            )];
+        };
+        let mut fragments = Vec::new();
+
+        // Primary evidence: what the sibling's commands printed, as the host
+        // recorded it, and never what it concluded.
+        let events = self
+            .events
+            .read(&oath_store::EventQuery::for_session(handle.session_id))
+            .unwrap_or_default();
+        let execs: Vec<oath_core::ids::OperationId> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r)
+                    if r.tool_name == "exec" && e.agent_id == Some(result.agent_id) =>
+                {
+                    Some(r.operation_id)
+                }
+                _ => None,
+            })
+            .collect();
+        let outputs: Vec<(oath_core::ids::OperationId, String)> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::OperationCompleted(c) if execs.contains(&c.operation_id) => {
+                    let text = match &c.observation {
+                        oath_core::event::ContentRef::Inline { text, .. } => text.clone(),
+                        oath_core::event::ContentRef::Artifact { artifact_id, .. } => self
+                            .artifacts
+                            .get(*artifact_id)
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .unwrap_or_default(),
+                    };
+                    Some((c.operation_id, text))
+                }
+                _ => None,
+            })
+            .collect();
+        let skip = outputs.len().saturating_sub(Self::HANDED_EXEC_OUTPUTS);
+        for (operation_id, text) in outputs.into_iter().skip(skip) {
+            fragments.push(
+                FragmentSource::full(
+                    FragmentKind::ArtifactGist,
+                    SemanticRole::ToolObservation,
+                    ContextAuthority::ExternalEvidence,
+                    ContextPriority::WorkingSet,
+                    format!("handed:{result_id}:{operation_id}"),
+                    format!(
+                        "what a command agent {} ran printed (operation {operation_id}):\n{text}",
+                        result.agent_id
+                    ),
+                )
+                .with_rendering(
+                    Fidelity::Pointer,
+                    format!(
+                        "agent {} ran a command (operation {operation_id})",
+                        result.agent_id
+                    ),
+                ),
+            );
+        }
+        for changeset_id in &result.changesets {
+            if shown.insert(*changeset_id) {
+                fragments.push(self.handed_changeset(*changeset_id));
+            }
+        }
+
+        // Its conclusions, as far as the policy allows: never to a verifier.
+        let conclusions = match reasoning {
+            SiblingReasoning::Hidden => None,
+            SiblingReasoning::Summary => Some(format!(
+                "agent {} reported, as its own inference: {}",
+                result.agent_id, result.summary
+            )),
+            SiblingReasoning::Full => {
+                let mut text = format!(
+                    "agent {} reported, as its own inference: {}\n",
+                    result.agent_id, result.summary
+                );
+                for finding in &result.findings {
+                    text.push_str(&format!(
+                        "  - {}: {}\n",
+                        serde_json::to_value(finding.epistemic_type)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        finding.claim
+                    ));
+                }
+                for open in &result.unresolved {
+                    text.push_str(&format!("  unresolved: {open}\n"));
+                }
+                text.push_str(&format!(
+                    "  whole result: artifact {}\n",
+                    result.artifact_id
+                ));
+                Some(text)
+            }
+        };
+        if let Some(text) = conclusions {
+            fragments.push(
+                FragmentSource::full(
+                    FragmentKind::AgentResult,
+                    SemanticRole::AgentResult,
+                    ContextAuthority::ExternalEvidence,
+                    ContextPriority::WorkingSet,
+                    format!("handed:{result_id}:result"),
+                    text,
+                )
+                .with_rendering(
+                    Fidelity::Pointer,
+                    format!(
+                        "agent {}'s result is artifact {}",
+                        result.agent_id, result.artifact_id
+                    ),
+                ),
+            );
         }
         fragments
     }

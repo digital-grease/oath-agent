@@ -749,6 +749,8 @@ struct Named {
     changeset: oath_core::ids::ChangeSetId,
     verifier: oath_core::ids::TaskId,
     second_verifier: oath_core::ids::TaskId,
+    result: oath_core::ids::AgentResultId,
+    second_implementer: oath_core::ids::TaskId,
 }
 
 impl Named {
@@ -760,6 +762,10 @@ impl Named {
                 .unwrap(),
             verifier: "task_00000000-0000-7000-8000-000000000001".parse().unwrap(),
             second_verifier: "task_00000000-0000-7000-8000-000000000002".parse().unwrap(),
+            result: "result_00000000-0000-7000-8000-000000000000"
+                .parse()
+                .unwrap(),
+            second_implementer: "task_00000000-0000-7000-8000-000000000003".parse().unwrap(),
         }
     }
 }
@@ -779,17 +785,24 @@ fn profile_of(lab: &Lab, child: &AgentInstance) -> String {
 fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
     let mut named = was;
     let mut verifiers = 0;
+    let mut implementers = 0;
     let mut admitted = children(lab, session_id);
     admitted.sort_by_key(|c| c.created_at);
     for child in admitted {
         match profile_of(lab, &child).as_str() {
+            "implementer" if implementers > 0 => {
+                named.second_implementer = child.task_id;
+            }
             "implementer" => {
+                implementers += 1;
                 named.implementer = child.task_id;
-                if let Some(result) = agent::result_for_agent(&lab.db.reader().unwrap(), child.id)
-                    .unwrap()
-                    .filter(|r| !r.changesets.is_empty())
+                if let Some(result) =
+                    agent::result_for_agent(&lab.db.reader().unwrap(), child.id).unwrap()
                 {
-                    named.changeset = result.changesets[0];
+                    named.result = result.id;
+                    if let Some(changeset) = result.changesets.first() {
+                        named.changeset = *changeset;
+                    }
                 }
             }
             "verifier" => {
@@ -986,7 +999,7 @@ async fn a_verifiers_fail_is_recorded_and_leaves_the_change_set_created() {
 
 // A verifier is refused without exactly one change set, a change set that is
 // not one of the caller's children's, a schema of the caller's, or any
-// reasoning but HIDDEN; no other profile is handed anything yet.
+// reasoning but HIDDEN; and nothing is handed on that does not exist.
 #[tokio::test]
 async fn a_verifier_is_refused_anything_but_one_change_set_of_its_parents_children() {
     let bogus = "changeset_00000000-0000-7000-8000-00000000abcd";
@@ -1042,8 +1055,10 @@ async fn a_verifier_is_refused_anything_but_one_change_set_of_its_parents_childr
         failures[1]
     );
     assert!(failures[2].contains("only HIDDEN"), "{}", failures[2]);
+    // Any profile may be handed a change set since handing on was built; this
+    // one names none that exists.
     assert!(
-        failures[3].contains("nothing but a verifier's change set"),
+        failures[3].contains("there is no change set"),
         "{}",
         failures[3]
     );
@@ -1592,4 +1607,265 @@ async fn a_person_reads_a_change_set_and_the_session_lists_those_in_play() {
             .unwrap()
             .is_none()
     );
+}
+
+// ── What a delegation hands on ───────────────────
+
+/// An implementer that runs a command, adds notes and completes; then a
+/// child of `profile` handed its result at `reasoning`, and its change set
+/// too when `with_changeset`, that answers once.
+fn hand_on(
+    profile: &'static str,
+    reasoning: Option<&'static str>,
+    with_changeset: bool,
+) -> impl Fn(Named) -> Vec<serde_json::Value> {
+    move |named: Named| {
+        let mut inputs =
+            vec![serde_json::json!({ "kind": "RESULT", "id": named.result.to_string() })];
+        if with_changeset {
+            inputs.push(
+                serde_json::json!({ "kind": "CHANGESET", "id": named.changeset.to_string() }),
+            );
+        }
+        let mut arguments = serde_json::json!({
+            "profile": profile, "objective": "look at what the implementer did",
+            "inputs": inputs, "budget": { "max_calls": 2 } });
+        if let Some(reasoning) = reasoning {
+            arguments["sibling_reasoning"] = serde_json::json!(reasoning);
+        }
+        vec![
+            delegate("implementer"),
+            join(),
+            shell("echo the build printed this"),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            call("agents.delegate", arguments),
+            join(),
+            answer("seen"),
+            answer("handed on"),
+        ]
+    }
+}
+
+/// The `source_ref`s of every fragment `profile`'s child was shown.
+fn shown_to(lab: &Lab, session_id: SessionId, profile: &str) -> Vec<String> {
+    let child = the_child(lab, session_id, profile);
+    let reader = lab.db.reader().unwrap();
+    session::list_turns(&reader, session_id)
+        .unwrap()
+        .into_iter()
+        .filter(|turn| turn.agent_id == Some(child.id))
+        .flat_map(|turn| {
+            oath_store::repository::inference::list_manifests_for_turn(&reader, turn.id).unwrap()
+        })
+        .flat_map(|manifest| manifest.selected_fragments)
+        .map(|fragment| fragment.source_ref)
+        .collect()
+}
+
+// At HIDDEN a child handed a sibling's result sees what the sibling's commands
+// printed and the change set it made, and never what it concluded.
+#[tokio::test]
+async fn a_hidden_result_shows_what_its_commands_printed_and_never_what_it_concluded() {
+    let (lab, session_id, named) =
+        run_naming(|_| {}, hand_on("explorer", Some("HIDDEN"), false)).await;
+    let shown = shown_to(&lab, session_id, "explorer");
+    let result = named.result.to_string();
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.starts_with(&format!("handed:{result}:operation_"))),
+        "its command's output: {shown:?}"
+    );
+    assert!(
+        shown.contains(&format!("handed:{}", named.changeset)),
+        "the change set it made: {shown:?}"
+    );
+    assert!(
+        !shown.contains(&format!("handed:{result}:result")),
+        "never its conclusions: {shown:?}"
+    );
+}
+
+// SUMMARY, the default for every profile but a verifier, adds the sibling's
+// summary; FULL its whole result.
+#[tokio::test]
+async fn summary_and_full_add_a_siblings_conclusions() {
+    for reasoning in [None, Some("FULL")] {
+        let (lab, session_id, named) =
+            run_naming(|_| {}, hand_on("explorer", reasoning, false)).await;
+        let child = the_child(&lab, session_id, "explorer");
+        let contract = task::get(&lab.db.reader().unwrap(), child.task_id)
+            .unwrap()
+            .unwrap();
+        let expected = match reasoning {
+            None => oath_core::task::SiblingReasoning::Summary,
+            Some(_) => oath_core::task::SiblingReasoning::Full,
+        };
+        assert_eq!(contract.context_spec.sibling_reasoning, expected);
+        let shown = shown_to(&lab, session_id, "explorer");
+        assert!(
+            shown.contains(&format!("handed:{}:result", named.result)),
+            "{reasoning:?}: {shown:?}"
+        );
+    }
+}
+
+// A verifier may be handed results besides its change set, and sees them only
+// as HIDDEN.
+#[tokio::test]
+async fn a_verifier_handed_a_result_sees_only_its_evidence() {
+    let (lab, session_id, named) = run_naming(|_| {}, hand_on("verifier", None, true)).await;
+    let shown = shown_to(&lab, session_id, "verifier");
+    let result = named.result.to_string();
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.starts_with(&format!("handed:{result}:operation_")))
+    );
+    assert!(
+        !shown.contains(&format!("handed:{result}:result")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&format!("handed:{}", named.changeset)),
+        "{shown:?}"
+    );
+}
+
+// What is handed on is a result or a change set of one of the delegating
+// agent's ended children, each named once.
+#[tokio::test]
+async fn only_an_ended_childs_result_or_change_set_is_handed_on_and_each_once() {
+    let bogus_result = "result_00000000-0000-7000-8000-00000000abcd";
+    let (lab, session_id, named) = run_naming(
+        |_| {},
+        |named: Named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                call(
+                    "agents.delegate",
+                    serde_json::json!({
+                "profile": "explorer", "objective": "x",
+                "inputs": [{ "kind": "RESULT", "id": bogus_result }] }),
+                ),
+                call(
+                    "agents.delegate",
+                    serde_json::json!({
+                "profile": "explorer", "objective": "x",
+                "inputs": [{ "kind": "RESULT", "id": named.result.to_string() },
+                           { "kind": "RESULT", "id": named.result.to_string() }] }),
+                ),
+                answer("refused twice"),
+            ]
+        },
+    )
+    .await;
+    let failures = root_failures(&lab, session_id);
+    assert!(
+        failures.iter().any(|f| f.contains("there is no result")),
+        "{failures:?}"
+    );
+    assert!(
+        failures.iter().any(|f| f.contains("named twice")),
+        "{failures:?}"
+    );
+    let _ = named;
+}
+
+// A verdict is recorded only for a verifier. An implementer handed a change
+// set, whose result carries a verdict of its own making, records none.
+#[tokio::test]
+async fn only_a_verifier_records_a_verdict() {
+    let (lab, _session_id, named) = run_naming(|_| {}, |named: Named| {
+        vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            call("agents.delegate", serde_json::json!({
+                "profile": "implementer", "objective": "judge the notes",
+                "inputs": [{ "kind": "CHANGESET", "id": named.changeset.to_string() }],
+                "result_schema": { "type": "object", "required": ["verdict"],
+                                   "properties": { "verdict": { "type": "string" } } },
+                "budget": { "max_calls": 2 } })),
+            join(),
+            serde_json::json!({
+                "kind": "RESPOND",
+                "finish_reason": "TOOL_CALL",
+                "items": [
+                    { "kind": "STRUCTURED_OUTPUT", "value": {
+                        "summary": "fine", "findings": [], "unresolved": [],
+                        "details": { "verdict": "PASS" } } },
+                    { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+                      "arguments": serde_json::json!({ "task_id": named.second_implementer.to_string(),
+                                                       "expected_task_state_version": 2,
+                                                       "status": "COMPLETED" }).to_string() }
+                ]
+            }),
+            answer("done"),
+            answer("judged"),
+        ]
+    })
+    .await;
+    assert!(
+        oath_store::repository::changeset::verifications(
+            &lab.db.reader().unwrap(),
+            named.changeset
+        )
+        .unwrap()
+        .is_empty(),
+        "an implementer's verdict is no verdict"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Created
+    );
+}
+
+// A result is handed on only by the agent whose child it was; a result from
+// another session's child is refused.
+#[tokio::test]
+async fn another_sessions_childs_result_is_not_handed_on() {
+    let (lab, _first, named) = run_naming(
+        |_| {},
+        |named: Named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                answer("made"),
+            ]
+        },
+    )
+    .await;
+    let host = lab.host(&[
+        call(
+            "agents.delegate",
+            serde_json::json!({
+            "profile": "explorer", "objective": "x",
+            "inputs": [{ "kind": "RESULT", "id": named.result.to_string() }] }),
+        ),
+        answer("refused"),
+    ]);
+    let second = host.create_session("elsewhere").await.unwrap();
+    host.prompt(second, "hand it on", Cancellation::new())
+        .await
+        .unwrap();
+    let failures = root_failures(&lab, second);
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("not one of this agent's children's")),
+        "{failures:?}"
+    );
+    assert!(children(&lab, second).is_empty());
 }

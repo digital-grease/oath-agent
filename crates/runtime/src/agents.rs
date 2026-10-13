@@ -454,22 +454,8 @@ impl AgentHost {
         let mode = workspace_mode(profile.epistemic_role);
         let verifier = profile.epistemic_role == EpistemicRole::Verifier;
 
-        // What it is handed: a verifier exactly one change set an ended child
-        // of the caller made for the caller's workspace, still waiting to be
-        // published, and only `HIDDEN` reasoning. Handing a result on, or
-        // anything to another profile, arrives with the rest of what a
-        // delegation hands on.
-        let mut handed = Vec::new();
-        for input in &request.inputs {
-            match input {
-                oath_core::task::ContextInput::Changeset(id) if verifier => handed.push(*id),
-                _ => {
-                    return Err(refused(
-                        "this build hands a child nothing but a verifier's change set",
-                    ));
-                }
-            }
-        }
+        // How much of a handed-on result's reasoning it sees: a verifier only
+        // `HIDDEN`, checked before any record is read.
         let sibling_reasoning = match (verifier, request.sibling_reasoning) {
             (true, None | Some(oath_core::task::SiblingReasoning::Hidden)) => {
                 oath_core::task::SiblingReasoning::Hidden
@@ -481,47 +467,76 @@ impl AgentHost {
             }
             (false, asked) => asked.unwrap_or_default(),
         };
+        if verifier && request.result_schema.is_some() {
+            return Err(refused(
+                "a verifier's result schema is the host's: its verdict and its checks",
+            ));
+        }
+
+        // What it is handed: each a result of one of the caller's ended
+        // children, or a change set one of them made for the caller's
+        // workspace, named once. The caller's own context is never handed on.
+        let ended_child = |agent: Option<AgentInstance>| {
+            agent.is_some_and(|a| {
+                a.lineage.parent_agent_id == Some(caller.id) && a.status.is_terminal()
+            })
+        };
+        let mut handed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for input in &request.inputs {
+            if !seen.insert(*input) {
+                return Err(refused("an input is named twice"));
+            }
+            match input {
+                oath_core::task::ContextInput::Changeset(id) => {
+                    let changeset = oath_store::repository::changeset::get(&reader, *id)?
+                        .ok_or_else(|| refused(format!("there is no change set {id}")))?;
+                    let maker = workspace_repo::get(&reader, changeset.source_workspace_id)?
+                        .and_then(|view| view.owner_agent_id)
+                        .map(|owner| agent_repo::get_agent(&reader, owner))
+                        .transpose()?
+                        .flatten();
+                    if !ended_child(maker) {
+                        return Err(refused(format!(
+                            "change set {id} was not made by one of this agent's ended children"
+                        )));
+                    }
+                    if changeset.target_workspace_id != context.workspace_id {
+                        return Err(refused(format!("change set {id} is for another workspace")));
+                    }
+                    handed.push(changeset);
+                }
+                oath_core::task::ContextInput::Result(id) => {
+                    let result = agent_repo::get_result(&reader, *id)?
+                        .ok_or_else(|| refused(format!("there is no result {id}")))?;
+                    if !ended_child(agent_repo::get_agent(&reader, result.agent_id)?) {
+                        return Err(refused(format!(
+                            "result {id} is not one of this agent's children's"
+                        )));
+                    }
+                }
+            }
+        }
+        // A verifier verifies exactly one change set still waiting to be
+        // published, and may be handed results besides.
         let verified = if verifier {
-            let [changeset_id] = handed[..] else {
+            let [changeset] = &handed[..] else {
                 return Err(refused(
                     "a verifier is delegated with exactly one change set to verify, named \
                      in `inputs` as { \"kind\": \"CHANGESET\", \"id\": ... }",
                 ));
             };
-            let changeset = oath_store::repository::changeset::get(&reader, changeset_id)?
-                .ok_or_else(|| refused(format!("there is no change set {changeset_id}")))?;
-            let made_by = workspace_repo::get(&reader, changeset.source_workspace_id)?
-                .and_then(|view| view.owner_agent_id)
-                .and_then(|owner| agent_repo::get_agent(&reader, owner).ok().flatten());
-            let a_childs = made_by.as_ref().is_some_and(|maker| {
-                maker.lineage.parent_agent_id == Some(caller.id) && maker.status.is_terminal()
-            });
-            if !a_childs {
-                return Err(refused(format!(
-                    "change set {changeset_id} was not made by one of this agent's ended children"
-                )));
-            }
-            if changeset.target_workspace_id != context.workspace_id {
-                return Err(refused(format!(
-                    "change set {changeset_id} is for another workspace"
-                )));
-            }
             if !matches!(
                 changeset.status,
                 oath_core::workspace::ChangeSetStatus::Created
                     | oath_core::workspace::ChangeSetStatus::Reviewed
             ) {
                 return Err(refused(format!(
-                    "change set {changeset_id} is not waiting to be published, so there is \
-                     nothing to verify"
+                    "change set {} is not waiting to be published, so there is nothing to verify",
+                    changeset.id
                 )));
             }
-            if request.result_schema.is_some() {
-                return Err(refused(
-                    "a verifier's result schema is the host's: its verdict and its checks",
-                ));
-            }
-            Some(changeset_id)
+            Some(changeset.id)
         } else {
             None
         };
@@ -2169,13 +2184,34 @@ pub fn render_contract(task: &Task) -> String {
             .collect();
         text.push_str(&format!("artifacts offered: {}\n", names.join(", ")));
     }
-    for changeset in task.context_spec.changesets() {
+    let results: Vec<String> = task
+        .context_spec
+        .results()
+        .map(|id| id.to_string())
+        .collect();
+    if !results.is_empty() {
         text.push_str(&format!(
-            "you verify change set {changeset}: judge whether it does what the objective \
-             requires, from what you run and read, not from what anyone said about it. In your \
-             result's details give a verdict, PASS or FAIL, and each check you made: what you \
-             ran or read, whether it PASSED, FAILED or was NOT_RUN, and what it showed.\n"
+            "results of other agents handed to you, shown as their evidence: {}\n",
+            results.join(", ")
         ));
+    }
+    for changeset in task.context_spec.changesets() {
+        // Only a verifier, whose view is the change set applied, verifies it;
+        // anyone else is shown it as evidence.
+        if task.workspace_spec.mode == WorkspaceMode::Ephemeral {
+            text.push_str(&format!(
+                "you verify change set {changeset}: judge whether it does what the objective \
+                 requires, from what you run and read, not from what anyone said about it. In \
+                 your result's details give a verdict, PASS or FAIL, and each check you made: \
+                 what you ran or read, whether it PASSED, FAILED or was NOT_RUN, and what it \
+                 showed.\n"
+            ));
+        } else {
+            text.push_str(&format!(
+                "change set {changeset} is handed to you as evidence: its files and diff are \
+                 shown below; it is not applied in your workspace.\n"
+            ));
+        }
     }
     text.push_str(
         "When you are done, give your result as structured output, and in the same answer mark \
