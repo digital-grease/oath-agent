@@ -27,9 +27,11 @@ workspaces and writes its policy, as the user the socket says they are. It
 keeps state in a persistent Python kernel, remembers what a person tells it and
 what it learns, within the scope each applies to, and works in a context
 compiled for each call: bounded, explained, and compacted as a session grows,
-with nothing lost that the ledger holds. It can hand a typed task to a
-read-only child agent, with less authority and a share of its budget, and
-consume the structured result the child returns.
+with nothing lost that the ledger holds. It hands typed tasks to child agents,
+with less authority and a share of its budget, several at once: a child that
+writes does so in its own overlay, and what it changed reaches the workspace
+only as a change set a verifier child has passed and a person has approved
+publishing.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check —
@@ -98,6 +100,20 @@ What works today:
   is checked against the ledger. Cancelling the parent cancels the child, a
   child its host stopped running is recorded as lost, and a person inspects
   or cancels a child with `oath agent show` and `cancel`;
+- write-isolated children and orchestration: an `implementer` child writes,
+  builds and tests in its own overlay, with what writes or runs delegated over
+  that view alone, and hands back a change set, Git-ignored build output left
+  out; a `verifier` child checks it in an ephemeral copy of the workspace with
+  it applied and gives a verdict, its pass pinned to the workspace as it
+  verified it. `changeset.publish`, or a person's `oath changeset publish`,
+  publishes only a change set a verifier passed onto the workspace it passed
+  it for, after the person approves, through directory handles under a lock
+  per workspace. Up to three children run at once, the rest queued, sharing
+  what their parent's turn has left; a delegation hands its ended children's
+  results and change sets on, showing as much of a sibling's reasoning as it
+  asks and a verifier none; a parent and its children message each other, a
+  child's question waking its parent while its siblings pause; and a join
+  over many children shows each in a line;
 - working memory: each agent keeps tentative, private notes with
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
