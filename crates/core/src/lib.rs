@@ -50,6 +50,7 @@ pub mod operation;
 pub mod principal;
 pub mod process;
 pub mod sandbox;
+pub mod secret;
 pub mod sensitivity;
 pub mod session;
 pub mod task;

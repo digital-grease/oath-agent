@@ -1880,6 +1880,7 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1905,6 +1906,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "keyring-core",
  "oath-core",
  "oath-store",
  "rustix",
@@ -1914,6 +1916,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "zbus-secret-service-keyring-store",
 ]
 
 [[package]]
@@ -1949,7 +1952,6 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "jsonschema",
- "keyring-core",
  "oath-core",
  "rustls",
  "serde",
@@ -1959,8 +1961,6 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tracing",
- "zbus-secret-service-keyring-store",
- "zeroize",
 ]
 
 [[package]]

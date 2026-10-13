@@ -2132,7 +2132,7 @@ pub fn embedder_for(
 ) -> RuntimeResult<Arc<dyn oath_inference::embedding::Embedder>> {
     crate::session::build_embedder(
         source,
-        Arc::new(oath_inference::credential::HostCredentialResolver::system()),
+        Arc::new(oath_execution::credential::HostCredentialResolver::system()),
     )
 }
 

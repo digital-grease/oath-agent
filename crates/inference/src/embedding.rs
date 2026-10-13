@@ -541,13 +541,14 @@ impl Embedder for EndpointEmbedder {
             )];
             if let Some((binding, resolver)) = &self.credential {
                 // Resolved at the call, held for it alone.
-                let secret = resolver
-                    .resolve(binding)
+                let secret = binding
+                    .resolve(resolver.as_ref())
                     .map_err(|e| EmbedError::Source(e.to_string()))?;
-                let value = http::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
-                    .map_err(|_| {
-                        EmbedError::Source("the credential is not a header value".to_owned())
-                    })?;
+                let value =
+                    http::HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
+                        .map_err(|_| {
+                            EmbedError::Source("the credential is not a header value".to_owned())
+                        })?;
                 headers.push((http::header::AUTHORIZATION, value));
             }
             let (transport, url, count) =
@@ -677,7 +678,8 @@ mod tests {
     impl CredentialResolver for Key {
         fn resolve(
             &self,
-            _binding: &CredentialBinding,
+            _name: &str,
+            _sources: &[crate::credential::CredentialSource],
         ) -> Result<crate::credential::Secret, crate::credential::CredentialError> {
             Ok(crate::credential::Secret::new("test-key".to_owned()))
         }

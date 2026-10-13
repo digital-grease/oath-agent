@@ -68,6 +68,7 @@ pub mod authority;
 pub mod background;
 pub mod broker;
 pub mod capability;
+pub mod credential;
 pub mod delegation;
 mod denial;
 pub mod error;

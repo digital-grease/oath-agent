@@ -1831,7 +1831,7 @@ impl InProcessSessionRuntime {
             artifacts,
             clock,
             config,
-            Arc::new(oath_inference::credential::HostCredentialResolver::system()),
+            Arc::new(oath_execution::credential::HostCredentialResolver::system()),
         )
     }
 

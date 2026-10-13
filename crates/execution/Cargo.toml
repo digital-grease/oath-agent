@@ -17,11 +17,14 @@ oath-store = { workspace = true }
 
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+# The host's credential resolver: the Secret Service keyring.
+keyring-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }

@@ -234,10 +234,11 @@ impl AnthropicAdapter {
 
     fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
         let secret = self
-            .resolver
-            .resolve(&self.deployment.binding)
+            .deployment
+            .binding
+            .resolve(self.resolver.as_ref())
             .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?;
-        let mut key = HeaderValue::from_str(secret.expose()).map_err(|_| {
+        let mut key = HeaderValue::from_str(secret.expose_to_send()).map_err(|_| {
             ProviderError::new(
                 ErrorClass::Authentication,
                 format!(

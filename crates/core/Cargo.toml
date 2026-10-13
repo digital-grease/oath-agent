@@ -25,4 +25,6 @@ schemars = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
+# `secret::Secret` wipes its memory when dropped.
+zeroize = { workspace = true }
 

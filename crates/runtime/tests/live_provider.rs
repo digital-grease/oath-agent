@@ -19,7 +19,9 @@ use oath_core::inference::{Modality, ModelConstraints, ReasoningIntensity};
 use oath_core::session::LoopOutcome;
 use oath_core::time::{FixedClock, Timestamp};
 use oath_inference::anthropic::{AnthropicDeployment, DEFAULT_ENDPOINT};
-use oath_inference::credential::{CredentialBinding, CredentialError, CredentialResolver, Secret};
+use oath_inference::credential::{
+    CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
+};
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
     tool_capabilities,
@@ -39,7 +41,7 @@ struct CountingResolver {
 }
 
 impl CredentialResolver for CountingResolver {
-    fn resolve(&self, _: &CredentialBinding) -> Result<Secret, CredentialError> {
+    fn resolve(&self, _: &str, _: &[CredentialSource]) -> Result<Secret, CredentialError> {
         *self.asked.lock().unwrap() += 1;
         Ok(Secret::new(KEY.to_owned()))
     }
@@ -269,10 +271,14 @@ async fn a_credential_that_cannot_be_resolved_fails_the_turn_and_sends_nothing()
     #[derive(Debug)]
     struct Nothing;
     impl CredentialResolver for Nothing {
-        fn resolve(&self, binding: &CredentialBinding) -> Result<Secret, CredentialError> {
+        fn resolve(
+            &self,
+            name: &str,
+            sources: &[CredentialSource],
+        ) -> Result<Secret, CredentialError> {
             Err(CredentialError::NotFound {
-                binding: binding.name.clone(),
-                sources: binding.sources.len(),
+                binding: name.to_owned(),
+                sources: sources.len(),
             })
         }
     }

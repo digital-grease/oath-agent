@@ -19,7 +19,7 @@ use oath_inference::contract::{
     InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
 };
 use oath_inference::credential::{
-    CredentialBinding, Environment, HostCredentialResolver, Keyring, Secret,
+    CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
 };
 use oath_inference::error::ErrorClass;
 use oath_inference::http::HyperTransport;
@@ -141,24 +141,27 @@ impl Server {
     }
 }
 
-#[derive(Debug)]
-struct NoKeyring;
-
-impl Keyring for NoKeyring {
-    fn get(&self, _: &str, _: &str) -> Result<Option<Secret>, String> {
-        Ok(None)
-    }
-}
-
+/// The process environment as these tests see it: one variable, read
+/// through the binding's sources in order, as the host's resolver reads them.
+/// The host's resolver itself, keyring first, is `oath-execution`'s and is
+/// tested there.
 #[derive(Debug)]
 struct Env(Option<&'static str>);
 
-impl Environment for Env {
-    fn get(&self, variable: &str) -> Option<Secret> {
-        (variable == "ANTHROPIC_API_KEY")
-            .then_some(self.0)
-            .flatten()
-            .map(|v| Secret::new(v.to_owned()))
+impl CredentialResolver for Env {
+    fn resolve(&self, name: &str, sources: &[CredentialSource]) -> Result<Secret, CredentialError> {
+        for source in sources {
+            if let CredentialSource::Environment { variable } = source
+                && variable == "ANTHROPIC_API_KEY"
+                && let Some(value) = self.0
+            {
+                return Ok(Secret::new(value.to_owned()));
+            }
+        }
+        Err(CredentialError::NotFound {
+            binding: name.to_owned(),
+            sources: sources.len(),
+        })
     }
 }
 
@@ -187,10 +190,7 @@ fn adapter_at(url: &str, key: Option<&'static str>) -> AnthropicAdapter {
             ),
             timeout: Duration::from_secs(10),
         },
-        Arc::new(HostCredentialResolver::new(
-            Arc::new(NoKeyring),
-            Arc::new(Env(key)),
-        )),
+        Arc::new(Env(key)),
         Arc::new(HyperTransport::new().unwrap()),
     )
 }
@@ -382,11 +382,8 @@ async fn a_request_the_deployment_cannot_carry_never_reads_the_credential() {
     // is checked first, so an unsupported schema costs no credential read.
     #[derive(Debug, Default)]
     struct Counting(std::sync::atomic::AtomicU32);
-    impl oath_inference::credential::CredentialResolver for Counting {
-        fn resolve(
-            &self,
-            _: &CredentialBinding,
-        ) -> Result<Secret, oath_inference::credential::CredentialError> {
+    impl CredentialResolver for Counting {
+        fn resolve(&self, _: &str, _: &[CredentialSource]) -> Result<Secret, CredentialError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Secret::new(KEY.to_owned()))
         }
@@ -681,7 +678,13 @@ async fn live_the_provider_answers() {
             ),
             timeout: Duration::from_secs(120),
         },
-        Arc::new(HostCredentialResolver::system()),
+        // The environment only: the keyring path is the runtime's live test,
+        // which uses the host's resolver.
+        Arc::new(Env(Some(Box::leak(
+            std::env::var("ANTHROPIC_API_KEY")
+                .expect("set ANTHROPIC_API_KEY to run the live test")
+                .into_boxed_str(),
+        )))),
         Arc::new(HyperTransport::new().unwrap()),
     );
     let result = adapter
