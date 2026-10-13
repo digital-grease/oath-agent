@@ -16,10 +16,19 @@ oath-core = { workspace = true }
 oath-execution = { workspace = true }
 oath-store = { workspace = true }
 
+async-trait = { workspace = true }
 blake3 = { workspace = true }
+# The MCP gateway's HTTP client: the provider adapters' stack.
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 
@@ -27,4 +36,5 @@ tracing = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = { workspace = true }

@@ -1923,15 +1923,23 @@ dependencies = [
 name = "oath-extensions"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "blake3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "oath-core",
  "oath-execution",
  "oath-store",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
+ "tokio",
  "toml",
  "tracing",
 ]
