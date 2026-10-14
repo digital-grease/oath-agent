@@ -63,6 +63,9 @@ pub struct HostAuthority {
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     reload: Option<(PathBuf, PolicyDirectories)>,
+    /// The host's extensions, found again for the root when its trust
+    /// changes.
+    extensions: Option<crate::extensions::ExtensionHost>,
 }
 
 impl HostAuthority {
@@ -74,6 +77,7 @@ impl HostAuthority {
             writer,
             clock,
             reload: None,
+            extensions: None,
         }
     }
 
@@ -84,6 +88,15 @@ impl HostAuthority {
         if directories != PolicyDirectories::none() {
             self.reload = Some((workspace_root, directories));
         }
+        self
+    }
+
+    /// Find `extensions` again for the root when its trust changes, before
+    /// its policy files are read again: a rule may name an integration only
+    /// the new trust lets take part.
+    #[must_use]
+    pub fn reloading_extensions(mut self, extensions: crate::extensions::ExtensionHost) -> Self {
+        self.extensions = Some(extensions);
         self
     }
 
@@ -340,6 +353,12 @@ impl HostAuthority {
             root_dir,
             None,
         )?;
+        if let Some(extensions) = &self.extensions {
+            let project = crate::extensions::project_root(&self.db, self.clock.as_ref(), &root)?;
+            for notice in extensions.reload(project.as_ref())? {
+                tracing::warn!(%notice, "an extension was not loaded");
+            }
+        }
         crate::policy_files::load(
             &self.db,
             &self.writer,

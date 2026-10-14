@@ -109,6 +109,10 @@ pub struct ToolOutcome {
     /// The messages the call showed whole, read once it completes: a join's
     /// that ended it early.
     pub read_messages: Vec<oath_core::ids::AgentMessageId>,
+    /// What the call changed in current state, committed with its
+    /// `operation.completed` and only if it completed: a selection of a tool
+    /// has no event of its own, and is the operation's record.
+    pub state: Vec<oath_store::StateMutation>,
 }
 
 impl ToolOutcome {
@@ -174,6 +178,12 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::agents::AgentsCapability>,
         crate::agents::AgentHost,
     )>,
+    /// The catalog's and skills' authority, and the host's extensions, for
+    /// the root agent.
+    extensions: Option<(
+        Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        crate::extensions::ExtensionHost,
+    )>,
     /// Messaging's authority and its host, when this agent has a parent or
     /// may have children.
     messages: Option<(
@@ -200,6 +210,7 @@ impl ToolCatalog {
             notes: None,
             agents: None,
             messages: None,
+            extensions: None,
             child: None,
             overlay: None,
         }
@@ -520,6 +531,25 @@ impl ToolCatalog {
     ) -> Self {
         self.history = Some((capability, history));
         self
+    }
+
+    /// The same catalogue, with `integrations.search_tools` and
+    /// `skills.activate`, authorized by `capability` over `host`'s
+    /// extensions.
+    #[must_use]
+    pub fn with_extensions(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        host: crate::extensions::ExtensionHost,
+    ) -> Self {
+        self.extensions = Some((capability, host));
+        self
+    }
+
+    /// The host's extensions, when this catalogue offers them.
+    #[must_use]
+    pub fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
+        self.extensions.as_ref().map(|(_, host)| host)
     }
 
     /// Whether this catalogue offers the `history.*` tools.
@@ -1178,6 +1208,27 @@ impl ToolCatalog {
                     }),
                 }
             }
+            "integrations.search_tools" | "skills.activate" => {
+                match (
+                    &self.extensions,
+                    crate::extensions::ExtensionToolRequest::parse(&call.name, &call.arguments),
+                ) {
+                    (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
+                        let authorization = match request {
+                            crate::extensions::ExtensionToolRequest::Search { .. } => {
+                                capability.authorize_catalog_read(context)?
+                            }
+                            crate::extensions::ExtensionToolRequest::Activate { .. } => {
+                                capability.authorize_skill_read(context)?
+                            }
+                        };
+                        Ok((authorization, PreparedRequest::Extension(request)))
+                    }),
+                    _ => Err(CapabilityError::UnsupportedOperation {
+                        detail: format!("`{}` is not a tool this host offers", call.name),
+                    }),
+                }
+            }
             name if name.starts_with("memory.") => {
                 match (
                     &self.memory,
@@ -1244,6 +1295,7 @@ impl ToolCatalog {
                 error_kind: None,
                 sources: success.sources,
                 read_messages: success.read_messages,
+                state: success.state,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1433,6 +1485,7 @@ impl ToolCatalog {
                     value: None,
                     sources: Vec::new(),
                     read_messages: Vec::new(),
+                    state: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -1452,6 +1505,7 @@ impl ToolCatalog {
                     value: None,
                     sources: Vec::new(),
                     read_messages: Vec::new(),
+                    state: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -1544,6 +1598,14 @@ impl ToolCatalog {
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to cancel".to_owned(),
+                }),
+            },
+            PreparedRequest::Extension(request) => match &self.extensions {
+                Some((_, host)) => host
+                    .run_tool(&authorization, &request)
+                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host offers no extensions".to_owned(),
                 }),
             },
             PreparedRequest::History(request) => match &self.history {
@@ -1639,6 +1701,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 value: Some(value),
                 sources: Vec::new(),
                 read_messages: Vec::new(),
+                state: Vec::new(),
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -1649,6 +1712,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             artifacts: report.artifacts,
             sources: Vec::new(),
             read_messages: Vec::new(),
+            state: Vec::new(),
         },
     }
 }
@@ -1784,6 +1848,7 @@ enum PreparedRequest {
     Python(PythonRequest),
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
+    Extension(crate::extensions::ExtensionToolRequest),
     Delegate(Box<crate::agents::DelegateRequest>),
     /// `agents.join`: the children it waits for, and the messages that end
     /// it early, none for the host's own join at a turn's end.
@@ -1847,6 +1912,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         error_kind: Some(error.sdk_kind()),
         sources: Vec::new(),
         read_messages: Vec::new(),
+        state: Vec::new(),
     }
 }
 
@@ -1856,6 +1922,7 @@ struct Success {
     value: Option<serde_json::Value>,
     sources: Vec<oath_core::context::SourceFile>,
     read_messages: Vec<oath_core::ids::AgentMessageId>,
+    state: Vec<oath_store::StateMutation>,
 }
 
 impl Success {
@@ -1866,6 +1933,7 @@ impl Success {
             value: None,
             sources: Vec::new(),
             read_messages: Vec::new(),
+            state: Vec::new(),
         }
     }
 
@@ -1920,10 +1988,26 @@ const fn outcome_status(error: &CapabilityError) -> OperationStatus {
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A read has no side effect at all.
-        "inspect.file" | "inspect.search" | "artifact.read" | "artifact.search" | "agents.join"
-        | "process.read" | "process.status" | "memory.search" | "memory.get" | "memory.related"
-        | "memory.history" | "memory.as_of" | "memory.why" | "history.search" | "history.read"
-        | "history.event" => RecoveryStrategy::SafeRetry,
+        "inspect.file"
+        | "inspect.search"
+        | "artifact.read"
+        | "artifact.search"
+        | "agents.join"
+        | "process.read"
+        | "process.status"
+        | "memory.search"
+        | "memory.get"
+        | "memory.related"
+        | "memory.history"
+        | "memory.as_of"
+        | "memory.why"
+        | "history.search"
+        | "history.read"
+        | "history.event"
+        | "integrations.search_tools" => RecoveryStrategy::SafeRetry,
+        // Taking up a skill records its activation once: done again, it
+        // finds the activation and records nothing.
+        "skills.activate" => RecoveryStrategy::SafeRetry,
         // Ending a child is settled by reading the agent registry: a child
         // with a result has ended, and cancelling it again changes nothing.
         "agents.cancel" => RecoveryStrategy::ReconcileAgentRegistry,

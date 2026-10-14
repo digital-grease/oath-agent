@@ -298,6 +298,8 @@ fn role_label(role: SemanticRole) -> &'static str {
         SemanticRole::Transcript => "transcript",
         SemanticRole::AgentResult => "agent_result",
         SemanticRole::WorkingMemory => "working_memory",
+        // A third party's words, labelled as what they are.
+        SemanticRole::ExtensionCatalog => "extension_catalog",
         // A role added after this renderer still reaches the user message and
         // never the system content, which only the two roles above can.
         _ => "context",

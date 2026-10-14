@@ -442,6 +442,11 @@ pub struct InProcessSessionRuntime {
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
+    /// The host's skills and integrations, when it reads any.
+    extensions: Option<crate::extensions::ExtensionHost>,
+    /// What finding them refused or warned about, for the person running the
+    /// host.
+    extension_notices: Vec<String>,
     /// The children running in this process, each with what a person's
     /// `agent.cancel` raises to stop it alone.
     running_children: RunningChildren,
@@ -1857,19 +1862,46 @@ impl InProcessSessionRuntime {
         // is already decided under them. A broken one refuses to build the
         // runtime, and so the host refuses to start.
         let mut policy_warnings = Vec::new();
-        if config.policy_directories != crate::policy_files::PolicyDirectories::none() {
-            let root = oath_execution::isolation::open_root(
+        let reads_policy =
+            config.policy_directories != crate::policy_files::PolicyDirectories::none();
+        let reads_extensions =
+            config.extension_directories != oath_extensions::ExtensionDirectories::none();
+        let root = if reads_policy || reads_extensions {
+            Some(oath_execution::isolation::open_root(
                 &db,
                 &writer,
                 clock.as_ref(),
                 workspace_root.path(),
                 None,
+            )?)
+        } else {
+            None
+        };
+        // Extensions are found and recorded before policy files are read, so
+        // a rule naming an integration resolves to the one found now.
+        let mut extensions = None;
+        let mut extension_notices = Vec::new();
+        if reads_extensions {
+            let project = match &root {
+                Some(root) => crate::extensions::project_root(&db, clock.as_ref(), root)?,
+                None => None,
+            };
+            let (host, notices) = crate::extensions::ExtensionHost::load(
+                Arc::clone(&db),
+                Arc::clone(&writer),
+                Arc::clone(&clock),
+                config.extension_directories.clone(),
+                project.as_ref(),
             )?;
+            extensions = Some(host);
+            extension_notices = notices;
+        }
+        if let (true, Some(root)) = (reads_policy, &root) {
             policy_warnings = crate::policy_files::load(
                 &db,
                 &writer,
                 clock.as_ref(),
-                &root,
+                root,
                 &config.policy_directories,
             )?
             .warnings;
@@ -1961,6 +1993,8 @@ impl InProcessSessionRuntime {
             workspaces,
             config,
             policy_warnings,
+            extensions,
+            extension_notices,
             running_children: RunningChildren::default(),
             model_slots,
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2114,6 +2148,21 @@ impl InProcessSessionRuntime {
     #[must_use]
     pub fn policy_warnings(&self) -> &[String] {
         &self.policy_warnings
+    }
+
+    /// The host's extensions, when it reads any: shared, so finding them
+    /// again on a trust change reaches every catalogue built after.
+    #[must_use]
+    pub fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
+        self.extensions.as_ref()
+    }
+
+    /// What finding the host's extensions refused or warned about, for the
+    /// person running it: each names the extension and why, never quoting
+    /// what it says.
+    #[must_use]
+    pub fn extension_notices(&self) -> &[String] {
+        &self.extension_notices
     }
 
     /// This runtime, launching processes through `backend` instead.
@@ -2496,7 +2545,25 @@ impl InProcessSessionRuntime {
     /// store, so it is given none to hold.
     fn catalog_for(&self, identity: &SessionIdentity) -> RuntimeResult<ToolCatalog> {
         self.root_grants(identity)?;
-        Ok(self.catalog_rooted(self.workspace_root.clone(), true))
+        let catalog = self.catalog_rooted(self.workspace_root.clone(), true);
+        // The root agent alone meets the host's extensions in this milestone.
+        Ok(match &self.extensions {
+            Some(extensions) => catalog.with_extensions(
+                Arc::new(
+                    oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
+                        PolicyBroker::new(
+                            Arc::clone(&self.db),
+                            Arc::clone(&self.writer),
+                            Arc::clone(&self.clock),
+                            Vec::new(),
+                            SupportedCapabilities::this_build(),
+                        ),
+                    )),
+                ),
+                extensions.clone(),
+            ),
+            None => catalog,
+        })
     }
 
     /// The ledger reader this runtime uses.

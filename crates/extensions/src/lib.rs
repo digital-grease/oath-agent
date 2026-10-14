@@ -38,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalog;
 pub mod credentials;
 pub mod discovery;
 pub mod frontmatter;

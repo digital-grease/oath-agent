@@ -271,11 +271,14 @@ impl Daemon {
         // that waits on it resumes with a structured failure. Before the
         // resumptions `resume_what_waited` starts.
         runtime.recover_children()?;
-        let authority =
+        let mut authority =
             HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
                 config.runtime.workspace_root.clone(),
                 config.runtime.policy_directories.clone(),
             );
+        if let Some(extensions) = runtime.extensions() {
+            authority = authority.reloading_extensions(extensions.clone());
+        }
         let daemon = Self::assemble(
             db,
             writer,

@@ -1994,6 +1994,7 @@ dependencies = [
  "oath-cognition",
  "oath-core",
  "oath-execution",
+ "oath-extensions",
  "oath-inference",
  "oath-store",
  "oath-telemetry",

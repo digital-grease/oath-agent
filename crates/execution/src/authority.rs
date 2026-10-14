@@ -133,6 +133,11 @@ impl SupportedCapabilities {
         )
     }
 
+    /// Every capability this build enforces, in order.
+    pub fn capabilities(&self) -> impl Iterator<Item = &Capability> {
+        self.0.iter()
+    }
+
     /// Whether `capability` can be enforced.
     #[must_use]
     pub fn contains(&self, capability: &Capability) -> bool {

@@ -1,0 +1,98 @@
+//! The catalog's and declarative skills' authority.
+//!
+//! `integration.catalog.read` lets an agent search the catalog and select a
+//! tool; `integration.skill.read` lets it take up a declarative skill and
+//! load its files. Both are scoped to the session's workspace, as every root
+//! grant is. Calling a selected MCP tool is `integration.mcp.read` or
+//! `integration.mcp.write`, decided per integration and tool where the call
+//! is made; invoking an executable skill is `integration.skill.invoke`.
+
+use std::sync::Arc;
+
+use oath_core::capability::Capability;
+
+use super::{Authorization, CapabilityContext};
+use crate::broker::CapabilityBroker;
+use crate::error::CapabilityResult;
+
+/// The capability that searches the catalog and selects from it.
+#[must_use]
+pub fn catalog_read_capability() -> Capability {
+    "integration.catalog.read"
+        .parse()
+        .expect("integration.catalog.read is a valid capability")
+}
+
+/// The capability that takes up a declarative skill.
+#[must_use]
+pub fn skill_read_capability() -> Capability {
+    "integration.skill.read"
+        .parse()
+        .expect("integration.skill.read is a valid capability")
+}
+
+/// Deciding the catalog's and skills' authority, behind the broker.
+pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
+    /// Authorize searching the catalog or selecting a tool from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_catalog_read(
+        &self,
+        context: &CapabilityContext,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Authorize taking up a declarative skill or loading one of its files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+}
+
+/// Refuse unless `authorization` covers the catalog: what the runtime checks
+/// again before it searches or selects for an agent.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_catalog_read(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[catalog_read_capability()])
+}
+
+/// Refuse unless `authorization` covers taking up a skill.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_skill_read(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[skill_read_capability()])
+}
+
+/// The broker's decision, and nothing else: the catalog is the runtime's.
+#[derive(Debug)]
+pub struct BrokeredIntegration {
+    broker: Arc<dyn CapabilityBroker>,
+}
+
+impl BrokeredIntegration {
+    /// Deciding through `broker`.
+    #[must_use]
+    pub fn new(broker: Arc<dyn CapabilityBroker>) -> Self {
+        Self { broker }
+    }
+}
+
+impl IntegrationCapability for BrokeredIntegration {
+    fn authorize_catalog_read(
+        &self,
+        context: &CapabilityContext,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[catalog_read_capability()])
+    }
+
+    fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[skill_read_capability()])
+    }
+}

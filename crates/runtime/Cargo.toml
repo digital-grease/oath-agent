@@ -18,6 +18,7 @@ oath-store = { workspace = true }
 oath-cognition = { workspace = true }
 oath-inference = { workspace = true }
 oath-execution = { workspace = true }
+oath-extensions = { workspace = true }
 oath-telemetry = { workspace = true }
 
 async-trait = { workspace = true }

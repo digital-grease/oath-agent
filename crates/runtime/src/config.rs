@@ -89,6 +89,9 @@ pub struct RuntimeConfig {
     /// nothing from the machine it runs on; the hosts that serve a person ask
     /// for [`crate::policy_files::PolicyDirectories::host`].
     pub policy_directories: crate::policy_files::PolicyDirectories,
+    /// Where skills, integrations and credential bindings are read. None by
+    /// default, for the same reason as the policy directories.
+    pub extension_directories: oath_extensions::ExtensionDirectories,
     /// Where the managed Python runtime is provisioned, the host's data
     /// directory. `None` for a runtime that runs no Python: a `python.execute`
     /// then fails, saying so.
@@ -143,6 +146,7 @@ impl RuntimeConfig {
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
+            extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
             state_dir: None,
             embedding: None,
@@ -185,6 +189,17 @@ impl RuntimeConfig {
         directories: crate::policy_files::PolicyDirectories,
     ) -> Self {
         self.policy_directories = directories;
+        self
+    }
+
+    /// Read skills, integrations and credential bindings from `directories`
+    /// when the runtime is built.
+    #[must_use]
+    pub fn with_extension_directories(
+        mut self,
+        directories: oath_extensions::ExtensionDirectories,
+    ) -> Self {
+        self.extension_directories = directories;
         self
     }
 

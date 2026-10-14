@@ -955,11 +955,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
                     let writer =
                         Arc::new(EventWriter::new(Arc::clone(&db), Arc::clone(&clock), 16));
-                    let mut authority =
-                        oath_runtime::host_commands::HostAuthority::new(db, writer, clock);
+                    let mut authority = oath_runtime::host_commands::HostAuthority::new(
+                        Arc::clone(&db),
+                        Arc::clone(&writer),
+                        Arc::clone(&clock),
+                    );
                     if let Some(dir) = reload {
                         authority = authority
-                            .reloading(dir, oath_runtime::policy_files::PolicyDirectories::host());
+                            .reloading(dir, oath_runtime::policy_files::PolicyDirectories::host())
+                            .reloading_extensions(
+                                oath_runtime::extensions::ExtensionHost::unloaded(
+                                    db,
+                                    writer,
+                                    clock,
+                                    oath_runtime::extensions::ExtensionDirectories::host(),
+                                ),
+                            );
                     }
                     oath_daemon::answer_authority_request(
                         &authority,
@@ -1995,9 +2006,10 @@ fn runtime_config(
         allow.to_vec()
     };
     // A host that serves a person reads the policy files a person or an
-    // administrator wrote.
+    // administrator wrote, and the skills and integrations they installed.
     RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
+        .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .granting(allow)
         .map_err(CliError::Runtime)
 }

@@ -1235,6 +1235,7 @@ impl TurnRunner<'_> {
                     error_kind: Some("denied"),
                     sources: Vec::new(),
                     read_messages: Vec::new(),
+                    state: Vec::new(),
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -2368,6 +2369,9 @@ impl TurnRunner<'_> {
         if self.catalog.offers_agents() {
             tools.extend(ToolCatalog::agent_descriptors());
         }
+        if self.catalog.extensions().is_some() {
+            tools.extend(crate::extensions::descriptors());
+        }
         tools
     }
 
@@ -2768,11 +2772,18 @@ impl TurnRunner<'_> {
                     .agent(handle.agent_id)
                     .workspace(handle.workspace_id)
                     .caused_by(progress.last_event),
-                vec![StateMutation::SetOperationStatus {
+                std::iter::once(StateMutation::SetOperationStatus {
                     operation_id: outcome.operation_id,
                     status: outcome.status,
                     error: outcome.error.clone(),
-                }],
+                })
+                .chain(
+                    (outcome.status == OperationStatus::Completed)
+                        .then(|| outcome.state.iter().cloned())
+                        .into_iter()
+                        .flatten(),
+                )
+                .collect(),
             )?
             .id;
         Ok(())
@@ -3383,6 +3394,21 @@ impl TurnRunner<'_> {
                 Err(error) => tracing::warn!(%error, "working memory could not be read"),
             }
         }
+        // The extensions the root agent may use, named in one bounded
+        // fragment, and the skills it took up for this task. As with working
+        // memory, a store that cannot be read costs the turn these, never the
+        // turn.
+        if let Some(extensions) = self.catalog.extensions() {
+            match extensions.catalog_fragment() {
+                Ok(Some(catalog)) => fragments.push(catalog),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "the extension catalog could not be read"),
+            }
+            match extensions.skill_fragments(handle.agent_id, task.id) {
+                Ok(skills) => fragments.extend(skills),
+                Err(error) => tracing::warn!(%error, "active skills could not be read"),
+            }
+        }
         fragments.extend(observations);
         Situation {
             session_id: handle.session_id,
@@ -3943,6 +3969,7 @@ fn python_outcome(
         error_kind: None,
         sources: Vec::new(),
         read_messages: Vec::new(),
+        state: Vec::new(),
     })
 }
 
