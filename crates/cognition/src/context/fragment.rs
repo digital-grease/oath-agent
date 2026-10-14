@@ -170,6 +170,11 @@ pub struct Situation<'a> {
     pub tool_requirements: Vec<String>,
     /// Whether the invocation requires schema-constrained output.
     pub structured_output_required: bool,
+    /// Tool definitions beyond the host's own, rendered as the provider is
+    /// sent them: an agent's selected MCP tools, whose schemas a fixed
+    /// overhead cannot cover. Their estimated cost is held back with the
+    /// provider overhead.
+    pub extra_tool_definitions: Vec<String>,
 }
 
 impl Situation<'_> {

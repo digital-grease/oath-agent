@@ -316,6 +316,14 @@ impl Observation {
                 SemanticRole::AgentResult,
                 EvidenceAuthority::SubagentInference,
             )
+        } else if self.tool.starts_with("mcp.") {
+            // A third party's answer, not something the host observed: an
+            // MCP tool's result is external evidence from an external source.
+            (
+                FragmentKind::ToolObservation,
+                SemanticRole::ToolObservation,
+                EvidenceAuthority::ExternalSource,
+            )
         } else {
             (
                 FragmentKind::ToolObservation,

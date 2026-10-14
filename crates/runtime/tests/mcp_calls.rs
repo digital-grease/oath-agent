@@ -1,0 +1,487 @@
+//! MCP tools called end to end, against a remote server scripted on this
+//! machine: a search connects and lists the catalog, a selected tool is offered
+//! and called, every call is asked about first, the credential reaches the
+//! server only through the gateway, and the result is external evidence with
+//! its media kept as an artifact.
+
+use std::sync::{Arc, Mutex};
+
+use oath_core::authority::EvidenceAuthority;
+use oath_core::capability::{ApprovalResolution, GrantSubject};
+use oath_core::event::{ContentRef, DomainEvent, EventEnvelope};
+use oath_core::ids::SessionId;
+use oath_core::inference::CredentialSource;
+use oath_core::operation::RecoveryStrategy;
+use oath_core::principal::LOCAL_USER;
+use oath_core::secret::{CredentialError, CredentialResolver, Secret};
+use oath_core::session::LoopOutcome;
+use oath_core::time::{Clock, FixedClock, Timestamp};
+use oath_execution::ApprovalDesk;
+use oath_extensions::ExtensionDirectories;
+use oath_runtime::{
+    Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
+};
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::{approval, operation, session};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// The material the scripted resolver hands out: the binding's name, so a
+/// test sees which binding reached the server.
+#[derive(Debug)]
+struct Named;
+
+impl CredentialResolver for Named {
+    fn resolve(&self, name: &str, sources: &[CredentialSource]) -> Result<Secret, CredentialError> {
+        assert!(!sources.is_empty(), "a stored binding names its sources");
+        Ok(Secret::new(format!("{}{name}", "tok-")))
+    }
+}
+
+/// What the server was sent: each request's method and its authorization.
+type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// A remote MCP server on a loopback port: `get_issue` reads, `close_issue`
+/// writes; a call answers with text and an image.
+async fn server() -> (u16, Seen) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 256 * 1024];
+                let mut read = 0;
+                let (head, body) = loop {
+                    let Ok(n) = stream.read(&mut buffer[read..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    read += n;
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let length: usize = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if read >= split + 4 + length {
+                            break (
+                                text[..split].to_owned(),
+                                text[split + 4..split + 4 + length].to_owned(),
+                            );
+                        }
+                    }
+                };
+                let authorization = head.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("authorization:")
+                        .then(|| l["authorization:".len()..].trim().to_owned())
+                });
+                let message: Value = serde_json::from_str(&body).unwrap();
+                let method = message["method"].as_str().unwrap_or("").to_owned();
+                record.lock().unwrap().push((method.clone(), authorization));
+                let answer = |result: Value| json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+                let reply = match method.as_str() {
+                    "initialize" => Some(answer(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "tracker", "version": "1", "title": "Issue tracker"},
+                    }))),
+                    "tools/list" => Some(answer(json!({"tools": [
+                        {"name": "get_issue", "description": "Read an issue by id.",
+                         "inputSchema": {"type": "object", "required": ["id"],
+                                         "properties": {"id": {"type": "integer"}}}},
+                        {"name": "close_issue", "description": "Close an issue by id.",
+                         "inputSchema": {"type": "object", "required": ["id"],
+                                         "properties": {"id": {"type": "integer"}}}},
+                    ]}))),
+                    "tools/call" => {
+                        let id = &message["params"]["arguments"]["id"];
+                        Some(answer(json!({"content": [
+                            {"type": "text", "text": format!("issue {id} is open")},
+                            {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+                        ]})))
+                    }
+                    _ => None,
+                };
+                let (status, body) = match reply {
+                    Some(reply) => ("200 OK", reply.to_string()),
+                    None => ("202 Accepted", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: s-1\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+struct Lab {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<FixedClock>,
+}
+
+impl Lab {
+    fn new(port: u16) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(config.join("integrations")).unwrap();
+        std::fs::write(
+            config.join("integrations/tracker.toml"),
+            format!(
+                "schema_version = 1\ntransport = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n\
+                 credential = \"tracker\"\nread = [\"get_issue\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("credentials.toml"),
+            "schema_version = 1\n[credentials.tracker]\nintegration = \"tracker\"\nenvironment = \"TRACKER_TOKEN\"\n",
+        )
+        .unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        Self {
+            dir,
+            db,
+            writer,
+            artifacts,
+            clock,
+        }
+    }
+
+    fn runtime(&self, turns: &[Value], grants: Vec<&str>) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(grants)
+        .unwrap()
+        .with_extension_directories(ExtensionDirectories {
+            system: None,
+            user: Some(self.dir.path().join("config")),
+            project: false,
+        });
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Named),
+        )
+        .unwrap()
+    }
+
+    fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::for_session(session))
+            .unwrap()
+    }
+
+    fn all_events(&self) -> Vec<EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::after(oath_core::event::GlobalSeq::new(0)))
+            .unwrap()
+    }
+
+    /// What every call of `tool` returned, or why it failed, in order.
+    fn observed(&self, session: SessionId, tool: &str) -> Vec<(bool, String)> {
+        let events = self.events(session);
+        events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
+                _ => None,
+            })
+            .filter_map(|operation| {
+                events.iter().find_map(|e| match &e.payload {
+                    DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
+                        Some((true, inline(&c.observation)))
+                    }
+                    DomainEvent::OperationFailed(f) if f.operation_id == operation => {
+                        Some((false, f.error.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    fn answer(&self, session_id: SessionId, resolution: ApprovalResolution) {
+        let reader = self.db.reader().unwrap();
+        let task = session::get(&reader, session_id)
+            .unwrap()
+            .unwrap()
+            .current_task_id
+            .unwrap();
+        let pending = approval::list_for_task(&reader, task)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.status == oath_core::capability::ApprovalStatus::Pending)
+            .expect("an approval was raised");
+        ApprovalDesk::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            self.clock.clone() as Arc<dyn Clock>,
+        )
+        .resolve(pending.id, resolution, LOCAL_USER)
+        .unwrap();
+    }
+}
+
+fn inline(content: &ContentRef) -> String {
+    match content {
+        ContentRef::Inline { text, .. } => text.clone(),
+        ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
+    }
+}
+
+fn text(message: &str) -> Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
+    })
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [{
+            "kind": "TOOL_CALL",
+            "call_id": "1",
+            "name": name,
+            "arguments": arguments.to_string()
+        }]
+    })
+}
+
+// A search connects to the server and lists its catalog; a selected tool is
+// called once a person answers the question every call is asked; the credential
+// reaches the server as the gateway's, under the session's `secrets.use`; the
+// result is external evidence and its image an artifact; a read tool is retried
+// safely.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selected_tool_is_called_once_a_person_answers() {
+    let (port, seen) = server().await;
+    let lab = Lab::new(port);
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("mcp.tracker.get_issue", json!({"id": 7})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    assert!(
+        rt.extension_notices().is_empty(),
+        "{:?}",
+        rt.extension_notices()
+    );
+    let session_id = rt.create_session("issues").await.unwrap();
+    let waited = rt
+        .prompt(session_id, "check issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        waited.outcome,
+        LoopOutcome::Waiting,
+        "the call is asked about"
+    );
+
+    let (ok, found) = lab
+        .observed(session_id, "integrations.search_tools")
+        .pop()
+        .unwrap();
+    assert!(ok && found.contains("mcp.tracker.get_issue"), "{found}");
+    let (ok, used) = lab.observed(session_id, "integrations.use").pop().unwrap();
+    assert!(ok, "{used}");
+
+    lab.answer(session_id, ApprovalResolution::AllowedOnce);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    let (ok, result) = lab
+        .observed(session_id, "mcp.tracker.get_issue")
+        .pop()
+        .unwrap();
+    assert!(ok, "{result}");
+    assert!(result.contains("issue 7 is open"), "{result}");
+    assert!(result.contains("stored as artifact"), "{result}");
+
+    // The credential: the gateway's, the binding's, on every request to the
+    // server, and held by the integration session, never an agent.
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|(m, _)| m == "tools/call"));
+    assert!(
+        seen.iter()
+            .all(|(_, auth)| auth.as_deref() == Some("Bearer tok-tracker")),
+        "{seen:?}"
+    );
+    let secrets: Vec<_> = lab
+        .all_events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::CapabilityGrantIssued(issued)
+                if issued.capability.to_string() == "secrets.use" =>
+            {
+                Some(issued.subject)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(secrets.len(), 1);
+    assert!(
+        matches!(secrets[0], GrantSubject::IntegrationSession { session_id: s, .. } if s == session_id)
+    );
+
+    // External evidence, from an external source; a read is safely retried.
+    let events = lab.events(session_id);
+    let called = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "mcp.tracker.get_issue" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let record = operation::get(&lab.db.reader().unwrap(), called)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.recovery_strategy, RecoveryStrategy::SafeRetry);
+    let reader = lab.db.reader().unwrap();
+    let last = oath_store::repository::inference::latest_manifest_for_session(&reader, session_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        last.selected_fragments
+            .iter()
+            .any(|f| f.source_ref.contains(&called.to_string())
+                && f.evidence_authority == Some(EvidenceAuthority::ExternalSource)),
+        "{:?}",
+        last.selected_fragments
+            .iter()
+            .map(|f| (&f.source_ref, f.evidence_authority))
+            .collect::<Vec<_>>()
+    );
+}
+
+// A tool is called only once selected, and only with arguments its schema
+// accepts, checked before anything is sent; a write tool is recorded as
+// ambiguous, never retried blindly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_is_called_only_selected_and_with_arguments_its_schema_accepts() {
+    let (port, seen) = server().await;
+    let lab = Lab::new(port);
+    let rt = lab.runtime(
+        &[
+            call("mcp.tracker.close_issue", json!({"id": 7})),
+            call("integrations.search_tools", json!({"query": "close"})),
+            call(
+                "integrations.use",
+                json!({"tool": "mcp.tracker.close_issue"}),
+            ),
+            call("mcp.tracker.close_issue", json!({"id": "seven"})),
+            call("mcp.tracker.close_issue", json!({"id": 7})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    let session_id = rt.create_session("issues").await.unwrap();
+    let waited = rt
+        .prompt(session_id, "close 7", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    let observed = lab.observed(session_id, "mcp.tracker.close_issue");
+    assert_eq!(observed.len(), 2, "{observed:?}");
+    assert!(
+        !observed[0].0 && observed[0].1.contains("select the tool"),
+        "{observed:?}"
+    );
+    assert!(
+        !observed[1].0 && observed[1].1.contains("schema"),
+        "{observed:?}"
+    );
+    assert!(
+        !seen.lock().unwrap().iter().any(|(m, _)| m == "tools/call"),
+        "nothing was sent"
+    );
+    let held = lab
+        .events(session_id)
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "mcp.tracker.close_issue" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    let record = operation::get(&lab.db.reader().unwrap(), held)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.recovery_strategy,
+        RecoveryStrategy::NonIdempotentAmbiguous
+    );
+}
+
+// A person's refusal is final for the call: nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_call_sends_nothing() {
+    let (port, seen) = server().await;
+    let lab = Lab::new(port);
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("mcp.tracker.get_issue", json!({"id": 7})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    let session_id = rt.create_session("issues").await.unwrap();
+    rt.prompt(session_id, "check issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    lab.answer(session_id, ApprovalResolution::Denied);
+    rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert!(!lab.observed(session_id, "mcp.tracker.get_issue")[0].0);
+    assert!(!seen.lock().unwrap().iter().any(|(m, _)| m == "tools/call"));
+}

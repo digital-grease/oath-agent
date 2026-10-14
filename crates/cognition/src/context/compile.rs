@@ -92,18 +92,31 @@ impl TokenBudget {
     /// Divide `constraints`' window for `demand`.
     #[must_use]
     pub fn for_route(constraints: &ModelConstraints, demand: &ContextDemand) -> Self {
+        Self::with_extra_overhead(constraints, demand, 0)
+    }
+
+    /// As [`Self::for_route`], holding back `extra` tokens more with the
+    /// provider overhead: the estimated cost of tool definitions beyond the
+    /// host's own.
+    #[must_use]
+    pub fn with_extra_overhead(
+        constraints: &ModelConstraints,
+        demand: &ContextDemand,
+        extra: u64,
+    ) -> Self {
+        let provider_overhead = PROVIDER_OVERHEAD_TOKENS.saturating_add(extra);
         let output_reserve = demand
             .minimum_output_capacity
             .unwrap_or(demand.expected_output_tokens)
             .min(constraints.output_limit);
         let held = output_reserve
-            .saturating_add(PROVIDER_OVERHEAD_TOKENS)
+            .saturating_add(provider_overhead)
             .saturating_add(TOOL_RESERVE_TOKENS);
         let input_budget = constraints.context_limit.saturating_sub(held);
         Self {
             context_limit: constraints.context_limit,
             output_reserve,
-            provider_overhead: PROVIDER_OVERHEAD_TOKENS,
+            provider_overhead,
             tool_reserve: TOOL_RESERVE_TOKENS,
             input_budget,
             optional_budget: OPTIONAL_CAP_TOKENS.min(input_budget / OPTIONAL_SHARE_DIVISOR),
@@ -164,7 +177,12 @@ impl<'a> Compiler<'a> {
         situation: &Situation<'_>,
         now: Timestamp,
     ) -> Result<CompiledContext, ContextUnsatisfied> {
-        let budget = TokenBudget::for_route(constraints, demand);
+        let extra = situation
+            .extra_tool_definitions
+            .iter()
+            .map(|definition| self.estimator.estimate(definition))
+            .fold(0_u64, u64::saturating_add);
+        let budget = TokenBudget::with_extra_overhead(constraints, demand, extra);
 
         // Priority class descending, then gathered order. `sort_by_key` is
         // stable, so equal-priority fragments keep the order the loop produced
@@ -572,6 +590,7 @@ mod tests {
                 fragments,
                 tool_requirements: Vec::new(),
                 structured_output_required: false,
+                extra_tool_definitions: Vec::new(),
             };
             let estimator = CharDivisorEstimator::new(4);
             let demand = plan_demand(

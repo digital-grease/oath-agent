@@ -47,6 +47,9 @@ pub enum CapabilityError {
         /// acts on its files, so the question, and the grant an answer mints,
         /// are for exactly what was asked.
         workspace_id: oath_core::ids::WorkspaceId,
+        /// What it was asked over: the workspace, or an integration's tool, so
+        /// a person's answer covers exactly that.
+        resource_scope: oath_core::capability::ResourceScope,
     },
 
     /// The authorization presented does not cover what the call needs.

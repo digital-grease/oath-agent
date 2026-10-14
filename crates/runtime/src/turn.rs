@@ -1224,7 +1224,7 @@ impl TurnRunner<'_> {
                 let refused = ToolOutcome {
                     operation_id: call.operation_id,
                     kind: call.call.name.clone(),
-                    recovery_strategy: crate::tools::recovery_for(&call.call.name),
+                    recovery_strategy: self.catalog.recovery_of(&call.call.name),
                     status,
                     observation: format!("{} was not run: {why}", call.call.name),
                     error: Some(why),
@@ -1655,7 +1655,7 @@ impl TurnRunner<'_> {
                 compiled.context.clone(),
                 route.reasoning_effort,
             )
-            .with_tools(self.offered_tools());
+            .with_tools(self.offered_tools(handle.agent_id, progress.task.id));
             if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
                 (&progress.output_contract, mechanism)
             {
@@ -2154,7 +2154,7 @@ impl TurnRunner<'_> {
                     task_id: Some(progress.task.id),
                     status: OperationStatus::Requested,
                     idempotency_key: None,
-                    recovery_strategy: crate::tools::recovery_for(&call.name),
+                    recovery_strategy: self.catalog.recovery_of(&call.name),
                     input_ref,
                     output_ref: None,
                     requested_at: self.clock.now(),
@@ -2204,15 +2204,8 @@ impl TurnRunner<'_> {
         let prepared = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => prepared,
             Err(refused) => {
-                if let Some((capability, workspace_id)) = &refused.approval_required {
-                    self.hold(
-                        handle,
-                        progress,
-                        operation_id,
-                        call,
-                        capability,
-                        *workspace_id,
-                    )?;
+                if let Some(asked) = &refused.approval_required {
+                    self.hold(handle, progress, operation_id, call, asked)?;
                     return Ok(None);
                 }
                 self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
@@ -2327,7 +2320,7 @@ impl TurnRunner<'_> {
                     DomainEvent::OperationStarted(oath_core::event::OperationStarted {
                         operation_id,
                         kind: call.name.clone(),
-                        recovery_strategy: crate::tools::recovery_for(&call.name),
+                        recovery_strategy: self.catalog.recovery_of(&call.name),
                     }),
                 )
                 .principal(handle.principal_id)
@@ -2349,7 +2342,11 @@ impl TurnRunner<'_> {
 
     /// The tools offered to the model: the catalogue's, and `python.execute`
     /// where the host runs Python.
-    fn offered_tools(&self) -> Vec<oath_inference::contract::ToolDescriptor> {
+    fn offered_tools(
+        &self,
+        agent: oath_core::ids::AgentId,
+        task: oath_core::ids::TaskId,
+    ) -> Vec<oath_inference::contract::ToolDescriptor> {
         let mut tools = self.catalog.offered_descriptors();
         if self.python.is_some() {
             tools.push(ToolCatalog::python_descriptor());
@@ -2369,8 +2366,15 @@ impl TurnRunner<'_> {
         if self.catalog.offers_agents() {
             tools.extend(ToolCatalog::agent_descriptors());
         }
-        if self.catalog.extensions().is_some() {
+        if let Some(extensions) = self.catalog.extensions() {
             tools.extend(crate::extensions::descriptors());
+            // The tools this agent selected for its task, by their local
+            // names. A store that cannot be read costs the turn its selections,
+            // never the turn.
+            match extensions.selected_descriptors(agent, task) {
+                Ok(selected) => tools.extend(selected),
+                Err(error) => tracing::warn!(%error, "selected tools could not be read"),
+            }
         }
         tools
     }
@@ -2597,9 +2601,14 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
-        capability: &oath_core::capability::Capability,
-        workspace_id: oath_core::ids::WorkspaceId,
+        asked: &(
+            oath_core::capability::Capability,
+            oath_core::ids::WorkspaceId,
+            oath_core::capability::ResourceScope,
+        ),
     ) -> Result<(), StopReason> {
+        let (capability, workspace_id, resource_scope) = asked;
+        let workspace_id = *workspace_id;
         let request = oath_execution::CapabilityRequest {
             principal_id: handle.principal_id,
             agent_id: handle.agent_id,
@@ -2607,7 +2616,7 @@ impl TurnRunner<'_> {
             session_id: Some(handle.session_id),
             workspace_id: Some(workspace_id),
             capability: capability.clone(),
-            resource_scope: oath_core::capability::ResourceScope::Workspace { workspace_id },
+            resource_scope: resource_scope.clone(),
             operation: None,
         };
         let raised = self
@@ -3418,13 +3427,32 @@ impl TurnRunner<'_> {
             state: Some(state),
             fragments,
             tool_requirements: self
-                .offered_tools()
+                .offered_tools(handle.agent_id, task.id)
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect(),
             // Every invocation of a schema-bearing task requests the schema, so
             // routing filters on it every time.
             structured_output_required: task.result_schema.is_some(),
+            extra_tool_definitions: self
+                .catalog
+                .extensions()
+                .and_then(|extensions| {
+                    extensions
+                        .selected_descriptors(handle.agent_id, task.id)
+                        .ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    })
+                    .to_string()
+                })
+                .collect(),
         }
     }
 

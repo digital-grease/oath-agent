@@ -377,6 +377,14 @@ pub const BUILT_IN_INTEGRATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid
     0x6f61_7468_0000_4000_8000_6d63_7000_0001,
 ));
 
+/// The host's built-in issuance of `secrets.use` to a remote integration's
+/// `IntegrationSession`, for the credential binding its configuration names:
+/// what a grant the gateway holds names as its issuer. Not a rule the broker
+/// evaluates: `secrets.use` is never an agent's, so no request reaches one.
+pub const BUILT_IN_CREDENTIAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7365_6300_0001,
+));
+
 /// The rules the host evaluates for `capability` without storing them:
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities, and nothing

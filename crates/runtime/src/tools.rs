@@ -96,6 +96,7 @@ pub struct ToolOutcome {
     pub approval_required: Option<(
         oath_core::capability::Capability,
         oath_core::ids::WorkspaceId,
+        oath_core::capability::ResourceScope,
     )>,
     /// The result as a structured value, for a Python host call: what the SDK
     /// returns to the code that called it. Never sent to the model.
@@ -544,6 +545,16 @@ impl ToolCatalog {
     ) -> Self {
         self.extensions = Some((capability, host));
         self
+    }
+
+    /// How an interruption to `tool` may be recovered: `recovery_for`'s answer,
+    /// except for an MCP tool, whose classification decides.
+    #[must_use]
+    pub fn recovery_of(&self, tool: &str) -> RecoveryStrategy {
+        match &self.extensions {
+            Some((_, host)) if tool.starts_with("mcp.") => host.recovery_of(tool),
+            _ => recovery_for(tool),
+        }
     }
 
     /// The host's extensions, when this catalogue offers them.
@@ -1208,14 +1219,15 @@ impl ToolCatalog {
                     }),
                 }
             }
-            "integrations.search_tools" | "skills.activate" => {
+            "integrations.search_tools" | "integrations.use" | "skills.activate" => {
                 match (
                     &self.extensions,
                     crate::extensions::ExtensionToolRequest::parse(&call.name, &call.arguments),
                 ) {
                     (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
                         let authorization = match request {
-                            crate::extensions::ExtensionToolRequest::Search { .. } => {
+                            crate::extensions::ExtensionToolRequest::Search { .. }
+                            | crate::extensions::ExtensionToolRequest::Use { .. } => {
                                 capability.authorize_catalog_read(context)?
                             }
                             crate::extensions::ExtensionToolRequest::Activate { .. } => {
@@ -1229,6 +1241,17 @@ impl ToolCatalog {
                     }),
                 }
             }
+            // A selected MCP tool, by its local name.
+            name if name.starts_with("mcp.") => match &self.extensions {
+                Some((capability, host)) => host
+                    .prepare_mcp(capability.as_ref(), context, name, &call.arguments)
+                    .map(|(authorization, mcp)| {
+                        (authorization, PreparedRequest::Mcp(Box::new(mcp)))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: format!("`{name}` is not a tool this host offers"),
+                }),
+            },
             name if name.starts_with("memory.") => {
                 match (
                     &self.memory,
@@ -1284,7 +1307,7 @@ impl ToolCatalog {
             Ok(success) => ToolOutcome {
                 operation_id,
                 kind: call.name.clone(),
-                recovery_strategy: recovery_for(&call.name),
+                recovery_strategy: self.recovery_of(&call.name),
                 status: OperationStatus::Completed,
                 observation: truncate(&success.observation),
                 error: None,
@@ -1603,7 +1626,17 @@ impl ToolCatalog {
             PreparedRequest::Extension(request) => match &self.extensions {
                 Some((_, host)) => host
                     .run_tool(&authorization, &request)
-                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                    .await
+                    .map(Success::from_extension),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host offers no extensions".to_owned(),
+                }),
+            },
+            PreparedRequest::Mcp(call) => match &self.extensions {
+                Some((_, host)) => host
+                    .call_mcp(&authorization, *call)
+                    .await
+                    .map(Success::from_extension),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this host offers no extensions".to_owned(),
                 }),
@@ -1849,6 +1882,7 @@ enum PreparedRequest {
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
     Extension(crate::extensions::ExtensionToolRequest),
+    Mcp(Box<crate::extensions::McpCall>),
     Delegate(Box<crate::agents::DelegateRequest>),
     /// `agents.join`: the children it waits for, and the messages that end
     /// it early, none for the host's own join at a turn's end.
@@ -1905,7 +1939,8 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
             CapabilityError::ApprovalRequired {
                 capability,
                 workspace_id,
-            } => Some((capability.clone(), *workspace_id)),
+                resource_scope,
+            } => Some((capability.clone(), *workspace_id, resource_scope.clone())),
             _ => None,
         },
         value: None,
@@ -1926,6 +1961,17 @@ struct Success {
 }
 
 impl Success {
+    fn from_extension(result: crate::extensions::ToolResult) -> Self {
+        Self {
+            observation: result.observation,
+            artifacts: result.artifacts,
+            value: Some(result.value),
+            sources: Vec::new(),
+            read_messages: Vec::new(),
+            state: result.state,
+        }
+    }
+
     fn text(observation: impl Into<String>) -> Self {
         Self {
             observation: observation.into(),

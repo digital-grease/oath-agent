@@ -1886,6 +1886,27 @@ impl InProcessSessionRuntime {
                 Some(root) => crate::extensions::project_root(&db, clock.as_ref(), root)?,
                 None => None,
             };
+            // The gateway reaches remote servers over HTTPS through the
+            // host's own client, and resolves their credentials with the
+            // resolver every live deployment uses. A host whose certificate
+            // store cannot be read reaches none.
+            let http = match oath_extensions::mcp::hyper_client::HyperClient::new() {
+                Ok(client) => {
+                    Some(Arc::new(client) as Arc<dyn oath_extensions::mcp::http::HttpClient>)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "no remote MCP server can be reached");
+                    None
+                }
+            };
+            let gateway = Arc::new(crate::gateway::McpGateway::new(
+                Arc::clone(&db),
+                Arc::clone(&writer),
+                Arc::clone(&clock),
+                Arc::clone(&artifacts),
+                Arc::clone(&resolver),
+                http,
+            ));
             let (host, notices) = crate::extensions::ExtensionHost::load(
                 Arc::clone(&db),
                 Arc::clone(&writer),
@@ -1893,7 +1914,7 @@ impl InProcessSessionRuntime {
                 config.extension_directories.clone(),
                 project.as_ref(),
             )?;
-            extensions = Some(host);
+            extensions = Some(host.with_gateway(gateway));
             extension_notices = notices;
         }
         if let (true, Some(root)) = (reads_policy, &root) {
@@ -2054,6 +2075,10 @@ impl InProcessSessionRuntime {
             ));
         }
         drop(reader);
+        // A session's servers end with it.
+        if let Some(extensions) = &self.extensions {
+            extensions.close_session(session_id).await;
+        }
         // No turn runs or waits, so a child still unended was admitted and
         // never run: it ends `CANCELLED` before its root does.
         self.cancel_children(&self.identity(session_id)?)?;

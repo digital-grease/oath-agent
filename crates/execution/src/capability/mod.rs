@@ -148,6 +148,42 @@ impl CapabilityContext {
             AuthorizationDecision::ApprovalRequired => Err(CapabilityError::ApprovalRequired {
                 capability: capability.clone(),
                 workspace_id: self.workspace_id,
+                resource_scope: request.resource_scope,
+            }),
+            AuthorizationDecision::Unsupported => Err(CapabilityError::Unsupported {
+                capability: capability.clone(),
+            }),
+        }
+    }
+
+    /// Ask `broker` for `capability` over `resource_scope` rather than this
+    /// context's workspace: an MCP tool's call, decided per integration and
+    /// tool. The workspace still binds policy scoped to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`CapabilityContext::authorize`].
+    pub(crate) fn authorize_scoped(
+        &self,
+        broker: &dyn CapabilityBroker,
+        capability: &Capability,
+        resource_scope: ResourceScope,
+    ) -> CapabilityResult<Authorization> {
+        let mut request = self.request_for(capability);
+        request.resource_scope = resource_scope;
+        match broker.authorize(&request) {
+            AuthorizationDecision::Authorized { grant_id } => Ok(Authorization {
+                context: *self,
+                granted: vec![(capability.clone(), grant_id)],
+            }),
+            AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
+                capability: capability.clone(),
+                reason,
+            }),
+            AuthorizationDecision::ApprovalRequired => Err(CapabilityError::ApprovalRequired {
+                capability: capability.clone(),
+                workspace_id: self.workspace_id,
+                resource_scope: request.resource_scope,
             }),
             AuthorizationDecision::Unsupported => Err(CapabilityError::Unsupported {
                 capability: capability.clone(),

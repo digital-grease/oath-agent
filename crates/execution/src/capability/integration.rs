@@ -49,6 +49,46 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
     fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize calling `tool` of `integration_id`: `integration.mcp.read`
+    /// for a tool a person classified read, `integration.mcp.write`
+    /// otherwise, over that integration and tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses, and
+    /// [`crate::CapabilityError::ApprovalRequired`] naming the integration
+    /// and tool when a person must answer first.
+    fn authorize_mcp(
+        &self,
+        context: &CapabilityContext,
+        classification: oath_core::extension::ToolClassification,
+        integration_id: oath_core::ids::ExtensionId,
+        tool: &str,
+    ) -> CapabilityResult<Authorization>;
+}
+
+/// The capability an MCP tool of `classification` is called under.
+#[must_use]
+pub fn mcp_capability(classification: oath_core::extension::ToolClassification) -> Capability {
+    match classification {
+        oath_core::extension::ToolClassification::Read => "integration.mcp.read",
+        oath_core::extension::ToolClassification::Write => "integration.mcp.write",
+    }
+    .parse()
+    .expect("the MCP capabilities are valid")
+}
+
+/// Refuse unless `authorization` covers calling a tool of `classification`.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_mcp(
+    authorization: &Authorization,
+    classification: oath_core::extension::ToolClassification,
+) -> CapabilityResult<()> {
+    authorization.require(&[mcp_capability(classification)])
 }
 
 /// Refuse unless `authorization` covers the catalog: what the runtime checks
@@ -94,5 +134,22 @@ impl IntegrationCapability for BrokeredIntegration {
 
     fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[skill_read_capability()])
+    }
+
+    fn authorize_mcp(
+        &self,
+        context: &CapabilityContext,
+        classification: oath_core::extension::ToolClassification,
+        integration_id: oath_core::ids::ExtensionId,
+        tool: &str,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &mcp_capability(classification),
+            oath_core::capability::ResourceScope::Integration {
+                integration_id,
+                tool: Some(tool.to_owned()),
+            },
+        )
     }
 }

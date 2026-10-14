@@ -53,6 +53,35 @@ pub struct ExtensionHost {
     clock: Arc<dyn Clock>,
     directories: ExtensionDirectories,
     found: Arc<RwLock<Found>>,
+    /// The gateway its integrations are reached through, when the host has
+    /// one.
+    gateway: Option<Arc<crate::gateway::McpGateway>>,
+}
+
+/// The most selected tools offered at once. **Provisional.**
+pub const MAX_SELECTED_TOOLS: usize = 16;
+
+/// An MCP tool's call, authorized and ready to send.
+#[derive(Debug, Clone)]
+pub struct McpCall {
+    extension: Extension,
+    name: String,
+    config: oath_core::extension::IntegrationConfig,
+    tool: oath_core::extension::IntegrationTool,
+    arguments: serde_json::Value,
+}
+
+/// What one of the extension tools did.
+#[derive(Debug)]
+pub struct ToolResult {
+    /// What the agent is shown.
+    pub observation: String,
+    /// The result as a value, for a Python host call.
+    pub value: serde_json::Value,
+    /// What it changed, committed with its operation.
+    pub state: Vec<StateMutation>,
+    /// The artifacts it stored.
+    pub artifacts: Vec<oath_core::ids::ArtifactId>,
 }
 
 /// A parsed call of one of the extension tools.
@@ -64,6 +93,11 @@ pub enum ExtensionToolRequest {
         query: String,
         /// How many results, at most [`catalog::MAX_SEARCH_RESULTS`].
         limit: usize,
+    },
+    /// `integrations.use`.
+    Use {
+        /// The tool's local name.
+        tool: String,
     },
     /// `skills.activate`.
     Activate {
@@ -85,7 +119,10 @@ impl ExtensionToolRequest {
     /// one of these tools.
     #[must_use]
     pub fn parse(name: &str, arguments: &str) -> Option<Result<Self, CapabilityError>> {
-        if !matches!(name, "integrations.search_tools" | "skills.activate") {
+        if !matches!(
+            name,
+            "integrations.search_tools" | "integrations.use" | "skills.activate"
+        ) {
             return None;
         }
         let arguments: serde_json::Value = match serde_json::from_str(arguments) {
@@ -106,6 +143,12 @@ impl ExtensionToolRequest {
                         }),
                 }),
                 _ => Err(invalid("integrations.search_tools needs a `query`")),
+            },
+            "integrations.use" => match text("tool") {
+                Some(tool) => Ok(Self::Use {
+                    tool: tool.to_owned(),
+                }),
+                None => Err(invalid("integrations.use needs a `tool`")),
             },
             "skills.activate" => match text("skill") {
                 Some(skill) => Ok(Self::Activate {
@@ -138,6 +181,20 @@ pub fn descriptors() -> Vec<oath_inference::contract::ToolDescriptor> {
                     "query": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": catalog::MAX_SEARCH_RESULTS }
                 }
+            }),
+        },
+        ToolDescriptor {
+            name: "integrations.use".into(),
+            description: "Select a tool integrations.search_tools found, by its name: it is \
+                          offered to you as a tool from your next call, for the rest of your \
+                          task. At most 16 are offered at once; selecting more drops the one \
+                          you used least recently."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["tool"],
+                "additionalProperties": false,
+                "properties": { "tool": { "type": "string" } }
             }),
         },
         ToolDescriptor {
@@ -195,7 +252,22 @@ impl ExtensionHost {
             clock,
             directories,
             found: Arc::default(),
+            gateway: None,
         }
+    }
+
+    /// End `session`'s connections to its servers.
+    pub async fn close_session(&self, session: oath_core::ids::SessionId) {
+        if let Some(gateway) = &self.gateway {
+            gateway.close_session(session).await;
+        }
+    }
+
+    /// The same host, reaching its integrations through `gateway`.
+    #[must_use]
+    pub fn with_gateway(mut self, gateway: Arc<crate::gateway::McpGateway>) -> Self {
+        self.gateway = Some(gateway);
+        self
     }
 
     /// Find and record again, as when a root's trust changes.
@@ -402,21 +474,331 @@ impl ExtensionHost {
     ///
     /// Returns [`CapabilityError`] for a request the authorization does not
     /// cover, a skill or file not found, or a store failure.
-    pub fn run_tool(
+    pub async fn run_tool(
         &self,
         authorization: &Authorization,
         request: &ExtensionToolRequest,
-    ) -> CapabilityResult<(String, serde_json::Value)> {
+    ) -> CapabilityResult<ToolResult> {
+        let plain = |(observation, value): (String, serde_json::Value)| ToolResult {
+            observation,
+            value,
+            state: Vec::new(),
+            artifacts: Vec::new(),
+        };
         match request {
             ExtensionToolRequest::Search { query, limit } => {
                 require_catalog_read(authorization)?;
-                self.search(query, *limit)
+                self.connect_all(authorization.context()).await;
+                self.search(query, *limit).map(plain)
+            }
+            ExtensionToolRequest::Use { tool } => {
+                require_catalog_read(authorization)?;
+                self.select(authorization.context(), tool)
             }
             ExtensionToolRequest::Activate { skill, reference } => {
                 require_skill_read(authorization)?;
                 self.activate(authorization.context(), skill, reference.as_deref())
+                    .map(plain)
             }
         }
+    }
+
+    /// Connect the session to every integration that takes part and that it
+    /// has not reached yet, so a search sees their catalogs. A server that
+    /// cannot be reached is skipped, and said so in the log.
+    async fn connect_all(&self, context: &CapabilityContext) {
+        let Some(gateway) = &self.gateway else {
+            return;
+        };
+        let Ok(taking_part) = self.taking_part() else {
+            return;
+        };
+        for (found, record) in taking_part {
+            if let FoundKind::Integration { name, config } = &found.kind
+                && let Err(error) = gateway
+                    .connection(
+                        context.session_id,
+                        context.principal_id,
+                        &record,
+                        name,
+                        config,
+                    )
+                    .await
+            {
+                tracing::warn!(%error, integration = %name, "an integration could not be reached");
+            }
+        }
+    }
+
+    /// The integration that takes part and offers `local_name`, available,
+    /// with its configuration.
+    fn offering(
+        &self,
+        local_name: &str,
+    ) -> CapabilityResult<(
+        Extension,
+        String,
+        oath_core::extension::IntegrationConfig,
+        oath_core::extension::IntegrationTool,
+    )> {
+        let reader = self.db.reader()?;
+        let tool = extension_repo::find_tool(&reader, local_name)?.ok_or_else(|| {
+            CapabilityError::NotFound {
+                detail: "no tool of that name is in the catalog; search for it".to_owned(),
+            }
+        })?;
+        if !tool.available {
+            return Err(CapabilityError::NotFound {
+                detail: "the tool's server no longer lists it".to_owned(),
+            });
+        }
+        let taking_part = self.taking_part().map_err(store_failure)?;
+        taking_part
+            .into_iter()
+            .find_map(|(found, record)| match found.kind {
+                FoundKind::Integration { name, config } if record.id == tool.extension_id => {
+                    Some((record, name, *config, tool.clone()))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| CapabilityError::NotFound {
+                detail: "the tool's integration does not take part now".to_owned(),
+            })
+    }
+
+    /// `integrations.use`: select a tool for the agent's task, or mark one
+    /// selected used again; past the bound, the least recently used is dropped.
+    /// A name that a provider would render like a selected tool's is refused,
+    /// so a selection never makes a call unsendable. The selection commits with
+    /// the operation.
+    fn select(
+        &self,
+        context: &CapabilityContext,
+        local_name: &str,
+    ) -> CapabilityResult<ToolResult> {
+        let (_, integration, _, tool) = self.offering(local_name)?;
+        let held =
+            extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?;
+        let rendered = |name: &str| name.replace('.', "_");
+        if held
+            .iter()
+            .any(|s| s.local_name != local_name && rendered(&s.local_name) == rendered(local_name))
+        {
+            return Err(invalid(
+                "another selected tool's name reads the same to the model; drop it first",
+            ));
+        }
+        let now = self.clock.now();
+        let mut state = Vec::new();
+        let already = held.iter().find(|s| s.local_name == local_name);
+        let mut dropped = None;
+        if already.is_none() && held.len() >= MAX_SELECTED_TOOLS {
+            let least = &held[0];
+            dropped = Some(least.local_name.clone());
+            state.push(StateMutation::DropIntegrationSelection {
+                agent_id: context.agent_id,
+                task_id: context.task_id,
+                local_name: least.local_name.clone(),
+            });
+        }
+        state.push(StateMutation::RecordIntegrationSelection(Box::new(
+            oath_core::extension::IntegrationSelection {
+                agent_id: context.agent_id,
+                task_id: context.task_id,
+                extension_id: tool.extension_id,
+                local_name: local_name.to_owned(),
+                selected_at: already.map_or(now, |s| s.selected_at),
+                last_used_at: now,
+            },
+        )));
+        let mut observation = format!(
+            "{local_name} ({integration}) is offered to you as a tool from your next call, for \
+             the rest of your task"
+        );
+        if let Some(dropped) = &dropped {
+            observation.push_str(&format!(
+                "; {dropped}, used least recently, is no longer offered"
+            ));
+        }
+        Ok(ToolResult {
+            observation,
+            value: serde_json::json!({"tool": local_name, "dropped": dropped}),
+            state,
+            artifacts: Vec::new(),
+        })
+    }
+
+    /// The tools `agent` selected for `task` that are still offered: their
+    /// integration takes part and their server lists them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the records cannot be read.
+    pub fn selected_descriptors(
+        &self,
+        agent: AgentId,
+        task: TaskId,
+    ) -> RuntimeResult<Vec<oath_inference::contract::ToolDescriptor>> {
+        let reader = self.db.reader()?;
+        let held = extension_repo::selections(&reader, agent, task)?;
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let taking_part: std::collections::BTreeSet<_> =
+            self.taking_part()?.into_iter().map(|(_, r)| r.id).collect();
+        let mut out = Vec::new();
+        for selection in held.iter().rev().take(MAX_SELECTED_TOOLS) {
+            let Some(tool) = extension_repo::find_tool(&reader, &selection.local_name)? else {
+                continue;
+            };
+            if tool.available && taking_part.contains(&tool.extension_id) {
+                out.push(oath_inference::contract::ToolDescriptor {
+                    name: tool.local_name,
+                    description: catalog::one_line(&tool.description),
+                    input_schema: tool.input_schema,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// How an interrupted call of `local_name` is recovered: a read tool is
+    /// retried safely; anything else, or a tool not found, is ambiguous and
+    /// never retried blindly.
+    #[must_use]
+    pub fn recovery_of(&self, local_name: &str) -> oath_core::operation::RecoveryStrategy {
+        let read = self
+            .db
+            .reader()
+            .ok()
+            .and_then(|reader| {
+                extension_repo::find_tool(&reader, local_name)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|t| t.classification == oath_core::extension::ToolClassification::Read);
+        if read {
+            oath_core::operation::RecoveryStrategy::SafeRetry
+        } else {
+            oath_core::operation::RecoveryStrategy::NonIdempotentAmbiguous
+        }
+    }
+
+    /// Authorize a call of the selected tool `local_name` with `arguments`,
+    /// checked against its input schema first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError`] for a tool not selected or no longer
+    /// offered, arguments its schema refuses, or authority's refusal or
+    /// question.
+    pub fn prepare_mcp(
+        &self,
+        capability: &dyn oath_execution::capability::integration::IntegrationCapability,
+        context: &CapabilityContext,
+        local_name: &str,
+        arguments: &str,
+    ) -> CapabilityResult<(Authorization, McpCall)> {
+        if self.gateway.is_none() {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: "this host reaches no MCP server".to_owned(),
+            });
+        }
+        let selected =
+            extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
+                .iter()
+                .any(|s| s.local_name == local_name);
+        if !selected {
+            return Err(CapabilityError::NotFound {
+                detail: "select the tool with integrations.use before calling it".to_owned(),
+            });
+        }
+        let (extension, name, config, tool) = self.offering(local_name)?;
+        let arguments: serde_json::Value =
+            serde_json::from_str(arguments).map_err(|_| invalid("the arguments are not JSON"))?;
+        use oath_inference::validation::SchemaValidator as _;
+        oath_inference::validation::JsonSchemaValidator::new()
+            .validate(&tool.input_schema, &arguments)
+            .map_err(|e| invalid(format!("the arguments do not match the tool's schema: {e}")))?;
+        let authorization = capability.authorize_mcp(
+            context,
+            tool.classification,
+            tool.extension_id,
+            &tool.remote_name,
+        )?;
+        Ok((
+            authorization,
+            McpCall {
+                extension,
+                name,
+                config,
+                tool,
+                arguments,
+            },
+        ))
+    }
+
+    /// Send an authorized call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError`] when the authorization does not cover it,
+    /// the server cannot be reached, or the call fails or times out.
+    pub async fn call_mcp(
+        &self,
+        authorization: &Authorization,
+        call: McpCall,
+    ) -> CapabilityResult<ToolResult> {
+        oath_execution::capability::integration::require_mcp(
+            authorization,
+            call.tool.classification,
+        )?;
+        let gateway =
+            self.gateway
+                .as_ref()
+                .ok_or_else(|| CapabilityError::UnsupportedOperation {
+                    detail: "this host reaches no MCP server".to_owned(),
+                })?;
+        let context = authorization.context();
+        let connection = gateway
+            .connection(
+                context.session_id,
+                context.principal_id,
+                &call.extension,
+                &call.name,
+                &call.config,
+            )
+            .await?;
+        let outcome = gateway
+            .call(
+                &connection,
+                &call.extension,
+                &call.tool.remote_name,
+                call.arguments,
+            )
+            .await?;
+        let now = self.clock.now();
+        let selected_at =
+            extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
+                .into_iter()
+                .find(|s| s.local_name == call.tool.local_name)
+                .map_or(now, |s| s.selected_at);
+        Ok(ToolResult {
+            observation: outcome.observation,
+            value: outcome.structured.unwrap_or(serde_json::Value::Null),
+            state: vec![StateMutation::RecordIntegrationSelection(Box::new(
+                oath_core::extension::IntegrationSelection {
+                    agent_id: context.agent_id,
+                    task_id: context.task_id,
+                    extension_id: call.tool.extension_id,
+                    local_name: call.tool.local_name,
+                    selected_at,
+                    last_used_at: now,
+                },
+            ))],
+            artifacts: outcome.artifacts,
+        })
     }
 
     fn searchable(&self) -> RuntimeResult<Vec<Searchable>> {

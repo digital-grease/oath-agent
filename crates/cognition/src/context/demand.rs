@@ -174,6 +174,7 @@ mod tests {
             fragments,
             tool_requirements: vec!["inspect.file".into()],
             structured_output_required: false,
+            extra_tool_definitions: Vec::new(),
         }
     }
 

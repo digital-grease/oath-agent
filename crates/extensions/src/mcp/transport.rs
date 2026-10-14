@@ -42,3 +42,20 @@ pub trait Transport: Send + Sync + std::fmt::Debug {
     /// that sends it with every request (HTTP).
     fn agreed(&self, _revision: &str) {}
 }
+
+/// A shared transport is a transport, so a client can hold any kind behind
+/// one type.
+#[async_trait]
+impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
+    async fn exchange(&self, request: &Value, id: u64) -> Result<Exchange, McpError> {
+        (**self).exchange(request, id).await
+    }
+
+    async fn notify(&self, notification: &Value) -> Result<(), McpError> {
+        (**self).notify(notification).await
+    }
+
+    fn agreed(&self, revision: &str) {
+        (**self).agreed(revision);
+    }
+}

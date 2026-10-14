@@ -268,6 +268,7 @@ impl ModelCurator {
             fragments,
             tool_requirements: Vec::new(),
             structured_output_required: false,
+            extra_tool_definitions: Vec::new(),
         };
         let failed = |error: RuntimeError| error.to_string();
         let mut last = caused_by;
