@@ -83,31 +83,16 @@ pub(crate) fn mismatch(
     None
 }
 
-/// Whether a grant scoped to `grant_scope` covers a request for `requested`.
-///
-/// The design wants capability-specific typed matchers. The two shapes with
-/// settled semantics are workspace and task, so containment is equality on
-/// those two and nothing else.
+/// Whether a grant scoped to `grant_scope` covers a request for `requested`:
+/// [`ResourceScope::contains`], the domain's typed containment, shared with
+/// policy rules so a grant and a rule never disagree about what a scope
+/// covers.
 ///
 /// [`ResourceScope::Nothing`] covers nothing and is covered by nothing. It is
 /// the default, which is what makes a half-built grant authorize nothing rather
 /// than everything.
 pub(crate) fn scope_covers(grant_scope: &ResourceScope, requested: &ResourceScope) -> bool {
-    match (grant_scope, requested) {
-        (ResourceScope::Nothing, _) | (_, ResourceScope::Nothing) => false,
-        (
-            ResourceScope::Workspace {
-                workspace_id: granted,
-            },
-            ResourceScope::Workspace {
-                workspace_id: asked,
-            },
-        ) => granted == asked,
-        (ResourceScope::Task { task_id: granted }, ResourceScope::Task { task_id: asked }) => {
-            granted == asked
-        }
-        _ => false,
-    }
+    grant_scope.contains(requested)
 }
 
 #[cfg(test)]

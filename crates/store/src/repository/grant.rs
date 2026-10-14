@@ -345,6 +345,16 @@ fn subject_to_sql(subject: GrantSubject) -> StoreResult<(&'static str, String)> 
     match subject {
         GrantSubject::Agent(id) => Ok(("AGENT", id.to_string())),
         GrantSubject::Process(id) => Ok(("PROCESS", id.to_string())),
+        GrantSubject::SkillInvocation(id) => Ok(("SKILL_INVOCATION", id.to_string())),
+        // Two identities in one column: both are canonical text without a
+        // `/`, so the pair is read back unambiguously.
+        GrantSubject::IntegrationSession {
+            integration_id,
+            session_id,
+        } => Ok((
+            "INTEGRATION_SESSION",
+            format!("{integration_id}/{session_id}"),
+        )),
         other => Err(StoreError::corrupt(
             TABLE,
             "subject_kind",
@@ -365,6 +375,24 @@ fn subject_from_sql(kind: &str, id: &str) -> StoreResult<GrantSubject> {
             "subject_id",
             id,
         )?)),
+        "SKILL_INVOCATION" => Ok(GrantSubject::SkillInvocation(id_from_sql::<
+            oath_core::ids::OperationId,
+        >(
+            TABLE, "subject_id", id
+        )?)),
+        "INTEGRATION_SESSION" => {
+            let (integration, session) = id.split_once('/').ok_or_else(|| {
+                StoreError::corrupt(TABLE, "subject_id", "not an integration and a session")
+            })?;
+            Ok(GrantSubject::IntegrationSession {
+                integration_id: id_from_sql::<oath_core::ids::ExtensionId>(
+                    TABLE,
+                    "subject_id",
+                    integration,
+                )?,
+                session_id: id_from_sql::<oath_core::ids::SessionId>(TABLE, "subject_id", session)?,
+            })
+        }
         other => Err(StoreError::corrupt(
             TABLE,
             "subject_kind",

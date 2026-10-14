@@ -758,3 +758,63 @@ fn an_approval_names_the_extension_that_raised_it() {
     let stored = approval::get(&connection, request.id).unwrap().unwrap();
     assert_eq!(stored, request);
 }
+
+// A grant held by an integration session or a skill invocation is stored and
+// read back with its subject whole.
+#[test]
+fn a_grant_for_an_integration_session_or_a_skill_invocation_round_trips() {
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject,
+    };
+    use oath_core::event::CapabilityGrantIssued;
+    use oath_store::repository::grant;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let integration = integration(&h, "github");
+    for subject in [
+        GrantSubject::IntegrationSession {
+            integration_id: integration.id,
+            session_id: b.session_id,
+        },
+        GrantSubject::SkillInvocation(h.world.next_id()),
+    ] {
+        let issued = CapabilityGrant {
+            id: h.world.next_id(),
+            principal_id: b.principal_id,
+            subject,
+            capability: "secrets.use".parse::<Capability>().unwrap(),
+            resource_scope: ResourceScope::Integration {
+                integration_id: integration.id,
+                tool: None,
+            },
+            constraints: GrantConstraints::default(),
+            issued_by: GrantIssuer::Policy {
+                rule_id: h.world.next_id(),
+            },
+            reason: "a test fixture".into(),
+            parent_grant_id: None,
+            lifetime: GrantLifetime::Session,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: h.now(),
+            expires_at: None,
+            consumed_at: None,
+            status: GrantStatus::Active,
+        };
+        commit(
+            &h,
+            StreamRef::capability(issued.id),
+            DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&issued)),
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                issued.clone(),
+            ))],
+        )
+        .unwrap();
+        let connection = h.db.reader().unwrap();
+        assert_eq!(grant::get(&connection, issued.id).unwrap().unwrap(), issued);
+        assert_eq!(
+            grant::list_active_for_subject(&connection, subject).unwrap(),
+            [issued]
+        );
+    }
+}

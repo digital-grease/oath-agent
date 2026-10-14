@@ -682,3 +682,150 @@ fn a_runtime_hands_its_policy_warnings_to_the_host() {
         PolicyVerdict::Deny { .. }
     ));
 }
+
+/// A user integration named `name`, recorded as discovery records one.
+fn recorded_integration(lab: &Lab, name: &str) -> oath_core::ids::ExtensionId {
+    use oath_core::extension::{
+        Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus,
+        Integration, IntegrationConfig, IntegrationTransport, WorkspaceRequest,
+    };
+    let extension = Extension {
+        id: lab.writer.ids().next(),
+        identity: ExtensionIdentity {
+            class: ExtensionClass::ExternalIntegration,
+            publisher: "user".into(),
+            name: name.into(),
+            version: "0.0.0".into(),
+            digest: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![1; 32],
+            )
+            .unwrap(),
+        },
+        source: ExtensionSource::User,
+        location: format!("/config/{name}.toml"),
+        workspace_id: None,
+        status: ExtensionStatus::Available,
+        enabled_digest: None,
+        installed_identity: None,
+        created_at: lab.clock.now(),
+        updated_at: lab.clock.now(),
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::extension(extension.id),
+                lab.clock.now(),
+                DomainEvent::ExtensionInstalled(oath_core::event::ExtensionInstalled {
+                    extension_id: extension.id,
+                    identity: extension.identity.clone(),
+                    source: extension.source,
+                    cause: oath_core::event::InstallCause::Discovered,
+                }),
+            )
+            .build(),
+            vec![
+                StateMutation::RecordExtension(Box::new(extension.clone())),
+                StateMutation::RecordIntegration(Box::new(Integration {
+                    extension_id: extension.id,
+                    name: name.into(),
+                    config: IntegrationConfig {
+                        transport: IntegrationTransport::Stdio,
+                        command: vec!["/usr/bin/true".into()],
+                        directory: None,
+                        url: None,
+                        credential: None,
+                        header: None,
+                        description: None,
+                        workspace: WorkspaceRequest::None,
+                        read: Vec::new(),
+                        include: vec!["*".into()],
+                        exclude: Vec::new(),
+                    },
+                    catalog_version: 0,
+                    protocol_version: None,
+                    server_description: None,
+                })),
+            ],
+        )
+        .unwrap();
+    extension.id
+}
+
+// A rule names an integration by its configured name, and a tool by the
+// server's name; each is resolved to the integration recorded when the rules
+// are loaded.
+#[test]
+fn a_rule_naming_an_integration_is_scoped_to_it() {
+    use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+    let lab = Lab::new();
+    let github = recorded_integration(&lab, "github");
+    lab.write(
+        "user/mcp.toml",
+        "schema_version = 1\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.write\"\nintegration = \"github\"\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.read\"\nintegration = \"github\"\ntool = \"search\"\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let scopes: Vec<ResourceScope> = lab
+        .in_force()
+        .into_iter()
+        .filter_map(|rule| match rule.matcher {
+            PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope },
+                ..
+            } => Some(resource_scope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            ResourceScope::Integration {
+                integration_id: github,
+                tool: None
+            },
+            ResourceScope::Integration {
+                integration_id: github,
+                tool: Some("search".into())
+            },
+        ]
+    );
+}
+
+// A rule naming an integration no record has is not loaded, and the host is
+// told; the file's other rules still load.
+#[test]
+fn a_rule_naming_an_unknown_integration_warns_and_is_not_loaded() {
+    let lab = Lab::new();
+    lab.write(
+        "user/mcp.toml",
+        "schema_version = 1\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.write\"\nintegration = \"nowhere\"\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert_eq!(report.recorded.len(), 1);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("no integration of that name"));
+}
+
+// Only an MCP capability names an integration, a tool needs its integration,
+// and a setting names neither.
+#[test]
+fn an_integration_on_the_wrong_rule_refuses_the_file() {
+    let lab = Lab::new();
+    recorded_integration(&lab, "github");
+    for text in [
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"filesystem.read\"\nintegration = \"github\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.read\"\ntool = \"search\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\nsetting = \"runtime.python.auto_install\"\nintegration = \"github\"\n",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.read\"\nintegration = 3\n",
+    ] {
+        let message = refusal(&lab, text);
+        assert!(message.contains("bad.toml"), "{message}");
+    }
+}

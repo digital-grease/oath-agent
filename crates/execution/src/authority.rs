@@ -103,6 +103,16 @@ impl SupportedCapabilities {
             "agents.cancel",
             // A message between a parent and one of its own children.
             "agents.message",
+            // Searching and selecting from the catalog, taking up a skill,
+            // invoking an executable one, and calling an MCP tool.
+            // `secrets.use` is not here: it is held by the gateway alone and
+            // checked there, so an agent that asks for it is answered
+            // unsupported whatever a policy file says.
+            "integration.catalog.read",
+            "integration.skill.read",
+            "integration.skill.invoke",
+            "integration.mcp.read",
+            "integration.mcp.write",
         ])
     }
 

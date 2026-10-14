@@ -204,6 +204,15 @@ pub fn load(
 
     let mut report = PolicyLoadReport::default();
     let mut loaded = Vec::new();
+    // An integration a rule names is resolved to the one stored now, so the
+    // host's extensions are recorded before its policy files are read.
+    let reader = db.reader()?;
+    let integration = |name: &str| -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
+        Ok(
+            oath_store::repository::extension::find_integration(&reader, name)?
+                .map(|i| i.extension_id),
+        )
+    };
     for source in &sources {
         for file in policy_files(source)? {
             loaded.extend(parse_file(
@@ -211,6 +220,7 @@ pub fn load(
                 source,
                 writer,
                 clock,
+                &integration,
                 &mut report.warnings,
             )?);
         }
@@ -373,6 +383,7 @@ fn parse_file(
     source: &Source,
     writer: &EventWriter,
     clock: &dyn Clock,
+    integration: &dyn Fn(&str) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     warnings: &mut Vec<String>,
 ) -> RuntimeResult<Vec<PolicyRule>> {
     let shown = shown(&path.display().to_string());
@@ -431,7 +442,13 @@ fn parse_file(
         for key in rule.keys() {
             if !matches!(
                 key.as_str(),
-                "effect" | "capability" | "setting" | "priority" | "constraints"
+                "effect"
+                    | "capability"
+                    | "setting"
+                    | "priority"
+                    | "constraints"
+                    | "integration"
+                    | "tool"
             ) {
                 warnings.push(format!(
                     "policy file {shown}: rule {number}: unknown key `{}` ignored",
@@ -454,10 +471,24 @@ fn parse_file(
                 let capability: Capability = name
                     .parse()
                     .map_err(|_| fail("the capability does not exist"))?;
+                let resource = match integration_scope(rule, &capability, integration, &fail)? {
+                    Scoped::Any => ResourceMatch::Any,
+                    Scoped::To(resource_scope) => ResourceMatch::Scope { resource_scope },
+                    Scoped::Unknown => {
+                        warnings.push(format!(
+                            "policy file {shown}: rule {number}: no integration of that name is \
+                             recorded; the rule is not loaded"
+                        ));
+                        continue;
+                    }
+                };
                 PolicyMatcher::Capability {
                     capability,
-                    resource: ResourceMatch::Any,
+                    resource,
                 }
+            }
+            (None, Some(_)) if rule.contains_key("integration") || rule.contains_key("tool") => {
+                return Err(fail("a setting has no integration"));
             }
             (None, Some(setting)) => {
                 let name = setting
@@ -572,4 +603,60 @@ fn shown(text: &str) -> String {
     let mut short: String = escaped.chars().take(MAX_SHOWN_CHARS).collect();
     short.push('…');
     short
+}
+
+/// What a rule's `integration` and `tool` keys scope it to.
+enum Scoped {
+    /// Neither key: every resource the capability applies to.
+    Any,
+    /// The integration, or one of its tools.
+    To(oath_core::capability::ResourceScope),
+    /// An integration no record has: the rule is not loaded, and the host is
+    /// told why.
+    Unknown,
+}
+
+/// A rule's integration scope: `integration` names an integration by its
+/// configured name, and `tool`, which needs it, one of its tools by the
+/// server's name. Only an MCP capability is scoped to an integration; the
+/// catalog and skill capabilities are scoped to a workspace, as every root
+/// grant is.
+fn integration_scope(
+    rule: &toml::Table,
+    capability: &Capability,
+    resolve: &dyn Fn(&str) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    fail: &dyn Fn(&str) -> RuntimeError,
+) -> RuntimeResult<Scoped> {
+    let name = match rule.get("integration") {
+        None if rule.contains_key("tool") => return Err(fail("a `tool` needs its `integration`")),
+        None => return Ok(Scoped::Any),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| fail("`integration` must be a string"))?,
+    };
+    if !matches!(
+        capability.to_string().as_str(),
+        "integration.mcp.read" | "integration.mcp.write"
+    ) {
+        return Err(fail(
+            "only integration.mcp.read and integration.mcp.write name an integration",
+        ));
+    }
+    let tool = match rule.get("tool") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| fail("`tool` must be a tool's name"))?
+                .to_owned(),
+        ),
+    };
+    Ok(match resolve(name)? {
+        Some(integration_id) => Scoped::To(oath_core::capability::ResourceScope::Integration {
+            integration_id,
+            tool,
+        }),
+        None => Scoped::Unknown,
+    })
 }

@@ -254,6 +254,49 @@ pub enum ResourceScope {
     },
 }
 
+impl ResourceScope {
+    /// Whether a grant or rule scoped to `self` covers a request for
+    /// `requested` (typed matchers).
+    ///
+    /// A workspace or a task covers itself only. An integration covers itself
+    /// and each of its tools; a tool covers itself only, so a person's standing
+    /// answer for a server waives the question for every tool of it, and one
+    /// for a tool for that tool alone. [`ResourceScope::Nothing`] covers
+    /// nothing and is covered by nothing.
+    #[must_use]
+    pub fn contains(&self, requested: &Self) -> bool {
+        match (self, requested) {
+            (Self::Nothing, _) | (_, Self::Nothing) => false,
+            (
+                Self::Workspace {
+                    workspace_id: granted,
+                },
+                Self::Workspace {
+                    workspace_id: asked,
+                },
+            ) => granted == asked,
+            (Self::Task { task_id: granted }, Self::Task { task_id: asked }) => granted == asked,
+            (
+                Self::Integration {
+                    integration_id: granted,
+                    tool: granted_tool,
+                },
+                Self::Integration {
+                    integration_id: asked,
+                    tool: asked_tool,
+                },
+            ) => {
+                granted == asked
+                    && match granted_tool {
+                        None => true,
+                        Some(tool) => asked_tool.as_ref() == Some(tool),
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// How long a grant remains usable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -748,9 +791,7 @@ impl ResourceMatch {
         }
         match self {
             Self::Any => true,
-            Self::Scope { resource_scope } => {
-                *resource_scope != ResourceScope::Nothing && resource_scope == requested
-            }
+            Self::Scope { resource_scope } => resource_scope.contains(requested),
         }
     }
 }
@@ -1562,5 +1603,35 @@ mod tests {
 
         let json = serde_json::to_string(&PolicyLayer::CompiledSafety).expect("serializes");
         assert_eq!(json, "\"COMPILED_SAFETY\"");
+    }
+
+    // An integration covers itself and each of its tools, a tool itself only,
+    // and nothing covers across integrations or scope kinds; a rule's matcher
+    // and a grant agree, since both ask the same question.
+    #[test]
+    fn an_integration_covers_its_tools_and_a_tool_only_itself() {
+        let github = crate::ids::ExtensionId::generate();
+        let other = crate::ids::ExtensionId::generate();
+        let at = |id, tool: Option<&str>| ResourceScope::Integration {
+            integration_id: id,
+            tool: tool.map(str::to_owned),
+        };
+        assert!(at(github, None).contains(&at(github, None)));
+        assert!(at(github, None).contains(&at(github, Some("a"))));
+        assert!(at(github, Some("a")).contains(&at(github, Some("a"))));
+        assert!(!at(github, Some("a")).contains(&at(github, Some("b"))));
+        assert!(!at(github, Some("a")).contains(&at(github, None)));
+        assert!(!at(github, None).contains(&at(other, Some("a"))));
+        let workspace = ResourceScope::Workspace {
+            workspace_id: WorkspaceId::generate(),
+        };
+        assert!(!workspace.contains(&at(github, None)));
+        assert!(!at(github, None).contains(&workspace));
+        assert!(!ResourceScope::Nothing.contains(&ResourceScope::Nothing));
+        let server = ResourceMatch::Scope {
+            resource_scope: at(github, None),
+        };
+        assert!(server.covers(&at(github, Some("a"))));
+        assert!(!server.covers(&ResourceScope::Nothing));
     }
 }
