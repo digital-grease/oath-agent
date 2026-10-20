@@ -553,6 +553,7 @@ impl ToolCatalog {
     pub fn recovery_of(&self, tool: &str) -> RecoveryStrategy {
         match &self.extensions {
             Some((_, host)) if tool.starts_with("mcp.") => host.recovery_of(tool),
+            Some((_, host)) if tool.starts_with("skill.") => host.skill_recovery_of(tool),
             _ => recovery_for(tool),
         }
     }
@@ -1252,6 +1253,17 @@ impl ToolCatalog {
                     detail: format!("`{name}` is not a tool this host offers"),
                 }),
             },
+            // A selected export of an installed executable skill.
+            name if name.starts_with("skill.") => match &self.extensions {
+                Some((capability, host)) => host
+                    .prepare_skill(capability.as_ref(), context, name, &call.arguments)
+                    .map(|(authorization, skill)| {
+                        (authorization, PreparedRequest::Skill(Box::new(skill)))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: format!("`{name}` is not a tool this host offers"),
+                }),
+            },
             name if name.starts_with("memory.") => {
                 match (
                     &self.memory,
@@ -1322,6 +1334,57 @@ impl ToolCatalog {
             },
             Err(error) => failure(operation_id, &call, &error),
         }
+    }
+
+    /// Run a prepared invocation of an executable skill's export, its host
+    /// calls answered by `calls` within its intersection, ending it early if
+    /// `cancel` becomes `true`.
+    pub async fn execute_skill(
+        &self,
+        prepared: PreparedCall,
+        calls: &mut dyn oath_execution::python::kernel::HostCallHandler,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> ToolOutcome {
+        let PreparedCall {
+            operation_id,
+            call,
+            authorization,
+            request,
+        } = prepared;
+        let recovery_strategy = self.recovery_of(&call.name);
+        let ran = match (request, &self.extensions) {
+            (PreparedRequest::Skill(skill), Some((_, host))) => {
+                host.invoke_skill(&authorization, *skill, calls, cancel)
+                    .await
+            }
+            _ => Err(CapabilityError::UnsupportedOperation {
+                detail: format!("`{}` is not an executable skill's export", call.name),
+            }),
+        };
+        let mut outcome = match ran {
+            Ok(result) => {
+                let success = Success::from_extension(result);
+                ToolOutcome {
+                    operation_id,
+                    kind: call.name.clone(),
+                    recovery_strategy,
+                    status: OperationStatus::Completed,
+                    observation: truncate(&success.observation),
+                    error: None,
+                    artifacts: success.artifacts,
+                    denied: false,
+                    approval_required: None,
+                    value: success.value,
+                    error_kind: None,
+                    sources: success.sources,
+                    read_messages: success.read_messages,
+                    state: success.state,
+                }
+            }
+            Err(error) => failure(operation_id, &call, &error),
+        };
+        outcome.recovery_strategy = recovery_strategy;
+        outcome
     }
 
     /// The workspace access the session's kernel runs with, under a prepared
@@ -1653,6 +1716,9 @@ impl ToolCatalog {
                 detail: "`python.execute` runs in the session's kernel, which the loop holds"
                     .to_owned(),
             }),
+            PreparedRequest::Skill(_) => Err(CapabilityError::UnsupportedOperation {
+                detail: "a skill's export runs with the host calls the loop answers".to_owned(),
+            }),
             PreparedRequest::ArtifactRead(request) => {
                 let lines = self.artifacts.read_authorized(authorization, &request)?;
                 Ok(Success::text(render_lines(request.artifact_id, &lines))
@@ -1824,6 +1890,15 @@ impl PreparedCall {
             _ => None,
         }
     }
+
+    /// The invocation, when this is a call of an executable skill's export.
+    #[must_use]
+    pub fn skill(&self) -> Option<&crate::skills::SkillCall> {
+        match &self.request {
+            PreparedRequest::Skill(call) => Some(call),
+            _ => None,
+        }
+    }
 }
 
 /// The longest a Python execution may run: as long as `exec` may.
@@ -1879,6 +1954,7 @@ enum PreparedRequest {
     ArtifactRead(ArtifactReadRequest),
     ArtifactSearch(ArtifactSearchRequest),
     Python(PythonRequest),
+    Skill(Box<crate::skills::SkillCall>),
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
     Extension(crate::extensions::ExtensionToolRequest),

@@ -332,6 +332,21 @@ async fn a_selected_tool_is_called_once_a_person_answers() {
     let (ok, used) = lab.observed(session_id, "integrations.use").pop().unwrap();
     assert!(ok, "{used}");
 
+    // The question names the integration whose tool it is.
+    {
+        let reader = lab.db.reader().unwrap();
+        let task = session::get(&reader, session_id)
+            .unwrap()
+            .unwrap()
+            .current_task_id
+            .unwrap();
+        let asked = approval::list_for_task(&reader, task).unwrap();
+        let tracker = oath_store::repository::extension::find_integration(&reader, "tracker")
+            .unwrap()
+            .unwrap()
+            .extension_id;
+        assert_eq!(asked[0].extension_id, Some(tracker), "{asked:?}");
+    }
     lab.answer(session_id, ApprovalResolution::AllowedOnce);
     let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
     assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);

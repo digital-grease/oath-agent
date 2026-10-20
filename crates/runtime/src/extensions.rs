@@ -41,21 +41,24 @@ const CATALOG_REF: &str = "extensions:catalog";
 
 /// The record of each extension found.
 #[derive(Debug, Default)]
-struct Found {
-    records: Vec<(oath_extensions::Found, Extension)>,
+pub(crate) struct Found {
+    pub(crate) records: Vec<(oath_extensions::Found, Extension)>,
 }
 
 /// The host's extensions, shared by every root agent's catalogue.
 #[derive(Debug, Clone)]
 pub struct ExtensionHost {
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    clock: Arc<dyn Clock>,
-    directories: ExtensionDirectories,
-    found: Arc<RwLock<Found>>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) directories: ExtensionDirectories,
+    pub(crate) found: Arc<RwLock<Found>>,
     /// The gateway its integrations are reached through, when the host has
     /// one.
     gateway: Option<Arc<crate::gateway::McpGateway>>,
+    /// Where its executable skills run, once the host says; shared by every
+    /// clone, as what was found is.
+    pub(crate) skills: Arc<RwLock<Option<crate::skills::SkillLauncher>>>,
 }
 
 /// The most selected tools offered at once. **Provisional.**
@@ -253,6 +256,7 @@ impl ExtensionHost {
             directories,
             found: Arc::default(),
             gateway: None,
+            skills: Arc::default(),
         }
     }
 
@@ -583,7 +587,16 @@ impl ExtensionHost {
         context: &CapabilityContext,
         local_name: &str,
     ) -> CapabilityResult<ToolResult> {
-        let (_, integration, _, tool) = self.offering(local_name)?;
+        let (extension_id, owner) = if local_name.starts_with("skill.") {
+            let (installed, _) = self.offering_export(local_name)?;
+            (
+                installed.extension.id,
+                format!("skill {}", installed.skill.identity.name),
+            )
+        } else {
+            let (_, integration, _, tool) = self.offering(local_name)?;
+            (tool.extension_id, integration)
+        };
         let held =
             extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?;
         let rendered = |name: &str| name.replace('.', "_");
@@ -612,14 +625,14 @@ impl ExtensionHost {
             oath_core::extension::IntegrationSelection {
                 agent_id: context.agent_id,
                 task_id: context.task_id,
-                extension_id: tool.extension_id,
+                extension_id,
                 local_name: local_name.to_owned(),
                 selected_at: already.map_or(now, |s| s.selected_at),
                 last_used_at: now,
             },
         )));
         let mut observation = format!(
-            "{local_name} ({integration}) is offered to you as a tool from your next call, for \
+            "{local_name} ({owner}) is offered to you as a tool from your next call, for \
              the rest of your task"
         );
         if let Some(dropped) = &dropped {
@@ -653,8 +666,27 @@ impl ExtensionHost {
         }
         let taking_part: std::collections::BTreeSet<_> =
             self.taking_part()?.into_iter().map(|(_, r)| r.id).collect();
+        let installed = if held.iter().any(|s| s.local_name.starts_with("skill.")) {
+            self.installed_skills()?
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         for selection in held.iter().rev().take(MAX_SELECTED_TOOLS) {
+            if selection.local_name.starts_with("skill.") {
+                let export = installed
+                    .iter()
+                    .flat_map(|i| i.skill.manifest.iter().flat_map(|m| m.exports.iter()))
+                    .find(|e| e.local_name == selection.local_name);
+                if let Some(export) = export {
+                    out.push(oath_inference::contract::ToolDescriptor {
+                        name: export.local_name.clone(),
+                        description: catalog::one_line(&export.description),
+                        input_schema: export.input_schema.clone(),
+                    });
+                }
+                continue;
+            }
             let Some(tool) = extension_repo::find_tool(&reader, &selection.local_name)? else {
                 continue;
             };
@@ -824,6 +856,22 @@ impl ExtensionHost {
                     });
                 }
                 FoundKind::Skill(_) => {}
+            }
+        }
+        // An executable skill's exports are tools of the same search, from
+        // the version installed.
+        for installed in self.installed_skills()? {
+            for export in installed
+                .skill
+                .manifest
+                .iter()
+                .flat_map(|m| m.exports.iter())
+            {
+                items.push(Searchable::Export {
+                    local_name: export.local_name.clone(),
+                    skill: installed.skill.identity.name.clone(),
+                    description: export.description.clone(),
+                });
             }
         }
         Ok(items)

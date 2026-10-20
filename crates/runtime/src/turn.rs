@@ -2234,6 +2234,8 @@ impl TurnRunner<'_> {
         let outcome = if prepared.python().is_some() {
             self.run_python(handle, turn_id, progress, operation_id, call, prepared)
                 .await?
+        } else if prepared.skill().is_some() {
+            self.run_skill(handle, turn_id, progress, prepared).await?
         } else {
             self.catalog
                 .execute_until(prepared, Some(self.cancellation.watch()))
@@ -2546,6 +2548,37 @@ impl TurnRunner<'_> {
         }
     }
 
+    /// Run an invocation of an executable skill's export. Its host calls are
+    /// SDK calls, each an operation of its own caused by the invocation's
+    /// start, as a Python execution's are; the skill manager admits only those
+    /// the invocation's intersection covers.
+    async fn run_skill(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        prepared: crate::tools::PreparedCall,
+    ) -> Result<ToolOutcome, StopReason> {
+        let started = progress.last_event;
+        let mut calls = SdkCalls {
+            runner: self,
+            handle,
+            turn_id,
+            progress,
+            execution_started: started,
+            failure: None,
+        };
+        let outcome = self
+            .catalog
+            .execute_skill(prepared, &mut calls, Some(self.cancellation.watch()))
+            .await;
+        // The ledger refused a host call's record: the turn cannot go on.
+        if let Some(stop) = calls.failure.take() {
+            return Err(stop);
+        }
+        Ok(outcome)
+    }
+
     /// Run one SDK host call as an operation of its own: requested, caused by
     /// the execution's start; authorized by the same capability a direct tool
     /// uses; run; and its outcome recorded. Nothing reaches the model: the code
@@ -2619,15 +2652,22 @@ impl TurnRunner<'_> {
             resource_scope: resource_scope.clone(),
             operation: None,
         };
+        // The question names the extension whose tool it is, for an MCP
+        // tool's or a skill's.
+        let extension_id = self
+            .catalog
+            .extensions()
+            .and_then(|host| host.extension_of(&call.name));
         let raised = self
             .approvals
-            .raise(
+            .raise_for(
                 &request,
                 Some(operation_id),
                 format!("`{}` needs {capability}", call.name),
                 // No classifier rates a call's risk yet; saying so is better
                 // than a guess a person might trust.
                 oath_core::capability::ApprovalRisk::Unknown,
+                extension_id,
             )
             .map_err(|error| match error {
                 oath_execution::ApprovalError::Store(error) => StopReason::Host(error.into()),

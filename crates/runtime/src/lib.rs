@@ -113,6 +113,7 @@ pub mod python;
 pub mod recall;
 pub mod session;
 pub mod situation;
+pub mod skills;
 pub mod tools;
 pub mod turn;
 pub mod working_memory;

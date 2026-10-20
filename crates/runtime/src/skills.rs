@@ -1,0 +1,910 @@
+//! Executable skills, as an agent meets them: the skill runtime manager.
+//!
+//! An installed skill's exports are tools of the catalog's search, named
+//! `skill.<skill>.<export>`, and selected with `integrations.use` as an MCP
+//! tool is. What runs is the version a person installed, from its copy under
+//! the host's data directory, never what was found since.
+//!
+//! An invocation is one operation, authorized as `integration.skill.invoke`.
+//! What the skill may do while it runs is the intersection of the caller's
+//! grants with the skill's capability ceiling, minted as grants derived for
+//! the invocation's `SkillInvocation` and revoked when it ends. Its sandbox's
+//! view of the workspace is derived from those grants alone. Its calls back to
+//! the host are the filesystem and artifact calls those grants cover, each run
+//! as an ordinary operation of the calling agent, so a skill and a direct tool
+//! meet one privilege system.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use oath_core::capability::{
+    Capability, CapabilityGrant, DelegationPolicy, GrantIssuer, GrantLifetime, GrantStatus,
+    GrantSubject, ResourceScope,
+};
+use oath_core::event::{
+    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef,
+};
+use oath_core::extension::{Extension, ExtensionClass, ExtensionSource};
+use oath_core::ids::{ExtensionId, GrantId, OperationId};
+use oath_core::process::CommandLine;
+use oath_execution::capability::integration::{IntegrationCapability, require_skill_invoke};
+use oath_execution::capability::{Authorization, CapabilityContext};
+use oath_execution::python::kernel::HostCallHandler;
+use oath_execution::python::protocol::HostCallError;
+use oath_execution::python::provision::{ManagedPython, Runtime};
+use oath_execution::python::skill::{FailureKind, Invocation, invoke};
+use oath_execution::python::skill_env::{
+    Environment, SANDBOX_SKILL_ENVIRONMENT, SANDBOX_SKILL_PACKAGE, SkillEnvironments,
+};
+use oath_execution::sandbox::ExtensionMount;
+use oath_execution::supervisor::Launch;
+use oath_execution::{
+    CapabilityBroker, CapabilityError, CapabilityRequest, CapabilityResult, PolicyBroker,
+    ProcessSupervisor, SupportedCapabilities, WorkspaceAccess,
+};
+use oath_extensions::skill::{Export, Skill};
+use oath_store::repository::{extension as extension_repo, grant as grant_repo};
+use oath_store::{Database, StateMutation};
+
+use crate::error::RuntimeResult;
+use crate::extensions::{ExtensionHost, ToolResult};
+
+/// How much of a result the agent is shown before the rest goes to an
+/// artifact. **Provisional**, as an observation's bound.
+const SHOWN_RESULT_BYTES: usize = 2048;
+
+/// Where executable skills are run: the host's supervisor, the session's
+/// workspace, and the data directory their copies and environments are in.
+#[derive(Debug, Clone)]
+pub struct SkillLauncher {
+    supervisor: Arc<ProcessSupervisor>,
+    workspace_root: PathBuf,
+    data_dir: PathBuf,
+    artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+}
+
+impl SkillLauncher {
+    /// Skills run through `supervisor`, over the workspace at
+    /// `workspace_root`, from what is installed under `data_dir`, keeping
+    /// what is too large to show in `artifacts`.
+    #[must_use]
+    pub fn new(
+        supervisor: Arc<ProcessSupervisor>,
+        workspace_root: PathBuf,
+        data_dir: PathBuf,
+        artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+    ) -> Self {
+        Self {
+            supervisor,
+            workspace_root,
+            data_dir,
+            artifacts,
+        }
+    }
+}
+
+/// An executable skill a person installed that takes part: its record, the
+/// skill as installed, and where its copy is.
+#[derive(Debug, Clone)]
+pub(crate) struct Installed {
+    pub extension: Extension,
+    pub skill: Skill,
+    pub package_dir: PathBuf,
+}
+
+impl Installed {
+    fn exports(&self) -> &[Export] {
+        self.skill
+            .manifest
+            .as_ref()
+            .map_or(&[], |m| m.exports.as_slice())
+    }
+}
+
+/// An invocation of an export, authorized and ready to run.
+#[derive(Debug, Clone)]
+pub struct SkillCall {
+    installed: Installed,
+    export: Export,
+    arguments: serde_json::Value,
+}
+
+/// Whether `capability` only reads: the last part of its name is `read`.
+fn reads_only(capability: &Capability) -> bool {
+    capability.to_string().ends_with(".read")
+}
+
+/// The capabilities a workspace view is derived.
+const VIEW_READ: &str = "filesystem.read";
+const VIEW_MUTATING: [&str; 4] = [
+    "filesystem.write",
+    "filesystem.create",
+    "filesystem.delete",
+    "filesystem.rename",
+];
+
+fn named(name: &str) -> Capability {
+    name.parse().expect("a built-in capability name is valid")
+}
+
+fn invalid(detail: impl Into<String>) -> CapabilityError {
+    CapabilityError::InvalidArguments {
+        detail: detail.into(),
+    }
+}
+
+fn unsupported(detail: impl Into<String>) -> CapabilityError {
+    CapabilityError::UnsupportedOperation {
+        detail: detail.into(),
+    }
+}
+
+impl ExtensionHost {
+    /// Run executable skills through `launcher` from now on.
+    pub fn run_skills_with(&self, launcher: SkillLauncher) {
+        *self
+            .skills
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(launcher);
+    }
+
+    fn skill_launcher(&self) -> Option<SkillLauncher> {
+        self.skills
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `location` lies in a skills directory this host reads.
+    fn read_here(&self, location: &str) -> bool {
+        let location = Path::new(location);
+        [&self.directories.system, &self.directories.user]
+            .into_iter()
+            .flatten()
+            .any(|dir| location.starts_with(dir.join("skills")))
+    }
+
+    /// The executable skills installed that take part now: a record that takes
+    /// part, with an installed version whose copy reads back at its digest. A
+    /// skill in a directory the host reads must be found there now; one
+    /// installed from anywhere else runs from its copy. A project's runs only
+    /// at the version enabled.
+    pub(crate) fn installed_skills(&self) -> RuntimeResult<Vec<Installed>> {
+        let Some(launcher) = self.skill_launcher() else {
+            return Ok(Vec::new());
+        };
+        let supported: std::collections::BTreeSet<_> = SupportedCapabilities::this_build()
+            .capabilities()
+            .cloned()
+            .collect();
+        let found: std::collections::BTreeSet<ExtensionId> = self
+            .found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .iter()
+            .map(|(_, record)| record.id)
+            .collect();
+        let mut out = Vec::new();
+        for record in extension_repo::list(&self.db.reader()?)? {
+            let Some(installed) = record.installed_identity.clone() else {
+                continue;
+            };
+            if record.identity.class != ExtensionClass::ExecutableSkill || !record.takes_part() {
+                continue;
+            }
+            let present = found.contains(&record.id)
+                || (record.source == ExtensionSource::User && !self.read_here(&record.location));
+            if !present
+                || (record.source == ExtensionSource::Project && installed != record.identity)
+            {
+                continue;
+            }
+            let package_dir =
+                oath_extensions::install::package_dir(&launcher.data_dir, &installed.digest);
+            let read = oath_execution::package::read_package(
+                &package_dir,
+                oath_execution::package::PackageLimits::default(),
+            )
+            .ok()
+            .and_then(|package| {
+                oath_extensions::skill::read(
+                    &installed.name,
+                    &package,
+                    &installed.publisher,
+                    &supported,
+                )
+                .ok()
+            });
+            match read {
+                Some(skill) if skill.identity == installed => out.push(Installed {
+                    extension: record,
+                    skill,
+                    package_dir,
+                }),
+                _ => tracing::warn!(skill = %installed.name,
+                    "an installed skill's copy does not read back as installed; not offered"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The installed skill offering `local_name`, and its export.
+    pub(crate) fn offering_export(
+        &self,
+        local_name: &str,
+    ) -> CapabilityResult<(Installed, Export)> {
+        let installed = self
+            .installed_skills()
+            .map_err(|e| CapabilityError::ProcessFailed {
+                detail: e.to_string(),
+            })?;
+        installed
+            .into_iter()
+            .find_map(|skill| {
+                let export = skill
+                    .exports()
+                    .iter()
+                    .find(|e| e.local_name == local_name)
+                    .cloned()?;
+                Some((skill, export))
+            })
+            .ok_or_else(|| CapabilityError::NotFound {
+                detail: "no installed skill offers that tool; search for it".to_owned(),
+            })
+    }
+
+    /// The extension whose tool `local_name` is: an MCP tool's integration,
+    /// or an executable skill's, for a question about its call.
+    #[must_use]
+    pub fn extension_of(&self, local_name: &str) -> Option<ExtensionId> {
+        if local_name.starts_with("skill.") {
+            return self
+                .offering_export(local_name)
+                .ok()
+                .map(|(installed, _)| installed.extension.id);
+        }
+        if local_name.starts_with("mcp.") {
+            let reader = self.db.reader().ok()?;
+            return extension_repo::find_tool(&reader, local_name)
+                .ok()
+                .flatten()
+                .map(|tool| tool.extension_id);
+        }
+        None
+    }
+
+    /// How an interrupted invocation of `local_name` is recovered: retried
+    /// safely when everything its skill's ceiling allows only reads, since the
+    /// intersection is within the ceiling; ambiguous otherwise, or for a skill
+    /// not found.
+    #[must_use]
+    pub fn skill_recovery_of(&self, local_name: &str) -> oath_core::operation::RecoveryStrategy {
+        let reads = self
+            .offering_export(local_name)
+            .is_ok_and(|(_, export)| export.capability_ceiling.iter().all(reads_only));
+        if reads {
+            oath_core::operation::RecoveryStrategy::SafeRetry
+        } else {
+            oath_core::operation::RecoveryStrategy::NonIdempotentAmbiguous
+        }
+    }
+
+    /// Authorize an invocation of the selected export `local_name` with
+    /// `arguments`, checked against its input schema first (invariant 6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError`] for an export not selected or no longer
+    /// offered, arguments its schema refuses, or authority's refusal.
+    pub fn prepare_skill(
+        &self,
+        capability: &dyn IntegrationCapability,
+        context: &CapabilityContext,
+        local_name: &str,
+        arguments: &str,
+    ) -> CapabilityResult<(Authorization, SkillCall)> {
+        let selected =
+            extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
+                .iter()
+                .any(|s| s.local_name == local_name);
+        if !selected {
+            return Err(CapabilityError::NotFound {
+                detail: "select the tool with integrations.use before calling it".to_owned(),
+            });
+        }
+        let (installed, export) = self.offering_export(local_name)?;
+        let arguments: serde_json::Value =
+            serde_json::from_str(arguments).map_err(|_| invalid("the arguments are not JSON"))?;
+        if !arguments.is_object() {
+            return Err(invalid("an export's arguments are a JSON object"));
+        }
+        use oath_inference::validation::SchemaValidator as _;
+        oath_inference::validation::JsonSchemaValidator::new()
+            .validate(&export.input_schema, &arguments)
+            .map_err(|e| {
+                invalid(format!(
+                    "the arguments do not match the export's schema: {e}"
+                ))
+            })?;
+        let authorization = capability.authorize_skill_invoke(context)?;
+        Ok((
+            authorization,
+            SkillCall {
+                installed,
+                export,
+                arguments,
+            },
+        ))
+    }
+
+    /// Run an authorized invocation: mint its intersection, run its export in a
+    /// sandbox of its own, answer its host calls through `calls` within the
+    /// intersection, and revoke the intersection when it ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError`] naming the failure, typed, with a traceback
+    /// stored as an artifact and named, never shown.
+    pub async fn invoke_skill(
+        &self,
+        authorization: &Authorization,
+        call: SkillCall,
+        calls: &mut dyn HostCallHandler,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> CapabilityResult<ToolResult> {
+        require_skill_invoke(authorization)?;
+        let context = *authorization.context();
+        let operation_id = context
+            .operation
+            .map(|o| o.operation_id)
+            .ok_or_else(|| unsupported("an invocation is an operation"))?;
+        let launcher = self
+            .skill_launcher()
+            .ok_or_else(|| unsupported("this host runs no executable skill"))?;
+        let identity = &call.installed.skill.identity;
+        let install_again = || {
+            format!(
+                "the skill {} is not fully installed here; a person installs it with `oath \
+                 extension install`",
+                identity.qualified()
+            )
+        };
+        let runtime = ManagedPython::new(&launcher.data_dir)
+            .installed()
+            .ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
+        let manifest = call
+            .installed
+            .skill
+            .manifest
+            .as_ref()
+            .expect("an installed skill is executable");
+        let environment = SkillEnvironments::new(&launcher.data_dir)
+            .installed(&manifest.environment_digest)
+            .ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
+
+        let intersection = self.mint_intersection(&context, operation_id, &call.export)?;
+        let result = self
+            .run_invocation(
+                &launcher,
+                &runtime,
+                &environment,
+                &context,
+                &call,
+                &intersection,
+                calls,
+                cancel,
+            )
+            .await;
+        self.revoke_intersection(&context, &intersection);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_invocation(
+        &self,
+        launcher: &SkillLauncher,
+        runtime: &Runtime,
+        environment: &Environment,
+        context: &CapabilityContext,
+        call: &SkillCall,
+        intersection: &Intersection,
+        calls: &mut dyn HostCallHandler,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> CapabilityResult<ToolResult> {
+        let access = intersection.access();
+        let channelled = launcher
+            .supervisor
+            .start_channelled(Launch {
+                context,
+                access,
+                workspace_root: &launcher.workspace_root,
+                cwd: match access {
+                    WorkspaceAccess::Hidden => oath_execution::sandbox::HOME_TARGET.to_owned(),
+                    _ => oath_execution::sandbox::WORKSPACE_TARGET.to_owned(),
+                },
+                command: CommandLine {
+                    program: Environment::sandbox_interpreter(),
+                    args: Runtime::skill_runner_arguments(),
+                },
+                timeout: Duration::MAX,
+                cancel: None,
+                python_runtime: Some(runtime.dir.clone()),
+                extensions: vec![
+                    ExtensionMount::package(SANDBOX_SKILL_PACKAGE, &call.installed.package_dir),
+                    ExtensionMount::environment(SANDBOX_SKILL_ENVIRONMENT, &environment.dir),
+                ],
+            })
+            .await?;
+        let mut gate = Gate {
+            db: &self.db,
+            clock: self.clock.as_ref(),
+            intersection,
+            inner: calls,
+            denied: false,
+        };
+        let invoked = invoke(
+            channelled,
+            Invocation {
+                invocation_id: context
+                    .operation
+                    .map(|o| o.operation_id.to_string())
+                    .unwrap_or_default(),
+                module: call.export.module.clone(),
+                function: call.export.function.clone(),
+                arguments: call.arguments.clone(),
+            },
+            oath_execution::python::skill::INVOCATION_TIMEOUT,
+            cancel,
+            &mut gate,
+        )
+        .await
+        .map_err(|e| CapabilityError::ProcessFailed {
+            detail: format!("the skill's runner failed: {e}"),
+        })?;
+        let denied = gate.denied;
+        let identity = &call.installed.skill.identity;
+        let label = format!("{} {}", identity.qualified(), identity.digest);
+        match invoked.outcome {
+            Ok(value) => {
+                use oath_inference::validation::SchemaValidator as _;
+                if let Err(error) = oath_inference::validation::JsonSchemaValidator::new()
+                    .validate(&call.export.output_schema, &value)
+                {
+                    return Err(skill_failed(
+                        FailureKind::InvalidOutput,
+                        &format!("what it returned does not match its output schema: {error}"),
+                        None,
+                    ));
+                }
+                self.succeeded(launcher, context, call, &label, value, invoked.host_calls)
+            }
+            Err(failure) => {
+                let traceback = if failure.traceback.is_empty() {
+                    None
+                } else {
+                    Some(launcher.artifacts.put(
+                        failure.traceback.as_bytes(),
+                        oath_store::artifact::PutRequest::new(
+                            oath_core::artifact::ArtifactKind::Report,
+                            "text/plain",
+                        ),
+                    )?)
+                    .map(|a| a.id)
+                };
+                let refused = failure.kind == FailureKind::Runtime
+                    && denied
+                    && matches!(
+                        failure.name.as_str(),
+                        "CapabilityDenied" | "ApprovalRequired"
+                    );
+                let said = if failure.name.is_empty() {
+                    failure.message.clone()
+                } else {
+                    format!("{}: {}", failure.name, failure.message)
+                };
+                Err(if refused {
+                    CapabilityError::ProcessFailed {
+                        detail: format!(
+                            "skill {label} failed (CAPABILITY_DENIED): it asked the host for \
+                             what its invocation does not hold: {said}{}",
+                            stored(traceback)
+                        ),
+                    }
+                } else {
+                    skill_failed(failure.kind, &format!("skill {label}: {said}"), traceback)
+                })
+            }
+        }
+    }
+
+    fn succeeded(
+        &self,
+        launcher: &SkillLauncher,
+        context: &CapabilityContext,
+        call: &SkillCall,
+        label: &str,
+        value: serde_json::Value,
+        host_calls: u32,
+    ) -> CapabilityResult<ToolResult> {
+        let text = value.to_string();
+        let mut artifacts = Vec::new();
+        let shown = if text.len() > SHOWN_RESULT_BYTES {
+            let stored = launcher.artifacts.put(
+                text.as_bytes(),
+                oath_store::artifact::PutRequest::new(
+                    oath_core::artifact::ArtifactKind::Blob,
+                    "application/json",
+                ),
+            )?;
+            artifacts.push(stored.id);
+            let mut end = SHOWN_RESULT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}… (whole in artifact {})", &text[..end], stored.id)
+        } else {
+            text
+        };
+        let now = self.clock.now();
+        let selected_at =
+            extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
+                .into_iter()
+                .find(|s| s.local_name == call.export.local_name)
+                .map_or(now, |s| s.selected_at);
+        Ok(ToolResult {
+            observation: format!(
+                "skill {label}, {}, returned ({host_calls} host call(s)): {shown}",
+                call.export.local_name
+            ),
+            value: serde_json::json!({
+                "skill": call.installed.skill.identity.qualified(),
+                "version": call.installed.skill.identity.version,
+                "digest": call.installed.skill.identity.digest.to_string(),
+                "result": value,
+            }),
+            state: vec![StateMutation::RecordIntegrationSelection(Box::new(
+                oath_core::extension::IntegrationSelection {
+                    agent_id: context.agent_id,
+                    task_id: context.task_id,
+                    extension_id: call.installed.extension.id,
+                    local_name: call.export.local_name.clone(),
+                    selected_at,
+                    last_used_at: now,
+                },
+            ))],
+            artifacts,
+        })
+    }
+
+    /// Mint the invocation's intersection: for each capability in the export's
+    /// ceiling that the caller holds standing authority for over the session's
+    /// workspace, a grant derived from the caller's stored one, held by the
+    /// `SkillInvocation`, lasting the operation. A capability the caller holds
+    /// only through a policy verdict, with no stored grant, or only once, is
+    /// not passed on: the intersection is narrower, which fails closed.
+    fn mint_intersection(
+        &self,
+        context: &CapabilityContext,
+        operation_id: OperationId,
+        export: &Export,
+    ) -> CapabilityResult<Intersection> {
+        let broker = PolicyBroker::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Vec::new(),
+            SupportedCapabilities::this_build(),
+        );
+        let workspace = ResourceScope::Workspace {
+            workspace_id: context.workspace_id,
+        };
+        let now = self.clock.now();
+        let caller = grant_repo::list_active_for_subject(
+            &self.db.reader()?,
+            GrantSubject::Agent(context.agent_id),
+        )?;
+        let subject = GrantSubject::SkillInvocation(operation_id);
+        let mut held = Vec::new();
+        let mut batch = Vec::new();
+        for capability in &export.capability_ceiling {
+            let standing = broker.holds(&CapabilityRequest {
+                principal_id: context.principal_id,
+                agent_id: context.agent_id,
+                task_id: context.task_id,
+                session_id: Some(context.session_id),
+                workspace_id: Some(context.workspace_id),
+                capability: capability.clone(),
+                resource_scope: workspace.clone(),
+                operation: None,
+            });
+            let parent = caller.iter().find(|g| {
+                g.capability == *capability
+                    && g.status == GrantStatus::Active
+                    && g.expires_at.is_none_or(|at| at > now)
+                    && g.lifetime != GrantLifetime::OneUse
+                    && g.resource_scope.contains(&workspace)
+            });
+            let (true, Some(parent)) = (standing, parent) else {
+                continue;
+            };
+            let grant = CapabilityGrant {
+                id: self.writer.ids().next(),
+                principal_id: parent.principal_id,
+                subject,
+                capability: capability.clone(),
+                resource_scope: workspace.clone(),
+                constraints: parent.constraints,
+                issued_by: GrantIssuer::Delegation {
+                    parent_grant_id: parent.id,
+                },
+                reason: "an executable skill's invocation: the caller's grant within the \
+                         skill's ceiling"
+                    .into(),
+                parent_grant_id: Some(parent.id),
+                lifetime: GrantLifetime::Operation,
+                delegation_policy: DelegationPolicy::default(),
+                created_at: now,
+                expires_at: parent.expires_at,
+                consumed_at: None,
+                status: GrantStatus::Active,
+            };
+            held.push((capability.clone(), grant.id));
+            batch.push((
+                NewEvent::builder(
+                    StreamRef::capability(grant.id),
+                    now,
+                    DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+                )
+                .principal(grant.principal_id)
+                .session(context.session_id)
+                .agent(context.agent_id)
+                .build(),
+                vec![StateMutation::InsertCapabilityGrant(Box::new(grant))],
+            ));
+        }
+        if !batch.is_empty() {
+            self.writer.commit_all(batch)?;
+        }
+        Ok(Intersection { held })
+    }
+
+    /// Revoke the intersection, as its operation ends. A record that fails
+    /// to commit is logged: the grants then outlive an operation nothing can
+    /// act for again.
+    fn revoke_intersection(&self, context: &CapabilityContext, intersection: &Intersection) {
+        if intersection.held.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let batch = intersection
+            .held
+            .iter()
+            .map(|(_, grant_id)| {
+                (
+                    NewEvent::builder(
+                        StreamRef::capability(*grant_id),
+                        now,
+                        DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                            grant_id: *grant_id,
+                            reason: "its skill invocation ended".to_owned(),
+                        }),
+                    )
+                    .principal(context.principal_id)
+                    .session(context.session_id)
+                    .agent(context.agent_id)
+                    .build(),
+                    vec![StateMutation::RevokeCapabilityGrant {
+                        grant_id: *grant_id,
+                    }],
+                )
+            })
+            .collect();
+        if let Err(error) = self.writer.commit_all(batch) {
+            tracing::warn!(%error, "an invocation's grants could not be revoked");
+        }
+    }
+}
+
+/// The grants an invocation holds, by capability.
+#[derive(Debug, Default)]
+pub(crate) struct Intersection {
+    held: Vec<(Capability, GrantId)>,
+}
+
+impl Intersection {
+    fn holds(&self, capability: &Capability) -> Option<GrantId> {
+        self.held
+            .iter()
+            .find(|(c, _)| c == capability)
+            .map(|(_, id)| *id)
+    }
+
+    /// The workspace view the intersection gives the skill's sandbox.
+    fn access(&self) -> WorkspaceAccess {
+        if self.holds(&named(VIEW_READ)).is_none() {
+            WorkspaceAccess::Hidden
+        } else if VIEW_MUTATING
+            .iter()
+            .all(|name| self.holds(&named(name)).is_some())
+        {
+            WorkspaceAccess::ReadWrite
+        } else {
+            WorkspaceAccess::ReadOnly
+        }
+    }
+}
+
+/// The capabilities a skill's host call needs, or `None` for a call a skill
+/// cannot make: a skill reaches the filesystem and artifacts only.
+fn needed(service: &str, method: &str, arguments: &serde_json::Value) -> Option<Vec<Capability>> {
+    Some(match (service, method) {
+        ("fs", "read" | "search") => vec![named("filesystem.read")],
+        ("fs", "patch") => {
+            let request: oath_execution::capability::filesystem::PatchRequest =
+                serde_json::from_value(arguments.clone()).ok()?;
+            oath_execution::capability::filesystem::required_capabilities(&request.operations)
+        }
+        ("artifacts", "read" | "search") => vec![named("artifact.read")],
+        _ => return None,
+    })
+}
+
+/// A skill's host calls, within its intersection: a call the intersection
+/// does not cover is refused here, and one it covers goes on to the caller's
+/// handler, which runs it as an operation of the agent and decides it again.
+struct Gate<'a> {
+    db: &'a Database,
+    clock: &'a dyn oath_core::time::Clock,
+    intersection: &'a Intersection,
+    inner: &'a mut dyn HostCallHandler,
+    /// Whether a call was refused for want of authority, here or by the
+    /// handler.
+    denied: bool,
+}
+
+impl Gate<'_> {
+    /// Whether the invocation's grant for `capability` is usable now: active,
+    /// and every grant it derives from active and unexpired.
+    fn live(&self, grant_id: GrantId) -> bool {
+        let now = self.clock.now();
+        let Ok(reader) = self.db.reader() else {
+            return false;
+        };
+        let mut next = Some(grant_id);
+        for _ in 0..16 {
+            let Some(id) = next else {
+                return true;
+            };
+            match grant_repo::get(&reader, id) {
+                Ok(Some(grant))
+                    if grant.status == GrantStatus::Active
+                        && grant.expires_at.is_none_or(|at| at > now) =>
+                {
+                    next = grant.parent_grant_id;
+                }
+                _ => return false,
+            }
+        }
+        next.is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl HostCallHandler for Gate<'_> {
+    async fn call(
+        &mut self,
+        service: &str,
+        method: &str,
+        arguments: serde_json::Value,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<serde_json::Value, HostCallError> {
+        let Some(needed) = needed(service, method, &arguments) else {
+            return Err(HostCallError {
+                kind: "unsupported".to_owned(),
+                message: format!(
+                    "a skill reaches the host's files and artifacts only, not `{service}.{method}`"
+                ),
+            });
+        };
+        let missing: Vec<String> = needed
+            .iter()
+            .filter(|c| !self.intersection.holds(c).is_some_and(|id| self.live(id)))
+            .map(ToString::to_string)
+            .collect();
+        if !missing.is_empty() {
+            self.denied = true;
+            return Err(HostCallError {
+                kind: "denied".to_owned(),
+                message: format!(
+                    "the invocation does not hold {}: the caller's grants within the skill's \
+                     ceiling are all it holds",
+                    missing.join(", ")
+                ),
+            });
+        }
+        let answer = self.inner.call(service, method, arguments, stop).await;
+        if matches!(&answer, Err(e) if e.kind == "denied" || e.kind == "approval_required") {
+            self.denied = true;
+        }
+        answer
+    }
+}
+
+/// An invocation's typed failure, as the operation records it.
+fn skill_failed(
+    kind: FailureKind,
+    detail: &str,
+    traceback: Option<oath_core::ids::ArtifactId>,
+) -> CapabilityError {
+    let name = match kind {
+        FailureKind::Dependency => "DEPENDENCY",
+        FailureKind::Runtime => "RUNTIME",
+        FailureKind::InvalidOutput => "INVALID_OUTPUT",
+        FailureKind::Timeout => "TIMEOUT",
+        FailureKind::Cancelled => "CANCELLED",
+    };
+    match kind {
+        FailureKind::Timeout => CapabilityError::Timeout {
+            after_ms: u64::try_from(oath_execution::python::skill::INVOCATION_TIMEOUT.as_millis())
+                .unwrap_or(u64::MAX),
+        },
+        _ => CapabilityError::ProcessFailed {
+            detail: format!("the skill failed ({name}): {detail}{}", stored(traceback)),
+        },
+    }
+}
+
+fn stored(traceback: Option<oath_core::ids::ArtifactId>) -> String {
+    traceback.map_or_else(String::new, |id| {
+        format!("; its traceback is stored as artifact {id}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skill_reaches_the_filesystem_and_artifacts_only() {
+        // A skill's host calls are the filesystem's and the artifacts', each
+        // needing what a direct tool's call would.
+        let none = serde_json::json!({});
+        assert_eq!(
+            needed("fs", "read", &none),
+            Some(vec![named("filesystem.read")])
+        );
+        assert_eq!(
+            needed("artifacts", "search", &none),
+            Some(vec![named("artifact.read")])
+        );
+        assert_eq!(needed("proc", "run", &none), None);
+        assert_eq!(
+            needed("fs", "patch", &serde_json::json!("not a patch")),
+            None
+        );
+        let create = serde_json::json!({"path": "new.txt", "operations": [
+            {"op": "CREATE_FILE", "content": "x"}]});
+        assert_eq!(
+            needed("fs", "patch", &create),
+            Some(vec![named("filesystem.create")])
+        );
+    }
+
+    #[test]
+    fn a_view_is_derived_from_the_intersection_alone() {
+        let mut intersection = Intersection::default();
+        assert_eq!(intersection.access(), WorkspaceAccess::Hidden);
+        intersection
+            .held
+            .push((named("filesystem.read"), GrantId::generate()));
+        assert_eq!(intersection.access(), WorkspaceAccess::ReadOnly);
+        for name in VIEW_MUTATING {
+            intersection.held.push((named(name), GrantId::generate()));
+        }
+        assert_eq!(intersection.access(), WorkspaceAccess::ReadWrite);
+        assert!(reads_only(&named("artifact.read")));
+        assert!(!reads_only(&named("filesystem.write")));
+    }
+}

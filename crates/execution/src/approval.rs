@@ -154,6 +154,24 @@ impl ApprovalDesk {
         reason: impl Into<String>,
         risk: ApprovalRisk,
     ) -> Result<ApprovalRequest, ApprovalError> {
+        self.raise_for(request, operation_id, reason, risk, None)
+    }
+
+    /// As [`Self::raise`], for a call an extension makes or serves: an MCP
+    /// tool's or an executable skill's, which the question names, so the
+    /// person sees whose it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApprovalError::Store`] if the request cannot be recorded.
+    pub fn raise_for(
+        &self,
+        request: &CapabilityRequest,
+        operation_id: Option<OperationId>,
+        reason: impl Into<String>,
+        risk: ApprovalRisk,
+        extension_id: Option<oath_core::ids::ExtensionId>,
+    ) -> Result<ApprovalRequest, ApprovalError> {
         let raised = ApprovalRequest {
             id: self.writer.ids().next(),
             principal_id: request.principal_id,
@@ -170,7 +188,7 @@ impl ApprovalDesk {
             resolved_at: None,
             resolution: None,
             resolved_by: None,
-            extension_id: None,
+            extension_id,
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),

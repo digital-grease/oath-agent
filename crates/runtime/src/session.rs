@@ -2210,14 +2210,23 @@ impl InProcessSessionRuntime {
         self
     }
 
-    /// Start local MCP servers through this runtime's supervisor, over its
-    /// workspace.
+    /// Start local MCP servers, and run executable skills where the host
+    /// has a data directory to install them in, through this runtime's
+    /// supervisor, over its workspace.
     fn launch_local_servers(&self) {
         if let Some(extensions) = &self.extensions {
             extensions.launch_with(crate::gateway::LocalLauncher::new(
                 Arc::clone(&self.supervisor),
                 self.workspace_root.path().to_path_buf(),
             ));
+            if let Some(data_dir) = &self.config.python_data_dir {
+                extensions.run_skills_with(crate::skills::SkillLauncher::new(
+                    Arc::clone(&self.supervisor),
+                    self.workspace_root.path().to_path_buf(),
+                    data_dir.clone(),
+                    Arc::clone(&self.artifacts),
+                ));
+            }
         }
     }
 

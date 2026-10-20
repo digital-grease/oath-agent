@@ -953,8 +953,11 @@ fn read_capability() -> Capability {
 /// The capabilities an operation list needs, in a stable order.
 ///
 /// The design separates create, write, delete, and rename, so a grant to modify
-/// an existing file does not silently authorize deleting it.
-fn required_capabilities(operations: &[PatchOperation]) -> Vec<Capability> {
+/// an existing file does not silently authorize deleting it. Every capability a
+/// patch of `operations` needs: what its authorization asks for, and what an
+/// executable skill's invocation must hold before its patch is sent on.
+#[must_use]
+pub fn required_capabilities(operations: &[PatchOperation]) -> Vec<Capability> {
     let mut names: Vec<&'static str> = Vec::new();
     for operation in operations {
         let name = match operation {

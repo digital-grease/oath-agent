@@ -31,6 +31,14 @@ pub fn skill_read_capability() -> Capability {
         .expect("integration.skill.read is a valid capability")
 }
 
+/// The capability that invokes an executable skill's export.
+#[must_use]
+pub fn skill_invoke_capability() -> Capability {
+    "integration.skill.invoke"
+        .parse()
+        .expect("integration.skill.invoke is a valid capability")
+}
+
 /// Deciding the catalog's and skills' authority, behind the broker.
 pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
     /// Authorize searching the catalog or selecting a tool from it.
@@ -49,6 +57,17 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
     fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize invoking an executable skill's export. What the skill may do
+    /// once running is the intersection minted for its invocation, never this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_skill_invoke(
+        &self,
+        context: &CapabilityContext,
+    ) -> CapabilityResult<Authorization>;
 
     /// Authorize calling `tool` of `integration_id`: `integration.mcp.read`
     /// for a tool a person classified read, `integration.mcp.write`
@@ -110,6 +129,15 @@ pub fn require_skill_read(authorization: &Authorization) -> CapabilityResult<()>
     authorization.require(&[skill_read_capability()])
 }
 
+/// Refuse unless `authorization` covers invoking a skill.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_skill_invoke(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[skill_invoke_capability()])
+}
+
 /// The broker's decision, and nothing else: the catalog is the runtime's.
 #[derive(Debug)]
 pub struct BrokeredIntegration {
@@ -134,6 +162,13 @@ impl IntegrationCapability for BrokeredIntegration {
 
     fn authorize_skill_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[skill_read_capability()])
+    }
+
+    fn authorize_skill_invoke(
+        &self,
+        context: &CapabilityContext,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_all(self.broker.as_ref(), &[skill_invoke_capability()])
     }
 
     fn authorize_mcp(

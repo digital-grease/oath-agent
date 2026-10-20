@@ -191,7 +191,7 @@ pub fn install(
     }
     let runtime = ManagedPython::new(host.data_dir).install()?;
     let package_dir = package_dir(host.data_dir, &skill.identity.digest);
-    copy_package(&package, &package_dir)?;
+    copy_package(&package, &package_dir, &skill.identity.digest)?;
     let requirements = package
         .get("requirements.txt")
         .map(|f| f.bytes.clone())
@@ -223,24 +223,52 @@ fn in_project_skills(dir: &Path) -> bool {
 }
 
 /// Write `package` into `dir`, read-only, unless it is there: staged and
-/// renamed into place last.
-fn copy_package(package: &Package, dir: &Path) -> Result<(), InstallError> {
+/// renamed into place last. It holds the package's files and nothing else,
+/// so reading it again gives the digest it was installed at.
+fn copy_package(package: &Package, dir: &Path, digest: &ContentDigest) -> Result<(), InstallError> {
     use std::os::unix::fs::PermissionsExt as _;
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |source| InstallError::Io { path, source }
     };
-    if dir.join(".COMPLETE").is_file() {
-        return Ok(());
+    // One copy at a time in a process, as an environment is made; another
+    // process copying at once stages its own and renames second.
+    static COPYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = COPYING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // One that is there is kept only if it reads back at the digest it is
+    // named by; anything else there is not what was installed, and is
+    // replaced. No marker is written into it, since what is in it is what
+    // was digested.
+    if dir.is_dir() {
+        if intact(dir, digest) {
+            return Ok(());
+        }
+        make_writable(dir);
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(InstallError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
     }
     let parent = dir.parent().expect("a package directory has a parent");
     std::fs::create_dir_all(parent).map_err(io(parent))?;
+    // One staging directory per attempt, so two installs of one package at
+    // once, in one process or two, never write into each other's.
+    static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let staging = parent.join(format!(
-        ".staging-{}-{}",
+        ".staging-{}-{}-{}",
         dir.file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default(),
-        std::process::id()
+        std::process::id(),
+        ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     if staging.exists() {
         std::fs::remove_dir_all(&staging).map_err(io(&staging))?;
@@ -257,8 +285,7 @@ fn copy_package(package: &Package, dir: &Path) -> Result<(), InstallError> {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
                 .map_err(io(&path))?;
         }
-        let complete = staging.join(".COMPLETE");
-        std::fs::write(&complete, "").map_err(io(&complete))
+        Ok(())
     })();
     if let Err(error) = written {
         let _ = std::fs::remove_dir_all(&staging);
@@ -266,7 +293,7 @@ fn copy_package(package: &Package, dir: &Path) -> Result<(), InstallError> {
     }
     match std::fs::rename(&staging, dir) {
         Ok(()) => Ok(()),
-        Err(_) if dir.join(".COMPLETE").is_file() => {
+        Err(_) if intact(dir, digest) => {
             let _ = std::fs::remove_dir_all(&staging);
             Ok(())
         }
@@ -276,6 +303,28 @@ fn copy_package(package: &Package, dir: &Path) -> Result<(), InstallError> {
                 path: dir.to_path_buf(),
                 source,
             })
+        }
+    }
+}
+
+/// Whether the package at `dir` reads back at `digest`.
+fn intact(dir: &Path, digest: &ContentDigest) -> bool {
+    read_package(dir, PackageLimits::default()).is_ok_and(|p| skill::package_digest(&p) == *digest)
+}
+
+/// Make everything under `dir` writable by its owner, so it can be removed.
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+            let mode = metadata.permissions().mode() | 0o200;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+            if metadata.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&path)
+            {
+                stack.extend(entries.flatten().map(|e| e.path()));
+            }
         }
     }
 }
