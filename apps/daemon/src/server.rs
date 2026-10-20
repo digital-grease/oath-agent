@@ -1221,6 +1221,20 @@ impl Daemon {
                 ))
             }
 
+            extension @ (Request::ExtensionList(_)
+            | Request::ExtensionEnable(_)
+            | Request::ExtensionDisable(_)) => {
+                let host = self.runtime.extensions().ok_or_else(|| {
+                    DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "this host reads no extensions".to_owned(),
+                    ))
+                })?;
+                Ok((
+                    answer_extension_request(host, connection.principal, extension)?,
+                    None,
+                ))
+            }
+
             inspection @ (Request::ContextInspect(_)
             | Request::MemoryInspect(_)
             | Request::AgentInspect(_)
@@ -2101,6 +2115,122 @@ pub fn hold_host_lock(data_dir: &std::path::Path) -> DaemonResult<std::fs::File>
             path.display()
         ))),
     }
+}
+
+/// Answer a request about the host's extensions: listing them, which is a read,
+/// and a person's enable or disable of one.
+///
+/// Public so that the CLI running in-process gives the answer the daemon
+/// does. `principal` is whoever the host identified; `None` refuses an enable
+/// or a disable.
+///
+/// # Errors
+///
+/// Returns [`DaemonError`] for an act with no identified principal, a
+/// digest that does not parse, or the runtime's refusal.
+pub fn answer_extension_request(
+    host: &oath_runtime::extensions::ExtensionHost,
+    principal: Option<PrincipalId>,
+    request: Request,
+) -> DaemonResult<Response> {
+    use oath_protocol::command::{
+        ExtensionEnableParams, ExtensionEnablementResult, ExtensionListResult,
+    };
+    let entry_of = |extension_id| -> DaemonResult<oath_protocol::command::ExtensionEntry> {
+        host.listing()?
+            .into_iter()
+            .find(|listed| listed.extension.id == extension_id)
+            .and_then(extension_entry)
+            .ok_or_else(|| {
+                DaemonError::InvalidParams(format!("extension {extension_id} is not known"))
+            })
+    };
+    match request {
+        Request::ExtensionList(_) => Ok(Response::ExtensionList(ExtensionListResult {
+            extensions: host
+                .listing()?
+                .into_iter()
+                .filter_map(extension_entry)
+                .collect(),
+        })),
+        Request::ExtensionEnable(ExtensionEnableParams {
+            extension_id,
+            digest,
+        }) => {
+            let by = identified(principal)?;
+            let expected = digest
+                .map(|d| {
+                    d.parse()
+                        .map_err(|_| DaemonError::InvalidParams(format!("`{d}` is not a digest")))
+                })
+                .transpose()?;
+            let done = host.enable(extension_id, by, expected.as_ref())?;
+            Ok(Response::ExtensionEnable(Box::new(
+                ExtensionEnablementResult {
+                    extension: entry_of(done.extension.id)?,
+                    lock_failure: done.lock_failure,
+                },
+            )))
+        }
+        Request::ExtensionDisable(params) => {
+            let by = identified(principal)?;
+            let done = host.disable(params.extension_id, by)?;
+            Ok(Response::ExtensionDisable(Box::new(
+                ExtensionEnablementResult {
+                    extension: entry_of(done.extension.id)?,
+                    lock_failure: done.lock_failure,
+                },
+            )))
+        }
+        other => Err(DaemonError::MethodNotServed {
+            method: other.method().as_str().to_owned(),
+            arrival: arrival(other.method()),
+        }),
+    }
+}
+
+/// An extension as the protocol shows it: its domain record projected.
+/// `None` for a runtime plugin, which has no wire value and which the domain
+/// refuses to store: the conversion invents none.
+fn extension_entry(
+    listed: oath_runtime::extensions::Listed,
+) -> Option<oath_protocol::command::ExtensionEntry> {
+    use oath_protocol::dto::{
+        ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect,
+    };
+    let record = listed.extension;
+    let identity = record.identity;
+    Some(oath_protocol::command::ExtensionEntry {
+        extension_id: record.id,
+        class: ExtensionKind::try_from(identity.class).ok()?,
+        publisher: identity.publisher,
+        name: identity.name,
+        version: identity.version,
+        digest: identity.digest.to_string(),
+        source: ExtensionOrigin::from(record.source),
+        status: ExtensionState::from(record.status),
+        shown_as: listed.shown_as,
+        workspace_id: record.workspace_id,
+        enabled_digest: record.enabled_digest.map(|d| d.to_string()),
+        installed_version: record.installed_identity.map(|i| i.version),
+        found: listed.found,
+        takes_part: listed.takes_part,
+        transport: listed.transport.map(IntegrationLink::from),
+        launch: listed.launch.map(
+            |(directory, command)| oath_protocol::command::ExtensionLaunch { directory, command },
+        ),
+        tools: listed
+            .tools
+            .into_iter()
+            .map(|tool| oath_protocol::command::IntegrationToolEntry {
+                local_name: tool.local_name,
+                remote_name: tool.remote_name,
+                description: tool.description,
+                classification: ToolEffect::from(tool.classification),
+                available: tool.available,
+            })
+            .collect(),
+    })
 }
 
 fn identified(principal: Option<PrincipalId>) -> DaemonResult<PrincipalId> {

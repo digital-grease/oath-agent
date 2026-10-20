@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use oath_core::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextCheckpointId, ContextManifestId, EventId,
-    GrantId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId, PolicyRuleId,
-    PrincipalId, SessionId, TaskId, TurnId, WorkspaceTrustId,
+    ExtensionId, GrantId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId,
+    PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
 };
 
 use oath_core::time::Timestamp;
@@ -32,6 +32,7 @@ use crate::dto::{
     MemoryOutcome, MemoryScopeKind, MemoryVeracity, PolicyVerdictSummary, RecallChannelKind,
     RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
+use crate::dto::{ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect};
 use crate::envelope::{Hello, HelloResult};
 
 /// Every command name the protocol defines.
@@ -311,6 +312,9 @@ impl Method {
                 | Self::MemoryConsolidate
                 | Self::ContextInspect
                 | Self::MemoryInspect
+                | Self::ExtensionList
+                | Self::ExtensionEnable
+                | Self::ExtensionDisable
         )
     }
 }
@@ -666,6 +670,115 @@ pub struct GrantRevokeParams {
     pub grant_id: GrantId,
     /// Why, for the audit record.
     pub reason: String,
+}
+
+/// Parameters for [`Method::ExtensionList`]: none, so every client asks
+/// alike; a field may be added later without breaking one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionListParams {}
+
+/// Result of [`Method::ExtensionList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionListResult {
+    /// Every extension the host has recorded.
+    pub extensions: Vec<ExtensionEntry>,
+}
+
+/// One extension, as a person is shown it.
+///
+/// Never a host path: a project's is shown by its path within its root and
+/// the root by its workspace, and a system or user extension by its
+/// configured name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionEntry {
+    /// The extension.
+    pub extension_id: ExtensionId,
+    /// What it is.
+    pub class: ExtensionKind,
+    /// Its publisher, a label.
+    pub publisher: String,
+    /// Its name.
+    pub name: String,
+    /// The version found.
+    pub version: String,
+    /// The digest found, algorithm-tagged.
+    pub digest: String,
+    /// Where it was read from.
+    pub source: ExtensionOrigin,
+    /// Whether a person enabled or disabled it.
+    pub status: ExtensionState,
+    /// How it is shown.
+    pub shown_as: String,
+    /// A project's root.
+    pub workspace_id: Option<WorkspaceId>,
+    /// The digest a person enabled, when one did.
+    pub enabled_digest: Option<String>,
+    /// An executable skill's installed version, which is what runs.
+    pub installed_version: Option<String>,
+    /// Whether the host found it where it was recorded, last it looked.
+    pub found: bool,
+    /// Whether it takes part now.
+    pub takes_part: bool,
+    /// An integration's transport.
+    pub transport: Option<IntegrationLink>,
+    /// A project's local server's directory and command, as resolved, for a
+    /// person to read before enabling it: within the project, or under
+    /// `/usr`.
+    pub launch: Option<ExtensionLaunch>,
+    /// An integration's tools.
+    pub tools: Vec<IntegrationToolEntry>,
+}
+
+/// What a project's local server runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionLaunch {
+    /// Its install directory, within the project, if it names one that
+    /// resolves.
+    pub directory: Option<String>,
+    /// Its argv, the program shown within the project or under `/usr`.
+    pub command: Vec<String>,
+}
+
+/// One of an integration's tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationToolEntry {
+    /// The name an agent selects it by.
+    pub local_name: String,
+    /// The server's name for it.
+    pub remote_name: String,
+    /// What the server says it does.
+    pub description: String,
+    /// How a person classified it.
+    pub classification: ToolEffect,
+    /// Whether the server still lists it.
+    pub available: bool,
+}
+
+/// Parameters for [`Method::ExtensionEnable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionEnableParams {
+    /// Which extension.
+    pub extension_id: ExtensionId,
+    /// The digest the person was shown, when the client showed one: the
+    /// enable is refused if the extension has changed since.
+    pub digest: Option<String>,
+}
+
+/// Parameters for [`Method::ExtensionDisable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionDisableParams {
+    /// Which extension.
+    pub extension_id: ExtensionId,
+}
+
+/// Result of [`Method::ExtensionEnable`] and [`Method::ExtensionDisable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionEnablementResult {
+    /// The extension afterwards.
+    pub extension: ExtensionEntry,
+    /// Why its project's lock could not be written, when it could not. The
+    /// enable or disable stands: the lock is never authority.
+    pub lock_failure: Option<String>,
 }
 
 /// Parameters for [`Method::SessionClose`].
@@ -1131,6 +1244,15 @@ pub enum Request {
     /// See [`MemoryInspectParams`].
     #[serde(rename = "memory.inspect")]
     MemoryInspect(MemoryInspectParams),
+    /// See [`ExtensionListParams`].
+    #[serde(rename = "extension.list")]
+    ExtensionList(ExtensionListParams),
+    /// See [`ExtensionEnableParams`].
+    #[serde(rename = "extension.enable")]
+    ExtensionEnable(ExtensionEnableParams),
+    /// See [`ExtensionDisableParams`].
+    #[serde(rename = "extension.disable")]
+    ExtensionDisable(ExtensionDisableParams),
 }
 
 impl Request {
@@ -1167,6 +1289,9 @@ impl Request {
             Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
             Self::ContextInspect(_) => Method::ContextInspect,
             Self::MemoryInspect(_) => Method::MemoryInspect,
+            Self::ExtensionList(_) => Method::ExtensionList,
+            Self::ExtensionEnable(_) => Method::ExtensionEnable,
+            Self::ExtensionDisable(_) => Method::ExtensionDisable,
         }
     }
 
@@ -1174,7 +1299,8 @@ impl Request {
     /// principal the host identified. Answering an approval, trusting or
     /// untrusting a workspace and revoking a grant are acts a person takes; a
     /// connection with no peer identity takes none of them. So are closing a
-    /// session and every act on memory, which are the person's own.
+    /// session and every act on memory, which are the person's own, and
+    /// enabling or disabling an extension.
     #[must_use]
     pub const fn acts_on_authority(&self) -> bool {
         matches!(
@@ -1190,6 +1316,8 @@ impl Request {
                 | Self::MemoryCorrect(_)
                 | Self::MemoryAnswerScope(_)
                 | Self::MemoryConsolidate(_)
+                | Self::ExtensionEnable(_)
+                | Self::ExtensionDisable(_)
         )
     }
 }
@@ -1288,6 +1416,15 @@ pub enum Response {
     /// See [`MemoryInspectResult`].
     #[serde(rename = "memory.inspect")]
     MemoryInspect(MemoryInspectResult),
+    /// See [`ExtensionListResult`].
+    #[serde(rename = "extension.list")]
+    ExtensionList(ExtensionListResult),
+    /// See [`ExtensionEnablementResult`].
+    #[serde(rename = "extension.enable")]
+    ExtensionEnable(Box<ExtensionEnablementResult>),
+    /// See [`ExtensionEnablementResult`].
+    #[serde(rename = "extension.disable")]
+    ExtensionDisable(Box<ExtensionEnablementResult>),
 }
 
 impl Response {
@@ -1324,6 +1461,9 @@ impl Response {
             Self::MemoryConsolidate(_) => Method::MemoryConsolidate,
             Self::ContextInspect(_) => Method::ContextInspect,
             Self::MemoryInspect(_) => Method::MemoryInspect,
+            Self::ExtensionList(_) => Method::ExtensionList,
+            Self::ExtensionEnable(_) => Method::ExtensionEnable,
+            Self::ExtensionDisable(_) => Method::ExtensionDisable,
         }
     }
 }

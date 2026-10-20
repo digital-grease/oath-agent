@@ -495,6 +495,57 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`ExtensionListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.list"
+        },
+        "params": {
+          "$ref": "#/$defs/ExtensionListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ExtensionEnableParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.enable"
+        },
+        "params": {
+          "$ref": "#/$defs/ExtensionEnableParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ExtensionDisableParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.disable"
+        },
+        "params": {
+          "$ref": "#/$defs/ExtensionDisableParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -1439,6 +1490,48 @@
           "type": "string",
           "const": "EXPIRED"
         }
+      ]
+    },
+    "ExtensionListParams": {
+      "description": "Parameters for [`Method::ExtensionList`]: none, so every client asks\nalike; a field may be added later without breaking one.",
+      "type": "object"
+    },
+    "ExtensionEnableParams": {
+      "description": "Parameters for [`Method::ExtensionEnable`].",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "description": "Which extension.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "digest": {
+          "description": "The digest the person was shown, when the client showed one: the\nenable is refused if the extension has changed since.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "extension_id"
+      ]
+    },
+    "ExtensionId": {
+      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
+      "type": "string",
+      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ExtensionDisableParams": {
+      "description": "Parameters for [`Method::ExtensionDisable`].",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "description": "Which extension.",
+          "$ref": "#/$defs/ExtensionId"
+        }
+      },
+      "required": [
+        "extension_id"
       ]
     }
   }

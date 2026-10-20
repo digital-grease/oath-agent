@@ -316,6 +316,11 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The host's extensions, where a runtime reads any.
+    fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
+        None
+    }
+
     /// End what this host holds for its sessions, recording each end: its
     /// host is stopping. Long-running processes end `CANCELLED`. Returns once
     /// every end is recorded. A host calls it once, last.
@@ -2896,6 +2901,10 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn memory(&self) -> Option<&crate::memory::MemoryHost> {
         Some(&self.memory)
+    }
+
+    fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
+        self.extensions.as_ref()
     }
 
     async fn shutdown(&self) {

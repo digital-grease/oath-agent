@@ -1660,6 +1660,21 @@ impl WorkspaceService {
     }
 }
 
+/// Write `content` to `relative` within the project at `root`, through
+/// directory handles: each directory on the way opened without following a
+/// link and made where missing, and the file written to a temporary beside
+/// it and renamed over it, so a link at the path is replaced, never written
+/// through. For a file the host writes into a project for a person to read, as
+/// `.oath/extensions.lock` is.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped it: a link on the way, or a directory
+/// that could not be made or written.
+pub fn write_project_file(root: &Path, relative: &str, content: &[u8]) -> std::io::Result<()> {
+    handles::Tree::open(root)?.write_replacing(relative, content, |_| 0o644, |_| Ok(()))
+}
+
 /// The root for the directory at `dir`, recorded the first time any session
 /// opens it (one root per canonical directory).
 ///

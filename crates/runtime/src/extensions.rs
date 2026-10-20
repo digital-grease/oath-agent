@@ -24,9 +24,9 @@ use oath_core::time::Clock;
 use oath_execution::capability::integration::{require_catalog_read, require_skill_read};
 use oath_execution::capability::{Authorization, CapabilityContext};
 use oath_execution::{CapabilityError, CapabilityResult};
-pub use oath_extensions::ExtensionDirectories;
+use oath_extensions::FoundKind;
 use oath_extensions::catalog::{self, CatalogEntry, Searchable};
-use oath_extensions::{FoundKind, ProjectRoot};
+pub use oath_extensions::{ExtensionDirectories, ProjectRoot};
 use oath_store::repository::extension as extension_repo;
 use oath_store::{Database, EventWriter, StateMutation};
 
@@ -1041,6 +1041,47 @@ pub const fn activatable(class: ExtensionClass) -> bool {
     matches!(class, ExtensionClass::DeclarativeSkill)
 }
 
+/// The host's extensions as a host serving `dir` finds them, for a person's
+/// command run without one: the system's and the person's, and `dir`'s
+/// project when a person trusts it, with executable skills read from what is
+/// installed under `data_dir`. Nothing is run through it. Returns what
+/// finding them refused or warned about.
+///
+/// # Errors
+///
+/// Returns the store's error, or a workspace error for a `dir` that is not
+/// one.
+pub fn host_for_directory(
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<dyn Clock>,
+    artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+    data_dir: std::path::PathBuf,
+    dir: &std::path::Path,
+) -> RuntimeResult<(ExtensionHost, Vec<String>)> {
+    let root = oath_execution::isolation::open_root(&db, &writer, clock.as_ref(), dir, None)?;
+    let project = project_root(&db, clock.as_ref(), &root)?;
+    let (host, notices) = ExtensionHost::load(
+        Arc::clone(&db),
+        Arc::clone(&writer),
+        Arc::clone(&clock),
+        ExtensionDirectories::host(),
+        project.as_ref(),
+    )?;
+    host.run_skills_with(crate::skills::SkillLauncher::new(
+        Arc::new(oath_execution::ProcessSupervisor::new(
+            Arc::new(oath_execution::BubblewrapBackend::locate()),
+            writer,
+            clock,
+            Arc::clone(&artifacts),
+        )),
+        dir.to_path_buf(),
+        data_dir,
+        artifacts,
+    ));
+    Ok((host, notices))
+}
+
 /// Install the executable skill at `path`, as `by`: a person's act. A skill
 /// within a project's `.oath/skills` is installed as that project's, which the
 /// project must be trusted for, and still needs a person's enable to take part.
@@ -1115,4 +1156,198 @@ pub fn project_root(
         host_path: std::path::PathBuf::from(host_path),
         trusted,
     }))
+}
+
+/// One of the host's extensions, as a person is shown it.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    /// Its record.
+    pub extension: Extension,
+    /// How it is shown: a project's path within its root, or a system or
+    /// user extension's configured name, never a host path.
+    pub shown_as: String,
+    /// Whether the host found it where it was recorded, last it looked.
+    pub found: bool,
+    /// Whether it takes part now.
+    pub takes_part: bool,
+    /// An integration's transport.
+    pub transport: Option<oath_core::extension::IntegrationTransport>,
+    /// An integration's tools, each with its classification and whether its
+    /// server still lists it.
+    pub tools: Vec<oath_core::extension::IntegrationTool>,
+    /// A project's local server's resolved directory and command, within the
+    /// project or under `/usr`, for a person to read before enabling it.
+    pub launch: Option<(Option<String>, Vec<String>)>,
+}
+
+/// What an enable or a disable did.
+#[derive(Debug, Clone)]
+pub struct Enablement {
+    /// The record afterwards.
+    pub extension: Extension,
+    /// Why the project's lock could not be written, when it could not: the
+    /// record stands, since the lock is never authority.
+    pub lock_failure: Option<String>,
+}
+
+impl ExtensionHost {
+    /// Every extension the host has recorded, as a person is shown it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the records cannot be read.
+    pub fn listing(&self) -> RuntimeResult<Vec<Listed>> {
+        let reader = self.db.reader()?;
+        let found: std::collections::BTreeMap<_, _> = self
+            .found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .iter()
+            .map(|(f, record)| (record.id, f.clone()))
+            .collect();
+        let taking_part: std::collections::BTreeSet<_> = self
+            .taking_part()?
+            .into_iter()
+            .map(|(_, record)| record.id)
+            .chain(self.installed_skills()?.into_iter().map(|i| i.extension.id))
+            .collect();
+        let mut out = Vec::new();
+        for record in extension_repo::list(&reader)? {
+            let root = match record.workspace_id {
+                Some(id) => oath_store::repository::workspace::get(&reader, id)?
+                    .and_then(|w| w.host_path)
+                    .map(std::path::PathBuf::from),
+                None => None,
+            };
+            let within = |path: &str| {
+                root.as_deref().and_then(|root| {
+                    let canonical = std::fs::canonicalize(path).ok()?;
+                    oath_extensions::enablement::within_project(root, &canonical.to_string_lossy())
+                        .or_else(|| {
+                            canonical
+                                .starts_with("/usr/")
+                                .then(|| canonical.to_string_lossy().into_owned())
+                        })
+                })
+            };
+            let shown_as = match (&root, found.get(&record.id)) {
+                (_, Some(f)) => f.display.clone(),
+                (Some(root), None) => {
+                    oath_extensions::enablement::within_project(root, &record.location)
+                        .unwrap_or_else(|| record.identity.name.clone())
+                }
+                (None, None) => record.identity.name.clone(),
+            };
+            let integration = extension_repo::get_integration(&reader, record.id)?;
+            let launch = integration.as_ref().and_then(|i| {
+                (record.source == oath_core::extension::ExtensionSource::Project
+                    && i.config.transport == oath_core::extension::IntegrationTransport::Stdio)
+                    .then(|| {
+                        let directory = i.config.directory.as_deref().and_then(within);
+                        let mut command: Vec<String> = i.config.command.clone();
+                        if let Some(program) = command.first_mut()
+                            && let Some(shown) = within(program)
+                        {
+                            *program = shown;
+                        }
+                        (directory, command)
+                    })
+            });
+            let tools = match &integration {
+                Some(_) => extension_repo::tools(&reader, record.id, false)?,
+                None => Vec::new(),
+            };
+            // A skill installed from a directory the host does not read is
+            // never found again, and runs from its copy.
+            let installed_elsewhere = record.source == oath_core::extension::ExtensionSource::User
+                && record.installed_identity.is_some()
+                && !self.read_here(&record.location);
+            out.push(Listed {
+                found: found.contains_key(&record.id) || installed_elsewhere,
+                takes_part: taking_part.contains(&record.id),
+                transport: integration.map(|i| i.config.transport),
+                shown_as,
+                tools,
+                launch,
+                extension: record,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Enable `extension_id` as `by` at the digest it has now, which must
+    /// be `expected` when given, and write its project's lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Enablement`] naming what stopped it.
+    pub fn enable(
+        &self,
+        extension_id: oath_core::ids::ExtensionId,
+        by: oath_core::ids::PrincipalId,
+        expected: Option<&oath_core::artifact::ContentDigest>,
+    ) -> RuntimeResult<Enablement> {
+        let extension = oath_extensions::enablement::enable(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            extension_id,
+            by,
+            expected,
+        )?;
+        let lock_failure = self.relock(&extension)?;
+        Ok(Enablement {
+            extension,
+            lock_failure,
+        })
+    }
+
+    /// Disable `extension_id` as `by`, and write its project's lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Enablement`] naming what stopped it.
+    pub fn disable(
+        &self,
+        extension_id: oath_core::ids::ExtensionId,
+        by: oath_core::ids::PrincipalId,
+    ) -> RuntimeResult<Enablement> {
+        let extension = oath_extensions::enablement::disable(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            extension_id,
+            by,
+        )?;
+        let lock_failure = self.relock(&extension)?;
+        Ok(Enablement {
+            extension,
+            lock_failure,
+        })
+    }
+
+    /// Write the lock of `extension`'s project, if it has one; say why not
+    /// when it could not be written.
+    fn relock(&self, extension: &Extension) -> RuntimeResult<Option<String>> {
+        let Some(workspace_id) = extension.workspace_id else {
+            return Ok(None);
+        };
+        let Some(root) = oath_store::repository::workspace::get(&self.db.reader()?, workspace_id)?
+            .and_then(|w| w.host_path)
+        else {
+            return Ok(Some("the project's root is not known".to_owned()));
+        };
+        match oath_extensions::enablement::write_lock(
+            &self.db,
+            std::path::Path::new(&root),
+            workspace_id,
+        ) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                tracing::warn!(%error, "a project's extensions lock could not be written");
+                Ok(Some(error.to_string()))
+            }
+        }
+    }
 }

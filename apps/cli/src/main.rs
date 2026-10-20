@@ -520,6 +520,24 @@ enum ExtensionCommand {
         /// The skill's directory, holding its `SKILL.md` and `skill.toml`.
         path: PathBuf,
     },
+    /// The host's extensions: what each is, where it came from, whether it
+    /// takes part, and an integration's tools with their classification.
+    List,
+    /// Enable an extension at the digest it has now: a project's executable
+    /// skill or MCP server takes part only once a person enables it, and its
+    /// digest is pinned in the project's `.oath/extensions.lock`.
+    Enable {
+        /// The extension, as `oath extension list` shows it.
+        extension: oath_core::ids::ExtensionId,
+        /// The digest you were shown: the enable is refused if it changed.
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Disable an extension.
+    Disable {
+        /// The extension, as `oath extension list` shows it.
+        extension: oath_core::ids::ExtensionId,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1442,6 +1460,44 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             {
                 println!("a project's skill takes part once a person enables it");
             }
+            Ok(())
+        }
+
+        Command::Extension(command) => {
+            let request = match command {
+                ExtensionCommand::List => {
+                    Request::ExtensionList(oath_protocol::command::ExtensionListParams {})
+                }
+                ExtensionCommand::Enable { extension, digest } => {
+                    Request::ExtensionEnable(oath_protocol::command::ExtensionEnableParams {
+                        extension_id: *extension,
+                        digest: digest.clone(),
+                    })
+                }
+                ExtensionCommand::Disable { extension } => {
+                    Request::ExtensionDisable(oath_protocol::command::ExtensionDisableParams {
+                        extension_id: *extension,
+                    })
+                }
+                ExtensionCommand::Install { .. } => unreachable!("answered above"),
+            };
+            let response = match &remote {
+                Some(endpoint) => {
+                    block_on_client(endpoint, |client| async move { client.call(request).await })?
+                }
+                None => {
+                    // In-process, as the local user, by the function the
+                    // daemon answers.
+                    refuse_if_a_daemon_is_serving(cli)?;
+                    let host = local_extensions(cli)?;
+                    oath_daemon::answer_extension_request(
+                        &host,
+                        Some(oath_core::principal::LOCAL_USER),
+                        request,
+                    )?
+                }
+            };
+            print_extension_response(&response);
             Ok(())
         }
 
@@ -3015,6 +3071,99 @@ fn print_closed(episode: Option<oath_core::ids::MemoryId>) {
     match episode {
         Some(episode) => println!("closed; episode {episode}"),
         None => println!("closed"),
+    }
+}
+
+/// The host's extensions, found as a host serving this directory finds
+/// them: the system's and the person's, and the current directory's project
+/// when a person trusts it.
+fn local_extensions(cli: &Cli) -> Result<oath_runtime::extensions::ExtensionHost, CliError> {
+    let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    let db = Arc::new(open_database(cli)?);
+    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+    let writer = Arc::new(EventWriter::new(Arc::clone(&db), Arc::clone(&clock), 16));
+    let artifacts = Arc::new(
+        LocalCasArtifactStore::open(
+            paths::artifact_root(&data_dir),
+            Arc::clone(&db),
+            Arc::clone(&clock),
+        )
+        .map_err(CliError::Store)?,
+    );
+    let cwd = std::env::current_dir().map_err(|e| CliError::Io {
+        what: "the current directory".to_owned(),
+        source: e,
+    })?;
+    let (host, notices) =
+        oath_runtime::extensions::host_for_directory(db, writer, clock, artifacts, data_dir, &cwd)
+            .map_err(CliError::Runtime)?;
+    for notice in notices {
+        eprintln!("{notice}");
+    }
+    Ok(host)
+}
+
+fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
+    println!("extension {}", entry.extension_id);
+    println!(
+        "  {:?} {}/{} {} ({:?}, {:?}){}",
+        entry.class,
+        entry.publisher,
+        entry.name,
+        entry.version,
+        entry.source,
+        entry.status,
+        if entry.takes_part { ", takes part" } else { "" }
+    );
+    println!("  shown as  {}", entry.shown_as);
+    println!("  digest    {}", entry.digest);
+    if let Some(workspace) = entry.workspace_id {
+        println!("  project   {workspace}");
+    }
+    if let Some(version) = &entry.installed_version {
+        println!("  installed {version}");
+    }
+    if !entry.found {
+        println!("  not found where it was recorded");
+    }
+    if let Some(launch) = &entry.launch {
+        println!(
+            "  runs      {} in {}",
+            launch.command.join(" "),
+            launch.directory.as_deref().unwrap_or("its private home")
+        );
+    }
+    for tool in &entry.tools {
+        println!(
+            "  tool      {} ({:?}){}",
+            tool.local_name,
+            tool.classification,
+            if tool.available {
+                ""
+            } else {
+                ", no longer listed"
+            }
+        );
+    }
+}
+
+fn print_extension_response(response: &Response) {
+    match response {
+        Response::ExtensionList(result) => {
+            if result.extensions.is_empty() {
+                println!("no extensions");
+            }
+            for entry in &result.extensions {
+                print_extension(entry);
+            }
+        }
+        Response::ExtensionEnable(result) | Response::ExtensionDisable(result) => {
+            print_extension(&result.extension);
+            if let Some(why) = &result.lock_failure {
+                eprintln!("the project's extensions lock was not written: {why}");
+            }
+        }
+        other => println!("{other:?}"),
     }
 }
 

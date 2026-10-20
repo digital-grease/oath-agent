@@ -68,6 +68,10 @@ pub enum RuntimeError {
     #[error(transparent)]
     Python(#[from] oath_execution::python::provision::ProvisionError),
 
+    /// An extension could not be enabled or disabled.
+    #[error(transparent)]
+    Enablement(#[from] oath_extensions::enablement::EnablementError),
+
     /// An executable skill could not be installed.
     #[error(transparent)]
     Install(#[from] oath_extensions::install::InstallError),

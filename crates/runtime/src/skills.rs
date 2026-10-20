@@ -157,7 +157,7 @@ impl ExtensionHost {
     }
 
     /// Whether `location` lies in a skills directory this host reads.
-    fn read_here(&self, location: &str) -> bool {
+    pub(crate) fn read_here(&self, location: &str) -> bool {
         let location = Path::new(location);
         [&self.directories.system, &self.directories.user]
             .into_iter()

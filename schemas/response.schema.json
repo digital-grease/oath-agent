@@ -467,6 +467,57 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`ExtensionListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.list"
+        },
+        "result": {
+          "$ref": "#/$defs/ExtensionListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ExtensionEnablementResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.enable"
+        },
+        "result": {
+          "$ref": "#/$defs/ExtensionEnablementResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ExtensionEnablementResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.disable"
+        },
+        "result": {
+          "$ref": "#/$defs/ExtensionEnablementResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -3732,6 +3783,311 @@
           "type": "string",
           "const": "MODEL"
         }
+      ]
+    },
+    "ExtensionListResult": {
+      "description": "Result of [`Method::ExtensionList`].",
+      "type": "object",
+      "properties": {
+        "extensions": {
+          "description": "Every extension the host has recorded.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExtensionEntry"
+          }
+        }
+      },
+      "required": [
+        "extensions"
+      ]
+    },
+    "ExtensionEntry": {
+      "description": "One extension, as a person is shown it.\n\nNever a host path: a project's is shown by its path within its root and the\nroot by its workspace, and a system or user extension by its configured\nname.",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "description": "The extension.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "class": {
+          "description": "What it is.",
+          "$ref": "#/$defs/ExtensionKind"
+        },
+        "publisher": {
+          "description": "Its publisher, a label.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version found.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest found, algorithm-tagged.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Where it was read from.",
+          "$ref": "#/$defs/ExtensionOrigin"
+        },
+        "status": {
+          "description": "Whether a person enabled or disabled it.",
+          "$ref": "#/$defs/ExtensionState"
+        },
+        "shown_as": {
+          "description": "How it is shown.",
+          "type": "string"
+        },
+        "workspace_id": {
+          "description": "A project's root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enabled_digest": {
+          "description": "The digest a person enabled, when one did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed_version": {
+          "description": "An executable skill's installed version, which is what runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "found": {
+          "description": "Whether the host found it where it was recorded, last it looked.",
+          "type": "boolean"
+        },
+        "takes_part": {
+          "description": "Whether it takes part now.",
+          "type": "boolean"
+        },
+        "transport": {
+          "description": "An integration's transport.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrationLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "launch": {
+          "description": "A project's local server's directory and command, as resolved, for a person\nto read before enabling it: within the project, or under `/usr`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtensionLaunch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "description": "An integration's tools.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IntegrationToolEntry"
+          }
+        }
+      },
+      "required": [
+        "extension_id",
+        "class",
+        "publisher",
+        "name",
+        "version",
+        "digest",
+        "source",
+        "status",
+        "shown_as",
+        "found",
+        "takes_part",
+        "tools"
+      ]
+    },
+    "ExtensionId": {
+      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
+      "type": "string",
+      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ExtensionKind": {
+      "description": "What an extension is (converted). A runtime plugin has no wire value: none\nis stored plugin host, and the conversion refuses to invent one.",
+      "oneOf": [
+        {
+          "description": "A `SKILL.md` and its files.",
+          "type": "string",
+          "const": "DECLARATIVE_SKILL"
+        },
+        {
+          "description": "A skill with typed exports run in its own environment.",
+          "type": "string",
+          "const": "EXECUTABLE_SKILL"
+        },
+        {
+          "description": "An MCP server.",
+          "type": "string",
+          "const": "EXTERNAL_INTEGRATION"
+        }
+      ]
+    },
+    "ExtensionOrigin": {
+      "description": "Where an extension was read from (converted).",
+      "oneOf": [
+        {
+          "description": "The system configuration.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The person's configuration.",
+          "type": "string",
+          "const": "USER"
+        },
+        {
+          "description": "A trusted project.",
+          "type": "string",
+          "const": "PROJECT"
+        }
+      ]
+    },
+    "ExtensionState": {
+      "description": "Whether an extension takes part (converted).",
+      "oneOf": [
+        {
+          "description": "Found, and taking part where its source allows without an enable.",
+          "type": "string",
+          "const": "AVAILABLE"
+        },
+        {
+          "description": "A person enabled it.",
+          "type": "string",
+          "const": "ENABLED"
+        },
+        {
+          "description": "A person disabled it, or its digest changed.",
+          "type": "string",
+          "const": "DISABLED"
+        }
+      ]
+    },
+    "IntegrationLink": {
+      "description": "How an MCP server is reached (converted).",
+      "oneOf": [
+        {
+          "description": "A local server over its standard input and output.",
+          "type": "string",
+          "const": "STDIO"
+        },
+        {
+          "description": "A remote server over streamable HTTP.",
+          "type": "string",
+          "const": "HTTP"
+        }
+      ]
+    },
+    "ExtensionLaunch": {
+      "description": "What a project's local server runs.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Its install directory, within the project, if it names one that\nresolves.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Its argv, the program shown within the project or under `/usr`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "command"
+      ]
+    },
+    "IntegrationToolEntry": {
+      "description": "One of an integration's tools.",
+      "type": "object",
+      "properties": {
+        "local_name": {
+          "description": "The name an agent selects it by.",
+          "type": "string"
+        },
+        "remote_name": {
+          "description": "The server's name for it.",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the server says it does.",
+          "type": "string"
+        },
+        "classification": {
+          "description": "How a person classified it.",
+          "$ref": "#/$defs/ToolEffect"
+        },
+        "available": {
+          "description": "Whether the server still lists it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "local_name",
+        "remote_name",
+        "description",
+        "classification",
+        "available"
+      ]
+    },
+    "ToolEffect": {
+      "description": "What an MCP tool may do, as a person classified it (converted).",
+      "oneOf": [
+        {
+          "description": "Reads only.",
+          "type": "string",
+          "const": "READ"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "WRITE"
+        }
+      ]
+    },
+    "ExtensionEnablementResult": {
+      "description": "Result of [`Method::ExtensionEnable`] and [`Method::ExtensionDisable`].",
+      "type": "object",
+      "properties": {
+        "extension": {
+          "description": "The extension afterwards.",
+          "$ref": "#/$defs/ExtensionEntry"
+        },
+        "lock_failure": {
+          "description": "Why its project's lock could not be written, when it could not. The\nenable or disable stands: the lock is never authority.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "extension"
       ]
     }
   }
