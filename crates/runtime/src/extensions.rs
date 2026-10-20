@@ -564,17 +564,29 @@ impl ExtensionHost {
             });
         }
         let taking_part = self.taking_part().map_err(store_failure)?;
-        taking_part
+        let (record, name, config) = taking_part
             .into_iter()
             .find_map(|(found, record)| match found.kind {
                 FoundKind::Integration { name, config } if record.id == tool.extension_id => {
-                    Some((record, name, *config, tool.clone()))
+                    Some((record, name, *config))
                 }
                 _ => None,
             })
             .ok_or_else(|| CapabilityError::NotFound {
                 detail: "the tool's integration does not take part now".to_owned(),
-            })
+            })?;
+        // What a person configured decides, as it reads now: a catalog's row
+        // is classified and filtered when the server's tools were listed,
+        // and a configuration changed since must not wait for the next
+        // listing to take effect.
+        if !config.offers(&tool.remote_name) {
+            return Err(CapabilityError::NotFound {
+                detail: "the integration's configuration no longer offers that tool".to_owned(),
+            });
+        }
+        let mut tool = tool;
+        tool.classification = config.classify(&tool.remote_name);
+        Ok((record, name, config, tool))
     }
 
     /// `integrations.use`: select a tool for the agent's task, or mark one
@@ -687,7 +699,8 @@ impl ExtensionHost {
                 }
                 continue;
             }
-            let Some(tool) = extension_repo::find_tool(&reader, &selection.local_name)? else {
+            // Offered as its integration's configuration reads now.
+            let Ok((_, _, _, tool)) = self.offering(&selection.local_name) else {
                 continue;
             };
             if tool.available && taking_part.contains(&tool.extension_id) {
@@ -707,16 +720,9 @@ impl ExtensionHost {
     /// never retried blindly.
     #[must_use]
     pub fn recovery_of(&self, local_name: &str) -> oath_core::operation::RecoveryStrategy {
-        let read = self
-            .db
-            .reader()
-            .ok()
-            .and_then(|reader| {
-                extension_repo::find_tool(&reader, local_name)
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|t| t.classification == oath_core::extension::ToolClassification::Read);
+        let read = self.offering(local_name).is_ok_and(|(_, _, _, tool)| {
+            tool.classification == oath_core::extension::ToolClassification::Read
+        });
         if read {
             oath_core::operation::RecoveryStrategy::SafeRetry
         } else {
@@ -805,6 +811,7 @@ impl ExtensionHost {
             .await?;
         let outcome = gateway
             .call(
+                context.session_id,
                 &connection,
                 &call.extension,
                 &call.tool.remote_name,

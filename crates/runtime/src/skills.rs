@@ -460,10 +460,36 @@ impl ExtensionHost {
             &mut gate,
         )
         .await
-        .map_err(|e| CapabilityError::ProcessFailed {
-            detail: format!("the skill's runner failed: {e}"),
+        .map_err(|e| match e {
+            // It never took the invocation: nothing ran.
+            oath_execution::python::kernel::KernelError::DidNotStart(_) => {
+                CapabilityError::ProcessFailed {
+                    detail: format!("the skill's runner did not start: {e}"),
+                }
+            }
+            // It was lost with the invocation in hand: what it did is not
+            // known.
+            other => CapabilityError::Interrupted {
+                detail: format!(
+                    "the skill's runner was lost during the invocation ({other}); what it did \
+                     is not known"
+                ),
+            },
         })?;
-        let denied = gate.denied;
+        let writable = access == WorkspaceAccess::ReadWrite;
+        self.judge(launcher, context, call, invoked, gate.denied)
+            .map_err(|error| if writable { ambiguous(error) } else { error })
+    }
+
+    /// What an invocation's outcome means for its operation.
+    fn judge(
+        &self,
+        launcher: &SkillLauncher,
+        context: &CapabilityContext,
+        call: &SkillCall,
+        invoked: oath_execution::python::skill::Invoked,
+        denied: bool,
+    ) -> CapabilityResult<ToolResult> {
         let identity = &call.installed.skill.identity;
         let label = format!("{} {}", identity.qualified(), identity.digest);
         match invoked.outcome {
@@ -850,9 +876,28 @@ fn skill_failed(
             after_ms: u64::try_from(oath_execution::python::skill::INVOCATION_TIMEOUT.as_millis())
                 .unwrap_or(u64::MAX),
         },
+        // Stopped part way, as any cancelled process is: what it did is not
+        // known.
+        FailureKind::Cancelled => CapabilityError::Cancelled,
         _ => CapabilityError::ProcessFailed {
             detail: format!("the skill failed ({name}): {detail}{}", stored(traceback)),
         },
+    }
+}
+
+/// A failure of a skill whose sandbox could write the workspace: whatever it
+/// reported, it may have changed files before it stopped, so the failure is
+/// not a promise that nothing happened. A definite failure becomes an
+/// interrupted one; one already ambiguous stays.
+fn ambiguous(error: CapabilityError) -> CapabilityError {
+    match error {
+        CapabilityError::ProcessFailed { detail } => CapabilityError::Interrupted {
+            detail: format!(
+                "{detail}; its sandbox could write the workspace, so what it changed before it \
+                 stopped is not known"
+            ),
+        },
+        other => other,
     }
 }
 
@@ -890,6 +935,30 @@ mod tests {
             needed("fs", "patch", &create),
             Some(vec![named("filesystem.create")])
         );
+    }
+
+    #[test]
+    fn a_skill_stopped_part_way_is_never_a_definite_failure() {
+        // A cancellation is ambiguous, and a failure of a skill that could
+        // write the workspace is too; a timeout was already.
+        assert!(matches!(
+            skill_failed(FailureKind::Cancelled, "x", None),
+            CapabilityError::Cancelled
+        ));
+        assert!(matches!(
+            skill_failed(FailureKind::Timeout, "x", None),
+            CapabilityError::Timeout { .. }
+        ));
+        let runtime = skill_failed(FailureKind::Runtime, "x", None);
+        assert!(matches!(runtime, CapabilityError::ProcessFailed { .. }));
+        assert!(matches!(
+            ambiguous(runtime),
+            CapabilityError::Interrupted { .. }
+        ));
+        assert!(matches!(
+            ambiguous(CapabilityError::Cancelled),
+            CapabilityError::Cancelled
+        ));
     }
 
     #[test]

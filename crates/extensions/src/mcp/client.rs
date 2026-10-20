@@ -245,25 +245,50 @@ impl<T: Transport> McpClient<T> {
     ///
     /// Returns [`McpError::Timeout`] when no answer arrives within `timeout`,
     /// after telling the server so; [`McpError::Remote`] for a JSON-RPC error;
-    /// and [`McpError::Protocol`] for a result that is not a tool's.
+    /// [`McpError::Credential`] for a credential that could not be used, so
+    /// nothing was sent; and [`McpError::Interrupted`] for anything else that
+    /// failed once the request was written, an answer that is not a tool's
+    /// result included.
     pub async fn call_tool(
         &self,
         name: &str,
         arguments: Value,
         timeout: Duration,
     ) -> Result<CallResult, McpError> {
+        // Once the request is written, only the server's own refusal is a
+        // definite failure: any other failure, while the answer was awaited
+        // or read, leaves what the server did unknown. A credential that could
+        // not be used was never sent.
+        let ambiguous = |error: McpError| match error {
+            McpError::Remote { .. } | McpError::Timeout | McpError::Credential(_) => error,
+            McpError::Interrupted(_) => error,
+            other => McpError::Interrupted(other.to_string()),
+        };
         let result = self
             .call(
                 "tools/call",
                 json!({"name": name, "arguments": arguments}),
                 timeout,
             )
-            .await?;
-        call_result(&result)
+            .await
+            .map_err(ambiguous)?;
+        call_result(&result).map_err(ambiguous)
     }
 }
 
+/// Initialize the connection, the `initialized` notification included,
+/// within [`INITIALIZE_TIMEOUT`] in all: a server that answers the
+/// notification and never ends its answer does not hold the host.
 async fn initialize<T: Transport>(transport: &T, next: &AtomicU64) -> Result<ServerInfo, McpError> {
+    tokio::time::timeout(INITIALIZE_TIMEOUT, initialize_unbounded(transport, next))
+        .await
+        .map_err(|_| McpError::Timeout)?
+}
+
+async fn initialize_unbounded<T: Transport>(
+    transport: &T,
+    next: &AtomicU64,
+) -> Result<ServerInfo, McpError> {
     let id = next.fetch_add(1, Ordering::SeqCst);
     let message = request(
         id,
@@ -274,9 +299,7 @@ async fn initialize<T: Transport>(transport: &T, next: &AtomicU64) -> Result<Ser
             "clientInfo": {"name": "oath", "version": env!("CARGO_PKG_VERSION")},
         }),
     );
-    let exchange = tokio::time::timeout(INITIALIZE_TIMEOUT, transport.exchange(&message, id))
-        .await
-        .map_err(|_| McpError::Timeout)??;
+    let exchange = transport.exchange(&message, id).await?;
     let result = exchange
         .outcome
         .map_err(|(code, message)| McpError::Remote { code, message })?;

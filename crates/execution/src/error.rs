@@ -166,6 +166,16 @@ pub enum CapabilityError {
     #[error("cancelled before it finished")]
     Cancelled,
 
+    /// The operation's request reached what serves it, and how it ended is
+    /// not known: an MCP server's answer was lost, or a skill that could
+    /// write the workspace stopped part way. Like [`CapabilityError::Timeout`],
+    /// what it did is not known.
+    #[error("{detail}")]
+    Interrupted {
+        /// What happened, and that the effect may have happened.
+        detail: String,
+    },
+
     /// What the call named does not exist, or is not the caller's to reach,
     /// which are told apart to no one (another agent's process is not found,
     /// rather than refused).
@@ -250,6 +260,7 @@ impl CapabilityError {
             Self::ProcessFailed { .. }
             | Self::Timeout { .. }
             | Self::Cancelled
+            | Self::Interrupted { .. }
             | Self::Storage(_)
             | Self::Io { .. } => "failed",
         }

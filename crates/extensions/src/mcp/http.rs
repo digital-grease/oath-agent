@@ -221,8 +221,8 @@ impl Transport for HttpTransport {
                     }
                     Incoming::Response { .. } => {}
                     Incoming::Request { id, .. } => self.answer(&id).await,
-                    Incoming::Notification { method, params } => {
-                        notifications.push((method, params));
+                    Incoming::Notification { method, .. } => {
+                        super::transport::keep_notification(&mut notifications, method);
                     }
                 }
             }
@@ -257,8 +257,8 @@ impl Transport for HttpTransport {
                         }
                         Incoming::Response { .. } => {}
                         Incoming::Request { id, .. } => self.answer(&id).await,
-                        Incoming::Notification { method, params } => {
-                            notifications.push((method, params));
+                        Incoming::Notification { method, .. } => {
+                            super::transport::keep_notification(&mut notifications, method);
                         }
                     }
                 }
@@ -270,8 +270,10 @@ impl Transport for HttpTransport {
     }
 
     async fn notify(&self, notification: &Value) -> Result<(), McpError> {
-        let mut reply = self.post(notification).await?;
-        while reply.body.next().await.is_some() {}
+        // A notification's answer is its status alone. Its body is dropped
+        // unread, so a server that never ends one cannot hold the client.
+        let reply = self.post(notification).await?;
+        drop(reply.body);
         if (200..300).contains(&reply.status) {
             Ok(())
         } else {

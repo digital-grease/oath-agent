@@ -109,8 +109,8 @@ impl<R: AsyncRead + Unpin + Send, W: AsyncWrite + Unpin + Send> Transport for St
                 // An answer to a request given up on, after its cancellation.
                 Incoming::Response { .. } => {}
                 Incoming::Request { id, .. } => write_line(input, &refusal(&id)).await?,
-                Incoming::Notification { method, params } => {
-                    notifications.push((method, params));
+                Incoming::Notification { method, .. } => {
+                    super::transport::keep_notification(&mut notifications, method);
                 }
             }
         }

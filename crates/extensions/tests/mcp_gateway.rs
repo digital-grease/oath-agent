@@ -35,6 +35,10 @@ fn stdio_server(
             let message: Value = serde_json::from_str(&line).unwrap();
             seen.lock().unwrap().push(message.clone());
             for reply in handler(&message) {
+                // The server ends, its output closing, with the call in hand.
+                if reply == json!({"close": true}) {
+                    return;
+                }
                 let mut text = serde_json::to_vec(&reply).unwrap();
                 text.push(b'\n');
                 if out.write_all(&text).await.is_err() {
@@ -230,12 +234,103 @@ async fn a_listing_and_a_line_are_bounded() {
         client.list_tools().await.unwrap_err(),
         McpError::TooLarge("tools")
     );
+    // A call over the bound was sent: its answer, too large to read, leaves
+    // what the server did unknown.
+    let interrupted = client
+        .call_tool("big", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&interrupted, McpError::Interrupted(why) if why.contains("a line")),
+        "{interrupted:?}"
+    );
+}
+
+// Once a call is sent, only the server's own refusal is a definite failure. A
+// server that ends while the answer is awaited, or answers with what is not a
+// tool's result, leaves the call interrupted: what it did is not known.
+#[tokio::test]
+async fn a_call_cut_off_after_it_was_sent_is_interrupted_not_failed() {
+    let (transport, _) = stdio_server(Box::new(|message| {
+        match message["method"].as_str().unwrap_or("") {
+            "initialize" => vec![initialized(message, "2025-06-18")],
+            "tools/call" if message["params"]["name"] == "garbled" => {
+                vec![answer(message, json!({"content": [{"type": "hologram"}]}))]
+            }
+            // The server dies with the call in hand: it writes nothing back
+            // and its output closes.
+            "tools/call" => vec![json!({"close": true})],
+            _ => Vec::new(),
+        }
+    }));
+    let client = McpClient::connect(transport).await.unwrap();
+    let garbled = client
+        .call_tool("garbled", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(garbled, McpError::Interrupted(_)), "{garbled:?}");
+    let died = client
+        .call_tool("write", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&died, McpError::Interrupted(why) if why.contains("closed")),
+        "{died:?}"
+    );
+}
+
+/// A transport whose server answers `initialize` and never finishes taking
+/// the `initialized` notification.
+#[derive(Debug)]
+struct HangsOnInitialized;
+
+#[async_trait]
+impl oath_extensions::mcp::Transport for HangsOnInitialized {
+    async fn exchange(
+        &self,
+        request: &Value,
+        _id: u64,
+    ) -> Result<oath_extensions::mcp::Exchange, McpError> {
+        let message = initialized(request, "2025-06-18");
+        Ok(oath_extensions::mcp::Exchange {
+            outcome: Ok(message["result"].clone()),
+            notifications: Vec::new(),
+        })
+    }
+
+    async fn notify(&self, _notification: &Value) -> Result<(), McpError> {
+        std::future::pending().await
+    }
+}
+
+// Initialization is bounded as a whole, the `initialized` notification
+// included, so a server that never finishes taking it cannot hold the host.
+#[tokio::test(start_paused = true)]
+async fn an_initialization_that_never_finishes_is_given_up() {
+    let connected = McpClient::connect(HangsOnInitialized).await;
+    assert_eq!(connected.unwrap_err(), McpError::Timeout);
+}
+
+// Notifications that arrive while an answer is awaited are kept by name, each
+// once, and only so many, whatever a server streams.
+#[test]
+fn notifications_kept_during_an_exchange_are_bounded() {
+    let mut kept = Vec::new();
+    for i in 0..10_000 {
+        oath_extensions::mcp::transport::keep_notification(&mut kept, format!("n/{i}"));
+        oath_extensions::mcp::transport::keep_notification(
+            &mut kept,
+            "notifications/tools/list_changed".into(),
+        );
+    }
     assert_eq!(
-        client
-            .call_tool("big", json!({}), Duration::from_secs(5))
-            .await
-            .unwrap_err(),
-        McpError::TooLarge("a line")
+        kept.len(),
+        oath_extensions::mcp::transport::MAX_NOTIFICATIONS
+    );
+    assert!(kept.iter().all(|(_, params)| params.is_null()));
+    assert!(
+        kept.iter()
+            .any(|(m, _)| m == "notifications/tools/list_changed")
     );
 }
 

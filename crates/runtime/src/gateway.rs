@@ -196,6 +196,10 @@ fn failed(error: &McpError) -> CapabilityError {
             after_ms: u64::try_from(oath_extensions::mcp::client::CALL_TIMEOUT.as_millis())
                 .unwrap_or(u64::MAX),
         },
+        // Sent, and the answer lost: what the server did is not known.
+        McpError::Interrupted(_) => CapabilityError::Interrupted {
+            detail: format!("{error}; whether the server did it is not known"),
+        },
         other => CapabilityError::ProcessFailed {
             detail: other.to_string(),
         },
@@ -833,7 +837,8 @@ impl McpGateway {
     /// refused or that reported an error.
     pub async fn call(
         &self,
-        connection: &Connection,
+        session_id: SessionId,
+        connection: &Arc<Connection>,
         extension: &Extension,
         remote_name: &str,
         arguments: serde_json::Value,
@@ -845,13 +850,40 @@ impl McpGateway {
                 oath_extensions::mcp::client::CALL_TIMEOUT,
             )
             .await;
+        // A call given up on or cut off leaves the connection at an unknown
+        // place in its stream, part of an answer perhaps still to come, so it
+        // is not used again: the next need connects afresh, starting a local
+        // server again.
+        if matches!(result, Err(McpError::Timeout | McpError::Interrupted(_))) {
+            self.forget(session_id, extension.id, connection).await;
+        }
         if connection.take_list_changed()
             && let Err(error) = self.list(extension, connection).await
         {
             tracing::warn!(%error, "an integration's changed catalog could not be listed");
+            self.forget(session_id, extension.id, connection).await;
         }
         let result = result.map_err(|e| failed(&e))?;
         self.outcome(result)
+    }
+
+    /// Drop the session's connection to `extension_id` if it is still
+    /// `connection`, stopping its local server.
+    async fn forget(
+        &self,
+        session_id: SessionId,
+        extension_id: ExtensionId,
+        connection: &Arc<Connection>,
+    ) {
+        let slot = self.slot(session_id, extension_id);
+        let mut held = slot.lock().await;
+        if held
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(&entry.client, connection))
+            && let Some(entry) = held.take()
+        {
+            stop(entry).await;
+        }
     }
 
     fn outcome(&self, result: CallResult) -> Result<CallOutcome, CapabilityError> {
@@ -900,8 +932,12 @@ impl McpGateway {
     }
 
     fn store(&self, base64: &str, mime_type: &str) -> Result<ArtifactId, CapabilityError> {
-        let bytes = decode_base64(base64).ok_or_else(|| CapabilityError::ProcessFailed {
-            detail: "the server sent media that is not base64".into(),
+        // The server answered, so the call ran: a result that cannot be kept
+        // leaves its effect done and unrecorded, not undone.
+        let bytes = decode_base64(base64).ok_or_else(|| CapabilityError::Interrupted {
+            detail: "the server answered with media that is not base64; whether the call did \
+                     what was asked is not known"
+                .into(),
         })?;
         let mime: String = mime_type
             .chars()

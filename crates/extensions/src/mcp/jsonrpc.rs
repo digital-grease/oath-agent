@@ -22,6 +22,10 @@ pub enum McpError {
     /// No answer in time.
     #[error("the server did not answer in time")]
     Timeout,
+    /// A call was sent, and its answer was lost or could not be read: the
+    /// server may have done what it was asked.
+    #[error("the call was sent and its answer was lost: {0}")]
+    Interrupted(String),
     /// The server said something that is not MCP.
     #[error("the server broke the protocol: {0}")]
     Protocol(String),

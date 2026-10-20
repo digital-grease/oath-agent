@@ -6,13 +6,30 @@ use serde_json::Value;
 
 use super::jsonrpc::McpError;
 
+/// The most distinct notification methods an exchange keeps. **Provisional**:
+/// the client acts on one, `notifications/tools/list_changed`; a few dozen
+/// leaves room for the rest of the protocol's, and a server streaming
+/// notifications while an answer is awaited cannot make the host keep them
+/// without end.
+pub const MAX_NOTIFICATIONS: usize = 32;
+
+/// Keep `method` among `notifications`, by name only: once, and only while
+/// fewer than [`MAX_NOTIFICATIONS`] are kept. A notification's parameters are
+/// not kept: nothing reads them.
+pub fn keep_notification(notifications: &mut Vec<(String, serde_json::Value)>, method: String) {
+    if notifications.len() < MAX_NOTIFICATIONS && !notifications.iter().any(|(m, _)| *m == method) {
+        notifications.push((method, serde_json::Value::Null));
+    }
+}
+
 /// A request's answer, and the notifications that arrived while it was
 /// awaited.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exchange {
     /// The result, or the JSON-RPC error's code and message.
     pub outcome: Result<Value, (i64, String)>,
-    /// Notifications, by method and parameters, in order.
+    /// The notifications that arrived, by method, each once and without its
+    /// parameters, at most [`MAX_NOTIFICATIONS`], in order.
     pub notifications: Vec<(String, Value)>,
 }
 

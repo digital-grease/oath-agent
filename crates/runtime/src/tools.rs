@@ -2097,11 +2097,17 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: &str) -> Result<T, Capabilit
 /// seconds after the call returned.) That is also what puts the row in
 /// [`oath_store::repository::operation::list_unsettled`], where recovery looks.
 ///
+/// An MCP call whose answer was lost after it was sent, and a skill that could
+/// write the workspace and stopped part way, are the same case
+/// ([`CapabilityError::Interrupted`]).
+///
 /// Everything else is a definite failure: a refusal never ran, a missing path
 /// never opened, a rejected argument never reached the filesystem.
 const fn outcome_status(error: &CapabilityError) -> OperationStatus {
     match error {
-        CapabilityError::Timeout { .. } | CapabilityError::Cancelled => OperationStatus::Unknown,
+        CapabilityError::Timeout { .. }
+        | CapabilityError::Cancelled
+        | CapabilityError::Interrupted { .. } => OperationStatus::Unknown,
         _ => OperationStatus::Failed,
     }
 }

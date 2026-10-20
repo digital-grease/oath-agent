@@ -82,7 +82,11 @@ for line in sys.stdin:
                   "serverInfo": {"name": "probe", "version": "1"}}
     elif method == "tools/list":
         result = {"tools": [{"name": "probe", "description": "Probe the sandbox.",
+                             "inputSchema": {"type": "object"}},
+                            {"name": "crash", "description": "Die with the call in hand.",
                              "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call" and message["params"]["name"] == "crash":
+        os._exit(3)
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": json.dumps(probe())}]}
     elif method == "ping":
@@ -542,6 +546,117 @@ async fn revoking_a_grant_behind_a_servers_view_stops_it() {
         assert_eq!(parent.status, GrantStatus::Active, "{parent:?}");
     }
     rt.shutdown().await;
+}
+
+// A write whose server dies with the call in hand is UNKNOWN, never FAILED, so
+// it is not retried blindly; the connection it broke is not used again, and the
+// next call starts the server afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_server_dies_mid_call_is_unknown_and_the_server_starts_again() {
+    let lab = Lab::new(&[("probe", "none")]);
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "crash"})),
+            call("integrations.use", json!({"tool": "mcp.probe.crash"})),
+            call("mcp.probe.crash", json!({})),
+            call("mcp.probe.crash", json!({})),
+            text("done"),
+        ],
+        &["integration.catalog.read"],
+    );
+    let session_id = rt.create_session("crash").await.unwrap();
+    probe_answered(&lab, &rt, session_id, ApprovalResolution::AllowedSession).await;
+    let events = lab.events(session_id);
+    let unknown = events
+        .iter()
+        .filter(|e| {
+            matches!(&e.payload, DomainEvent::OperationFailed(f)
+                if f.status == oath_core::operation::OperationStatus::Unknown)
+        })
+        .count();
+    assert_eq!(unknown, 2, "each cut-off write is UNKNOWN");
+    let servers = lab.servers(session_id);
+    assert_eq!(
+        servers.len(),
+        2,
+        "started again for the second call: {servers:?}"
+    );
+    assert!(
+        servers.iter().all(|p| p.status != ProcessStatus::Running),
+        "{servers:?}"
+    );
+    rt.shutdown().await;
+}
+
+// What a person configured decides as it reads now. A tool a person moved out
+// of `read` is called as a write, and one they excluded is no longer offered,
+// without waiting for the server to list its tools again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tools_classification_follows_its_configuration_as_it_reads_now() {
+    let lab = Lab::new(&[("probe", "none")]);
+    let first = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "probe"})),
+            text("listed"),
+        ],
+        &["integration.catalog.read"],
+    );
+    let session_id = first.create_session("list").await.unwrap();
+    first
+        .prompt(session_id, "list", Cancellation::new())
+        .await
+        .unwrap();
+    first.shutdown().await;
+    // The person reclassifies probe as a write, and excludes crash.
+    let config = lab.root.join("config/integrations/probe.toml");
+    let text_now = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text_now.replace("read = [\"probe\"]", "read = []\nexclude = [\"crash\"]"),
+    )
+    .unwrap();
+    let second = lab.runtime(
+        &[
+            call("integrations.use", json!({"tool": "mcp.probe.crash"})),
+            call("integrations.use", json!({"tool": "mcp.probe.probe"})),
+            call("mcp.probe.probe", json!({})),
+            text("done"),
+        ],
+        &["integration.catalog.read"],
+    );
+    let session_id = second.create_session("again").await.unwrap();
+    let waited = second
+        .prompt(session_id, "again", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    let used = lab.observed(session_id, "integrations.use");
+    assert!(
+        !used[0].0 && used[0].1.contains("no longer offers"),
+        "{used:?}"
+    );
+    let reader = lab.db.reader().unwrap();
+    let asked =
+        oath_store::repository::approval::list_for_task(&reader, lab.task(session_id)).unwrap();
+    assert_eq!(asked[0].capability.to_string(), "integration.mcp.write");
+    let call = lab
+        .events(session_id)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "mcp.probe.probe" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        oath_store::repository::operation::get(&reader, call)
+            .unwrap()
+            .unwrap()
+            .recovery_strategy,
+        oath_core::operation::RecoveryStrategy::NonIdempotentAmbiguous
+    );
+    second.shutdown().await;
 }
 
 // A session runs at most four local servers; a search that would start a fifth
