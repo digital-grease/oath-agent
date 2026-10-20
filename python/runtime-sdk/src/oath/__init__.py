@@ -9,9 +9,10 @@ Python needs nothing from here; an effect does.
     text = await fs.read("src/lib.rs")
     run = await proc.run(["cargo", "test"])
     server = await proc.start(["npm", "run", "dev"])
+    report = await skills.release_audit.audit(version="2.4.0")
 """
 
-from . import artifacts, fs, proc
+from . import artifacts, fs, proc, skills
 from .errors import (
     ApprovalRequired,
     CapabilityDenied,
@@ -36,4 +37,5 @@ __all__ = [
     "artifacts",
     "fs",
     "proc",
+    "skills",
 ]

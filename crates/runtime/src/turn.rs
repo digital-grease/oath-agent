@@ -2613,7 +2613,29 @@ impl TurnRunner<'_> {
         let outcome = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => {
                 self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
-                self.catalog.execute_until(prepared, Some(stop)).await
+                if prepared.skill().is_some() {
+                    // A skill's export, called from Python: its own host
+                    // calls are SDK calls in turn, caused by its start.
+                    let started = progress.last_event;
+                    let mut calls = SdkCalls {
+                        runner: self,
+                        handle,
+                        turn_id,
+                        progress,
+                        execution_started: started,
+                        failure: None,
+                    };
+                    let outcome = self
+                        .catalog
+                        .execute_skill(prepared, &mut calls, Some(stop))
+                        .await;
+                    if let Some(failure) = calls.failure.take() {
+                        return Err(failure);
+                    }
+                    outcome
+                } else {
+                    self.catalog.execute_until(prepared, Some(stop)).await
+                }
             }
             Err(refused) => *refused,
         };
@@ -3814,16 +3836,38 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 message: "the host can no longer record calls".to_owned(),
             });
         }
-        let Some(tool) = sdk_tool(service, method) else {
-            return Err(HostCallError {
-                kind: "unsupported".to_owned(),
-                message: format!("the host offers no `{service}.{method}`"),
-            });
-        };
-        let call = oath_inference::contract::ToolCall {
-            call_id: format!("sdk:{service}.{method}"),
-            name: tool.to_owned(),
-            arguments: without_nulls(arguments).to_string(),
+        let call = if (service, method) == ("skills", "invoke") {
+            // A skill's export, through its kernel proxy: the same tool a
+            // direct call names, decided and run the same way.
+            let tool = arguments
+                .get("tool")
+                .and_then(serde_json::Value::as_str)
+                .filter(|tool| tool.starts_with("skill."))
+                .ok_or_else(|| HostCallError {
+                    kind: "invalid_arguments".to_owned(),
+                    message: "an export's tool name is skill.<skill>.<export>".to_owned(),
+                })?;
+            oath_inference::contract::ToolCall {
+                call_id: format!("sdk:{service}.{method}"),
+                name: tool.to_owned(),
+                arguments: arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}))
+                    .to_string(),
+            }
+        } else {
+            let Some(tool) = sdk_tool(service, method) else {
+                return Err(HostCallError {
+                    kind: "unsupported".to_owned(),
+                    message: format!("the host offers no `{service}.{method}`"),
+                });
+            };
+            oath_inference::contract::ToolCall {
+                call_id: format!("sdk:{service}.{method}"),
+                name: tool.to_owned(),
+                arguments: without_nulls(arguments).to_string(),
+            }
         };
         let ran = self
             .runner

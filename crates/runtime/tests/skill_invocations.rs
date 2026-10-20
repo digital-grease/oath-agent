@@ -476,3 +476,49 @@ async fn an_invocation_is_checked_both_ways_and_its_failure_typed() {
         .unwrap();
     assert!(!ok, "{said}");
 }
+
+fn python(code: &str) -> Value {
+    call("python.execute", json!({ "code": code }))
+}
+
+// An export is reached from the session's kernel through a generated proxy,
+// into the same manager a direct call reaches: selected the same way, invoked
+// with the same intersection, and its own host calls recorded as operations as
+// a direct call's are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_reaches_an_export_through_its_proxy_and_the_same_manager() {
+    let lab = Lab::new();
+    let turns = vec![
+        python(
+            "from oath import skills\ntry:\n    await skills.release_audit.count(path='notes.txt')\n    \
+             unselected = 'ran'\nexcept Exception as error:\n    unselected = type(error).__name__",
+        ),
+        call(
+            "integrations.use",
+            json!({"tool": "skill.release_audit.count"}),
+        ),
+        python(
+            "counted = await skills.release_audit.count(path='notes.txt')\n(unselected, counted)",
+        ),
+        text("done"),
+    ];
+    let mut grants = CALLER.to_vec();
+    grants.push("process.exec");
+    let session_id = lab.run(&turns, &grants).await;
+    let (ok, last) = lab.observed(session_id, "python.execute").pop().unwrap();
+    assert!(ok, "{last}");
+    assert!(
+        last.contains("('NotFound', {'lines': 3})"),
+        "refused until selected, then run: {last}"
+    );
+    // The proxy's invocation is the direct tool's operation kind, and its
+    // host call an operation of its own.
+    let invocations = lab.observed(session_id, "skill.release_audit.count");
+    assert_eq!(invocations.len(), 2, "{invocations:?}");
+    assert!(!invocations[0].0 && invocations[1].0, "{invocations:?}");
+    assert!(
+        lab.observed(session_id, "inspect.file")
+            .iter()
+            .any(|(ok, _)| *ok)
+    );
+}
