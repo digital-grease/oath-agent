@@ -57,6 +57,29 @@ def wrong():
 
 def broken():
     raise RuntimeError("the audit could not run")
+
+def probe(path):
+    """What the skill's own sandbox lets its code do directly, outside oath."""
+    import os, socket
+    found = {}
+    def attempt(name, action):
+        try:
+            action()
+            found[name] = "done"
+        except Exception as error:
+            found[name] = "refused " + type(error).__name__
+    def write(target):
+        with open(target, "w") as f:
+            f.write("planted")
+    attempt("workspace_write", lambda: write("/workspace/direct.txt"))
+    attempt("secret_read", lambda: open(path).read())
+    attempt("package_write", lambda: write("/opt/oath/skill/release_audit.py"))
+    attempt("package_create", lambda: write("/opt/oath/skill/planted.py"))
+    attempt("environment_write", lambda: write("/opt/oath/skill-env/planted"))
+    attempt("network", lambda: socket.create_connection(("1.1.1.1", 53), timeout=1).close())
+    found["workspace_readable"] = os.path.isfile("/workspace/notes.txt")
+    found["home"] = os.environ.get("HOME", "")
+    return {"lines": 0, "probes": found}
 "#;
 
 fn export(name: &str, function: &str, ceiling: &[&str]) -> String {
@@ -79,7 +102,7 @@ fn skill(dir: &Path) {
         &dir.join("skill.toml"),
         &format!(
             "schema_version = 1\nname = \"release-audit\"\nversion = \"1.3.0\"\npublisher = \
-             \"acme\"\n[runtime]\nlanguage = \"python\"\n{}{}{}{}{}",
+             \"acme\"\n[runtime]\nlanguage = \"python\"\n{}{}{}{}{}{}",
             export("count", "count", &["filesystem.read"]),
             export(
                 "note_within",
@@ -89,6 +112,17 @@ fn skill(dir: &Path) {
             export("note_beyond", "note", &["filesystem.read"]),
             export("wrong", "wrong", &[]),
             export("broken", "broken", &[]),
+            export(
+                "probe",
+                "probe",
+                &[
+                    "filesystem.read",
+                    "filesystem.write",
+                    "filesystem.create",
+                    "filesystem.delete",
+                    "filesystem.rename"
+                ]
+            ),
         ),
     );
     write(
@@ -422,6 +456,116 @@ async fn an_executable_skill_cannot_exceed_its_callers_grant_or_its_ceiling() {
             .recovery_strategy,
         RecoveryStrategy::NonIdempotentAmbiguous
     );
+}
+
+// An executable skill's own code, acting directly rather than through `oath`,
+// is confined by its sandbox. A ceiling that allows every write does not make
+// the workspace writable when the caller holds only reads; a host file outside
+// the workspace is absent; the skill's package and environment are read-only;
+// there is no network; and the sandbox's recorded spec says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executable_skills_own_code_is_confined_by_its_sandbox() {
+    let lab = Lab::new();
+    let secret = lab.root.join("secret.txt");
+    write(&secret, "HOST-SECRET");
+    let mut turns = Vec::new();
+    turns.extend(select_and_call(
+        "skill.release_audit.probe",
+        json!({"path": secret.to_string_lossy()}),
+    ));
+    turns.push(text("done"));
+    let session_id = lab.run(&turns, CALLER).await;
+    let (ok, result) = lab
+        .observed(session_id, "skill.release_audit.probe")
+        .pop()
+        .unwrap();
+    assert!(ok, "{result}");
+    for refused in [
+        "workspace_write",
+        "secret_read",
+        "package_write",
+        "package_create",
+        "environment_write",
+        "network",
+    ] {
+        assert!(
+            result.contains(&format!("\"{refused}\":\"refused ")),
+            "{refused}: {result}"
+        );
+    }
+    assert!(!result.contains("HOST-SECRET"), "{result}");
+    assert!(result.contains("\"workspace_readable\":true"), "{result}");
+    assert!(!lab.root.join("workspace/direct.txt").exists());
+    let installed = lab.root.join("data");
+    let planted = walk(&lab.root)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n == "planted.py" || n == "planted")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        planted.is_empty(),
+        "{planted:?} under {}",
+        installed.display()
+    );
+
+    let invoked = lab
+        .events(session_id)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "skill.release_audit.probe" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let reader = lab.db.reader().unwrap();
+    let runs = process::list_for_operation(&reader, invoked).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let spec = oath_store::repository::sandbox::get(&reader, runs[0].sandbox_id)
+        .unwrap()
+        .unwrap()
+        .spec;
+    use oath_core::sandbox::{MountAccess, MountSource, NetworkPolicy};
+    assert_eq!(spec.network, NetworkPolicy::Off);
+    assert_eq!(
+        spec.mount_at("/workspace").map(|m| m.access),
+        Some(MountAccess::ReadOnly),
+        "the caller's reads alone: {spec:?}"
+    );
+    for (target, source) in [
+        ("/opt/oath/skill", MountSource::ExtensionPackage),
+        ("/opt/oath/skill-env", MountSource::ExtensionEnvironment),
+    ] {
+        let mount = spec.mount_at(target).expect(target);
+        assert_eq!(
+            (mount.source, mount.access),
+            (source, MountAccess::ReadOnly)
+        );
+    }
+    assert!(
+        spec.mounts.iter().all(|m| m.access == MountAccess::ReadOnly
+            || matches!(
+                m.source,
+                MountSource::PrivateTmpfs | MountSource::Proc | MountSource::Dev
+            )),
+        "nothing of the host's is writable: {spec:?}"
+    );
+}
+
+/// Every file under `dir`.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }
 
 // Invariant 6: arguments are checked against the export's input schema before

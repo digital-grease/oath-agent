@@ -10,9 +10,14 @@
 //! it; a developer machine without it sees exactly which cases could not run.
 //!
 //! Also asks that a forbidden resource be unreachable from Python, an
-//! executable skill, a local MCP server and a child agent. None of those
-//! surfaces exists yet; each will run through this same supervisor and this
-//! same backend, and belongs in this file when it lands.
+//! executable skill, a local MCP server and a child agent. Each runs through
+//! this same supervisor and this same backend, and each is attacked where it is
+//! built, since reaching it needs the runtime this crate sits below: Python in
+//! `crates/runtime/tests/python_acceptance.rs`, a child in
+//! `child_agents_acceptance.rs` and `write_isolated_children.rs` in the same
+//! directory, an executable skill's own code in
+//! `crates/runtime/tests/skill_invocations.rs`, and a local MCP server in
+//! `crates/runtime/tests/skills_and_mcp_acceptance.rs`.
 
 mod common;
 
