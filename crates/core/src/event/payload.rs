@@ -1016,6 +1016,10 @@ pub struct ApprovalRequested {
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+    /// The integration or executable skill whose call asked. Absent for every
+    /// other request, and on one raised before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<crate::ids::ExtensionId>,
 }
 
 impl From<&ApprovalRequest> for ApprovalRequested {
@@ -1031,6 +1035,7 @@ impl From<&ApprovalRequest> for ApprovalRequested {
             reason: request.reason.clone(),
             risk: request.risk,
             expires_at: request.expires_at,
+            extension_id: request.extension_id,
         }
     }
 }
@@ -2291,6 +2296,7 @@ mod tests {
                 reason: "cargo fetch wants crates.io".into(),
                 risk: ApprovalRisk::Medium,
                 expires_at: Some(Timestamp::UNIX_EPOCH),
+                extension_id: None,
             }),
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id: ApprovalRequestId::generate(),

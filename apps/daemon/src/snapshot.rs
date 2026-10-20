@@ -107,8 +107,19 @@ pub fn build(
             &reader, session_id,
         )?
         .iter()
-        .map(PendingApproval::from_domain)
-        .collect(),
+        .map(|request| {
+            // The extension that asked, named by its identity.
+            let extension = request
+                .extension_id
+                .map(|id| oath_store::repository::extension::get(&reader, id))
+                .transpose()?
+                .flatten();
+            Ok(PendingApproval::from_domain_with(
+                request,
+                extension.as_ref(),
+            ))
+        })
+        .collect::<Result<_, oath_store::StoreError>>()?,
         pending_memory_questions: pending_memory_questions(db, session_id)?,
         unread_results: oath_runtime::inspect::unread_results(db, events, session_id)?
             .iter()

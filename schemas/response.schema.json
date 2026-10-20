@@ -1127,6 +1127,17 @@
               "type": "null"
             }
           ]
+        },
+        "extension": {
+          "description": "The integration or executable skill whose call asked, by its identity, so a\nperson sees what is asking and at which version. Absent for every other\nrequest.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalExtension"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1170,6 +1181,69 @@
           "description": "Nothing has rated it.",
           "type": "string",
           "const": "UNKNOWN"
+        }
+      ]
+    },
+    "ApprovalExtension": {
+      "description": "The extension a question was raised for, as a person is shown it: its\nidentity, never where it is.",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "description": "The extension.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "class": {
+          "description": "What it is.",
+          "$ref": "#/$defs/ExtensionKind"
+        },
+        "publisher": {
+          "description": "Its publisher, a label.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its version: for an executable skill, the installed one, which is what runs.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "That version's digest, algorithm-tagged.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "extension_id",
+        "class",
+        "publisher",
+        "name",
+        "version",
+        "digest"
+      ]
+    },
+    "ExtensionId": {
+      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
+      "type": "string",
+      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ExtensionKind": {
+      "description": "What an extension is (converted). A runtime plugin has no wire value: none\nis stored plugin host, and the conversion refuses to invent one.",
+      "oneOf": [
+        {
+          "description": "A `SKILL.md` and its files.",
+          "type": "string",
+          "const": "DECLARATIVE_SKILL"
+        },
+        {
+          "description": "A skill with typed exports run in its own environment.",
+          "type": "string",
+          "const": "EXECUTABLE_SKILL"
+        },
+        {
+          "description": "An MCP server.",
+          "type": "string",
+          "const": "EXTERNAL_INTEGRATION"
         }
       ]
     },
@@ -3917,31 +3991,6 @@
         "found",
         "takes_part",
         "tools"
-      ]
-    },
-    "ExtensionId": {
-      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
-      "type": "string",
-      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
-    "ExtensionKind": {
-      "description": "What an extension is (converted). A runtime plugin has no wire value: none\nis stored plugin host, and the conversion refuses to invent one.",
-      "oneOf": [
-        {
-          "description": "A `SKILL.md` and its files.",
-          "type": "string",
-          "const": "DECLARATIVE_SKILL"
-        },
-        {
-          "description": "A skill with typed exports run in its own environment.",
-          "type": "string",
-          "const": "EXECUTABLE_SKILL"
-        },
-        {
-          "description": "An MCP server.",
-          "type": "string",
-          "const": "EXTERNAL_INTEGRATION"
-        }
       ]
     },
     "ExtensionOrigin": {

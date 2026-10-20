@@ -793,12 +793,62 @@ pub struct PendingApproval {
     pub created_at: Timestamp,
     /// When it stops being answerable, if it does.
     pub expires_at: Option<Timestamp>,
+    /// The integration or executable skill whose call asked, by its identity,
+    /// so a person sees what is asking and at which version. Absent for every
+    /// other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ApprovalExtension>,
+}
+
+/// The extension a question was raised for, as a person is shown it: its
+/// identity, never where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalExtension {
+    /// The extension.
+    pub extension_id: oath_core::ids::ExtensionId,
+    /// What it is.
+    pub class: ExtensionKind,
+    /// Its publisher, a label.
+    pub publisher: String,
+    /// Its name.
+    pub name: String,
+    /// Its version: for an executable skill, the installed one, which is what
+    /// runs.
+    pub version: String,
+    /// That version's digest, algorithm-tagged.
+    pub digest: String,
 }
 
 impl PendingApproval {
-    /// The client's view of a pending request.
+    /// The client's view of a pending request, with no extension named.
     #[must_use]
     pub fn from_domain(request: &ApprovalRequest) -> Self {
+        Self::from_domain_with(request, None)
+    }
+
+    /// The client's view of a pending request, naming `extension`, the
+    /// record of the request's `extension_id`, when one was read. A record
+    /// of another extension, or of a class with no wire value, names none.
+    #[must_use]
+    pub fn from_domain_with(
+        request: &ApprovalRequest,
+        extension: Option<&oath_core::extension::Extension>,
+    ) -> Self {
+        let extension = extension.filter(|e| request.extension_id == Some(e.id));
+        let shown = extension.and_then(|record| {
+            let identity = record
+                .installed_identity
+                .as_ref()
+                .unwrap_or(&record.identity);
+            Some(ApprovalExtension {
+                extension_id: record.id,
+                class: ExtensionKind::try_from(identity.class).ok()?,
+                publisher: identity.publisher.clone(),
+                name: identity.name.clone(),
+                version: identity.version.clone(),
+                digest: identity.digest.to_string(),
+            })
+        });
         Self {
             approval_id: request.id,
             capability: request.capability.to_string(),
@@ -806,12 +856,27 @@ impl PendingApproval {
                 ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
                 ResourceScope::Task { task_id } => format!("task {task_id}"),
                 ResourceScope::Nothing => "nothing".to_owned(),
+                ResourceScope::Integration {
+                    integration_id,
+                    tool,
+                } => {
+                    let integration = extension
+                        .filter(|e| e.id == *integration_id)
+                        .map_or_else(|| integration_id.to_string(), |e| e.identity.name.clone());
+                    match tool {
+                        Some(tool) => format!("tool {tool} of integration {integration}"),
+                        None => format!("integration {integration}"),
+                    }
+                }
+                // A scope added later is not described until someone decides
+                // how.
                 _ => "another resource".to_owned(),
             },
             reason: request.reason.clone(),
             risk: request.risk.into(),
             created_at: request.created_at,
             expires_at: request.expires_at,
+            extension: shown,
         }
     }
 }
@@ -1467,6 +1532,152 @@ impl From<oath_core::memory::CuratorKind> for MemoryCurator {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use oath_core::extension::{
+        Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus,
+    };
+    use oath_core::ids::ExtensionId;
+
+    fn identity(class: ExtensionClass, version: &str, byte: u8) -> ExtensionIdentity {
+        ExtensionIdentity {
+            class,
+            publisher: "acme".into(),
+            name: "github".into(),
+            version: version.into(),
+            digest: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![byte; 32],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn record(class: ExtensionClass) -> Extension {
+        Extension {
+            id: ExtensionId::generate(),
+            identity: identity(class, "1.0.0", 1),
+            source: ExtensionSource::User,
+            location: "/home/someone/.config/oath/integrations/github.toml".into(),
+            workspace_id: None,
+            status: ExtensionStatus::Available,
+            enabled_digest: None,
+            installed_identity: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    fn request(scope: ResourceScope, extension_id: Option<ExtensionId>) -> ApprovalRequest {
+        ApprovalRequest {
+            id: ApprovalRequestId::generate(),
+            principal_id: PrincipalId::generate(),
+            requesting_agent_id: AgentId::generate(),
+            task_id: TaskId::generate(),
+            operation_id: None,
+            capability: "integration.mcp.write".parse().unwrap(),
+            resource_scope: scope,
+            reason: "create an issue".into(),
+            risk: ApprovalRisk::Medium,
+            status: oath_core::capability::ApprovalStatus::Pending,
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            resolved_at: None,
+            resolution: None,
+            resolved_by: None,
+            extension_id,
+        }
+    }
+
+    // A question an MCP tool's call raised names the integration and its tool,
+    // and carries the integration's identity, never where it is on the host;
+    // without its record it still names the integration, by id, and not
+    // "another resource".
+    #[test]
+    fn an_integrations_question_names_it_its_tool_and_its_identity() {
+        let github = record(ExtensionClass::ExternalIntegration);
+        let asked = request(
+            ResourceScope::Integration {
+                integration_id: github.id,
+                tool: Some("create_issue".into()),
+            },
+            Some(github.id),
+        );
+        let shown = PendingApproval::from_domain_with(&asked, Some(&github));
+        assert_eq!(shown.resource, "tool create_issue of integration github");
+        let extension = shown.extension.as_ref().unwrap();
+        assert_eq!(extension.extension_id, github.id);
+        assert_eq!(extension.class, ExtensionKind::ExternalIntegration);
+        assert_eq!(
+            (
+                extension.publisher.as_str(),
+                extension.name.as_str(),
+                extension.version.as_str()
+            ),
+            ("acme", "github", "1.0.0")
+        );
+        assert_eq!(extension.digest, github.identity.digest.to_string());
+        let wire = serde_json::to_string(&shown).unwrap();
+        assert!(!wire.contains("/home/someone"), "{wire}");
+
+        let unread = PendingApproval::from_domain(&asked);
+        assert_eq!(
+            unread.resource,
+            format!("tool create_issue of integration {}", github.id)
+        );
+        assert!(unread.extension.is_none());
+        let whole = request(
+            ResourceScope::Integration {
+                integration_id: github.id,
+                tool: None,
+            },
+            Some(github.id),
+        );
+        assert_eq!(
+            PendingApproval::from_domain_with(&whole, Some(&github)).resource,
+            "integration github"
+        );
+    }
+
+    // An executable skill's question names the version installed, which is what
+    // runs; a record that is not the request's extension is never named, and a
+    // request with no extension names none.
+    #[test]
+    fn a_skills_question_names_its_installed_version_and_only_its_own_record() {
+        let mut skill = record(ExtensionClass::ExecutableSkill);
+        skill.installed_identity = Some(identity(ExtensionClass::ExecutableSkill, "1.3.0", 2));
+        let asked = request(
+            ResourceScope::Task {
+                task_id: TaskId::generate(),
+            },
+            Some(skill.id),
+        );
+        let extension = PendingApproval::from_domain_with(&asked, Some(&skill))
+            .extension
+            .unwrap();
+        assert_eq!(extension.class, ExtensionKind::ExecutableSkill);
+        assert_eq!(extension.version, "1.3.0");
+        assert_eq!(
+            extension.digest,
+            skill
+                .installed_identity
+                .as_ref()
+                .unwrap()
+                .digest
+                .to_string()
+        );
+
+        let other = record(ExtensionClass::ExecutableSkill);
+        assert!(
+            PendingApproval::from_domain_with(&asked, Some(&other))
+                .extension
+                .is_none()
+        );
+        let unasked = request(ResourceScope::Nothing, None);
+        let shown = PendingApproval::from_domain_with(&unasked, Some(&skill));
+        assert!(shown.extension.is_none());
+        assert!(!serde_json::to_string(&shown).unwrap().contains("extension"));
+    }
+
     // Every value of the fragment vocabularies the domain lists has a wire
     // value, so one added there fails here until the protocol maps it.
     #[test]
@@ -1490,7 +1701,6 @@ mod tests {
         }
     }
 
-    use super::*;
     use oath_core::session::SessionLifecycle;
 
     fn domain_session() -> Session {

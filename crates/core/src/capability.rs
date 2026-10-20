@@ -1193,8 +1193,8 @@ pub struct ApprovalRequest {
     /// client protocol takes it from the connection's peer identity, never from
     /// anything the client says.
     pub resolved_by: Option<PrincipalId>,
-    /// The executable skill whose invocation asked, so a person is shown its
-    /// identity and version. Absent for every other request.
+    /// The integration or executable skill whose call asked, so a person is
+    /// shown its identity and version. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_id: Option<crate::ids::ExtensionId>,
 }

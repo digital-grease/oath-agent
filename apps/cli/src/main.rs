@@ -1762,9 +1762,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
                 None => println!("task      none"),
             }
+            let reader = db.reader().map_err(CliError::Store)?;
             for request in &pending {
-                print_pending(&oath_protocol::dto::PendingApproval::from_domain(request));
+                let extension = request
+                    .extension_id
+                    .map(|id| oath_store::repository::extension::get(&reader, id))
+                    .transpose()
+                    .map_err(CliError::Store)?
+                    .flatten();
+                print_pending(&oath_protocol::dto::PendingApproval::from_domain_with(
+                    request,
+                    extension.as_ref(),
+                ));
             }
+            drop(reader);
             // Its children, and what they returned that no turn has read.
             let reader = db.reader().map_err(CliError::Store)?;
             for agent in oath_store::repository::agent::list_for_session(&reader, *session)
@@ -1961,6 +1972,17 @@ fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
         "approval  {} {} on {}: {}",
         pending.approval_id, pending.capability, pending.resource, pending.reason
     );
+    if let Some(extension) = &pending.extension {
+        let class = match extension.class {
+            oath_protocol::dto::ExtensionKind::DeclarativeSkill => "skill",
+            oath_protocol::dto::ExtensionKind::ExecutableSkill => "executable skill",
+            oath_protocol::dto::ExtensionKind::ExternalIntegration => "integration",
+        };
+        println!(
+            "          asked by {class} {}/{}@{} {}",
+            extension.publisher, extension.name, extension.version, extension.digest
+        );
+    }
 }
 
 fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {

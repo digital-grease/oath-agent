@@ -444,6 +444,22 @@ async fn a_local_mcp_server_is_sandboxed() {
         LoopOutcome::Waiting,
         "the call is asked about"
     );
+    // The question names the integration that asked, on the request and on the
+    // event that raised it.
+    let asked = approval::list_pending_for_session(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let oath_core::capability::ResourceScope::Integration { integration_id, .. } =
+        asked.resource_scope
+    else {
+        panic!("{:?}", asked.resource_scope);
+    };
+    assert_eq!(asked.extension_id, Some(integration_id));
+    assert!(lab.events(session_id).iter().any(|e| matches!(
+        &e.payload,
+        DomainEvent::ApprovalRequested(r) if r.extension_id == Some(integration_id)
+    )));
     lab.answer(session_id);
     let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
     assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
