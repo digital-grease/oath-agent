@@ -67,6 +67,10 @@ pub enum RuntimeError {
     /// The managed Python runtime could not be provisioned.
     #[error(transparent)]
     Python(#[from] oath_execution::python::provision::ProvisionError),
+
+    /// An executable skill could not be installed.
+    #[error(transparent)]
+    Install(#[from] oath_extensions::install::InstallError),
 }
 
 /// The result of a runtime call.

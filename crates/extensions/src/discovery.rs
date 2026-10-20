@@ -500,7 +500,7 @@ pub fn check_project_paths(config: &IntegrationConfig, root: &Path) -> Result<()
     Ok(())
 }
 
-fn canonical_location(path: &Path) -> String {
+pub(crate) fn canonical_location(path: &Path) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()

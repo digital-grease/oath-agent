@@ -237,7 +237,7 @@ fn sync_bindings(
 /// built, which can come before any session. Only the local user is recorded
 /// this way; any other principal must already exist, because naming one into
 /// existence is authority arriving from a request.
-fn local_user_if_new(
+pub(crate) fn local_user_if_new(
     db: &Database,
     clock: &dyn Clock,
     principal: PrincipalId,

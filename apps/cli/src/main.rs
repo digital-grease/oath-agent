@@ -167,6 +167,10 @@ enum Command {
     #[command(subcommand)]
     Python(PythonCommand),
 
+    /// Install the host's extensions.
+    #[command(subcommand)]
+    Extension(ExtensionCommand),
+
     /// Remember, correct, pin and forget what the agent knows of you.
     #[command(subcommand)]
     Memory(MemoryCommand),
@@ -501,6 +505,21 @@ impl From<MemoryKindArg> for oath_protocol::dto::MemoryKind {
             MemoryKindArg::OpenQuestion => Self::OpenQuestion,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum ExtensionCommand {
+    /// Install the executable skill in a directory: copy it into the data
+    /// directory and make its environment with uv.
+    ///
+    /// Downloads its hash-locked requirements once, and the managed Python
+    /// runtime if it is not installed. A skill in a directory the host does
+    /// not read installs as your own; a project's needs the project trusted,
+    /// and an enable before it takes part. Installing grants nothing.
+    Install {
+        /// The skill's directory, holding its `SKILL.md` and `skill.toml`.
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1386,6 +1405,43 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             let runtime = oath_runtime::python::install(&data_dir).map_err(CliError::Runtime)?;
             print_python(&runtime);
+            Ok(())
+        }
+
+        Command::Extension(ExtensionCommand::Install { path }) => {
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let db = open_database(cli)?;
+            let clock = SystemClock;
+            let writer = EventWriter::new(Arc::new(db), Arc::new(SystemClock), 64);
+            let db = writer.database();
+            eprintln!("installing the skill and its requirements with uv");
+            let installed = oath_runtime::extensions::install_skill(
+                db,
+                &writer,
+                &clock,
+                &data_dir,
+                &oath_runtime::extensions::ExtensionDirectories::host(),
+                path,
+                oath_core::principal::LOCAL_USER,
+            )
+            .map_err(CliError::Runtime)?;
+            let identity = &installed.extension.identity;
+            println!("extension {}", installed.extension.id);
+            println!(
+                "skill     {}/{} {}",
+                identity.publisher, identity.name, identity.version
+            );
+            println!("digest    {}", identity.digest);
+            println!("source    {:?}", installed.extension.source);
+            if !installed.newly {
+                println!("unchanged: this version was installed already");
+            }
+            if installed.extension.source == oath_core::extension::ExtensionSource::Project
+                && installed.extension.status != oath_core::extension::ExtensionStatus::Enabled
+            {
+                println!("a project's skill takes part once a person enables it");
+            }
             Ok(())
         }
 

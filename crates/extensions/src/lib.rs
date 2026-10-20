@@ -42,6 +42,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod discovery;
 pub mod frontmatter;
+pub mod install;
 pub mod integration;
 pub mod mcp;
 pub mod refusal;

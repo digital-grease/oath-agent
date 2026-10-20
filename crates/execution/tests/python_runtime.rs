@@ -15,6 +15,10 @@ use common::World;
 use oath_core::process::{CommandLine, ProcessStatus};
 use oath_core::time::{FixedClock, Timestamp};
 use oath_execution::python::provision::{ManagedPython, Runtime};
+use oath_execution::python::skill_env::{
+    Environment, SANDBOX_SKILL_ENVIRONMENT, SkillEnvironments,
+};
+use oath_execution::sandbox::ExtensionMount;
 use oath_execution::supervisor::Launch;
 use oath_execution::{
     BubblewrapBackend, CapabilityContext, ProcessSupervisor, ResultPayload, WorkspaceAccess,
@@ -74,6 +78,23 @@ impl Lab {
     /// Run the runtime's interpreter with `arguments` in a sandbox with the
     /// runtime mounted; return its exit code and standard output.
     fn python(&self, runtime: &Runtime, arguments: Vec<String>) -> (Option<i32>, String) {
+        self.run_in(
+            runtime,
+            runtime.sandbox_interpreter(),
+            arguments,
+            Vec::new(),
+        )
+    }
+
+    /// Run `program` with `arguments` in a sandbox with the runtime and
+    /// `extensions` mounted; return its exit code and standard output.
+    fn run_in(
+        &self,
+        runtime: &Runtime,
+        program: String,
+        arguments: Vec<String>,
+        extensions: Vec<ExtensionMount>,
+    ) -> (Option<i32>, String) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -85,13 +106,13 @@ impl Lab {
                 workspace_root: &self.workspace,
                 cwd: "/workspace".into(),
                 command: CommandLine {
-                    program: runtime.sandbox_interpreter(),
+                    program,
                     args: arguments,
                 },
                 timeout: Duration::from_secs(60),
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
-                extensions: Vec::new(),
+                extensions,
             }))
             .unwrap();
         assert_eq!(supervised.status, ProcessStatus::Exited, "{supervised:?}");
@@ -111,6 +132,75 @@ fn the_runtime_installs_once_under_its_own_name() {
     assert_eq!(first.id, ManagedPython::runtime_id());
     assert!(first.dir.join("COMPLETE").is_file());
     assert_eq!(runtime(), first, "installed once, found after");
+}
+
+/// `six`, pinned and hashed: a small dependency with one module, for an
+/// environment that holds something the runtime does not.
+const SIX: &str = "six==1.17.0 \\
+    --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \\
+    --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
+";
+
+#[test]
+fn a_skills_environment_holds_its_requirements_and_runs_only_inside_its_sandbox() {
+    // An environment is made on the managed runtime, named by its digest, holds
+    // what its requirements pin, and is made against the runtime as a skill's
+    // sandbox mounts it. The kernel's runtime does not gain the dependency.
+    let runtime = runtime();
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    let digest: oath_core::artifact::ContentDigest =
+        "blake3:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+            .parse()
+            .unwrap();
+    let environments = SkillEnvironments::new(&data);
+    let made = environments
+        .install(&runtime, &digest, SIX.as_bytes())
+        .expect("the environment is made (needs the network once, for six)");
+    assert_eq!(environments.installed(&digest), Some(made.clone()));
+    assert!(
+        std::fs::read_link(made.dir.join("bin/python"))
+            .unwrap()
+            .starts_with("/opt/oath/python"),
+        "linked to the runtime as mounted"
+    );
+    let config = std::fs::read_to_string(made.dir.join("pyvenv.cfg")).unwrap();
+    assert!(
+        !config.contains(&*runtime.dir.to_string_lossy()),
+        "{config}"
+    );
+
+    let lab = Lab::new();
+    let (code, stdout) = lab.run_in(
+        &runtime,
+        Environment::sandbox_interpreter(),
+        vec![
+            "-I".into(),
+            "-B".into(),
+            "-c".into(),
+            "import six, sys; print(six.__version__, sys.prefix)".into(),
+        ],
+        vec![ExtensionMount::environment(
+            SANDBOX_SKILL_ENVIRONMENT,
+            &made.dir,
+        )],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert_eq!(stdout.trim(), format!("1.17.0 {SANDBOX_SKILL_ENVIRONMENT}"));
+
+    let (code, stdout) = lab.python(
+        &runtime,
+        vec![
+            "-I".into(),
+            "-c".into(),
+            "import importlib.util; print(importlib.util.find_spec('six') is None)".into(),
+        ],
+    );
+    assert_eq!(
+        (code, stdout.trim()),
+        (Some(0), "True"),
+        "the runtime is unchanged"
+    );
+    drop(lab.world);
 }
 
 #[test]

@@ -321,23 +321,36 @@ impl ManagedPython {
     /// `uv`, with nothing of the host's environment but how it reaches the
     /// network, and everything it keeps under the data directory.
     fn uv(&self, uv: &Path, staging: &Path) -> Command {
-        let mut command = Command::new(uv);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", staging)
-            .env("UV_CACHE_DIR", self.root.join("cache"))
-            .env("UV_NO_CONFIG", "1")
-            .env("UV_PYTHON_PREFERENCE", "only-managed")
-            .env("UV_PYTHON_BIN_DIR", staging.join("bin"))
-            .env("UV_NO_PROGRESS", "1");
-        for name in PASSED_THROUGH {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        let mut command = uv_command(uv, staging, &self.root.join("cache"));
+        command.env("UV_PYTHON_BIN_DIR", staging.join("bin"));
         command
     }
+
+    /// The directory runtimes and their shared `uv` cache are kept in.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// `uv` with an emptied environment: a system `PATH`, `home` as its home,
+/// `cache` as its cache, no user or project configuration, and of the host's
+/// variables only those that say how to reach the network.
+pub(crate) fn uv_command(uv: &Path, home: &Path, cache: &Path) -> Command {
+    let mut command = Command::new(uv);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("UV_CACHE_DIR", cache)
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_PYTHON_PREFERENCE", "only-managed")
+        .env("UV_NO_PROGRESS", "1");
+    for name in PASSED_THROUGH {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
 }
 
 /// `uv`, found in a system directory.
@@ -366,7 +379,7 @@ fn find_interpreter(interpreters: &Path) -> Option<String> {
 }
 
 /// Run one step, keeping the tail of what it said for an error.
-fn run(step: &'static str, command: &mut Command) -> Result<(), ProvisionError> {
+pub(crate) fn run(step: &'static str, command: &mut Command) -> Result<(), ProvisionError> {
     let output = command.output().map_err(|e| ProvisionError::Failed {
         step,
         detail: e.to_string(),

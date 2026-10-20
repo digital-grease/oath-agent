@@ -993,6 +993,57 @@ pub const fn activatable(class: ExtensionClass) -> bool {
     matches!(class, ExtensionClass::DeclarativeSkill)
 }
 
+/// Install the executable skill at `path`, as `by`: a person's act. A skill
+/// within a project's `.oath/skills` is installed as that project's, which the
+/// project must be trusted for, and still needs a person's enable to take part.
+///
+/// Blocking: it may download, once.
+///
+/// # Errors
+///
+/// Returns [`crate::RuntimeError::Install`] naming what stopped it, or the
+/// store's error.
+pub fn install_skill(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    data_dir: &std::path::Path,
+    directories: &ExtensionDirectories,
+    path: &std::path::Path,
+    by: oath_core::ids::PrincipalId,
+) -> RuntimeResult<oath_extensions::install::Installed> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let project_dir = canonical
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == ".oath"))
+        .and_then(std::path::Path::parent);
+    let project = match project_dir {
+        Some(dir) => {
+            let root = oath_execution::isolation::open_root(db, writer, clock, dir, None)?;
+            project_root(db, clock, &root)?
+        }
+        None => None,
+    };
+    let supported: std::collections::BTreeSet<_> =
+        oath_execution::SupportedCapabilities::this_build()
+            .capabilities()
+            .cloned()
+            .collect();
+    Ok(oath_extensions::install::install(
+        oath_extensions::install::InstallHost {
+            db,
+            writer,
+            clock,
+            data_dir,
+            directories,
+            project: project.as_ref(),
+            supported: &supported,
+        },
+        path,
+        by,
+    )?)
+}
+
 /// The project `root` is, for discovery, trusted when a person's trust in
 /// its directory is in force now: matched by path alone, as policy files'
 /// is.
