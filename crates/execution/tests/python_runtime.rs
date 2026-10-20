@@ -91,6 +91,7 @@ impl Lab {
                 timeout: Duration::from_secs(60),
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
+                extensions: Vec::new(),
             }))
             .unwrap();
         assert_eq!(supervised.status, ProcessStatus::Exited, "{supervised:?}");
@@ -208,6 +209,7 @@ mod kernel_client {
                     timeout: Duration::MAX,
                     cancel: None,
                     python_runtime: Some(runtime.dir.clone()),
+                    extensions: Vec::new(),
                 })
                 .await
                 .unwrap();

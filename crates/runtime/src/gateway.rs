@@ -3,7 +3,19 @@
 //! One connection per session and integration, made at its first need: a
 //! search that needs its catalog, or a call. On connecting, the catalog is
 //! listed and recorded; it is listed again when the server says its tools
-//! changed. A remote server's credential is resolved at each request, and
+//! changed.
+//!
+//! A local server is started in a bubblewrap sandbox of its own, with no
+//! network, its install directory read-only and a private home, and a view
+//! of the session's workspace only where its configuration asks for one and
+//! the root agent's grants give it: grants derived for the server's
+//! `IntegrationSession`, which shape its sandbox and authorize nothing. It
+//! is an attached process of the root agent's, at most
+//! [`MAX_LOCAL_SERVERS_PER_SESSION`] to a session, and stops when the
+//! session closes or the host stops; its standard error is kept as an
+//! artifact with its end.
+//!
+//! A remote server's credential is resolved at each request, and
 //! only while the `IntegrationSession` holds `secrets.use` for it, which the
 //! gateway mints for the session from the binding the integration's
 //! configuration names. No model ever holds or sees it.
@@ -15,20 +27,31 @@
 //! told the call was given up on.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use oath_core::capability::{
-    BUILT_IN_CREDENTIAL_RULE, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer,
-    GrantLifetime, GrantStatus, GrantSubject, ResourceScope,
+    BUILT_IN_CREDENTIAL_RULE, Capability, CapabilityGrant, DelegationPolicy, GrantConstraints,
+    GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, ResourceScope,
 };
 use oath_core::event::{CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef};
-use oath_core::extension::{Extension, IntegrationConfig, IntegrationTransport};
-use oath_core::ids::{ArtifactId, ExtensionId, PrincipalId, SessionId};
+use oath_core::extension::{
+    Extension, ExtensionSource, IntegrationConfig, IntegrationTransport, WorkspaceRequest,
+};
+use oath_core::ids::{ArtifactId, ExtensionId, GrantId, PrincipalId, SessionId};
+use oath_core::process::CommandLine;
 use oath_core::secret::CredentialResolver;
 use oath_core::time::Clock;
-use oath_execution::CapabilityError;
+use oath_execution::background::ChannelControl;
+use oath_execution::sandbox::ExtensionMount;
+use oath_execution::supervisor::Launch;
+use oath_execution::{
+    CapabilityContext, CapabilityError, PolicyBroker, ProcessSupervisor, SupportedCapabilities,
+    WorkspaceAccess,
+};
 use oath_extensions::mcp::http::{HttpClient, HttpTransport};
+use oath_extensions::mcp::stdio::StdioTransport;
 use oath_extensions::mcp::{CallResult, ContentItem, McpClient, McpError, Transport};
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::grant as grant_repo;
@@ -38,6 +61,11 @@ use crate::error::{RuntimeError, RuntimeResult};
 
 /// A connection to one server.
 pub type Connection = McpClient<Arc<dyn Transport>>;
+
+/// The most local servers a session runs at once. **Provisional**: a session
+/// uses a few servers, and each is a process tree in a sandbox of its own; a
+/// fifth is refused until one stops.
+pub const MAX_LOCAL_SERVERS_PER_SESSION: usize = 4;
 
 /// What a call produced, for the operation that made it.
 #[derive(Debug)]
@@ -50,6 +78,96 @@ pub struct CallOutcome {
     pub artifacts: Vec<ArtifactId>,
 }
 
+/// Where local servers are started: the host's process supervisor, and the
+/// session's workspace on the host.
+#[derive(Debug, Clone)]
+pub struct LocalLauncher {
+    supervisor: Arc<ProcessSupervisor>,
+    workspace_root: PathBuf,
+}
+
+impl LocalLauncher {
+    /// Servers started through `supervisor`, over the workspace at
+    /// `workspace_root`.
+    #[must_use]
+    pub const fn new(supervisor: Arc<ProcessSupervisor>, workspace_root: PathBuf) -> Self {
+        Self {
+            supervisor,
+            workspace_root,
+        }
+    }
+}
+
+/// A local server the gateway started for a session.
+#[derive(Debug)]
+struct Local {
+    control: Arc<ChannelControl>,
+    /// The workspace view it was started with, fixed for its life: a sandbox
+    /// is not changed in place.
+    access: WorkspaceAccess,
+    /// The `IntegrationSession` grants that view was derived from.
+    grants: Vec<GrantId>,
+    /// Its place among the session's local servers, given up with it.
+    _seat: Seat,
+}
+
+/// A session's connection to one integration.
+#[derive(Debug)]
+struct Entry {
+    client: Arc<Connection>,
+    local: Option<Local>,
+}
+
+/// A session's place for one integration: empty, or holding its connection.
+///
+/// Locked for as long as connecting takes, which is that session's and that
+/// integration's business only; the map of slots is locked just long enough
+/// to find one, as a kernel's is.
+type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
+
+/// How many local servers each session runs or is starting.
+type Seats = Arc<std::sync::Mutex<HashMap<SessionId, usize>>>;
+
+/// One of a session's [`MAX_LOCAL_SERVERS_PER_SESSION`] places, taken before
+/// a server starts and given up when it is dropped.
+#[derive(Debug)]
+struct Seat {
+    seats: Seats,
+    session: SessionId,
+}
+
+impl Seat {
+    fn take(seats: &Seats, session: SessionId) -> Option<Self> {
+        let mut held = seats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = held.entry(session).or_default();
+        if *count >= MAX_LOCAL_SERVERS_PER_SESSION {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            seats: Arc::clone(seats),
+            session,
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut held = self
+            .seats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.session) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.session);
+            }
+        }
+    }
+}
+
 /// The gateway.
 pub struct McpGateway {
     db: Arc<Database>,
@@ -58,7 +176,10 @@ pub struct McpGateway {
     artifacts: Arc<dyn ArtifactStore>,
     resolver: Arc<dyn CredentialResolver>,
     http: Option<Arc<dyn HttpClient>>,
-    connections: tokio::sync::Mutex<HashMap<(SessionId, ExtensionId), Arc<Connection>>>,
+    broker: PolicyBroker,
+    launcher: std::sync::RwLock<Option<LocalLauncher>>,
+    slots: std::sync::Mutex<HashMap<(SessionId, ExtensionId), Slot>>,
+    seats: Seats,
 }
 
 impl std::fmt::Debug for McpGateway {
@@ -81,9 +202,79 @@ fn failed(error: &McpError) -> CapabilityError {
     }
 }
 
+fn unsupported(detail: impl Into<String>) -> CapabilityError {
+    CapabilityError::UnsupportedOperation {
+        detail: detail.into(),
+    }
+}
+
+/// The filesystem capabilities a workspace view is derived from: read, and
+/// for a writable view the four a writable directory cannot tell apart.
+const READ: &str = "filesystem.read";
+const MUTATING: [&str; 4] = [
+    "filesystem.write",
+    "filesystem.create",
+    "filesystem.delete",
+    "filesystem.rename",
+];
+
+fn capability(name: &str) -> Capability {
+    name.parse().expect("a built-in capability name is valid")
+}
+
+/// The capabilities `access` is derived from.
+fn needed(access: WorkspaceAccess) -> Vec<Capability> {
+    match access {
+        WorkspaceAccess::Hidden => Vec::new(),
+        WorkspaceAccess::ReadOnly => vec![capability(READ)],
+        WorkspaceAccess::ReadWrite => std::iter::once(READ)
+            .chain(MUTATING)
+            .map(capability)
+            .collect(),
+    }
+}
+
+/// The narrower of what the root agent's authority gives and what the
+/// configuration asks for.
+const fn narrowed(held: WorkspaceAccess, asked: WorkspaceRequest) -> WorkspaceAccess {
+    match (held, asked) {
+        (_, WorkspaceRequest::None) | (WorkspaceAccess::Hidden, _) => WorkspaceAccess::Hidden,
+        (_, WorkspaceRequest::Read) | (WorkspaceAccess::ReadOnly, _) => WorkspaceAccess::ReadOnly,
+        (WorkspaceAccess::ReadWrite, WorkspaceRequest::Write) => WorkspaceAccess::ReadWrite,
+    }
+}
+
+/// How one capability of a server's view is held.
+#[derive(Debug, Clone)]
+enum Source {
+    /// By a grant the `IntegrationSession` already holds.
+    Held(GrantId),
+    /// By the root agent's grant, from which one is to be derived.
+    Derive(Box<CapabilityGrant>),
+}
+
+/// The view a server is to be started with, and the grants it rests on.
+#[derive(Debug)]
+struct Plan {
+    access: WorkspaceAccess,
+    sources: Vec<(Capability, Source)>,
+}
+
+/// Paths below which a server's directory may not be mounted: the
+/// sandbox's own. Mounting there would cover the workspace, the private home,
+/// or what the sandbox itself provides.
+const RESERVED_TARGETS: &[&str] = &[
+    oath_execution::sandbox::WORKSPACE_TARGET,
+    oath_execution::sandbox::HOME_TARGET,
+    "/proc",
+    "/dev",
+    "/tmp",
+];
+
 impl McpGateway {
     /// A gateway reaching remote servers through `http`, when given one, and
-    /// resolving credentials with `resolver`.
+    /// resolving credentials with `resolver`. It starts no local server
+    /// until it is given a [`LocalLauncher`].
     #[must_use]
     pub fn new(
         db: Arc<Database>,
@@ -93,6 +284,13 @@ impl McpGateway {
         resolver: Arc<dyn CredentialResolver>,
         http: Option<Arc<dyn HttpClient>>,
     ) -> Self {
+        let broker = PolicyBroker::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            Arc::clone(&clock),
+            Vec::new(),
+            SupportedCapabilities::this_build(),
+        );
         Self {
             db,
             writer,
@@ -100,50 +298,414 @@ impl McpGateway {
             artifacts,
             resolver,
             http,
-            connections: tokio::sync::Mutex::default(),
+            broker,
+            launcher: std::sync::RwLock::new(None),
+            slots: std::sync::Mutex::default(),
+            seats: Arc::default(),
         }
+    }
+
+    /// Start local servers through `launcher` from now on: the host's
+    /// supervisor, which a host built with another sandbox backend replaces
+    /// before any session runs.
+    pub fn launch_with(&self, launcher: LocalLauncher) {
+        *self
+            .launcher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(launcher);
+    }
+
+    fn slot(&self, session_id: SessionId, extension_id: ExtensionId) -> Slot {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(slots.entry((session_id, extension_id)).or_default())
     }
 
     /// The session's connection to `extension`'s server, made and its
     /// catalog listed if it has none.
     ///
+    /// A local server is started in a sandbox of its own, registered as an
+    /// attached process owned by the calling root agent and its task, with
+    /// no operation. It is started again when its process has ended, or when
+    /// the grants its sandbox was derived from no longer give the view it has,
+    /// since a sandbox is not changed in place.
+    ///
     /// # Errors
     ///
-    /// Returns [`CapabilityError`] when the server cannot be reached or
-    /// initialized, or the catalog cannot be recorded.
+    /// Returns [`CapabilityError`] when the server cannot be started,
+    /// reached or initialized, the session already runs
+    /// [`MAX_LOCAL_SERVERS_PER_SESSION`] local servers, or the catalog cannot
+    /// be recorded.
     pub async fn connection(
         &self,
-        session_id: SessionId,
-        principal_id: PrincipalId,
+        context: &CapabilityContext,
         extension: &Extension,
         name: &str,
         config: &IntegrationConfig,
     ) -> Result<Arc<Connection>, CapabilityError> {
-        let mut connections = self.connections.lock().await;
-        if let Some(existing) = connections.get(&(session_id, extension.id)) {
-            return Ok(Arc::clone(existing));
-        }
-        let transport: Arc<dyn Transport> = match config.transport {
-            IntegrationTransport::Http => self
-                .remote(session_id, principal_id, extension, name, config)
-                .map_err(|e| CapabilityError::UnsupportedOperation {
-                    detail: e.to_string(),
-                })?,
-            IntegrationTransport::Stdio => {
-                return Err(CapabilityError::UnsupportedOperation {
-                    detail: "this host does not start local MCP servers yet".to_owned(),
-                });
+        let slot = self.slot(context.session_id, extension.id);
+        let mut held = slot.lock().await;
+        if let Some(entry) = held.as_ref() {
+            let current = match &entry.local {
+                None => true,
+                Some(local) => {
+                    local.control.ending().is_none()
+                        && self.still_fits(context, extension.id, config, local)?
+                }
+            };
+            if current {
+                return Ok(Arc::clone(&entry.client));
             }
+            let stale = held.take().expect("present just above");
+            stop(stale).await;
+        }
+        let entry = match config.transport {
+            IntegrationTransport::Http => {
+                let transport = self
+                    .remote(
+                        context.session_id,
+                        context.principal_id,
+                        extension,
+                        name,
+                        config,
+                    )
+                    .map_err(|e| unsupported(e.to_string()))?;
+                let client = McpClient::connect(transport)
+                    .await
+                    .map_err(|e| failed(&e))?;
+                self.list(extension, &client).await?;
+                Entry {
+                    client: Arc::new(client),
+                    local: None,
+                }
+            }
+            IntegrationTransport::Stdio => self.start_local(context, extension, config).await?,
         };
-        let client = McpClient::connect(transport)
-            .await
-            .map_err(|e| failed(&e))?;
-        self.list(extension, &client).await?;
-        let client = Arc::new(client);
-        connections.insert((session_id, extension.id), Arc::clone(&client));
+        let client = Arc::clone(&entry.client);
+        *held = Some(entry);
         Ok(client)
     }
 
+    /// Start `extension`'s local server for the session and connect to it.
+    async fn start_local(
+        &self,
+        context: &CapabilityContext,
+        extension: &Extension,
+        config: &IntegrationConfig,
+    ) -> Result<Entry, CapabilityError> {
+        let launcher = self
+            .launcher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| unsupported("this host starts no local MCP server"))?;
+        let seat = match Seat::take(&self.seats, context.session_id) {
+            Some(seat) => seat,
+            None => {
+                self.forget_ended(context.session_id);
+                Seat::take(&self.seats, context.session_id).ok_or_else(|| {
+                    CapabilityError::InvalidArguments {
+                        detail: format!(
+                            "the session already runs {MAX_LOCAL_SERVERS_PER_SESSION} local MCP \
+                             servers; another starts once one stops"
+                        ),
+                    }
+                })?
+            }
+        };
+        let (program, directory) = self.local_paths(extension, config)?;
+        let plan = self.plan(context, extension.id, config)?;
+        let grants = self.mint(context, extension.id, &plan)?;
+        // The server's process belongs to the session's root agent and task,
+        // and to no operation: it outlives the call that needed it.
+        let owner = CapabilityContext {
+            operation: None,
+            ..*context
+        };
+        let directory_text = directory.as_ref().map(|d| d.to_string_lossy().into_owned());
+        // Mounted at its own path, so the server's argv needs no rewriting;
+        // under `/usr` it is already shown.
+        let extensions = directory_text
+            .iter()
+            .zip(directory.iter())
+            .filter(|(text, _)| !text.starts_with("/usr/"))
+            .map(|(text, dir)| ExtensionMount::package(text.clone(), dir.clone()))
+            .collect();
+        let channelled = launcher
+            .supervisor
+            .start_channelled(Launch {
+                context: &owner,
+                access: plan.access,
+                workspace_root: &launcher.workspace_root,
+                cwd: directory_text.unwrap_or_else(|| oath_execution::sandbox::HOME_TARGET.into()),
+                command: CommandLine {
+                    program,
+                    args: config.command.iter().skip(1).cloned().collect(),
+                },
+                timeout: Duration::MAX,
+                cancel: None,
+                python_runtime: None,
+                extensions,
+            })
+            .await?;
+        let control = Arc::clone(&channelled.control);
+        let transport: Arc<dyn Transport> =
+            Arc::new(StdioTransport::new(channelled.stdout, channelled.stdin));
+        let connected = async {
+            let client = McpClient::connect(transport)
+                .await
+                .map_err(|e| failed(&e))?;
+            self.list(extension, &client).await?;
+            Ok::<_, CapabilityError>(client)
+        }
+        .await;
+        match connected {
+            Ok(client) => Ok(Entry {
+                client: Arc::new(client),
+                local: Some(Local {
+                    control,
+                    access: plan.access,
+                    grants,
+                    _seat: seat,
+                }),
+            }),
+            Err(error) => {
+                // Its standard error is stored with its end, as an
+                // artifact; what it said is not the model's to read here.
+                control.stop();
+                control.ended().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The program and directory a local server is started with, each
+    /// canonical, checked again now for a project's integration, since a
+    /// path can change after it was found.
+    fn local_paths(
+        &self,
+        extension: &Extension,
+        config: &IntegrationConfig,
+    ) -> Result<(String, Option<PathBuf>), CapabilityError> {
+        if extension.source == ExtensionSource::Project {
+            let root = extension
+                .workspace_id
+                .map(|id| oath_store::repository::workspace::get(&self.db.reader()?, id))
+                .transpose()?
+                .flatten()
+                .and_then(|w| w.host_path)
+                .ok_or_else(|| unsupported("the integration's project is not known"))?;
+            oath_extensions::discovery::check_project_paths(config, std::path::Path::new(&root))
+                .map_err(|refusal| unsupported(format!("the server is not started: {refusal}")))?;
+        }
+        let resolve = |path: &str| {
+            std::fs::canonicalize(path)
+                .map_err(|_| unsupported("a path the integration names does not resolve"))
+        };
+        let program = resolve(config.command.first().map_or("", String::as_str))?;
+        let directory = config.directory.as_deref().map(resolve).transpose()?;
+        // Mounted after the sandbox's own paths, it would lie over any of
+        // them it is or contains, and within one of them it would cover what
+        // the sandbox provides there. Within the private `/tmp` it covers
+        // nothing but itself.
+        if let Some(dir) = &directory
+            && RESERVED_TARGETS.iter().any(|reserved| {
+                std::path::Path::new(reserved).starts_with(dir)
+                    || (*reserved != "/tmp" && dir.starts_with(reserved))
+            })
+        {
+            return Err(unsupported(
+                "the integration's `directory` covers a path its sandbox provides",
+            ));
+        }
+        let shown = directory.as_ref().is_some_and(|d| program.starts_with(d))
+            || program.starts_with("/usr/");
+        if !shown {
+            return Err(unsupported(
+                "the integration's `command` lies neither within its `directory` nor under \
+                 /usr, so its sandbox would not show it",
+            ));
+        }
+        Ok((program.to_string_lossy().into_owned(), directory))
+    }
+
+    /// The view a local server is to have, and what holds each capability
+    /// it rests on: the root agent's standing authority over the session's
+    /// workspace, narrowed by what the configuration asks.
+    ///
+    /// A capability held only through a policy verdict, with no stored grant
+    /// to derive from, is not passed on: the server gets the next narrower
+    /// view, which fails closed.
+    fn plan(
+        &self,
+        context: &CapabilityContext,
+        integration_id: ExtensionId,
+        config: &IntegrationConfig,
+    ) -> Result<Plan, CapabilityError> {
+        let root = CapabilityContext {
+            operation: None,
+            ..*context
+        };
+        let held = WorkspaceAccess::derive(&self.broker, &root);
+        let candidates = match narrowed(held, config.workspace) {
+            WorkspaceAccess::ReadWrite => {
+                vec![WorkspaceAccess::ReadWrite, WorkspaceAccess::ReadOnly]
+            }
+            WorkspaceAccess::ReadOnly => vec![WorkspaceAccess::ReadOnly],
+            WorkspaceAccess::Hidden => Vec::new(),
+        };
+        let reader = self.db.reader()?;
+        let now = self.clock.now();
+        let workspace = ResourceScope::Workspace {
+            workspace_id: context.workspace_id,
+        };
+        let covers = |grant: &CapabilityGrant, wanted: &Capability| {
+            grant.capability == *wanted
+                && grant.resource_scope.contains(&workspace)
+                && live(&self.db, grant.id, now)
+        };
+        let session_grants = grant_repo::list_active_for_subject(
+            &reader,
+            GrantSubject::IntegrationSession {
+                integration_id,
+                session_id: context.session_id,
+            },
+        )?;
+        let root_grants =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(context.agent_id))?;
+        for access in candidates {
+            let sources: Option<Vec<(Capability, Source)>> = needed(access)
+                .into_iter()
+                .map(|wanted| {
+                    if let Some(grant) = session_grants.iter().find(|g| covers(g, &wanted)) {
+                        return Some((wanted, Source::Held(grant.id)));
+                    }
+                    root_grants
+                        .iter()
+                        .find(|g| {
+                            covers(g, &wanted)
+                                && oath_execution::delegation::may_delegate_lifetime(
+                                    g.lifetime,
+                                    GrantLifetime::Session,
+                                )
+                        })
+                        .map(|g| (wanted, Source::Derive(Box::new(g.clone()))))
+                })
+                .collect();
+            if let Some(sources) = sources {
+                return Ok(Plan { access, sources });
+            }
+        }
+        Ok(Plan {
+            access: WorkspaceAccess::Hidden,
+            sources: Vec::new(),
+        })
+    }
+
+    /// Mint the grants `plan` derives for the `IntegrationSession`, each
+    /// from the root agent's, and return every grant the view rests on. A
+    /// derived grant ends with its parent: revoking the root's revokes it, and
+    /// the server is then started again under what is left.
+    fn mint(
+        &self,
+        context: &CapabilityContext,
+        integration_id: ExtensionId,
+        plan: &Plan,
+    ) -> Result<Vec<GrantId>, CapabilityError> {
+        let subject = GrantSubject::IntegrationSession {
+            integration_id,
+            session_id: context.session_id,
+        };
+        let mut grants = Vec::with_capacity(plan.sources.len());
+        let mut batch = Vec::new();
+        for (wanted, source) in &plan.sources {
+            match source {
+                Source::Held(id) => grants.push(*id),
+                Source::Derive(parent) => {
+                    let grant = CapabilityGrant {
+                        id: self.writer.ids().next(),
+                        principal_id: parent.principal_id,
+                        subject,
+                        capability: wanted.clone(),
+                        resource_scope: ResourceScope::Workspace {
+                            workspace_id: context.workspace_id,
+                        },
+                        constraints: parent.constraints,
+                        issued_by: GrantIssuer::Delegation {
+                            parent_grant_id: parent.id,
+                        },
+                        reason: "the view of the workspace a local MCP server's sandbox shows"
+                            .into(),
+                        parent_grant_id: Some(parent.id),
+                        lifetime: GrantLifetime::Session,
+                        delegation_policy: DelegationPolicy::default(),
+                        created_at: self.clock.now(),
+                        expires_at: parent.expires_at,
+                        consumed_at: None,
+                        status: GrantStatus::Active,
+                    };
+                    grants.push(grant.id);
+                    batch.push((
+                        NewEvent::builder(
+                            StreamRef::capability(grant.id),
+                            grant.created_at,
+                            DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+                        )
+                        .principal(grant.principal_id)
+                        .session(context.session_id)
+                        .build(),
+                        vec![StateMutation::InsertCapabilityGrant(Box::new(grant))],
+                    ));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.writer.commit_all(batch)?;
+        }
+        Ok(grants)
+    }
+
+    /// Whether a running server's sandbox is still what the session's
+    /// grants give: each grant it rests on live, and the view they would
+    /// give now the one it has.
+    fn still_fits(
+        &self,
+        context: &CapabilityContext,
+        integration_id: ExtensionId,
+        config: &IntegrationConfig,
+        local: &Local,
+    ) -> Result<bool, CapabilityError> {
+        let now = self.clock.now();
+        if !local.grants.iter().all(|id| live(&self.db, *id, now)) {
+            return Ok(false);
+        }
+        Ok(self.plan(context, integration_id, config)?.access == local.access)
+    }
+
+    /// Give up the session's local servers whose processes have ended, so
+    /// their places can be taken. A slot being connected is skipped.
+    fn forget_ended(&self, session_id: SessionId) {
+        let slots: Vec<Slot> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((session, _), _)| *session == session_id)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in slots {
+            if let Ok(mut held) = slot.try_lock()
+                && held
+                    .as_ref()
+                    .and_then(|e| e.local.as_ref())
+                    .is_some_and(|l| l.control.ending().is_some())
+            {
+                *held = None;
+            }
+        }
+    }
     /// List `client`'s catalog and record it.
     async fn list(
         &self,
@@ -355,12 +917,43 @@ impl McpGateway {
             .id)
     }
 
-    /// Forget the session's connections, as a session ends.
+    /// End the session's connections and stop its local servers, as the
+    /// session closes. Returns once each server's end is recorded.
     pub async fn close_session(&self, session_id: SessionId) {
-        self.connections
+        let slots: Vec<Slot> = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let closing: Vec<_> = slots
+                .keys()
+                .filter(|(session, _)| *session == session_id)
+                .copied()
+                .collect();
+            closing.iter().filter_map(|key| slots.remove(key)).collect()
+        };
+        for slot in slots {
+            if let Some(entry) = slot.lock().await.take() {
+                stop(entry).await;
+            }
+        }
+    }
+
+    /// Stop every local server, as the host stops. Returns once each end is
+    /// recorded; a host's restart finds one it could not record `LOST`.
+    pub async fn shutdown(&self) {
+        let slots: Vec<Slot> = self
+            .slots
             .lock()
-            .await
-            .retain(|(session, _), _| *session != session_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in slots {
+            if let Some(entry) = slot.lock().await.take() {
+                stop(entry).await;
+            }
+        }
     }
 
     /// How long a server is given to start and initialize. **Provisional.**
@@ -368,6 +961,43 @@ impl McpGateway {
     pub const fn start_timeout() -> Duration {
         oath_extensions::mcp::client::INITIALIZE_TIMEOUT
     }
+}
+
+/// End a connection: a local server's whole sandbox is stopped, and this
+/// returns once its end, with its standard error as an artifact, is
+/// recorded.
+async fn stop(entry: Entry) {
+    if let Some(local) = entry.local {
+        local.control.stop();
+        local.control.ended().await;
+    }
+}
+
+/// The most grants a chain is followed through. **Provisional**: a chain is
+/// the root's grant and the one derived from it; a longer one than this is
+/// not trusted.
+const MAX_CHAIN: usize = 16;
+
+/// Whether `grant_id` is usable now: it and every grant it derives from
+/// active and unexpired. A store that cannot be read holds nothing.
+fn live(db: &Database, grant_id: GrantId, now: oath_core::time::Timestamp) -> bool {
+    let Ok(reader) = db.reader() else {
+        return false;
+    };
+    let mut next = Some(grant_id);
+    for _ in 0..MAX_CHAIN {
+        let Some(id) = next else {
+            return true;
+        };
+        let Ok(Some(grant)) = grant_repo::get(&reader, id) else {
+            return false;
+        };
+        if grant.status != GrantStatus::Active || grant.expires_at.is_some_and(|at| at <= now) {
+            return false;
+        }
+        next = grant.parent_grant_id;
+    }
+    next.is_none()
 }
 
 fn secrets_use() -> oath_core::capability::Capability {

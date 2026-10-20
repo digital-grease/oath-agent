@@ -2021,6 +2021,7 @@ impl InProcessSessionRuntime {
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
         };
         built.python = built.python_host();
+        built.launch_local_servers();
         Ok(built)
     }
 
@@ -2202,9 +2203,22 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.clock),
             Arc::clone(&self.artifacts),
         ));
-        // Built before any session ran, so no kernel is lost by this.
+        // Built before any session ran, so no kernel or server is lost by
+        // this.
         self.python = self.python_host();
+        self.launch_local_servers();
         self
+    }
+
+    /// Start local MCP servers through this runtime's supervisor, over its
+    /// workspace.
+    fn launch_local_servers(&self) {
+        if let Some(extensions) = &self.extensions {
+            extensions.launch_with(crate::gateway::LocalLauncher::new(
+                Arc::clone(&self.supervisor),
+                self.workspace_root.path().to_path_buf(),
+            ));
+        }
     }
 
     /// The artifact store this runtime writes tool output to.
@@ -2880,6 +2894,11 @@ impl SessionRuntime for InProcessSessionRuntime {
         // asked to end, and recorded `SHUTDOWN`, before processes are stopped.
         if let Some(python) = &self.python {
             python.shutdown().await;
+        }
+        // Local MCP servers, likewise: channelled processes the supervisor
+        // does not hold among the process tools'.
+        if let Some(extensions) = &self.extensions {
+            extensions.shutdown().await;
         }
         self.supervisor.shutdown().await;
     }

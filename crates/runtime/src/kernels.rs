@@ -222,6 +222,7 @@ impl PythonHost {
                 timeout: Duration::MAX,
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
+                extensions: Vec::new(),
             })
             .await
             .map_err(|e| RuntimeError::Python(python_error(&e.to_string())))?;

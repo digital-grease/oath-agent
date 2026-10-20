@@ -43,8 +43,8 @@ use crate::background::{
 use crate::capability::{CapabilityContext, ResultPayload, classify};
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::sandbox::{
-    HostBindings, ProcessSignal, SandboxBackend, SandboxRefusal, SystemLayout, WorkspaceAccess,
-    derive_spec,
+    ExtensionMount, HostBindings, ProcessSignal, SandboxBackend, SandboxRefusal, SystemLayout,
+    WorkspaceAccess, derive_spec,
 };
 
 /// The most of each stream held in memory.
@@ -78,6 +78,9 @@ pub struct Launch<'a> {
     /// The managed Python runtime to mount read-only, for a kernel. `None` for
     /// every other process.
     pub python_runtime: Option<PathBuf>,
+    /// Extension directories to mount read-only: a local MCP server's
+    /// install directory. Empty for every other process.
+    pub extensions: Vec<ExtensionMount>,
 }
 
 /// Why the supervisor ended a process, when it did.
@@ -177,6 +180,7 @@ impl ProcessSupervisor {
                 launch.workspace_root,
                 &launch.command,
                 launch.python_runtime.as_deref(),
+                &launch.extensions,
             )
             .await?;
 
@@ -222,6 +226,7 @@ impl ProcessSupervisor {
                 launch.workspace_root,
                 &launch.command,
                 launch.python_runtime.as_deref(),
+                &launch.extensions,
             )
             .await?;
         let child = match self
@@ -270,6 +275,7 @@ impl ProcessSupervisor {
                 launch.workspace_root,
                 &launch.command,
                 launch.python_runtime.as_deref(),
+                &launch.extensions,
             )
             .await?;
         let child = match self
@@ -324,18 +330,20 @@ impl ProcessSupervisor {
         workspace_root: &Path,
         command: &CommandLine,
         python_runtime: Option<&Path>,
+        extensions: &[ExtensionMount],
     ) -> CapabilityResult<(crate::sandbox::PreparedSandbox, ProcessId, SandboxId)> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
         let mut spec = derive_spec(access, git_metadata, &self.layout);
         if python_runtime.is_some() {
             spec = crate::sandbox::with_python_runtime(spec);
         }
+        spec = crate::sandbox::with_extensions(spec, extensions);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),
-            extensions: Default::default(),
+            extensions: crate::sandbox::extension_bindings(extensions),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

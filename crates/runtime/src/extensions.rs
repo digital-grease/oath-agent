@@ -263,6 +263,21 @@ impl ExtensionHost {
         }
     }
 
+    /// Stop every local server, as the host stops.
+    pub async fn shutdown(&self) {
+        if let Some(gateway) = &self.gateway {
+            gateway.shutdown().await;
+        }
+    }
+
+    /// Start local servers through `launcher`, when the host reaches its
+    /// integrations through a gateway.
+    pub fn launch_with(&self, launcher: crate::gateway::LocalLauncher) {
+        if let Some(gateway) = &self.gateway {
+            gateway.launch_with(launcher);
+        }
+    }
+
     /// The same host, reaching its integrations through `gateway`.
     #[must_use]
     pub fn with_gateway(mut self, gateway: Arc<crate::gateway::McpGateway>) -> Self {
@@ -515,15 +530,7 @@ impl ExtensionHost {
         };
         for (found, record) in taking_part {
             if let FoundKind::Integration { name, config } = &found.kind
-                && let Err(error) = gateway
-                    .connection(
-                        context.session_id,
-                        context.principal_id,
-                        &record,
-                        name,
-                        config,
-                    )
-                    .await
+                && let Err(error) = gateway.connection(context, &record, name, config).await
             {
                 tracing::warn!(%error, integration = %name, "an integration could not be reached");
             }
@@ -762,13 +769,7 @@ impl ExtensionHost {
                 })?;
         let context = authorization.context();
         let connection = gateway
-            .connection(
-                context.session_id,
-                context.principal_id,
-                &call.extension,
-                &call.name,
-                &call.config,
-            )
+            .connection(context, &call.extension, &call.name, &call.config)
             .await?;
         let outcome = gateway
             .call(

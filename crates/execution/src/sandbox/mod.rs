@@ -247,6 +247,72 @@ pub fn with_python_runtime(mut spec: SandboxSpec) -> SandboxSpec {
     spec
 }
 
+/// An extension's directory a launch shows its process, read-only: a local MCP
+/// server's install directory, or an executable skill's package or environment.
+/// Its source is one of the two extension members, and nothing else, since only
+/// these constructors make one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionMount {
+    target: String,
+    source: MountSource,
+    host: PathBuf,
+}
+
+impl ExtensionMount {
+    /// An extension's package or install directory, `host`, at `target`.
+    #[must_use]
+    pub fn package(target: impl Into<String>, host: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            source: MountSource::ExtensionPackage,
+            host: host.into(),
+        }
+    }
+
+    /// An executable skill's environment, `host`, at `target`.
+    #[must_use]
+    pub fn environment(target: impl Into<String>, host: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            source: MountSource::ExtensionEnvironment,
+            host: host.into(),
+        }
+    }
+
+    /// Where it appears inside the sandbox.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// `spec` with `extensions` laid over it, each read-only, after everything
+/// else so that each lies over what it covers. The spec names each by its
+/// target and source only; where it is on the host is a binding.
+#[must_use]
+pub fn with_extensions(mut spec: SandboxSpec, extensions: &[ExtensionMount]) -> SandboxSpec {
+    for mount in extensions {
+        spec.mounts.push(SandboxMount {
+            target: mount.target.clone(),
+            source: mount.source,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+    }
+    spec
+}
+
+/// The bindings `extensions` need, keyed by target.
+#[must_use]
+pub fn extension_bindings(
+    extensions: &[ExtensionMount],
+) -> std::collections::BTreeMap<String, PathBuf> {
+    extensions
+        .iter()
+        .map(|m| (m.target.clone(), m.host.clone()))
+        .collect()
+}
+
 /// Derive what a sandbox enforces.
 ///
 /// The inputs are authority (`access`), whether the workspace has repository
@@ -588,6 +654,37 @@ mod tests {
                 assert_eq!(mount.access, MountAccess::ReadOnly);
             }
         }
+    }
+
+    #[test]
+    fn an_extension_mount_is_read_only_and_names_no_host_path() {
+        // Whatever is asked, an extension's directory is read-only, and where
+        // it is on the host is a binding, not the spec's.
+        let mounts = [
+            ExtensionMount::package("/srv/server", "/srv/server"),
+            ExtensionMount::environment("/opt/oath/skill-env", "/data/env/abc"),
+        ];
+        let spec = with_extensions(
+            derive_spec(WorkspaceAccess::ReadWrite, false, &layout()),
+            &mounts,
+        );
+        let package = spec.mount_at("/srv/server").unwrap();
+        assert_eq!(
+            (package.source, package.access, package.host_path.as_deref()),
+            (MountSource::ExtensionPackage, MountAccess::ReadOnly, None)
+        );
+        let environment = spec.mount_at("/opt/oath/skill-env").unwrap();
+        assert_eq!(environment.source, MountSource::ExtensionEnvironment);
+        assert_eq!(
+            spec.mounts.last().unwrap().target,
+            "/opt/oath/skill-env",
+            "laid over the rest"
+        );
+        assert_eq!(
+            extension_bindings(&mounts).get("/opt/oath/skill-env"),
+            Some(&PathBuf::from("/data/env/abc"))
+        );
+        assert_eq!(spec.network, NetworkPolicy::Off);
     }
 
     #[test]
