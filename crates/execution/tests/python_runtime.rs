@@ -900,3 +900,265 @@ mod kernel_client {
         });
     }
 }
+
+mod skill_runner {
+    //! The host's end of a skill's runner, in a real sandbox.
+
+    use super::*;
+    use oath_execution::python::kernel::HostCallHandler;
+    use oath_execution::python::protocol::HostCallError;
+    use oath_execution::python::skill::{FailureKind, Invocation, Invoked, invoke};
+    use oath_execution::python::skill_env::SANDBOX_SKILL_PACKAGE;
+
+    /// The skill's code: one module, several exports.
+    const MODULE: &str = r#"
+import importlib.util, socket
+import oath
+
+def echo(text):
+    print("noise on standard output")
+    return {"said": text}
+
+async def reads(path):
+    found = await oath.fs.read(path=path)
+    return {"read": found["text"]}
+
+async def denied(path):
+    return await oath.fs.read(path=path)
+
+def raises():
+    raise ValueError("the skill's own failure")
+
+def unjson():
+    return {1, 2}
+
+def sleeps():
+    import time
+    time.sleep(30)
+
+def isolated():
+    try:
+        socket.create_connection(("1.1.1.1", 53), timeout=1).close()
+        network = True
+    except OSError:
+        network = False
+    return {
+        "network": network,
+        "ipython": importlib.util.find_spec("IPython") is not None,
+    }
+"#;
+
+    /// Answers `fs.read` with fixed text, and refuses `fs.read` of `secret`.
+    struct Files {
+        calls: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostCallHandler for Files {
+        async fn call(
+            &mut self,
+            service: &str,
+            method: &str,
+            arguments: serde_json::Value,
+            _stop: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<serde_json::Value, HostCallError> {
+            self.calls.push(format!("{service}.{method}"));
+            if arguments["path"] == "secret" {
+                return Err(HostCallError {
+                    kind: "denied".into(),
+                    message: "not within the invocation's grants".into(),
+                });
+            }
+            Ok(serde_json::json!({"text": "hello from the host"}))
+        }
+    }
+
+    /// A package holding `MODULE` as `audit`, and `broken`, which imports
+    /// what its environment does not have.
+    fn package() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("audit.py"), MODULE).unwrap();
+        std::fs::write(
+            dir.path().join("broken.py"),
+            "import a_package_nobody_installed\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn environment(runtime: &Runtime) -> PathBuf {
+        let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+        let digest: oath_core::artifact::ContentDigest =
+            "blake3:7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e"
+                .parse()
+                .unwrap();
+        SkillEnvironments::new(&data)
+            .install(runtime, &digest, b"# the standard library only\n")
+            .unwrap()
+            .dir
+    }
+
+    impl Lab {
+        fn invoke(
+            &self,
+            runtime: &Runtime,
+            package: &Path,
+            module: &str,
+            function: &str,
+            arguments: serde_json::Value,
+            timeout: Duration,
+        ) -> (Invoked, Vec<String>) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let environment = environment(runtime);
+            rt.block_on(async {
+                let channelled = self
+                    .supervisor
+                    .start_channelled(Launch {
+                        context: &self.context,
+                        access: WorkspaceAccess::Hidden,
+                        workspace_root: &self.workspace,
+                        cwd: oath_execution::sandbox::HOME_TARGET.into(),
+                        command: CommandLine {
+                            program: Environment::sandbox_interpreter(),
+                            args: Runtime::skill_runner_arguments(),
+                        },
+                        timeout: Duration::MAX,
+                        cancel: None,
+                        python_runtime: Some(runtime.dir.clone()),
+                        extensions: vec![
+                            ExtensionMount::package(SANDBOX_SKILL_PACKAGE, package),
+                            ExtensionMount::environment(SANDBOX_SKILL_ENVIRONMENT, &environment),
+                        ],
+                    })
+                    .await
+                    .unwrap();
+                let mut files = Files { calls: Vec::new() };
+                let invoked = invoke(
+                    channelled,
+                    Invocation {
+                        invocation_id: "operation_1".into(),
+                        module: module.into(),
+                        function: function.into(),
+                        arguments,
+                    },
+                    timeout,
+                    None,
+                    &mut files,
+                )
+                .await
+                .unwrap();
+                (invoked, files.calls)
+            })
+        }
+    }
+
+    use std::path::Path;
+
+    #[test]
+    fn an_export_returns_its_value_and_reaches_the_host_through_its_handler() {
+        // One invocation, its host calls answered by the caller's handler, and
+        // what it prints kept off the channel.
+        let runtime = runtime();
+        let lab = Lab::new();
+        let package = package();
+        let long = Duration::from_secs(60);
+        let (echoed, calls) = lab.invoke(
+            &runtime,
+            package.path(),
+            "audit",
+            "echo",
+            serde_json::json!({"text": "hi"}),
+            long,
+        );
+        assert_eq!(echoed.outcome, Ok(serde_json::json!({"said": "hi"})));
+        assert!(calls.is_empty());
+        let (read, calls) = lab.invoke(
+            &runtime,
+            package.path(),
+            "audit",
+            "reads",
+            serde_json::json!({"path": "notes.txt"}),
+            long,
+        );
+        assert_eq!(
+            read.outcome,
+            Ok(serde_json::json!({"read": "hello from the host"}))
+        );
+        assert_eq!((read.host_calls, calls), (1, vec!["fs.read".to_owned()]));
+        drop(lab.world);
+    }
+
+    #[test]
+    fn a_failure_is_typed_and_its_traceback_kept_apart() {
+        // Dependency, runtime and invalid output are the runner's to say; a
+        // refused host call raises in the skill as a denial.
+        let runtime = runtime();
+        let lab = Lab::new();
+        let package = package();
+        let long = Duration::from_secs(60);
+        let failed = |module: &str, function: &str, arguments| {
+            lab.invoke(&runtime, package.path(), module, function, arguments, long)
+                .0
+                .outcome
+                .unwrap_err()
+        };
+        let dependency = failed("broken", "anything", serde_json::json!({}));
+        assert_eq!(dependency.kind, FailureKind::Dependency);
+        assert_eq!(dependency.name, "ModuleNotFoundError");
+        let raised = failed("audit", "raises", serde_json::json!({}));
+        assert_eq!(raised.kind, FailureKind::Runtime);
+        assert_eq!(raised.message, "the skill's own failure");
+        assert!(raised.traceback.contains("raises"), "{}", raised.traceback);
+        let unjson = failed("audit", "unjson", serde_json::json!({}));
+        assert_eq!(unjson.kind, FailureKind::InvalidOutput);
+        let denied = failed("audit", "denied", serde_json::json!({"path": "secret"}));
+        assert_eq!(
+            (denied.kind, denied.name.as_str()),
+            (FailureKind::Runtime, "CapabilityDenied")
+        );
+        drop(lab.world);
+    }
+
+    #[test]
+    fn an_invocation_past_its_time_is_ended_with_its_sandbox() {
+        let runtime = runtime();
+        let lab = Lab::new();
+        let package = package();
+        let began = std::time::Instant::now();
+        let (invoked, _) = lab.invoke(
+            &runtime,
+            package.path(),
+            "audit",
+            "sleeps",
+            serde_json::json!({}),
+            Duration::from_secs(2),
+        );
+        assert_eq!(invoked.outcome.unwrap_err().kind, FailureKind::Timeout);
+        assert!(began.elapsed() < Duration::from_secs(20));
+        drop(lab.world);
+    }
+
+    #[test]
+    fn a_skill_runs_with_no_network_and_none_of_the_kernels_packages() {
+        // No network, and the kernel's dependencies are not the skill's.
+        let runtime = runtime();
+        let lab = Lab::new();
+        let package = package();
+        let (invoked, _) = lab.invoke(
+            &runtime,
+            package.path(),
+            "audit",
+            "isolated",
+            serde_json::json!({}),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            invoked.outcome,
+            Ok(serde_json::json!({"network": false, "ipython": false}))
+        );
+        drop(lab.world);
+    }
+}

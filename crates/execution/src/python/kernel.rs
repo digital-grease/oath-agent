@@ -171,8 +171,8 @@ pub trait HostCallHandler: Send {
 #[derive(Debug)]
 pub struct Kernel {
     process_id: ProcessId,
-    control: std::sync::Arc<ChannelControl>,
-    reader: tokio::sync::Mutex<FrameReader>,
+    pub(super) control: std::sync::Arc<ChannelControl>,
+    pub(super) reader: tokio::sync::Mutex<FrameReader>,
     writer: tokio::sync::Mutex<FrameWriter>,
     hello: Hello,
 }
@@ -259,7 +259,7 @@ impl Kernel {
         self.control.ending().is_some()
     }
 
-    async fn send(&self, frame: &ToKernel) -> Result<(), KernelError> {
+    pub(super) async fn send(&self, frame: &ToKernel) -> Result<(), KernelError> {
         Ok(self.writer.lock().await.write(frame).await?)
     }
 
@@ -449,7 +449,7 @@ impl Kernel {
 
     /// Answer a host call. A result too large for one frame is not sent: the
     /// call fails instead, saying why, and the channel stays whole.
-    async fn reply(
+    pub(super) async fn reply(
         &self,
         call_id: String,
         answer: Result<serde_json::Value, HostCallError>,

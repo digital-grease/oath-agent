@@ -106,6 +106,25 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// The arguments that start a skill's runner, given to its environment's
+    /// interpreter: isolated, writing no bytecode, with the SDK alone and the
+    /// skill's package on the path before its environment's packages.
+    #[must_use]
+    pub fn skill_runner_arguments() -> Vec<String> {
+        vec![
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "import sys, runpy; sys.path[:0] = ['{SANDBOX_RUNTIME}/sdk', '{}']; \
+                 runpy.run_module('oath.skill_runner', run_name='__main__')",
+                super::skill_env::SANDBOX_SKILL_PACKAGE
+            ),
+        ]
+    }
+}
+
 /// The managed runtimes under one data directory.
 #[derive(Debug, Clone)]
 pub struct ManagedPython {
@@ -288,12 +307,21 @@ impl ManagedPython {
                 .arg("-r")
                 .arg(&lock),
         )?;
+        // The SDK goes in twice: with the kernel's packages in `site`, and
+        // alone in `sdk`, for a skill, whose path must hold its own packages
+        // and none of the kernel's.
+        let sdk = staging.join("sdk");
         for (relative, text) in SOURCES {
-            let path = site.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(io(parent))?;
+            let mut targets = vec![site.join(relative)];
+            if relative.starts_with("oath/") {
+                targets.push(sdk.join(relative));
             }
-            std::fs::write(&path, text).map_err(io(&path))?;
+            for path in targets {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(io(parent))?;
+                }
+                std::fs::write(&path, text).map_err(io(&path))?;
+            }
         }
         // Compiled now, because the kernel's view of the runtime is read-only
         // and could write no bytecode itself.
@@ -304,6 +332,14 @@ impl ManagedPython {
                 .args(["-I", "-m", "compileall", "-q", "-d"])
                 .arg(format!("{SANDBOX_RUNTIME}/site"))
                 .arg(&site),
+        )?;
+        run(
+            "compiling the SDK",
+            Command::new(staging.join(&interpreter))
+                .env_clear()
+                .args(["-I", "-m", "compileall", "-q", "-d"])
+                .arg(format!("{SANDBOX_RUNTIME}/sdk"))
+                .arg(&sdk),
         )?;
         let fingerprint = staging.join("FINGERPRINT");
         std::fs::write(&fingerprint, Self::package_fingerprint()).map_err(io(&fingerprint))?;

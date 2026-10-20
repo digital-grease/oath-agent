@@ -71,6 +71,17 @@ pub enum ToKernel {
     },
     /// End.
     Shutdown,
+    /// Call an executable skill's export, once: to a skill's runner only.
+    Invoke {
+        /// The invocation, by the operation it is.
+        invocation_id: String,
+        /// The export's module, dotted, within the skill's package.
+        module: String,
+        /// The function it calls.
+        function: String,
+        /// Its arguments, which the export's input schema accepted.
+        arguments: serde_json::Value,
+    },
 }
 
 /// A host call's failure, typed.
@@ -185,6 +196,27 @@ pub enum FromKernel {
         /// Why the document could not be restored at all, if it could not.
         #[serde(default)]
         error: Option<String>,
+    },
+    /// A skill's export returned: from a skill's runner only.
+    InvocationResult {
+        /// Which invocation.
+        invocation_id: String,
+        /// What it returned.
+        value: serde_json::Value,
+    },
+    /// A skill's export failed: from a skill's runner only.
+    InvocationError {
+        /// Which invocation.
+        invocation_id: String,
+        /// `DEPENDENCY`, `RUNTIME` or `INVALID_OUTPUT`.
+        kind: String,
+        /// The exception's type.
+        name: String,
+        /// Its message, bounded.
+        message: String,
+        /// Its traceback, bounded: the host stores it, and shows the model
+        /// none of it.
+        traceback: String,
     },
     /// The kernel did not understand a message.
     ProtocolError {

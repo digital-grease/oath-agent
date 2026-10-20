@@ -45,6 +45,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../python/runtime-sdk/src/oath/proc.py"),
     ),
     (
+        "oath/skill_runner.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/skill_runner.py"),
+    ),
+    (
         "oath_kernel/__init__.py",
         include_str!("../../../../python/kernel/src/oath_kernel/__init__.py"),
     ),
