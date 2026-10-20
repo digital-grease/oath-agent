@@ -40,6 +40,11 @@ pub const MAX_SKILL_TEXT_BYTES: usize = 32 * 1024;
 /// process sandboxes, under its name.
 pub const SKILL_MOUNT_ROOT: &str = "/oath/skills";
 
+/// What `extension.list` shows for a local server's program, or an argument
+/// that is an absolute path, that resolves neither within its project nor
+/// under `/usr`.
+pub const HIDDEN_PATH: &str = "(a path outside the project, not shown)";
+
 /// The catalog fragment's source reference.
 const CATALOG_REF: &str = "extensions:catalog";
 
@@ -1333,12 +1338,24 @@ impl ExtensionHost {
                     && i.config.transport == oath_core::extension::IntegrationTransport::Stdio)
                     .then(|| {
                         let directory = i.config.directory.as_deref().and_then(within);
-                        let mut command: Vec<String> = i.config.command.clone();
-                        if let Some(program) = command.first_mut()
-                            && let Some(shown) = within(program)
-                        {
-                            *program = shown;
-                        }
+                        // The program, and any argument that is an absolute
+                        // path, shown within the project or under `/usr`, or
+                        // not at all: a binary removed since discovery, or a
+                        // root whose directory is not known, never puts the
+                        // configured host path on the wire.
+                        let command = i
+                            .config
+                            .command
+                            .iter()
+                            .enumerate()
+                            .map(|(index, part)| {
+                                if index == 0 || part.starts_with('/') {
+                                    within(part).unwrap_or_else(|| HIDDEN_PATH.to_owned())
+                                } else {
+                                    part.clone()
+                                }
+                            })
+                            .collect();
                         (directory, command)
                     })
             });

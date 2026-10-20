@@ -40,9 +40,12 @@ impl Lab {
         write(
             &project.join(".oath/integrations/tracker.toml"),
             &format!(
-                "schema_version = 1\ntransport = \"stdio\"\ncommand = [\"{}\", \"--quiet\"]\n\
+                "schema_version = 1\ntransport = \"stdio\"\n\
+                 command = [\"{}\", \"--quiet\", \"{}\", \"{}\"]\n\
                  directory = \"{}\"\n",
                 project.join("tools/server/run").display(),
+                project.join("tools/server/run").display(),
+                root.join("secrets/token").display(),
                 project.join("tools/server").display()
             ),
         );
@@ -119,7 +122,32 @@ fn a_listing_shows_no_host_path_and_a_servers_command_before_its_enable() {
     assert_eq!(tracker.transport, Some(IntegrationLink::Stdio));
     let launch = tracker.launch.as_ref().expect("its launch is shown");
     assert_eq!(launch.directory.as_deref(), Some("tools/server"));
-    assert_eq!(launch.command, ["tools/server/run", "--quiet"]);
+    assert_eq!(
+        launch.command,
+        [
+            "tools/server/run",
+            "--quiet",
+            "tools/server/run",
+            oath_runtime::extensions::HIDDEN_PATH
+        ],
+        "an argument outside the project is not shown"
+    );
+
+    // A program removed since discovery no longer resolves within the project,
+    // and its configured host path is still not shown.
+    std::fs::remove_file(lab.project.join("tools/server/run")).unwrap();
+    let listed = lab.list();
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(
+        !text.contains(&*lab.project.to_string_lossy()),
+        "no host path on the wire: {text}"
+    );
+    let launch = listed
+        .iter()
+        .find(|e| e.class == ExtensionKind::ExternalIntegration)
+        .and_then(|e| e.launch.clone())
+        .unwrap();
+    assert_eq!(launch.command[0], oath_runtime::extensions::HIDDEN_PATH);
     let notes = listed
         .iter()
         .find(|e| e.class == ExtensionKind::DeclarativeSkill)
