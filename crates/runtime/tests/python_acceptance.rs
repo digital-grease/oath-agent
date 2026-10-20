@@ -662,9 +662,15 @@ fn a_value_too_large_to_save_is_skipped_and_said() {
 fn endless_output_is_bounded_and_kept_as_an_artifact() {
     // Output past the bound is stored, the observation stays bounded, and the
     // kernel survives the interrupt that ends it.
+    //
+    // The kernel is started by an execution of its own first, so the flood's
+    // second is all flood, and each line is past the bound alone: the test
+    // once timed the kernel's start under a loaded host, which some runs
+    // spent the whole second on, printing too little to store.
     let lab = Lab::new();
     let runtime = lab.runtime(&[
-        python_for("while True:\n    print('x' * 1000)", Some(1_000)),
+        python("0"),
+        python_for("while True:\n    print('x' * 65536)", Some(1_000)),
         python("1 + 1"),
         text("bounded"),
     ]);
