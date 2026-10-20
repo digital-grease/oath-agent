@@ -56,6 +56,22 @@ fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
 }
 
 fn integration(lab: &Lab, name: &str, config: IntegrationConfig) -> Extension {
+    integration_at(
+        lab,
+        name,
+        config,
+        ExtensionSource::User,
+        &format!("/config/{name}.toml"),
+    )
+}
+
+fn integration_at(
+    lab: &Lab,
+    name: &str,
+    config: IntegrationConfig,
+    source: ExtensionSource,
+    location: &str,
+) -> Extension {
     let extension = Extension {
         id: oath_core::ids::ExtensionId::generate(),
         identity: ExtensionIdentity {
@@ -65,8 +81,8 @@ fn integration(lab: &Lab, name: &str, config: IntegrationConfig) -> Extension {
             version: "0.0.0".into(),
             digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![1; 32]).unwrap(),
         },
-        source: ExtensionSource::User,
-        location: format!("/config/{name}.toml"),
+        source,
+        location: location.to_owned(),
         workspace_id: None,
         status: ExtensionStatus::Available,
         enabled_digest: None,
@@ -274,5 +290,61 @@ fn a_local_name_another_integration_has_is_refused_alone() {
             .unwrap()
             .extension_id,
         first.id
+    );
+}
+
+// A name is unique among the integrations found, not among every one recorded.
+// A configuration moved from the person's directory to the system's is a second
+// record of the same name, which is stored, and whose listing takes the name's
+// tools over from the first, which is no longer found.
+#[test]
+fn a_moved_integration_records_again_and_takes_its_tools_over() {
+    let lab = lab();
+    let before = integration_at(
+        &lab,
+        "github",
+        config(&[], &[]),
+        ExtensionSource::User,
+        "/home/me/.config/oath/integrations/github.toml",
+    );
+    catalog::record(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &before,
+        &server(),
+        &[listed("get_issue")],
+    )
+    .unwrap();
+
+    let after = integration_at(
+        &lab,
+        "github",
+        config(&[], &[]),
+        ExtensionSource::System,
+        "/etc/oath/integrations/github.toml",
+    );
+    let recorded = catalog::record(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &after,
+        &server(),
+        &[listed("get_issue")],
+    )
+    .unwrap();
+    assert!(recorded.refused.is_empty(), "{:?}", recorded.refused);
+
+    let reader = lab.db.reader().unwrap();
+    let held = extension::find_tool(&reader, "mcp.github.get_issue")
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.extension_id, after.id, "the newcomer holds the name");
+    assert!(held.available);
+    assert!(
+        extension::tools(&reader, before.id, true)
+            .unwrap()
+            .is_empty(),
+        "the old record gave its tools up"
     );
 }

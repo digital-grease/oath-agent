@@ -330,6 +330,21 @@ impl ExtensionHost {
         Ok(notices)
     }
 
+    /// The integration found with the configured name `name`, if one was:
+    /// discovery finds at most one of a name.
+    #[must_use]
+    pub fn found_integration(&self, name: &str) -> Option<oath_core::ids::ExtensionId> {
+        self.found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .iter()
+            .find_map(|(found, record)| match &found.kind {
+                FoundKind::Integration { name: n, .. } if n == name => Some(record.id),
+                _ => None,
+            })
+    }
+
     /// What was found and takes part now, with its record. A record read
     /// again from the store, so a person's enable or disable since the host
     /// found it decides.

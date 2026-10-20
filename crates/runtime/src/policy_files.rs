@@ -163,6 +163,7 @@ pub fn load(
     clock: &dyn Clock,
     root: &Workspace,
     directories: &PolicyDirectories,
+    extensions: Option<&crate::extensions::ExtensionHost>,
 ) -> RuntimeResult<PolicyLoadReport> {
     let mut sources = Vec::new();
     if let Some(dir) = &directories.system {
@@ -205,9 +206,15 @@ pub fn load(
     let mut report = PolicyLoadReport::default();
     let mut loaded = Vec::new();
     // An integration a rule names is resolved to the one stored now, so the
-    // host's extensions are recorded before its policy files are read.
+    // host's extensions are recorded before its policy files are read. A name
+    // may be held by more than one record, one of them found now: the one the
+    // host found is the one meant, and without a host the most recently
+    // recorded.
     let reader = db.reader()?;
     let integration = |name: &str| -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
+        if let Some(host) = extensions {
+            return Ok(host.found_integration(name));
+        }
         Ok(
             oath_store::repository::extension::find_integration(&reader, name)?
                 .map(|i| i.extension_id),

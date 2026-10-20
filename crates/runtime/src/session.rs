@@ -1929,6 +1929,7 @@ impl InProcessSessionRuntime {
                 clock.as_ref(),
                 root,
                 &config.policy_directories,
+                extensions.as_ref(),
             )?
             .warnings;
         }

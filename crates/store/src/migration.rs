@@ -148,6 +148,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0019_extensions.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 20,
+        name: "integration_names",
+        sql: include_str!("migrations/0020_integration_names.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.

@@ -133,10 +133,18 @@ pub fn record(
 
     // A local name another integration's available tool has is refused here,
     // not left to the table's index, so one tool cannot fail a whole listing.
+    // Another record of this integration's own name is not another
+    // integration: it is this one, found before at another place, and gives
+    // its tools up as this listing is recorded.
     let mut offered = Vec::new();
     for tool in std::mem::take(&mut catalog.tools) {
-        let taken = extension::find_tool(&reader, &tool.local_name)?
-            .is_some_and(|other| other.available && other.extension_id != extension.id);
+        let taken = match extension::find_tool(&reader, &tool.local_name)? {
+            Some(other) if other.available && other.extension_id != extension.id => {
+                extension::get_integration(&reader, other.extension_id)?
+                    .is_none_or(|o| o.name != integration.name)
+            }
+            _ => false,
+        };
         if taken {
             catalog
                 .refused

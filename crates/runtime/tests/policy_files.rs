@@ -86,6 +86,7 @@ impl Lab {
             self.clock.as_ref(),
             root,
             &self.directories(),
+            None,
         )
     }
 

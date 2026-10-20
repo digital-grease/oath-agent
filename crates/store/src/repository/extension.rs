@@ -217,6 +217,17 @@ pub(crate) fn replace_catalog(
          WHERE extension_id = ?4",
         params![version, protocol_version, server_description, &id],
     )?;
+    // The integration listed now holds its name's local tool names: another
+    // record of the same name, one no longer found where it was, gives its
+    // tools up to it.
+    tx.execute(
+        "UPDATE integration_tools SET available = 0
+         WHERE available = 1 AND extension_id IN (
+             SELECT other.extension_id FROM integrations other, integrations this
+             WHERE this.extension_id = ?1 AND other.name = this.name
+               AND other.extension_id != ?1)",
+        [&id],
+    )?;
     tx.execute(
         "UPDATE integration_tools SET available = 0 WHERE extension_id = ?1",
         [&id],
@@ -424,7 +435,10 @@ pub fn get_integration(
         .transpose()
 }
 
-/// The integration with a configured name.
+/// The integration with a configured name, the most recently recorded of
+/// them when more than one record holds it: a name is unique among the
+/// integrations found, not among every one recorded. A caller that knows which
+/// was found asks by that instead.
 ///
 /// # Errors
 ///
@@ -432,7 +446,13 @@ pub fn get_integration(
 pub fn find_integration(connection: &Connection, name: &str) -> StoreResult<Option<Integration>> {
     connection
         .query_row(
-            &format!("SELECT {INTEGRATION_COLUMNS} FROM integrations WHERE name = ?1"),
+            &format!(
+                "SELECT {INTEGRATION_COLUMNS} FROM integrations
+                 WHERE name = ?1
+                 ORDER BY (SELECT updated_at FROM extensions WHERE id = extension_id) DESC,
+                          extension_id DESC
+                 LIMIT 1"
+            ),
             [name],
             |row| Ok(integration_from_row(row)),
         )

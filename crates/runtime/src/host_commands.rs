@@ -365,6 +365,7 @@ impl HostAuthority {
             self.clock.as_ref(),
             &root,
             directories,
+            self.extensions.as_ref(),
         )?;
         Ok(())
     }
