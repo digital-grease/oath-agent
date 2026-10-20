@@ -36,6 +36,10 @@ use crate::error::RuntimeResult;
 /// page or two of instructions.
 pub const MAX_SKILL_TEXT_BYTES: usize = 32 * 1024;
 
+/// Where an active declarative skill's directory appears in its agent's
+/// process sandboxes, under its name.
+pub const SKILL_MOUNT_ROOT: &str = "/oath/skills";
+
 /// The catalog fragment's source reference.
 const CATALOG_REF: &str = "extensions:catalog";
 
@@ -479,6 +483,68 @@ impl ExtensionHost {
             );
         }
         Ok(fragments)
+    }
+
+    /// The directories of the declarative skills `agent` activated for
+    /// `task`, each read-only at `/oath/skills/<name>` in its process
+    /// sandboxes, so that its scripts run with an ordinary `exec`. A skill is
+    /// mounted only while the version activated is the one found and its files
+    /// still hold that digest, read again here as a fragment's file is; one
+    /// that has changed is left out, as its body is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the records cannot be read.
+    pub fn skill_mounts(
+        &self,
+        agent: AgentId,
+        task: TaskId,
+    ) -> RuntimeResult<Vec<oath_execution::sandbox::ExtensionMount>> {
+        let activations = extension_repo::activations(&self.db.reader()?, agent, task)?;
+        if activations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let taking_part = self.taking_part()?;
+        let mut mounts = Vec::new();
+        let mut mounted = std::collections::BTreeSet::new();
+        // A loaded reference is an activation of its own; the skill is
+        // mounted once, for the activation of the skill itself.
+        for activation in activations.iter().filter(|a| a.reference.is_none()) {
+            let Some((found, skill)) = taking_part.iter().find_map(|(found, record)| match &found
+                .kind
+            {
+                FoundKind::Skill(skill)
+                    if record.id == activation.extension_id && skill.manifest.is_none() =>
+                {
+                    Some((found, skill))
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            if skill.identity.digest != activation.digest
+                || !mounted.insert(skill.identity.name.clone())
+            {
+                continue;
+            }
+            let location = std::path::Path::new(&found.location);
+            let limits = oath_execution::package::PackageLimits::default();
+            let read = if found.source == oath_core::extension::ExtensionSource::Project {
+                oath_execution::package::read_package_no_link(location, limits)
+            } else {
+                oath_execution::package::read_package(location, limits)
+            };
+            if !read.is_ok_and(|package| {
+                oath_extensions::skill::package_digest(&package) == activation.digest
+            }) {
+                continue;
+            }
+            mounts.push(oath_execution::sandbox::ExtensionMount::package(
+                format!("{SKILL_MOUNT_ROOT}/{}", skill.identity.name),
+                location,
+            ));
+        }
+        Ok(mounts)
     }
 
     /// A file of `skill`'s package, as text, read again from where it was
@@ -1371,5 +1437,21 @@ impl ExtensionHost {
                 Ok(Some(error.to_string()))
             }
         }
+    }
+}
+
+impl oath_execution::capability::process::ProcessMounts for ExtensionHost {
+    fn mounts(
+        &self,
+        context: &CapabilityContext,
+    ) -> CapabilityResult<Vec<oath_execution::sandbox::ExtensionMount>> {
+        self.skill_mounts(context.agent_id, context.task_id)
+            .map_err(|error| match error {
+                crate::error::RuntimeError::Store(error) => CapabilityError::Storage(error),
+                crate::error::RuntimeError::Capability(error) => error,
+                other => CapabilityError::ProcessFailed {
+                    detail: format!("the active skills' directories could not be read: {other}"),
+                },
+            })
     }
 }

@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 use super::{Authorization, CapabilityContext, ResultPayload, truncate_on_char_boundary};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
-use crate::sandbox::{HOME_TARGET, WORKSPACE_TARGET, WorkspaceAccess, workspace_path};
+use crate::sandbox::{
+    ExtensionMount, HOME_TARGET, WORKSPACE_TARGET, WorkspaceAccess, workspace_path,
+};
 use crate::supervisor::{Launch, MAX_CAPTURED_OUTPUT_BYTES, ProcessSupervisor};
 use crate::workspace::WorkspaceRoot;
 
@@ -348,6 +350,20 @@ pub enum ControlOutcome {
     Report(crate::background::Report),
 }
 
+/// The extensions' directories an agent's processes see, read-only: an
+/// active declarative skill's at `/oath/skills/<name>`. Asked again for every
+/// launch, so a skill activated during a task is there for its next process.
+/// Never asked for a kernel.
+pub trait ProcessMounts: Send + Sync + std::fmt::Debug {
+    /// What a process `context` launches sees besides its workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept them from being read; the process is not
+    /// launched without them.
+    fn mounts(&self, context: &CapabilityContext) -> CapabilityResult<Vec<ExtensionMount>>;
+}
+
 /// The local implementation: authority from the broker, confinement from the
 /// supervisor.
 #[derive(Debug)]
@@ -360,6 +376,8 @@ pub struct LocalProcess {
     /// Whether that view is `EPHEMERAL`, and so mounted read-write whatever
     /// the grants (as amended).
     ephemeral: bool,
+    /// The extensions' directories its processes see, when any may.
+    mounts: Option<Arc<dyn ProcessMounts>>,
 }
 
 impl LocalProcess {
@@ -376,7 +394,23 @@ impl LocalProcess {
             supervisor,
             view: None,
             ephemeral: false,
+            mounts: None,
         }
+    }
+
+    /// The same capability, its processes seeing what `mounts` says as well
+    /// as their workspace.
+    #[must_use]
+    pub fn with_mounts(mut self, mounts: Arc<dyn ProcessMounts>) -> Self {
+        self.mounts = Some(mounts);
+        self
+    }
+
+    /// The extensions' directories a process `context` launches sees.
+    fn extensions(&self, context: &CapabilityContext) -> CapabilityResult<Vec<ExtensionMount>> {
+        self.mounts
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |mounts| mounts.mounts(context))
     }
 
     /// The same capability over a child's view: `root` is the view's
@@ -469,6 +503,7 @@ impl ProcessCapability for LocalProcess {
         let context = *authorization.context();
         let access = self.access(&context);
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
+        let extensions = self.extensions(&context)?;
         let process_id = self
             .supervisor
             .start(Launch {
@@ -484,7 +519,7 @@ impl ProcessCapability for LocalProcess {
                 timeout: std::time::Duration::MAX,
                 cancel: None,
                 python_runtime: None,
-                extensions: Vec::new(),
+                extensions,
             })
             .await?;
         Ok(StartOutcome {
@@ -615,6 +650,7 @@ impl ProcessCapability for LocalProcess {
         let context = *authorization.context();
         let access = self.access(&context);
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
+        let extensions = self.extensions(&context)?;
 
         let supervised = self
             .supervisor
@@ -630,7 +666,7 @@ impl ProcessCapability for LocalProcess {
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 cancel,
                 python_runtime: None,
-                extensions: Vec::new(),
+                extensions,
             })
             .await?;
         if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {

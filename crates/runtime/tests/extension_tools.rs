@@ -173,6 +173,87 @@ async fn run(rt: &InProcessSessionRuntime) -> SessionId {
     session
 }
 
+fn exec(script: &str) -> serde_json::Value {
+    call(
+        "exec",
+        serde_json::json!({ "argv": ["/bin/sh", "-c", script], "timeout_ms": 10000 }),
+    )
+}
+
+// An active declarative skill's directory is mounted read-only at
+// /oath/skills/<name> in its agent's process sandboxes, so its scripts run with
+// an ordinary exec; it is not there before the skill is activated, nothing in
+// it can be changed from inside, and it is left out once its files no longer
+// hold the digest activated.
+#[tokio::test]
+async fn an_activated_skills_directory_is_mounted_read_only_for_its_agents_processes() {
+    let lab = Lab::new();
+    let skill = lab.dir.path().join("config/skills/release-review");
+    std::fs::create_dir_all(skill.join("scripts")).unwrap();
+    std::fs::write(skill.join("scripts/check.sh"), "echo SKILL-SCRIPT-RAN\n").unwrap();
+    let probe = "test -e /oath/skills/release-review/SKILL.md && echo MOUNTED || echo ABSENT";
+    let rt = lab.runtime(
+        &[
+            exec(probe),
+            call(
+                "skills.activate",
+                serde_json::json!({"skill": "release-review"}),
+            ),
+            exec("sh /oath/skills/release-review/scripts/check.sh"),
+            exec(
+                "echo changed > /oath/skills/release-review/SKILL.md 2>/dev/null \
+                 || echo WRITE-REFUSED; touch /oath/skills/release-review/new 2>/dev/null \
+                 || echo CREATE-REFUSED",
+            ),
+            text("done"),
+        ],
+        [GRANTS.as_slice(), &["process.exec"]].concat(),
+        true,
+    );
+    let session = run(&rt).await;
+
+    let observed = lab.observed(session, "exec");
+    assert_eq!(observed.len(), 3, "{observed:?}");
+    assert!(observed.iter().all(|(ok, _)| *ok), "{observed:?}");
+    assert!(
+        observed[0].1.contains("ABSENT"),
+        "before activation: {}",
+        observed[0].1
+    );
+    assert!(
+        observed[1].1.contains("SKILL-SCRIPT-RAN"),
+        "{}",
+        observed[1].1
+    );
+    assert!(
+        observed[2].1.contains("WRITE-REFUSED") && observed[2].1.contains("CREATE-REFUSED"),
+        "{}",
+        observed[2].1
+    );
+    assert_eq!(
+        std::fs::read_to_string(skill.join("SKILL.md")).unwrap(),
+        SKILL
+    );
+    assert!(!skill.join("new").exists());
+
+    let (agent, task) = lab
+        .events(session)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::SkillActivated(a) => Some((a.agent_id, a.task_id)),
+            _ => None,
+        })
+        .unwrap();
+    let host = rt.extensions().unwrap();
+    let mounts = host.skill_mounts(agent, task).unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].target(), "/oath/skills/release-review");
+    // Changed on disk since it was found and activated: its files no longer
+    // hold the digest activated, so it is not mounted.
+    std::fs::write(skill.join("scripts/check.sh"), "echo SOMETHING-ELSE\n").unwrap();
+    assert!(host.skill_mounts(agent, task).unwrap().is_empty());
+}
+
 // The catalog names the skill from the first call; an activated skill's body is
 // in the agent's context from its next call, with a skill's authority and below
 // the task's records; activating it again records nothing more; a file of it

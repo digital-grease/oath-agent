@@ -647,6 +647,10 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
+        } else if let Some(extensions) = &self.extensions {
+            // The root alone activates skills, and its processes see the ones
+            // it activated.
+            process = process.with_mounts(Arc::new(extensions.clone()));
         }
         let catalog = ToolCatalog::new(
             Arc::new(filesystem),
