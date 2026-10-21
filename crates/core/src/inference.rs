@@ -1128,7 +1128,16 @@ mod tests {
         for good in ["gpt-4.1", "claude-sonnet-4-5", "qwen2.5_coder", "7b"] {
             assert!(valid_catalog_name(good), "{good}");
         }
-        for bad in ["", "-a", ".a", "Model", "a b", "a/b", "a:b", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "-a",
+            ".a",
+            "Model",
+            "a b",
+            "a/b",
+            "a:b",
+            &"a".repeat(65),
+        ] {
             assert!(!valid_catalog_name(bad), "{bad}");
         }
     }

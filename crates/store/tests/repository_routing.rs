@@ -423,7 +423,10 @@ fn a_declaration_recorded_again_replaces_its_claims_and_keeps_a_probes() {
         .unwrap()
         .capability_claims;
     assert_eq!(
-        on_model.iter().map(|c| c.capability.as_str()).collect::<Vec<_>>(),
+        on_model
+            .iter()
+            .map(|c| c.capability.as_str())
+            .collect::<Vec<_>>(),
         ["tools"]
     );
     let on_deployment = catalog::claims(&reader, of_deployment).unwrap();

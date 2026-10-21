@@ -44,9 +44,9 @@ use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
 use oath_execution::{BubblewrapBackend, ProcessSupervisor, SandboxBackend};
 use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
+use oath_inference::Router;
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator};
-use oath_inference::Router;
 use oath_store::artifact::ArtifactStore;
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation};
@@ -1941,8 +1941,7 @@ impl InProcessSessionRuntime {
         // Every deployment declared is recorded before any session runs, so
         // a route decision names a record. The curator's are its own registry
         // until it is routed with every other workload.
-        let registries =
-            crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
+        let registries = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
         let curator = registries.curator.map(|registry| {
             let router = Router::new(registry);

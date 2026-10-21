@@ -41,8 +41,7 @@ use std::time::Duration;
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::inference::{
     CapabilityClaim, CapabilityClaimSource, ClaimSubject, Modality, ModelLifecycle, PolicyTag,
-    ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability,
-    valid_catalog_name,
+    ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability, valid_catalog_name,
 };
 use oath_core::time::Timestamp;
 
@@ -887,9 +886,7 @@ timeout_seconds = 120
         let subject = ClaimSubject::Model {
             model_id: oath_core::ids::ModelId::generate(),
         };
-        let claims = model
-            .capabilities
-            .claims(subject, Timestamp::UNIX_EPOCH);
+        let claims = model.capabilities.claims(subject, Timestamp::UNIX_EPOCH);
         assert_eq!(
             claims
                 .iter()
@@ -1020,7 +1017,10 @@ credential = "work"
         );
         let replaced = &merged.deployments[1];
         assert_eq!(replaced.credential.as_deref(), Some("work"));
-        assert_eq!(replaced.pricing, None, "replaced whole, not merged by field");
+        assert_eq!(
+            replaced.pricing, None,
+            "replaced whole, not merged by field"
+        );
         assert_eq!(merged.models.len(), 1);
     }
 

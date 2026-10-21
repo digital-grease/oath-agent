@@ -192,7 +192,10 @@ fn scripted_file(entries: &[(&str, &Path, &str)]) -> String {
     text
 }
 
-async fn turn(rt: &InProcessSessionRuntime, message: &str) -> (oath_core::ids::SessionId, oath_runtime::TurnOutcome) {
+async fn turn(
+    rt: &InProcessSessionRuntime,
+    message: &str,
+) -> (oath_core::ids::SessionId, oath_runtime::TurnOutcome) {
     let session = rt.create_session("work").await.unwrap();
     let outcome = rt
         .prompt(session, message, Cancellation::new())
@@ -210,11 +213,18 @@ async fn a_turn_routes_to_a_declared_deployment_and_its_decision_names_its_recor
     lab.models(&scripted_file(&[("homelab", &script, "")]));
     let rt = lab.runtime();
     let (_, outcome) = turn(&rt, "are you ready?").await;
-    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{:?}", outcome.failure);
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
     assert_eq!(outcome.assistant_message.as_deref(), Some("ready"));
 
     let reader = lab.db.reader().unwrap();
-    let deployment = catalog::find_deployment(&reader, "homelab").unwrap().unwrap();
+    let deployment = catalog::find_deployment(&reader, "homelab")
+        .unwrap()
+        .unwrap();
     let model = catalog::find_model(&reader, "fake").unwrap().unwrap();
     let route = lab.route();
     assert_eq!(route.selected_deployment_id, deployment.id);
@@ -252,7 +262,9 @@ fn a_changed_declaration_is_recorded_again_under_its_identity() {
     lab.models(&scripted_file(&[("homelab", &script, "tools = true\n")]));
     drop(lab.runtime());
     let reader = lab.db.reader().unwrap();
-    let before = catalog::find_deployment(&reader, "homelab").unwrap().unwrap();
+    let before = catalog::find_deployment(&reader, "homelab")
+        .unwrap()
+        .unwrap();
     let claims_before = catalog::claims(
         &reader,
         oath_core::inference::ClaimSubject::Deployment {
@@ -266,7 +278,9 @@ fn a_changed_declaration_is_recorded_again_under_its_identity() {
     lab.models(&scripted_file(&[("homelab", &script, "slots = 2\n")]));
     drop(lab.runtime());
     let reader = lab.db.reader().unwrap();
-    let after = catalog::find_deployment(&reader, "homelab").unwrap().unwrap();
+    let after = catalog::find_deployment(&reader, "homelab")
+        .unwrap()
+        .unwrap();
     assert_eq!(after.id, before.id);
     assert_eq!(after.slots, Some(2));
     assert_ne!(after.config_digest, before.config_digest);
@@ -277,9 +291,16 @@ fn a_changed_declaration_is_recorded_again_under_its_identity() {
         },
     )
     .unwrap();
-    assert!(claims_after.is_empty(), "the declaration no longer claims tools");
+    assert!(
+        claims_after.is_empty(),
+        "the declaration no longer claims tools"
+    );
     assert_eq!(lab.count("inference.deployment.recorded"), 2);
-    assert_eq!(lab.count("inference.model.recorded"), 1, "the model did not change");
+    assert_eq!(
+        lab.count("inference.model.recorded"),
+        1,
+        "the model did not change"
+    );
 }
 
 // A deployment the file stops declaring is kept, unavailable, once; the
@@ -290,7 +311,10 @@ fn a_deployment_no_longer_declared_is_kept_unavailable_and_the_shorthands_is_lef
     let shorthand = ModelSource::Scripted {
         script: json!({ "turns": [] }).to_string(),
     };
-    drop(lab.try_runtime(shorthand, Arc::new(Resolver::default())).unwrap());
+    drop(
+        lab.try_runtime(shorthand, Arc::new(Resolver::default()))
+            .unwrap(),
+    );
     let script = lab.script("agent", &[]);
     lab.models(&scripted_file(&[
         ("homelab", &script, ""),
@@ -304,7 +328,9 @@ fn a_deployment_no_longer_declared_is_kept_unavailable_and_the_shorthands_is_lef
     let reader = lab.db.reader().unwrap();
     let spare = catalog::find_deployment(&reader, "spare").unwrap().unwrap();
     assert_eq!(spare.status, DeploymentStatus::Unavailable);
-    let scripted = catalog::find_deployment(&reader, "scripted").unwrap().unwrap();
+    let scripted = catalog::find_deployment(&reader, "scripted")
+        .unwrap()
+        .unwrap();
     assert_eq!(scripted.status, DeploymentStatus::Available);
     assert_eq!(scripted.config_digest, None);
     assert_eq!(lab.count("inference.deployment.unavailable"), 1);
@@ -437,7 +463,12 @@ async fn a_live_deployment_uses_the_binding_declared_for_it_and_its_providers_na
         .try_runtime(ModelSource::Configured, resolver.clone())
         .unwrap();
     let (_, outcome) = turn(&rt, "are you ready?").await;
-    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{:?}", outcome.failure);
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
 
     let asked = resolver.asked.lock().unwrap().clone();
     assert_eq!(
@@ -452,11 +483,17 @@ async fn a_live_deployment_uses_the_binding_declared_for_it_and_its_providers_na
     );
     let request = seen.lock().unwrap()[0].clone();
     assert!(request.contains("claude-sonnet-4-5-20250929"));
-    assert!(request.to_lowercase().contains(&format!("x-api-key: {KEY}").to_lowercase()));
+    assert!(
+        request
+            .to_lowercase()
+            .contains(&format!("x-api-key: {KEY}").to_lowercase())
+    );
 
     let reader = lab.db.reader().unwrap();
     let binding = credential::find(&reader, "work-key").unwrap().unwrap();
-    let deployment = catalog::find_deployment(&reader, "direct").unwrap().unwrap();
+    let deployment = catalog::find_deployment(&reader, "direct")
+        .unwrap()
+        .unwrap();
     assert_eq!(deployment.provider, ProviderKind::Anthropic);
     assert_eq!(deployment.credential_binding_id, Some(binding.id));
     assert_eq!(lab.route().selected_credential_binding_id, Some(binding.id));
@@ -495,7 +532,10 @@ fn a_binding_not_declared_for_the_deployment_refuses_the_host() {
 #[tokio::test]
 async fn only_a_deployment_naming_a_memory_workload_curates() {
     let lab = Lab::new();
-    let agent = lab.script("agent", &[propose("releases ship on Tuesdays"), respond("noted")]);
+    let agent = lab.script(
+        "agent",
+        &[propose("releases ship on Tuesdays"), respond("noted")],
+    );
     let curator = lab.script(
         "curator",
         &[respond(
@@ -515,7 +555,10 @@ async fn only_a_deployment_naming_a_memory_workload_curates() {
     let reader = lab.db.reader().unwrap();
     let proposals = memory_repo::proposals_for_session(&reader, session, None).unwrap();
     assert_eq!(proposals[0].status, ProposalStatus::Accepted);
-    let curator_id = catalog::find_deployment(&reader, "curator").unwrap().unwrap().id;
+    let curator_id = catalog::find_deployment(&reader, "curator")
+        .unwrap()
+        .unwrap()
+        .id;
     let first = lab.route();
     assert_ne!(first.selected_deployment_id, curator_id, "the agent's turn");
     assert!(

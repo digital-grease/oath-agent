@@ -300,7 +300,10 @@ mod tests {
         let text = "schema_version = 1\n[credentials.anthropic]\ndeployment = \"sonnet-4.5\"\nenvironment = \"ANTHROPIC_API_KEY\"\n";
         let declared = read(text).unwrap();
         let binding = &declared.bindings[0];
-        assert_eq!(binding.target, BindingTarget::Deployment("sonnet-4.5".into()));
+        assert_eq!(
+            binding.target,
+            BindingTarget::Deployment("sonnet-4.5".into())
+        );
         assert_eq!(binding.target.recorded(), "deployment:sonnet-4.5");
         assert_eq!(
             BindingTarget::Integration("github".into()).recorded(),
@@ -315,7 +318,8 @@ mod tests {
         assert_eq!(read(both).unwrap().refused.len(), 1);
         let neither = "schema_version = 1\n[credentials.x]\nenvironment = \"X\"\n";
         assert_eq!(read(neither).unwrap().refused.len(), 1);
-        let malformed = "schema_version = 1\n[credentials.x]\ndeployment = \"Sonnet 4\"\nenvironment = \"X\"\n";
+        let malformed =
+            "schema_version = 1\n[credentials.x]\ndeployment = \"Sonnet 4\"\nenvironment = \"X\"\n";
         assert_eq!(read(malformed).unwrap().refused.len(), 1);
     }
 

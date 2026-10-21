@@ -278,12 +278,25 @@ mod tests {
         ];
         entry.deployment.context_override = Some(32_000);
         let found = [
-            claim(of_deployment, capability::TOOLS, true.into(), Source::Declared),
-            claim(of_deployment, capability::TOOLS, false.into(), Source::Verified),
+            claim(
+                of_deployment,
+                capability::TOOLS,
+                true.into(),
+                Source::Declared,
+            ),
+            claim(
+                of_deployment,
+                capability::TOOLS,
+                false.into(),
+                Source::Verified,
+            ),
         ];
         let constraints = constraints_of(&entry.model, &entry.deployment, &found);
         assert!(!constraints.supports_tools, "the verification wins");
-        assert!(constraints.supports_structured_output, "the model's, unshadowed");
+        assert!(
+            constraints.supports_structured_output,
+            "the model's, unshadowed"
+        );
         assert_eq!(
             constraints.supported_reasoning,
             [ReasoningIntensity::Off, ReasoningIntensity::High]

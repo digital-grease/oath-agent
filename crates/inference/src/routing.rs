@@ -557,13 +557,15 @@ mod tests {
                 Timestamp::UNIX_EPOCH,
             )
             .unwrap();
-        assert_eq!(foreground.selected_deployment_id, any_id, "despite scoring lower");
+        assert_eq!(
+            foreground.selected_deployment_id, any_id,
+            "despite scoring lower"
+        );
         assert!(
             foreground
                 .exclusions
                 .iter()
-                .any(|e| e.deployment_id == memory_id
-                    && e.reason.contains("AGENT_FOREGROUND"))
+                .any(|e| e.deployment_id == memory_id && e.reason.contains("AGENT_FOREGROUND"))
         );
 
         let mut curation = intent(InferenceRequirements::default());
@@ -577,7 +579,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decision.selected_deployment_id, memory_id);
-        assert!(decision.exclusions.iter().any(|e| e.deployment_id == any_id));
+        assert!(
+            decision
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == any_id)
+        );
     }
 
     #[test]

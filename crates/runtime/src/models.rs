@@ -412,9 +412,8 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
 /// The scripted model a script describes, with the window and the schema
 /// support it sets.
 fn scripted(script: &str) -> RuntimeResult<ScriptedModel> {
-    let file = ScriptFile::parse(script).map_err(|e| {
-        RuntimeError::Configuration(format!("the model script is not valid: {e}"))
-    })?;
+    let file = ScriptFile::parse(script)
+        .map_err(|e| RuntimeError::Configuration(format!("the model script is not valid: {e}")))?;
     let context_limit = file.context_limit;
     let structured_output = file.structured_output;
     let model = ScriptedModel::new(file.into_turns());
@@ -460,7 +459,14 @@ fn record_and_build(
         AdapterPlan::Anthropic(shorthand) => Some(shorthand.binding.id),
         _ => deployment.credential_binding_id,
     };
-    let adapter = adapter(planned, &deployment, constraints, binding, resolver, transport)?;
+    let adapter = adapter(
+        planned,
+        &deployment,
+        constraints,
+        binding,
+        resolver,
+        transport,
+    )?;
     Ok(Built {
         model,
         deployment,
@@ -692,7 +698,9 @@ fn mark_undeclared(
     for deployment in stored {
         if deployment.status == DeploymentStatus::Unavailable
             || deployment.config_digest.is_none()
-            || declared.iter().any(|p| p.deployment.name == deployment.name)
+            || declared
+                .iter()
+                .any(|p| p.deployment.name == deployment.name)
         {
             continue;
         }
