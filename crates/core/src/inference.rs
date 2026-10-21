@@ -114,6 +114,260 @@ pub enum CapabilityClaimSource {
     Verified,
 }
 
+/// What a deployment's adapter speaks: its `provider`.
+///
+/// Closed, and a protocol property, never a trust guarantee. Policy names one
+/// in a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProviderKind {
+    /// The Anthropic Messages API.
+    Anthropic,
+    /// OpenAI's Responses API.
+    Openai,
+    /// A server speaking the Chat Completions wire format, assumed to support
+    /// nothing it is not declared or found.
+    OpenaiCompatible,
+    /// The deterministic scripted model, which sends nothing anywhere.
+    Scripted,
+}
+
+impl ProviderKind {
+    /// The name configuration and policy settings use for it.
+    #[must_use]
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::OpenaiCompatible => "openai_compatible",
+            Self::Scripted => "scripted",
+        }
+    }
+}
+
+/// Whether a model may be routed. Open: a later lifecycle state must not make a
+/// stored model unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum ModelLifecycle {
+    /// Routed to normally.
+    Active,
+    /// Kept for replay and reproducibility, not routed to normally.
+    Deprecated,
+    /// Never routed to.
+    Disabled,
+    /// Not known.
+    Unknown,
+}
+
+/// Whether configuration still declares a deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DeploymentStatus {
+    /// Declared, and a routing candidate.
+    Available,
+    /// No longer declared: kept so that what used it stays explicable.
+    Unavailable,
+}
+
+/// A deployment's policy label. Closed.
+///
+/// `LOCAL`, `LAN` and `CLOUD` are derived from the address a connection
+/// uses and never declared; the rest are an operator's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyTag {
+    /// Reached at a loopback address.
+    Local,
+    /// Reached at a private network address.
+    Lan,
+    /// Reached at any other address.
+    Cloud,
+    /// The provider keeps nothing sent to it.
+    NoExternalRetention,
+    /// The provider does not train on what it is sent.
+    TrainingOptout,
+    /// Served in the United States.
+    RegionUs,
+    /// Served in the European Union.
+    RegionEu,
+}
+
+impl PolicyTag {
+    /// Whether this tag says where a deployment is reached, which is derived
+    /// rather than declared.
+    #[must_use]
+    pub const fn is_location(self) -> bool {
+        matches!(self, Self::Local | Self::Lan | Self::Cloud)
+    }
+}
+
+/// Whose capability a claim is: a model's, true of it wherever it is served, or
+/// one deployment's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ClaimSubject {
+    /// A model.
+    Model {
+        /// Which.
+        model_id: ModelId,
+    },
+    /// A deployment.
+    Deployment {
+        /// Which.
+        deployment_id: DeploymentId,
+    },
+}
+
+/// One capability claim and where it comes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityClaim {
+    /// Whose capability it is.
+    pub subject: ClaimSubject,
+    /// What is claimed, such as `tools` or `structured_output`.
+    pub capability: String,
+    /// The claimed value: a flag, a number or a list, as the capability is.
+    pub value: serde_json::Value,
+    /// Declared, discovered, or verified.
+    pub source: CapabilityClaimSource,
+    /// When the claim was made or observed.
+    pub observed_at: Timestamp,
+    /// The contract suite's version, for a verified claim.
+    pub test_version: Option<String>,
+}
+
+/// A model's configured quality for one workload class (`benchmark_scores`): a
+/// number an operator wrote, higher preferred, until harness evals measure one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkloadScore {
+    /// The workload class.
+    pub workload_class: WorkloadClass,
+    /// Its score.
+    pub score: u32,
+}
+
+/// What a deployment costs, from a date, in micro-units of the accounting
+/// currency per million tokens of each class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Pricing {
+    /// When these prices took effect.
+    pub effective_from: Timestamp,
+    /// Per million input tokens.
+    pub input_micros_per_mtok: u64,
+    /// Per million output tokens.
+    pub output_micros_per_mtok: u64,
+    /// Per million input tokens served from cache, where priced apart.
+    pub cached_input_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to cache, where priced apart.
+    pub cache_write_micros_per_mtok: Option<u64>,
+    /// Per million reasoning tokens, where priced apart from output.
+    pub reasoning_micros_per_mtok: Option<u64>,
+}
+
+/// A deployment's health as one host observes it. Closed: an observation,
+/// recorded only as a change of state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HealthState {
+    /// Not yet called by this host.
+    Unknown,
+    /// Answering.
+    Healthy,
+    /// Answering, with a quarter of recent calls failed.
+    Degraded,
+    /// Throttled until its provider's hint passes.
+    Cooldown,
+    /// Failing; not routed to until one trial call succeeds.
+    OpenCircuit,
+}
+
+/// Which step fallback order a decision was made at. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FallbackStep {
+    /// The same route again.
+    SameRoute,
+    /// The same model on another deployment of the same provider.
+    SameModelDeployment,
+    /// The same model through another provider.
+    SameModelProvider,
+    /// Another model meeting the same hard requirements and the workload's
+    /// minimum quality.
+    CompatibleModel,
+    /// A model below that minimum, only where policy permits.
+    DegradedModel,
+}
+
+/// Why a route lease ended. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LeaseEndReason {
+    /// Its route failed hard.
+    RouteFailed,
+    /// Its task's requirements changed.
+    RequirementsChanged,
+    /// Its deployment moved to a worse state than it began in.
+    Health,
+    /// A person pinned the session elsewhere.
+    Pin,
+    /// Another candidate scored materially higher.
+    BetterRoute,
+    /// Its task, turn or pass ended.
+    TaskEnded,
+    /// The host that held it stopped.
+    HostRestart,
+}
+
+/// What holds a route: an agent's for its task, or for a turn with none, and
+/// the curator's for a pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteLease {
+    /// Stable identity.
+    pub id: RouteLeaseId,
+    /// The session it serves.
+    pub session_id: SessionId,
+    /// The agent holding it; absent for the curator.
+    pub agent_id: Option<AgentId>,
+    /// The task it holds for, if any.
+    pub task_id: Option<TaskId>,
+    /// The workload it routes.
+    pub workload_class: WorkloadClass,
+    /// The model held.
+    pub model_id: ModelId,
+    /// The deployment held.
+    pub deployment_id: DeploymentId,
+    /// When it began.
+    pub started_at: Timestamp,
+    /// When it ended, if it has.
+    pub ended_at: Option<Timestamp>,
+    /// Why it ended, if it has.
+    pub end_reason: Option<LeaseEndReason>,
+}
+
+/// Where an invocation's cost came. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CostSource {
+    /// The provider's own figure.
+    Provider,
+    /// The host's computation from the usage and the deployment's price.
+    Price,
+}
+
 /// What an agent profile needs from a model, expressed without naming one.
 ///
 /// Profiles express requirements, not model names. Users may still pin a model
@@ -136,51 +390,98 @@ pub struct InferenceRequirements {
 }
 
 /// A reasoning system identity, independent of where it is served.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ModelDescriptor {
-    /// Stable identity.
+    /// Stable identity, minted when its name is first recorded.
     pub id: ModelId,
-    /// Model family, e.g. a vendor's line of models.
+    /// Its configured name, its identity across starts.
+    pub name: String,
+    /// Model family, e.g. a vendor's line of models. What a verifier's
+    /// preference for another family compares.
     pub family: String,
     /// Version within the family.
     pub version: String,
+    /// The name it is known by across providers, where it has one.
+    pub provider_agnostic_name: Option<String>,
     /// Supported modalities.
     pub modalities: Vec<Modality>,
     /// Advertised context window in tokens.
     pub context_limit: u64,
     /// Advertised maximum output tokens.
     pub output_limit: u64,
-    /// How well the capability claims are established.
-    pub capability_claim_source: CapabilityClaimSource,
+    /// What it is claimed to do, each with its source.
+    pub capability_claims: Vec<CapabilityClaim>,
+    /// Its configured quality per workload class.
+    pub benchmark_scores: Vec<WorkloadScore>,
+    /// Whether it may be routed to.
+    pub lifecycle_status: ModelLifecycle,
+    /// The digest of the configuration that declared it, absent for one no
+    /// configuration file declared.
+    pub config_digest: Option<String>,
 }
 
 /// Where and how a model is served.
+///
+/// No `health`: health is a host's observation of its own calls, read by the
+/// router and recorded only as a change of state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DeploymentDescriptor {
-    /// Stable identity.
+    /// Stable identity, minted when its name is first recorded.
     pub id: DeploymentId,
+    /// Its configured name, unique within a host and its identity across
+    /// starts.
+    pub name: String,
     /// Which model this serves.
     pub model_id: ModelId,
-    /// Provider label. A protocol/family property, never a trust guarantee.
-    pub provider: String,
+    /// What its adapter speaks. A protocol property, never a trust guarantee.
+    pub provider: ProviderKind,
     /// Endpoint the adapter talks to.
     pub endpoint: String,
     /// Serving region, where it matters for data residency.
     pub region: Option<String>,
-    /// Which credentials may be used.
+    /// The stored binding its calls use; absent when it needs none.
+    pub credential_binding_id: Option<CredentialBindingId>,
+    /// Unset until credential pools are built.
     pub credential_pool_id: Option<CredentialPoolId>,
     /// Provider-specific service tier.
     pub service_tier: Option<String>,
+    /// A server's configured window, below its model's.
+    pub context_override: Option<u64>,
+    /// How many calls it takes at once.
+    pub slots: Option<u32>,
+    /// Whether plain HTTP to a private address is permitted.
+    pub local_network: bool,
+    /// Its prices, if configured.
+    pub pricing: Option<Pricing>,
     /// Policy labels used by privacy and residency rules.
-    pub policy_tags: Vec<String>,
-    /// How well the capability claims are established.
-    pub capability_claim_source: CapabilityClaimSource,
-    // Domain model also gives a deployment `pricing` and `health`. Health is
-    // continuously measured live state rather than a descriptor field, and
-    // pricing feeds a cost model that does not exist until routing does. Both
-    // arrive.
+    pub policy_tags: Vec<PolicyTag>,
+    /// The workload classes it may serve; empty means every agent workload
+    /// and no memory one.
+    pub workloads: Vec<WorkloadClass>,
+    /// Whether configuration still declares it.
+    pub status: DeploymentStatus,
+    /// The digest of the configuration that declared it, absent for one no
+    /// configuration file declared.
+    pub config_digest: Option<String>,
+}
+
+impl DeploymentDescriptor {
+    /// Whether it may serve `workload`: one naming none serves every agent
+    /// workload and no memory one, since serving memory is consent to send
+    /// memory content to it.
+    #[must_use]
+    pub fn serves(&self, workload: WorkloadClass) -> bool {
+        if self.workloads.is_empty() {
+            !matches!(
+                workload,
+                WorkloadClass::MemoryExtraction | WorkloadClass::MemoryConsolidation
+            )
+        } else {
+            self.workloads.contains(&workload)
+        }
+    }
 }
 
 /// A stable host-side reference to one credential or identity source.
@@ -264,7 +565,9 @@ pub enum CredentialStatus {
 /// A group of compatible credential bindings for a deployment.
 ///
 /// Rotation is attempted *within* an eligible pool before cross-provider
-/// fallback, where policy permits.
+/// fallback, where policy permits. Nothing builds or stores one yet: a
+/// deployment one binding, and leaves pools, and which side of a pool
+/// references the other, to the milestone that builds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CredentialPool {
@@ -276,8 +579,7 @@ pub struct CredentialPool {
     ///
     /// Order *is* the rotation policy at: rotation is attempted down this list
     /// before cross-provider fallback. Domain model a separate `rotation_policy`
-    /// and `quota_policy`; both wait on, where deployment health and quota
-    /// tracking give them something to consult.
+    /// and `quota_policy`; both wait with pools.
     pub binding_ids: Vec<CredentialBindingId>,
     /// Whether the pool may currently be used.
     pub status: CredentialStatus,
@@ -362,14 +664,11 @@ pub struct RouteDecision {
     pub exclusions: Vec<RouteExclusion>,
     /// The effort actually requested of the provider.
     pub reasoning_effort: ReasoningIntensity,
-    /// The stability lease this decision was taken under.
-    ///
-    /// `RouteLease` is what keeps a route from switching on a tiny score
-    /// difference. Nothing mints one until routing gains stickiness, so this is
-    /// `None` in every decision this build makes; it is carried because the
-    /// durable schema, and a column added later cannot be backfilled onto
-    /// decisions already audited.
+    /// The stability lease this decision was taken under ([`RouteLease`]).
     pub route_lease_id: Option<RouteLeaseId>,
+    /// The step fallback order it was made at; absent for a first decision.
+    #[serde(default)]
+    pub fallback_step: Option<FallbackStep>,
     /// The policy version in force when the decision was made.
     pub policy_version: String,
     /// When the decision was made.
@@ -476,7 +775,11 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
     /// Cost in micro-units of the accounting currency.
     pub cost_micros: Option<u64>,
-    /// Whether the provider reported these figures or the host estimated them.
+    /// Where `cost_micros` came from; present exactly when it is.
+    #[serde(default)]
+    pub cost_source: Option<CostSource>,
+    /// Whether the provider reported the token counts or the host estimated
+    /// them.
     pub provider_reported: bool,
 }
 
@@ -635,6 +938,11 @@ pub struct InferenceInvocation {
     /// The normalized error class the retried attempt ended with.
     #[serde(default)]
     pub retry_reason: Option<RetryReason>,
+    /// The normalized error class a `FAILED` attempt ended with, so the last
+    /// attempt of a chain, which no retry names, still says why. The classes
+    /// are [`RetryReason`]'s, which are.
+    #[serde(default)]
+    pub error_class: Option<RetryReason>,
 }
 
 /// The attempt index of an invocation that retries nothing.
@@ -695,6 +1003,91 @@ mod tests {
         assert!(ReasoningIntensity::Minimal < ReasoningIntensity::Low);
         assert!(ReasoningIntensity::High < ReasoningIntensity::Xhigh);
         assert!(ReasoningIntensity::Xhigh < ReasoningIntensity::Max);
+    }
+
+    fn deployment(workloads: Vec<WorkloadClass>) -> DeploymentDescriptor {
+        DeploymentDescriptor {
+            id: DeploymentId::generate(),
+            name: "d".into(),
+            model_id: ModelId::generate(),
+            provider: ProviderKind::Anthropic,
+            endpoint: "https://api.example".into(),
+            region: None,
+            credential_binding_id: None,
+            credential_pool_id: None,
+            service_tier: None,
+            context_override: None,
+            slots: None,
+            local_network: false,
+            pricing: None,
+            policy_tags: Vec::new(),
+            workloads,
+            status: DeploymentStatus::Available,
+            config_digest: None,
+        }
+    }
+
+    // Serving memory is consent to send memory content to a deployment, so only
+    // one that names a memory workload serves it.
+    #[test]
+    fn a_deployment_serves_memory_only_where_it_names_it() {
+        let any = deployment(Vec::new());
+        assert!(any.serves(WorkloadClass::AgentForeground));
+        assert!(any.serves(WorkloadClass::Verification));
+        assert!(!any.serves(WorkloadClass::MemoryExtraction));
+        assert!(!any.serves(WorkloadClass::MemoryConsolidation));
+        let curator = deployment(vec![WorkloadClass::MemoryExtraction]);
+        assert!(curator.serves(WorkloadClass::MemoryExtraction));
+        assert!(!curator.serves(WorkloadClass::MemoryConsolidation));
+        assert!(!curator.serves(WorkloadClass::AgentForeground));
+    }
+
+    // Where a deployment is reached is derived, never declared.
+    #[test]
+    fn location_tags_are_the_derived_three() {
+        let derived: Vec<PolicyTag> = [
+            PolicyTag::Local,
+            PolicyTag::Lan,
+            PolicyTag::Cloud,
+            PolicyTag::NoExternalRetention,
+            PolicyTag::TrainingOptout,
+            PolicyTag::RegionUs,
+            PolicyTag::RegionEu,
+        ]
+        .into_iter()
+        .filter(|t| t.is_location())
+        .collect();
+        assert_eq!(
+            derived,
+            [PolicyTag::Local, PolicyTag::Lan, PolicyTag::Cloud]
+        );
+    }
+
+    // The durable spelling is the vocabulary's; configuration and policy
+    // settings name a provider in lowercase.
+    #[test]
+    fn a_provider_kind_has_its_durable_and_its_configured_name() {
+        assert_eq!(
+            serde_json::to_value(ProviderKind::OpenaiCompatible).unwrap(),
+            serde_json::json!("OPENAI_COMPATIBLE")
+        );
+        assert_eq!(
+            ProviderKind::OpenaiCompatible.config_name(),
+            "openai_compatible"
+        );
+        assert_eq!(ProviderKind::Openai.config_name(), "openai");
+    }
+
+    // Every usage written before cost had a source still reads.
+    #[test]
+    fn a_usage_without_a_cost_source_reads_as_none() {
+        let old = serde_json::json!({
+            "input_tokens": 1, "output_tokens": 2, "reasoning_tokens": null,
+            "cached_input_tokens": null, "cache_write_tokens": null,
+            "cost_micros": null, "provider_reported": true
+        });
+        let usage: Usage = serde_json::from_value(old).unwrap();
+        assert_eq!(usage.cost_source, None);
     }
 
     #[test]

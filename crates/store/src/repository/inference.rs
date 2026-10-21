@@ -35,8 +35,8 @@ use oath_core::ids::{
     TurnId,
 };
 use oath_core::inference::{
-    FinishReason, InferenceInvocation, InvocationStatus, RouteDecision, StructuredOutputMechanism,
-    Usage,
+    FinishReason, InferenceInvocation, InvocationStatus, RetryReason, RouteDecision,
+    StructuredOutputMechanism, Usage,
 };
 
 use super::{
@@ -216,7 +216,7 @@ const ROUTE_ENTITY: &str = "route decision";
 const ROUTE_COLUMNS: &str = "id, inference_intent_id, selected_model_id, \
                              selected_deployment_id, selected_credential_binding_id, \
                              candidate_scores, exclusions, reasoning_effort, route_lease_id, \
-                             policy_version, created_at";
+                             policy_version, created_at, fallback_step";
 
 /// Insert a route decision.
 ///
@@ -232,8 +232,9 @@ pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> Store
         "INSERT INTO route_decisions (id, inference_intent_id, selected_model_id,
                                       selected_deployment_id, selected_credential_binding_id,
                                       candidate_scores, exclusions, reasoning_effort,
-                                      route_lease_id, policy_version, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                      route_lease_id, policy_version, created_at,
+                                      fallback_step)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             route.id.to_string(),
             route.inference_intent_id.to_string(),
@@ -249,6 +250,7 @@ pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> Store
             route.route_lease_id.map(|id| id.to_string()),
             route.policy_version.as_str(),
             route.created_at.to_rfc3339(),
+            route.fallback_step.map(|s| enum_to_sql(&s)).transpose()?,
         ],
     );
     match result {
@@ -314,6 +316,9 @@ fn route_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RouteDecision> {
         )?,
         policy_version: column::<String>(row, 9)?,
         created_at: timestamp_from_sql(ROUTE_TABLE, "created_at", &column::<String>(row, 10)?)?,
+        fallback_step: opt_text(row, 11)?
+            .map(|raw| enum_from_sql(ROUTE_TABLE, "fallback_step", &raw))
+            .transpose()?,
     })
 }
 
@@ -509,7 +514,8 @@ const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, st
                                   provider_request_id, provider_response_id, \
                                   provider_state_ref, structured_output_mechanism, \
                                   output_schema_artifact_ref, output_schema_digest, \
-                                  attempt_index, retry_of_invocation_id, retry_reason";
+                                  attempt_index, retry_of_invocation_id, retry_reason, \
+                                  error_class";
 
 /// Insert an invocation as it starts.
 ///
@@ -542,8 +548,10 @@ pub(crate) fn insert_invocation(
                                             provider_request_id, provider_response_id,
                                             provider_state_ref, structured_output_mechanism,
                                             output_schema_artifact_ref, output_schema_digest,
-                                            attempt_index, retry_of_invocation_id, retry_reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                                            attempt_index, retry_of_invocation_id, retry_reason,
+                                            error_class)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -565,6 +573,10 @@ pub(crate) fn insert_invocation(
             invocation.retry_of_invocation_id.map(|id| id.to_string()),
             invocation
                 .retry_reason
+                .map(|r| enum_to_sql(&r))
+                .transpose()?,
+            invocation
+                .error_class
                 .map(|r| enum_to_sql(&r))
                 .transpose()?,
         ],
@@ -592,6 +604,7 @@ pub(crate) fn insert_invocation(
 /// # Errors
 ///
 /// Returns [`crate::StoreError::NotFound`] if the invocation does not exist.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_invocation(
     tx: &Transaction<'_>,
     invocation_id: InvocationId,
@@ -600,11 +613,12 @@ pub(crate) fn complete_invocation(
     usage: Usage,
     finish_reason: Option<FinishReason>,
     structured_output_mechanism: Option<StructuredOutputMechanism>,
+    error_class: Option<RetryReason>,
 ) -> StoreResult<()> {
     let changed = tx.execute(
         "UPDATE inference_invocations
          SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4,
-             structured_output_mechanism = ?5
+             structured_output_mechanism = ?5, error_class = ?7
          WHERE id = ?6",
         params![
             enum_to_sql(&status)?,
@@ -615,6 +629,7 @@ pub(crate) fn complete_invocation(
                 .map(|m| enum_to_sql(&m))
                 .transpose()?,
             invocation_id.to_string(),
+            error_class.map(|r| enum_to_sql(&r)).transpose()?,
         ],
     )?;
     if changed == 0 {
@@ -690,6 +705,9 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
             .transpose()?,
         retry_reason: opt_text(row, 16)?
             .map(|raw| enum_from_sql(INVOCATION_TABLE, "retry_reason", &raw))
+            .transpose()?,
+        error_class: opt_text(row, 17)?
+            .map(|raw| enum_from_sql(INVOCATION_TABLE, "error_class", &raw))
             .transpose()?,
     })
 }

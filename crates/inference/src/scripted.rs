@@ -419,6 +419,10 @@ impl ProviderAdapter for ScriptedModel {
         &self.name
     }
 
+    fn provider_kind(&self) -> oath_core::inference::ProviderKind {
+        oath_core::inference::ProviderKind::Scripted
+    }
+
     fn constraints(&self) -> ModelConstraints {
         self.constraints.clone()
     }

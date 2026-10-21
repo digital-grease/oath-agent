@@ -1717,6 +1717,7 @@ mod tests {
             created_at: Timestamp::UNIX_EPOCH,
             updated_at: Timestamp::UNIX_EPOCH,
             version: 7,
+            route_pin: None,
         }
     }
 

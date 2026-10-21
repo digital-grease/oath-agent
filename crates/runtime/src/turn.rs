@@ -1601,6 +1601,7 @@ impl TurnRunner<'_> {
                             attempt_index,
                             retry_of_invocation_id,
                             retry_reason,
+                            error_class: None,
                         },
                     ))],
                 )?
@@ -3122,6 +3123,7 @@ impl TurnRunner<'_> {
                     usage,
                     finish_reason,
                     structured_output_mechanism,
+                    error_class: None,
                 }],
             )?
             .id;
@@ -4181,6 +4183,7 @@ impl InvocationCompletion {
                 cache_write_tokens: None,
                 cost_micros: None,
                 provider_reported: false,
+                cost_source: None,
             },
             finish_reason: None,
             structured_output_mechanism: None,
@@ -4221,6 +4224,7 @@ impl InvocationCompletion {
                 cache_write_tokens: None,
                 cost_micros: None,
                 provider_reported: false,
+                cost_source: None,
             },
             finish_reason: None,
             structured_output_mechanism: None,

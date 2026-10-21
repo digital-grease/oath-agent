@@ -354,6 +354,7 @@ fn a_kernel_is_restored_once_and_only_from_its_own_sessions_save() {
                 created_at: now,
                 updated_at: now,
                 version: 1,
+                route_pin: None,
             },
         ))],
     )

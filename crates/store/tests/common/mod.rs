@@ -102,6 +102,7 @@ impl Harness {
             created_at: now,
             updated_at: now,
             version: 1,
+            route_pin: None,
         };
         let task = Task {
             capability_request: Vec::new(),

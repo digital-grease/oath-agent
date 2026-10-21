@@ -35,9 +35,7 @@ use oath_core::ids::{
     AgentId, AgentProfileId, EventId, IdSource, OperationId, PrincipalId, SessionId, TaskId,
     WorkspaceId,
 };
-use oath_core::inference::{
-    CapabilityClaimSource, DeploymentDescriptor, InferenceRequirements, ModelDescriptor,
-};
+use oath_core::inference::{DeploymentDescriptor, InferenceRequirements, ModelDescriptor};
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
@@ -3571,6 +3569,7 @@ impl InProcessSessionRuntime {
             created_at: now,
             updated_at: now,
             version: 1,
+            route_pin: None,
         };
         // The root's budget: the per-turn limits this host configures and the
         // bounds on its children. Its instance and its task name the same
@@ -3781,25 +3780,38 @@ pub(crate) fn build_registry(
             Ok(ModelRegistry::new(vec![RegisteredDeployment::new(
                 ModelDescriptor {
                     id: model_id,
+                    name: "scripted".to_owned(),
                     family: "scripted".to_owned(),
                     version: "1".to_owned(),
+                    provider_agnostic_name: None,
                     modalities: constraints.supported_modalities.clone(),
                     context_limit: constraints.context_limit,
                     output_limit: constraints.output_limit,
                     // A claim is DECLARED until the provider contract suite
                     // proves it. Nothing has been verified here.
-                    capability_claim_source: CapabilityClaimSource::Declared,
+                    capability_claims: Vec::new(),
+                    benchmark_scores: Vec::new(),
+                    lifecycle_status: oath_core::inference::ModelLifecycle::Active,
+                    config_digest: None,
                 },
                 DeploymentDescriptor {
                     id: ids.next(),
+                    name: "scripted".to_owned(),
                     model_id,
-                    provider: "scripted".to_owned(),
+                    provider: oath_core::inference::ProviderKind::Scripted,
                     endpoint: "in-process".to_owned(),
                     region: None,
                     credential_pool_id: None,
                     service_tier: None,
                     policy_tags: Vec::new(),
-                    capability_claim_source: CapabilityClaimSource::Declared,
+                    credential_binding_id: None,
+                    context_override: None,
+                    slots: None,
+                    local_network: false,
+                    pricing: None,
+                    workloads: Vec::new(),
+                    status: oath_core::inference::DeploymentStatus::Available,
+                    config_digest: None,
                 },
                 adapter,
             )]))
@@ -3837,25 +3849,38 @@ fn live_deployment(
     RegisteredDeployment::new(
         ModelDescriptor {
             id: model_id,
+            name: model.to_owned(),
             family: adapter.name().to_owned(),
             version: model.to_owned(),
+            provider_agnostic_name: None,
             modalities: constraints.supported_modalities.clone(),
             context_limit: constraints.context_limit,
             output_limit: constraints.output_limit,
             // The operator's declaration, until the provider contract suite
             // proves it.
-            capability_claim_source: CapabilityClaimSource::Declared,
+            capability_claims: Vec::new(),
+            benchmark_scores: Vec::new(),
+            lifecycle_status: oath_core::inference::ModelLifecycle::Active,
+            config_digest: None,
         },
         DeploymentDescriptor {
             id: ids.next(),
+            name: adapter.name().to_owned(),
             model_id,
-            provider: adapter.name().to_owned(),
+            provider: adapter.provider_kind(),
             endpoint: endpoint.to_owned(),
             region: None,
             credential_pool_id: None,
             service_tier: None,
             policy_tags: Vec::new(),
-            capability_claim_source: CapabilityClaimSource::Declared,
+            credential_binding_id: None,
+            context_override: None,
+            slots: None,
+            local_network: false,
+            pricing: None,
+            workloads: Vec::new(),
+            status: oath_core::inference::DeploymentStatus::Available,
+            config_digest: None,
         },
         adapter,
     )

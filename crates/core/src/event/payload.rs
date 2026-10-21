@@ -598,6 +598,100 @@ pub struct CredentialBindingRevoked {
     pub name: String,
 }
 
+/// A model declared in configuration was recorded, or what changed in it. On
+/// the system stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceModelRecorded {
+    /// The model as recorded, its claims recorded beside it.
+    pub model: crate::inference::ModelDescriptor,
+}
+
+/// A deployment declared in configuration was recorded, or what changed in
+/// it, a price among them. On the system stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceDeploymentRecorded {
+    /// The deployment as recorded.
+    pub deployment: crate::inference::DeploymentDescriptor,
+}
+
+/// A recorded deployment is no longer declared. On the system stream; it is
+/// kept, so what used it stays explicable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceDeploymentUnavailable {
+    /// The deployment.
+    pub deployment_id: crate::ids::DeploymentId,
+    /// Its name.
+    pub name: String,
+}
+
+/// A capability claim was recorded: an operator's declaration, a probe's
+/// finding, or a contract suite's pass. On the system stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceCapabilityRecorded {
+    /// The claim.
+    pub claim: crate::inference::CapabilityClaim,
+}
+
+/// A deployment's health, as this host observes it, changed state. On the
+/// system stream. Only changes are recorded; the observations behind them stay
+/// in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct DeploymentHealthChanged {
+    /// The deployment.
+    pub deployment_id: crate::ids::DeploymentId,
+    /// The state it left.
+    pub from: crate::inference::HealthState,
+    /// The state it entered.
+    pub to: crate::inference::HealthState,
+    /// The error class of the call that moved it, if a failure did.
+    pub error_class: Option<crate::inference::RetryReason>,
+}
+
+/// A route lease began. On the session's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteLeaseStarted {
+    /// The lease.
+    pub lease: crate::inference::RouteLease,
+}
+
+/// A route lease ended. On the session's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RouteLeaseEnded {
+    /// The lease.
+    pub lease_id: crate::ids::RouteLeaseId,
+    /// Why.
+    pub reason: crate::inference::LeaseEndReason,
+}
+
+/// A person pinned a session's routing. On the session's stream, attributed to
+/// the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionRoutePinned {
+    /// The session.
+    pub session_id: SessionId,
+    /// The pin.
+    pub pin: crate::session::RoutePin,
+}
+
+/// A person removed a session's pin. On the session's stream, attributed to the
+/// person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionRouteUnpinned {
+    /// The session.
+    pub session_id: SessionId,
+    /// Who removed it.
+    pub unpinned_by: PrincipalId,
+}
+
 /// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
 /// in place of the history it paged out.
 ///
@@ -1967,6 +2061,33 @@ pub enum DomainEvent {
     /// See [`CredentialBindingRevoked`].
     #[serde(rename = "credential.binding.revoked")]
     CredentialBindingRevoked(CredentialBindingRevoked),
+    /// See [`InferenceModelRecorded`].
+    #[serde(rename = "inference.model.recorded")]
+    InferenceModelRecorded(InferenceModelRecorded),
+    /// See [`InferenceDeploymentRecorded`].
+    #[serde(rename = "inference.deployment.recorded")]
+    InferenceDeploymentRecorded(InferenceDeploymentRecorded),
+    /// See [`InferenceDeploymentUnavailable`].
+    #[serde(rename = "inference.deployment.unavailable")]
+    InferenceDeploymentUnavailable(InferenceDeploymentUnavailable),
+    /// See [`InferenceCapabilityRecorded`].
+    #[serde(rename = "inference.capability.recorded")]
+    InferenceCapabilityRecorded(InferenceCapabilityRecorded),
+    /// See [`DeploymentHealthChanged`].
+    #[serde(rename = "inference.deployment.health.changed")]
+    DeploymentHealthChanged(DeploymentHealthChanged),
+    /// See [`RouteLeaseStarted`].
+    #[serde(rename = "inference.route.lease.started")]
+    RouteLeaseStarted(RouteLeaseStarted),
+    /// See [`RouteLeaseEnded`].
+    #[serde(rename = "inference.route.lease.ended")]
+    RouteLeaseEnded(RouteLeaseEnded),
+    /// See [`SessionRoutePinned`].
+    #[serde(rename = "session.route.pinned")]
+    SessionRoutePinned(SessionRoutePinned),
+    /// See [`SessionRouteUnpinned`].
+    #[serde(rename = "session.route.unpinned")]
+    SessionRouteUnpinned(SessionRouteUnpinned),
 }
 
 impl DomainEvent {
@@ -2077,6 +2198,15 @@ impl DomainEvent {
             Self::IntegrationCatalogUpdated(_) => "integration.catalog.updated",
             Self::CredentialBindingRecorded(_) => "credential.binding.recorded",
             Self::CredentialBindingRevoked(_) => "credential.binding.revoked",
+            Self::InferenceModelRecorded(_) => "inference.model.recorded",
+            Self::InferenceDeploymentRecorded(_) => "inference.deployment.recorded",
+            Self::InferenceDeploymentUnavailable(_) => "inference.deployment.unavailable",
+            Self::InferenceCapabilityRecorded(_) => "inference.capability.recorded",
+            Self::DeploymentHealthChanged(_) => "inference.deployment.health.changed",
+            Self::RouteLeaseStarted(_) => "inference.route.lease.started",
+            Self::RouteLeaseEnded(_) => "inference.route.lease.ended",
+            Self::SessionRoutePinned(_) => "session.route.pinned",
+            Self::SessionRouteUnpinned(_) => "session.route.unpinned",
         }
     }
 
@@ -2735,7 +2865,103 @@ mod tests {
                 binding_id: crate::ids::CredentialBindingId::generate(),
                 name: "github".into(),
             }),
+            DomainEvent::InferenceModelRecorded(InferenceModelRecorded { model: model() }),
+            DomainEvent::InferenceDeploymentRecorded(InferenceDeploymentRecorded {
+                deployment: deployment(),
+            }),
+            DomainEvent::InferenceDeploymentUnavailable(InferenceDeploymentUnavailable {
+                deployment_id: crate::ids::DeploymentId::generate(),
+                name: "primary".into(),
+            }),
+            DomainEvent::InferenceCapabilityRecorded(InferenceCapabilityRecorded {
+                claim: crate::inference::CapabilityClaim {
+                    subject: crate::inference::ClaimSubject::Deployment {
+                        deployment_id: crate::ids::DeploymentId::generate(),
+                    },
+                    capability: "tools".into(),
+                    value: serde_json::Value::Bool(true),
+                    source: crate::inference::CapabilityClaimSource::Discovered,
+                    observed_at: Timestamp::UNIX_EPOCH,
+                    test_version: None,
+                },
+            }),
+            DomainEvent::DeploymentHealthChanged(DeploymentHealthChanged {
+                deployment_id: crate::ids::DeploymentId::generate(),
+                from: crate::inference::HealthState::Healthy,
+                to: crate::inference::HealthState::Cooldown,
+                error_class: Some(crate::inference::RetryReason::RateLimit),
+            }),
+            DomainEvent::RouteLeaseStarted(RouteLeaseStarted {
+                lease: crate::inference::RouteLease {
+                    id: crate::ids::RouteLeaseId::generate(),
+                    session_id: SessionId::generate(),
+                    agent_id: Some(AgentId::generate()),
+                    task_id: Some(crate::ids::TaskId::generate()),
+                    workload_class: crate::inference::WorkloadClass::AgentForeground,
+                    model_id: crate::ids::ModelId::generate(),
+                    deployment_id: crate::ids::DeploymentId::generate(),
+                    started_at: Timestamp::UNIX_EPOCH,
+                    ended_at: None,
+                    end_reason: None,
+                },
+            }),
+            DomainEvent::RouteLeaseEnded(RouteLeaseEnded {
+                lease_id: crate::ids::RouteLeaseId::generate(),
+                reason: crate::inference::LeaseEndReason::TaskEnded,
+            }),
+            DomainEvent::SessionRoutePinned(SessionRoutePinned {
+                session_id: SessionId::generate(),
+                pin: crate::session::RoutePin {
+                    kind: crate::session::RoutePinKind::Provider,
+                    target: "openai".into(),
+                    principal_id: crate::principal::LOCAL_USER,
+                    set_at: Timestamp::UNIX_EPOCH,
+                },
+            }),
+            DomainEvent::SessionRouteUnpinned(SessionRouteUnpinned {
+                session_id: SessionId::generate(),
+                unpinned_by: crate::principal::LOCAL_USER,
+            }),
         ]
+    }
+
+    fn model() -> crate::inference::ModelDescriptor {
+        crate::inference::ModelDescriptor {
+            id: crate::ids::ModelId::generate(),
+            name: "frontier".into(),
+            family: "claude".into(),
+            version: "1".into(),
+            provider_agnostic_name: None,
+            modalities: vec![crate::inference::Modality::Text],
+            context_limit: 200_000,
+            output_limit: 8_192,
+            capability_claims: Vec::new(),
+            benchmark_scores: Vec::new(),
+            lifecycle_status: crate::inference::ModelLifecycle::Active,
+            config_digest: None,
+        }
+    }
+
+    fn deployment() -> crate::inference::DeploymentDescriptor {
+        crate::inference::DeploymentDescriptor {
+            id: crate::ids::DeploymentId::generate(),
+            name: "primary".into(),
+            model_id: crate::ids::ModelId::generate(),
+            provider: crate::inference::ProviderKind::Anthropic,
+            endpoint: "https://api.example".into(),
+            region: None,
+            credential_binding_id: None,
+            credential_pool_id: None,
+            service_tier: None,
+            context_override: None,
+            slots: None,
+            local_network: false,
+            pricing: None,
+            policy_tags: vec![crate::inference::PolicyTag::Cloud],
+            workloads: Vec::new(),
+            status: crate::inference::DeploymentStatus::Available,
+            config_digest: None,
+        }
     }
 
     fn identity() -> crate::extension::ExtensionIdentity {
@@ -2869,11 +3095,20 @@ mod tests {
                 DomainEvent::IntegrationCatalogUpdated(_) => 88,
                 DomainEvent::CredentialBindingRecorded(_) => 89,
                 DomainEvent::CredentialBindingRevoked(_) => 90,
+                DomainEvent::InferenceModelRecorded(_) => 91,
+                DomainEvent::InferenceDeploymentRecorded(_) => 92,
+                DomainEvent::InferenceDeploymentUnavailable(_) => 93,
+                DomainEvent::InferenceCapabilityRecorded(_) => 94,
+                DomainEvent::DeploymentHealthChanged(_) => 95,
+                DomainEvent::RouteLeaseStarted(_) => 96,
+                DomainEvent::RouteLeaseEnded(_) => 97,
+                DomainEvent::SessionRoutePinned(_) => 98,
+                DomainEvent::SessionRouteUnpinned(_) => 99,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 91);
+        assert_eq!(listed.len(), 100);
     }
 
     #[test]
@@ -2922,8 +3157,9 @@ mod tests {
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
         // kernel rows, the twenty-one memory and session-close rows context
         // checkpoint, nine child-agent rows, verdict and two message rows, six
-        // extension rows and two credential-binding rows.
-        assert_eq!(all_variants().len(), 91);
+        // extension rows and two credential-binding rows, seven routing rows
+        // and two pin rows.
+        assert_eq!(all_variants().len(), 100);
     }
 
     #[test]
@@ -2988,9 +3224,16 @@ mod tests {
                 "extension.disabled",
                 "extension.enabled",
                 "extension.installed",
+                "inference.capability.recorded",
+                "inference.deployment.health.changed",
+                "inference.deployment.recorded",
+                "inference.deployment.unavailable",
                 "inference.invocation.completed",
                 "inference.invocation.started",
+                "inference.model.recorded",
                 "inference.output.rejected",
+                "inference.route.lease.ended",
+                "inference.route.lease.started",
                 "inference.route.selected",
                 "integration.catalog.updated",
                 "kernel.ended",
@@ -3029,6 +3272,8 @@ mod tests {
                 "session.assistant_message.completed",
                 "session.closed",
                 "session.created",
+                "session.route.pinned",
+                "session.route.unpinned",
                 "session.user_message.received",
                 "skill.activated",
                 "skill.reference.loaded",

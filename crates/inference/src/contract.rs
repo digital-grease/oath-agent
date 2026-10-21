@@ -260,6 +260,11 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// A stable name for this adapter, recorded on route decisions.
     fn name(&self) -> &str;
 
+    /// The provider kind it speaks, which policy settings name. Declared by the
+    /// adapter rather than read from its name, so an adapter cannot fall
+    /// outside the policy that names its kind.
+    fn provider_kind(&self) -> oath_core::inference::ProviderKind;
+
     /// What the model behind this adapter can do.
     fn constraints(&self) -> ModelConstraints;
 

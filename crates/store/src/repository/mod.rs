@@ -20,6 +20,7 @@ pub mod agent;
 pub mod agent_message;
 pub mod approval;
 pub mod budget;
+pub mod catalog;
 pub mod changeset;
 pub mod constraint;
 pub mod context;

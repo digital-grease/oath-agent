@@ -429,6 +429,7 @@ impl ModelCurator {
                         attempt_index: first,
                         retry_of_invocation_id: None,
                         retry_reason: None,
+                        error_class: None,
                     },
                 ))],
             )
@@ -494,6 +495,7 @@ impl ModelCurator {
                 usage,
                 finish_reason: Some(finish_reason),
                 structured_output_mechanism: None,
+                error_class: None,
             }],
         )
         .map_err(failed)?;

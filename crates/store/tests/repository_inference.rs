@@ -103,6 +103,7 @@ fn a_route(h: &Harness) -> RouteDecision {
         route_lease_id: None,
         policy_version: "routing/2026-02-01".into(),
         created_at: h.now(),
+        fallback_step: None,
     }
 }
 
@@ -197,6 +198,7 @@ fn an_invocation(
         attempt_index: 1,
         retry_of_invocation_id: None,
         retry_reason: None,
+        error_class: None,
     }
 }
 
@@ -336,6 +338,7 @@ fn commit_completion(
             usage: Usage::default(),
             finish_reason: Some(finish_reason),
             structured_output_mechanism: None,
+            error_class: None,
         }],
     )
 }
@@ -866,6 +869,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
         cache_write_tokens: None,
         cost_micros: Some(4_200),
         provider_reported: true,
+        cost_source: None,
     };
     h.writer
         .commit(
@@ -889,6 +893,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                 usage,
                 finish_reason: Some(FinishReason::ToolCall),
                 structured_output_mechanism: None,
+                error_class: None,
             }],
         )
         .expect("commit the completion");
@@ -1263,6 +1268,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                 usage: Usage::default(),
                 finish_reason: Some(FinishReason::Stop),
                 structured_output_mechanism: None,
+                error_class: None,
             }],
         )
         .expect_err("there is nothing to complete");
@@ -1660,4 +1666,126 @@ fn purging_an_output_schema_leaves_the_invocation_and_its_reference_intact() {
         catalog.forget(schema.id),
         Err(oath_store::StoreError::InvalidTransition { .. })
     ));
+}
+
+/// Close one invocation `status`, its last error `error_class`.
+fn commit_closing(
+    h: &Harness,
+    b: &Bootstrap,
+    invocation_id: InvocationId,
+    status: InvocationStatus,
+    usage: Usage,
+    error_class: Option<oath_core::inference::RetryReason>,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::inference(invocation_id),
+            h.now(),
+            DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                invocation_id,
+                finish_reason: FinishReason::Error,
+                usage,
+                structured_output_mechanism: None,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::CompleteInferenceInvocation {
+            invocation_id,
+            status,
+            usage,
+            finish_reason: Some(FinishReason::Error),
+            structured_output_mechanism: None,
+            error_class,
+        }],
+    )
+}
+
+// The last attempt of a chain, which no retry names, still records why it
+// failed, and only a failed attempt carries an error class.
+#[test]
+fn a_failed_attempt_records_its_error_class_and_no_other_attempt_carries_one() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let failed = commit_pass(&h, &b, common::turn_id(&h.world), None);
+    commit_closing(
+        &h,
+        &b,
+        failed.invocation.id,
+        InvocationStatus::Failed,
+        Usage::default(),
+        Some(oath_core::inference::RetryReason::Overloaded),
+    )
+    .unwrap();
+    let stored = inference::get_invocation(&h.db.reader().unwrap(), failed.invocation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.error_class,
+        Some(oath_core::inference::RetryReason::Overloaded)
+    );
+
+    let completed = commit_pass(&h, &b, common::turn_id(&h.world), None);
+    assert!(
+        commit_closing(
+            &h,
+            &b,
+            completed.invocation.id,
+            InvocationStatus::Completed,
+            Usage::default(),
+            Some(oath_core::inference::RetryReason::Overloaded),
+        )
+        .is_err(),
+        "a completed attempt has no error class"
+    );
+}
+
+// A cost the host computed from a configured price says so, beside token counts
+// the provider reported.
+#[test]
+fn a_computed_cost_keeps_its_source_beside_reported_tokens() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let pass = commit_pass(&h, &b, common::turn_id(&h.world), None);
+    let usage = Usage {
+        input_tokens: 1_000,
+        output_tokens: 200,
+        reasoning_tokens: None,
+        cached_input_tokens: None,
+        cache_write_tokens: None,
+        cost_micros: Some(6_000),
+        cost_source: Some(oath_core::inference::CostSource::Price),
+        provider_reported: true,
+    };
+    commit_closing(
+        &h,
+        &b,
+        pass.invocation.id,
+        InvocationStatus::Failed,
+        usage,
+        Some(oath_core::inference::RetryReason::Timeout),
+    )
+    .unwrap();
+    let stored = inference::get_invocation(&h.db.reader().unwrap(), pass.invocation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.usage, usage);
+}
+
+// A decision after a failure records the step order it was made at.
+#[test]
+fn a_fallback_decision_keeps_the_step_it_was_made_at() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut route = a_route(&h);
+    route.fallback_step = Some(oath_core::inference::FallbackStep::SameModelProvider);
+    commit_route(&h, &b, common::turn_id(&h.world), &route).unwrap();
+    assert_eq!(
+        inference::get_route(&h.db.reader().unwrap(), route.id)
+            .unwrap()
+            .unwrap(),
+        route
+    );
 }

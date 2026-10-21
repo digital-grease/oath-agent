@@ -81,8 +81,37 @@ pub struct Session {
     pub created_at: Timestamp,
     /// When the session record last changed.
     pub updated_at: Timestamp,
+    /// A person's pin of the session's routing, if any.
+    pub route_pin: Option<RoutePin>,
     /// Optimistic concurrency version.
     pub version: u64,
+}
+
+/// What a pin holds a session's routing. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RoutePinKind {
+    /// One model, by its configured name.
+    Model,
+    /// One provider kind.
+    Provider,
+}
+
+/// A person's pin of a session's routing: a hard constraint on every route the
+/// session's agents take, fallback included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RoutePin {
+    /// A model or a provider.
+    pub kind: RoutePinKind,
+    /// The model's configured name, or the provider kind's configuration
+    /// name.
+    pub target: String,
+    /// Who set it.
+    pub principal_id: PrincipalId,
+    /// When.
+    pub set_at: Timestamp,
 }
 
 /// Lifecycle of a turn.

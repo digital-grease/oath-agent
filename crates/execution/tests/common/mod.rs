@@ -187,6 +187,7 @@ impl World {
                 created_at: now,
                 updated_at: now,
                 version: 1,
+                route_pin: None,
             })),
             StateMutation::InsertTask(Box::new(Task {
                 capability_request: Vec::new(),

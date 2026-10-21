@@ -39,9 +39,11 @@ pub use payload::{
     WorkspaceTrustRevoked,
 };
 pub use payload::{
-    CredentialBindingRecorded, CredentialBindingRevoked, DisableCause, ExtensionDisabled,
-    ExtensionEnabled, ExtensionInstalled, InstallCause, IntegrationCatalogUpdated, SkillActivated,
-    SkillReferenceLoaded,
+    CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,
+    ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, InferenceCapabilityRecorded,
+    InferenceDeploymentRecorded, InferenceDeploymentUnavailable, InferenceModelRecorded,
+    InstallCause, IntegrationCatalogUpdated, RouteLeaseEnded, RouteLeaseStarted,
+    SessionRoutePinned, SessionRouteUnpinned, SkillActivated, SkillReferenceLoaded,
 };
 pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,

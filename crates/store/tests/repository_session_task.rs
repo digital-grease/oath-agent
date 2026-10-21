@@ -66,6 +66,7 @@ fn plain_session(h: &Harness, principal_id: PrincipalId) -> Session {
         created_at: now,
         updated_at: now,
         version: 1,
+        route_pin: None,
     }
 }
 
@@ -402,6 +403,7 @@ fn a_session_round_trips_every_field() {
         created_at,
         updated_at,
         version: 7,
+        route_pin: None,
     };
     insert_session(&h, &session).expect("insert session");
 

@@ -285,6 +285,7 @@ impl Router {
             route_lease_id: None,
             policy_version: POLICY_VERSION.to_owned(),
             created_at: now,
+            fallback_step: None,
         })
     }
 }
@@ -417,8 +418,7 @@ mod tests {
         AgentId, ContextDemandId, DeploymentId, InferenceIntentId, ModelId, SessionId, TurnId,
     };
     use oath_core::inference::{
-        CapabilityClaimSource, DeploymentDescriptor, InferenceRequirements, Modality,
-        ModelDescriptor, WorkloadClass,
+        DeploymentDescriptor, InferenceRequirements, Modality, ModelDescriptor, WorkloadClass,
     };
     use std::sync::Arc;
 
@@ -427,23 +427,36 @@ mod tests {
         RegisteredDeployment::new(
             ModelDescriptor {
                 id: model_id,
+                name: "scripted".into(),
                 family: "scripted".into(),
                 version: "1".into(),
+                provider_agnostic_name: None,
                 modalities: constraints.supported_modalities.clone(),
                 context_limit: constraints.context_limit,
                 output_limit: constraints.output_limit,
-                capability_claim_source: CapabilityClaimSource::Declared,
+                capability_claims: Vec::new(),
+                benchmark_scores: Vec::new(),
+                lifecycle_status: oath_core::inference::ModelLifecycle::Active,
+                config_digest: None,
             },
             DeploymentDescriptor {
                 id: DeploymentId::generate(),
+                name: "scripted".into(),
                 model_id,
-                provider: "scripted".into(),
+                provider: oath_core::inference::ProviderKind::Scripted,
                 endpoint: "in-process".into(),
                 region: None,
                 credential_pool_id: None,
                 service_tier: None,
                 policy_tags: Vec::new(),
-                capability_claim_source: CapabilityClaimSource::Declared,
+                credential_binding_id: None,
+                context_override: None,
+                slots: None,
+                local_network: false,
+                pricing: None,
+                workloads: Vec::new(),
+                status: oath_core::inference::DeploymentStatus::Available,
+                config_digest: None,
             },
             Arc::new(ScriptedModel::new(Vec::new()).with_constraints(constraints)),
         )

@@ -14,8 +14,8 @@ use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnSta
 
 use super::{
     VersionedTable, apply_versioned_update, classify_insert_error, column, enum_from_sql,
-    enum_to_sql, id_from_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql,
-    timestamp_from_sql, u64_from_sql, u64_to_sql,
+    enum_to_sql, id_from_sql, json_from_sql, json_to_sql, opt_id_from_sql, opt_text,
+    opt_timestamp_from_sql, timestamp_from_sql, u64_from_sql, u64_to_sql,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -24,7 +24,7 @@ const ENTITY: &str = "session";
 
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
                        parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
-                       active_worker_id, created_at, updated_at, version";
+                       active_worker_id, created_at, updated_at, version, route_pin";
 
 /// Insert a new session.
 ///
@@ -37,8 +37,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
                                parent_session_id, fork_event_id, fork_global_seq,
                                current_task_id, active_worker_id, created_at, updated_at,
-                               version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                               version, route_pin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -56,6 +56,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
             session.created_at.to_rfc3339(),
             session.updated_at.to_rfc3339(),
             u64_to_sql(TABLE, "version", session.version)?,
+            session
+                .route_pin
+                .as_ref()
+                .map(|pin| json_to_sql(TABLE, "route_pin", pin))
+                .transpose()?,
         ],
     );
     match result {
@@ -165,6 +170,41 @@ pub(crate) fn set_current_task(
             u64_to_sql(TABLE, "version", expected_version)?
         ],
     )
+}
+
+/// Set or clear a person's pin of a session's routing. Commits with
+/// `session.route.pinned` or `session.route.unpinned`.
+///
+/// A person's act, taken whenever they take it, so it is not versioned
+/// against the runtime's own updates of the session, which it does not
+/// touch.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] for an unknown session.
+pub(crate) fn set_route_pin(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    pin: Option<&oath_core::session::RoutePin>,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE sessions SET route_pin = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            pin.map(|p| json_to_sql(TABLE, "route_pin", p))
+                .transpose()?,
+            now.to_rfc3339(),
+            session_id.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: session_id.to_string(),
+        })
+    }
 }
 
 /// Read one session.
@@ -291,6 +331,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 10)?)?,
         updated_at: timestamp_from_sql(TABLE, "updated_at", &column::<String>(row, 11)?)?,
         version: u64_from_sql(TABLE, "version", column::<i64>(row, 12)?)?,
+        route_pin: opt_text(row, 13)?
+            .map(|raw| json_from_sql(TABLE, "route_pin", &raw))
+            .transpose()?,
     })
 }
 

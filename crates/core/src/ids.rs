@@ -399,10 +399,10 @@ define_id!(
 define_id!(
     /// A routing stability lease.
     ///
-    /// A `RouteLease` is what stops a route switching on a tiny score difference.
-    /// Nothing mints one until routing gains stickiness; the identity exists now because
-    /// `RouteDecision.route_lease_id` is durable schema and an audited decision cannot
-    /// gain the reference afterwards.
+    /// A `RouteLease` is what stops a route switching on a tiny score difference:
+    /// an agent's for its task, and the curator's for a pass. The identity
+    /// predates the record because `RouteDecision.route_lease_id` is durable
+    /// schema, and an audited decision cannot gain the reference afterwards.
     RouteLeaseId => "lease"
 );
 define_id!(

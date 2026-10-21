@@ -283,6 +283,37 @@ pub enum StateMutation {
         /// How it produced a structured value, when it produced one. Known only
         /// once the answer is in.
         structured_output_mechanism: Option<oath_core::inference::StructuredOutputMechanism>,
+        /// The class a `FAILED` attempt ended.
+        error_class: Option<oath_core::inference::RetryReason>,
+    },
+    /// Record a model as declared. Commits with `inference.model.recorded`.
+    RecordModel(Box<oath_core::inference::ModelDescriptor>),
+    /// Record a deployment as declared. Commits with
+    /// `inference.deployment.recorded`.
+    RecordDeployment(Box<oath_core::inference::DeploymentDescriptor>),
+    /// Mark a deployment no longer declared `UNAVAILABLE`. Commits with
+    /// `inference.deployment.unavailable`.
+    MarkDeploymentUnavailable(oath_core::ids::DeploymentId),
+    /// Record a capability claim. Commits with
+    /// `inference.capability.recorded`.
+    RecordCapabilityClaim(Box<oath_core::inference::CapabilityClaim>),
+    /// Record a lease as it begins. Commits with
+    /// `inference.route.lease.started`.
+    StartRouteLease(Box<oath_core::inference::RouteLease>),
+    /// End an open lease. Commits with `inference.route.lease.ended`.
+    EndRouteLease {
+        /// The lease.
+        lease_id: oath_core::ids::RouteLeaseId,
+        /// Why.
+        reason: oath_core::inference::LeaseEndReason,
+    },
+    /// Set or clear a session's pin. Commits with `session.route.pinned` or
+    /// `session.route.unpinned`.
+    SetSessionRoutePin {
+        /// The session.
+        session_id: oath_core::ids::SessionId,
+        /// The pin, or none.
+        pin: Option<Box<oath_core::session::RoutePin>>,
     },
     /// Record a grant the host minted.
     ///
@@ -902,9 +933,9 @@ fn apply_mutation(
     now: Timestamp,
 ) -> StoreResult<()> {
     use repository::{
-        agent, agent_message, approval, budget, changeset, constraint, context, credential,
-        extension, grant, inference, kernel, memory, operation, policy, principal, process,
-        projection, sandbox, session, task, trust, working_memory, workspace,
+        agent, agent_message, approval, budget, catalog, changeset, constraint, context,
+        credential, extension, grant, inference, kernel, memory, operation, policy, principal,
+        process, projection, sandbox, session, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1212,6 +1243,7 @@ fn apply_mutation(
             usage,
             finish_reason,
             structured_output_mechanism,
+            error_class,
         } => {
             inference::complete_invocation(
                 tx,
@@ -1221,7 +1253,19 @@ fn apply_mutation(
                 *usage,
                 *finish_reason,
                 *structured_output_mechanism,
+                *error_class,
             )?;
+        }
+        StateMutation::RecordModel(m) => catalog::record_model(tx, m)?,
+        StateMutation::RecordDeployment(d) => catalog::record_deployment(tx, d)?,
+        StateMutation::MarkDeploymentUnavailable(id) => catalog::mark_unavailable(tx, *id)?,
+        StateMutation::RecordCapabilityClaim(c) => catalog::record_claim(tx, c)?,
+        StateMutation::StartRouteLease(l) => catalog::start_lease(tx, l)?,
+        StateMutation::EndRouteLease { lease_id, reason } => {
+            catalog::end_lease(tx, *lease_id, now, *reason)?;
+        }
+        StateMutation::SetSessionRoutePin { session_id, pin } => {
+            session::set_route_pin(tx, *session_id, pin.as_deref(), now)?;
         }
         StateMutation::SetProjectionOffset {
             projector,

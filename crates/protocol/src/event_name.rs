@@ -433,6 +433,21 @@ pub const WITHHELD: &[&str] = &[
     "integration.catalog.updated",
     "credential.binding.recorded",
     "credential.binding.revoked",
+    // Routing records, withheld as `inference.route.selected` is: a deployment,
+    // its health and the lease holding it are infrastructure and expected to
+    // move, and a model's catalog record is the host's configuration. A person
+    // sees the route a session holds, by model name and provider kind with any
+    // pin, in its snapshot. Exposing one later is not a breaking change;
+    // withdrawing one would be.
+    "inference.model.recorded",
+    "inference.deployment.recorded",
+    "inference.deployment.unavailable",
+    "inference.capability.recorded",
+    "inference.deployment.health.changed",
+    "inference.route.lease.started",
+    "inference.route.lease.ended",
+    "session.route.pinned",
+    "session.route.unpinned",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a

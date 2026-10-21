@@ -202,6 +202,7 @@ fn samples() -> Vec<DomainEvent> {
                 cache_write_tokens: None,
                 cost_micros: None,
                 provider_reported: true,
+                cost_source: None,
             },
             structured_output_mechanism: None,
         }),

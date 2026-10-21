@@ -464,6 +464,7 @@ fn normalize(
         cache_write_tokens: usage_body["cache_creation_input_tokens"].as_u64(),
         cost_micros: None,
         provider_reported: true,
+        cost_source: None,
     };
     normalize_answer(request, &body, names, schema_requested, request_id, usage)
         .map_err(|error| error.with_usage(usage))
@@ -629,6 +630,10 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
 impl ProviderAdapter for AnthropicAdapter {
     fn name(&self) -> &str {
         "anthropic"
+    }
+
+    fn provider_kind(&self) -> oath_core::inference::ProviderKind {
+        oath_core::inference::ProviderKind::Anthropic
     }
 
     fn constraints(&self) -> ModelConstraints {
