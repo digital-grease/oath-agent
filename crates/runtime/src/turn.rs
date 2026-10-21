@@ -536,7 +536,7 @@ impl TurnRunner<'_> {
             // out of budget or failed, takes the child with it: one admitted
             // and never run would otherwise outlive the turn that wanted it.
             self.cancel_unrun_children(handle)?;
-            self.commit(
+            let completed = self.commit(
                 NewEvent::builder(
                     StreamRef::turn(turn_id),
                     self.clock.now(),
@@ -553,6 +553,22 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::CompleteTurn { turn_id, status }],
             )?;
+            // And its lease: a task that has ended holds no route.
+            if progress.state.status.is_terminal() {
+                crate::leases::end_for_task(
+                    self.writer.database(),
+                    self.writer,
+                    self.clock.now(),
+                    &crate::leases::Holder {
+                        principal_id: Some(handle.principal_id),
+                        session_id: handle.session_id,
+                        agent_id: Some(handle.agent_id),
+                        task_id: Some(progress.task.id),
+                        workload: oath_core::inference::WorkloadClass::AgentForeground,
+                    },
+                    Some(completed.id),
+                )?;
+            }
             // A task that has ended takes its agent's notes with it; a child's
             // are expired again, harmlessly, when the host ends it, which
             // covers a child whose task did not end here.
@@ -1404,17 +1420,28 @@ impl TurnRunner<'_> {
             let (route, compiled, adapter) = loop {
                 let intent = self.intent(handle, &task, &demand);
                 let route_id: RouteDecisionId = self.writer.ids().next();
+                // The agent holds a lease for its task, read as it stands now:
+                // an earlier decision of this turn may have begun it.
+                let holder = crate::leases::Holder {
+                    principal_id: Some(handle.principal_id),
+                    session_id: handle.session_id,
+                    agent_id: Some(handle.agent_id),
+                    task_id: Some(progress.task.id),
+                    workload: intent.workload_class,
+                };
+                let lease = crate::leases::held(self.writer.database(), &holder)?;
                 let request = oath_inference::routing::RouteRequest {
                     schema: progress.output_contract.as_ref().map(|c| &c.schema),
                     permissions: self.routing_permissions(handle, &task, &demand),
                     pin: pin.as_ref(),
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &tried,
+                    lease: lease.as_ref(),
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
                 let selected = self.router.route(route_id, &request, self.clock.now());
-                let route = match selected {
-                    Ok(route) => route,
+                let (mut route, verdict) = match selected {
+                    Ok(routed) => (routed.decision, routed.lease),
                     // A pin, or policy, that leaves no route blocks the turn
                     // rather than failing it.
                     Err(blocked @ oath_inference::RoutingError::PolicyBlocked { .. }) => {
@@ -1435,27 +1462,42 @@ impl TurnRunner<'_> {
                     }
                 };
 
+                // What the decision did to the lease commits with it.
+                let (mut batch, cause) = crate::leases::follow(
+                    self.writer,
+                    self.clock.now(),
+                    &holder,
+                    lease.as_ref(),
+                    verdict,
+                    &mut route,
+                    Some(progress.last_event),
+                );
+                batch.push((
+                    NewEvent::builder(
+                        StreamRef::turn(turn_id),
+                        self.clock.now(),
+                        DomainEvent::RouteSelected(oath_core::event::RouteSelected {
+                            route_decision_id: route.id,
+                            inference_intent_id: route.inference_intent_id,
+                            selected_model_id: route.selected_model_id,
+                            selected_deployment_id: route.selected_deployment_id,
+                            reasoning_effort: route.reasoning_effort,
+                        }),
+                    )
+                    .principal(handle.principal_id)
+                    .session(handle.session_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(cause.unwrap_or(progress.last_event))
+                    .build(),
+                    vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+                ));
                 progress.last_event = self
-                    .commit(
-                        NewEvent::builder(
-                            StreamRef::turn(turn_id),
-                            self.clock.now(),
-                            DomainEvent::RouteSelected(oath_core::event::RouteSelected {
-                                route_decision_id: route.id,
-                                inference_intent_id: route.inference_intent_id,
-                                selected_model_id: route.selected_model_id,
-                                selected_deployment_id: route.selected_deployment_id,
-                                reasoning_effort: route.reasoning_effort,
-                            }),
-                        )
-                        .principal(handle.principal_id)
-                        .session(handle.session_id)
-                        .turn(turn_id)
-                        .task(progress.task.id)
-                        .agent(handle.agent_id)
-                        .caused_by(progress.last_event),
-                        vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
-                    )?
+                    .writer
+                    .commit_all(batch)?
+                    .pop()
+                    .expect("the decision's event was committed")
                     .id;
 
                 let entry = self

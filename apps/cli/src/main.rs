@@ -2360,6 +2360,9 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     // A process a previous in-process host left running is LOST.
     oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())
         .map_err(CliError::Runtime)?;
+    // And a route lease it held ends with it.
+    oath_runtime::leases::recover_leases(&db, &writer, clock.as_ref())
+        .map_err(CliError::Runtime)?;
     // And memory's work a previous host left part done.
     oath_runtime::memory::MemoryHost::new(
         Arc::clone(&db),

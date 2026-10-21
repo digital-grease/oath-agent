@@ -2103,6 +2103,14 @@ impl InProcessSessionRuntime {
                 })?;
         }
         let consolidation = self.memory.consolidate(session_id)?;
+        // Nothing of the session holds a route past it.
+        crate::leases::end_for_session(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            by,
+            session_id,
+        )?;
         // The root agent ends with its session, caused by its close: its
         // children have all ended, cancelled above if need be.
         let closed: oath_core::ids::EventId = self.writer.ids().next();

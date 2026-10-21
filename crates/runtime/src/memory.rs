@@ -379,6 +379,10 @@ impl MemoryHost {
             self.apply_by(&origin, &proposal, &decision, None, None, (by.0, &by.1))?;
             decided += 1;
         }
+        curator.end_pass(
+            &origin,
+            oath_core::inference::WorkloadClass::MemoryExtraction,
+        );
         Ok(decided)
     }
 
@@ -429,8 +433,16 @@ impl MemoryHost {
             ..self.session_origin(session_id)?
         };
         let answered = tokio::select! {
-            answered = curator.extract(&origin, &transcript, None) => answered,
-            () = cancellation.cancelled() => return Ok(0),
+            answered = curator.extract(&origin, &transcript, None) => Some(answered),
+            () = cancellation.cancelled() => None,
+        };
+        // One call is the pass, answered or not.
+        curator.end_pass(
+            &origin,
+            oath_core::inference::WorkloadClass::MemoryConsolidation,
+        );
+        let Some(answered) = answered else {
+            return Ok(0);
         };
         let extracted = match answered {
             Ok(extracted) => extracted,

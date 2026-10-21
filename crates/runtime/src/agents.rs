@@ -2241,6 +2241,15 @@ impl AgentHost {
                 vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
             ));
         }
+        // An agent that has ended holds no route.
+        batch.extend(crate::leases::endings_for_agent(
+            &self.db,
+            &self.writer,
+            now,
+            child.principal_id,
+            child_id,
+            ended_id,
+        )?);
         batch.push((
             event(
                 StreamRef::agent(child_id),

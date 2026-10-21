@@ -66,8 +66,13 @@ fn expected_events() -> Vec<&'static str> {
             // The task leaves CREATED once, when work first begins on it.
             expected.push("task.state.updated");
         }
+        expected.push("context.demand.planned");
+        if turn == 0 {
+            // The task's first decision begins the lease its later turns
+            // keep.
+            expected.push("inference.route.lease.started");
+        }
         expected.extend([
-            "context.demand.planned",
             "inference.route.selected",
             "context.compilation.started",
             "context.compiled",

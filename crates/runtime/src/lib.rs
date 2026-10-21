@@ -82,7 +82,8 @@
 //! deployment by its name with what it declares it can do, and builds the registries
 //! the agent's and the curator's routers choose from, a provider's key bound to its
 //! deployment in `credentials.toml`. The command line's flags remain a shorthand for
-//! one.
+//! one. [`leases`] records the lease that holds an agent's route for its task and
+//! the curator's for a pass, kept until a reason ends it.
 //!
 //! # What is deliberately absent
 //!
@@ -119,6 +120,7 @@ pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
 pub mod kernels;
+pub mod leases;
 pub mod memory;
 pub mod memory_tools;
 pub mod messages;

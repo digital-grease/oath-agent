@@ -1,12 +1,12 @@
 //! Deterministic route selection.
 //!
-//! Routing is deterministic policy, not model judgement. V1 is a deterministic hard filter
-//! and a static quality score, route changes to be auditable.
+//! Routing is deterministic policy, not model judgement. V1 is a deterministic
+//! hard filter and a static quality score, route changes to be auditable.
 //!
-//! The design is what makes that last part real: every decision records the candidates it
-//! *excluded* and why. A router that reports only its winner cannot be debugged, because
-//! the interesting question when routing goes wrong is always about the candidate that
-//! should have won.
+//! The design is what makes that last part real: every decision records the
+//! candidates it *excluded* and why. A router that reports only its winner cannot
+//! be debugged, because the interesting question when routing goes wrong is
+//! always about the candidate that should have won.
 //!
 //! # Order of operations
 //!
@@ -19,24 +19,27 @@
 //! local first          a local candidate within the configured margin wins
 //!      ↓
 //! deterministic tie    configuration order
+//!      ↓
+//! stability            a held lease keeps its route unless that route is
+//!                      excluded or another scores at least a fifth higher
 //! ```
 //!
-//! Hard policy is never softened by scoring. A candidate eliminated by the filter does not
-//! come back because it scored well.
+//! Hard policy is never softened by scoring. A candidate eliminated by the filter
+//! does not come back because it scored well.
 //!
 //! # What is not here yet
 //!
-//! The design builds this in units. Health, the fallback chain, latency and the lease that
-//! holds a route arrive with the units after this one; quota has no milestone yet.
-//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit must be
-//! able to send the loop back to routing — and it is a re-filter rather than a fallback
-//! chain.
+//! The design builds this in units. Health, the fallback chain and latency arrive
+//! with the units after the lease; quota has no milestone yet.
+//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit
+//! must be able to send the loop back to routing — and it is a re-filter rather
+//! than a fallback chain.
 
 use oath_core::context::ContextDemand;
 use oath_core::ids::{DeploymentId, RouteDecisionId};
 use oath_core::inference::{
-    CandidateScore, InferenceIntent, ModelConstraints, ModelLifecycle, PolicyTag, ProviderKind,
-    ReasoningIntensity, RouteDecision, RouteExclusion,
+    CandidateScore, InferenceIntent, LeaseEndReason, ModelConstraints, ModelLifecycle, PolicyTag,
+    ProviderKind, ReasoningIntensity, RouteDecision, RouteExclusion, RouteLease,
 };
 use oath_core::session::{RoutePin, RoutePinKind};
 use oath_core::time::Timestamp;
@@ -218,7 +221,40 @@ pub struct RouteRequest<'a> {
     pub cost_ceiling: bool,
     /// Deployments already tried for this invocation.
     pub already_tried: &'a [DeploymentId],
+    /// The lease that holds this workload's route for its holder, if one
+    /// does: its route is kept unless a reason ends it.
+    pub lease: Option<&'a RouteLease>,
 }
+
+/// A route chosen, and what it means for the lease the request held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Routed {
+    /// The decision, naming the held lease where it kept its route.
+    pub decision: RouteDecision,
+    /// What became of the held lease.
+    pub lease: LeaseVerdict,
+}
+
+/// What a decision did to the lease its request held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseVerdict {
+    /// None was held: the decision's route begins one.
+    Unheld,
+    /// The lease keeps its route, and the decision names it.
+    Held,
+    /// The lease ends for this reason, and the decision's route begins
+    /// another.
+    Ended(LeaseEndReason),
+}
+
+/// How much higher another candidate must score than a lease's route to
+/// end it, in percent ("material score advantage").
+///
+/// **Provisional.** A fifth, settles: well above the few percent a price or a
+/// quality figure moves by when it is edited, so a lease does not churn on a
+/// small change, and below the gap between two tiers of one family, so a
+/// materially better configured route is taken.
+pub const BETTER_ROUTE_MARGIN: u64 = 20;
 
 impl<'a> RouteRequest<'a> {
     /// A request permitting nothing, pinned to nothing, with no ceiling.
@@ -232,6 +268,7 @@ impl<'a> RouteRequest<'a> {
             pin: None,
             cost_ceiling: false,
             already_tried: &[],
+            lease: None,
         }
     }
 }
@@ -259,8 +296,10 @@ pub struct Router {
 enum Excluded {
     /// It cannot do what is asked, or is not configured to.
     Unfit(String),
-    /// A policy setting or a pin forbids it.
+    /// A policy setting forbids it.
     Forbidden(String),
+    /// The session's pin keeps routing elsewhere.
+    Pinned(String),
 }
 
 /// A candidate the hard filter admitted.
@@ -303,6 +342,7 @@ impl Router {
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
         self.route(id, &RouteRequest::new(intent, demand), now)
+            .map(|routed| routed.decision)
     }
 
     /// Choose a route, ignoring deployments that have already been tried.
@@ -324,10 +364,11 @@ impl Router {
     ) -> Result<RouteDecision, RoutingError> {
         let mut request = RouteRequest::new(intent, demand);
         request.already_tried = already_tried;
-        self.route(id, &request, now)
+        self.route(id, &request, now).map(|routed| routed.decision)
     }
 
-    /// Choose a route for `request`.
+    /// Choose a route for `request`, keeping the route of the lease it holds
+    /// unless one reasons ends it.
     ///
     /// # Errors
     ///
@@ -340,7 +381,7 @@ impl Router {
         id: RouteDecisionId,
         request: &RouteRequest<'_>,
         now: Timestamp,
-    ) -> Result<RouteDecision, RoutingError> {
+    ) -> Result<Routed, RoutingError> {
         if self.registry.is_empty() {
             return Err(RoutingError::EmptyRegistry);
         }
@@ -348,18 +389,37 @@ impl Router {
         let mut exclusions: Vec<RouteExclusion> = Vec::new();
         let mut viable: Vec<Viable<'_>> = Vec::new();
         let mut forbidden = false;
+        // Why the held lease's route cannot be kept, once that is known.
+        let held = request.lease.map(|lease| lease.deployment_id);
+        let mut held_ends: Option<LeaseEndReason> = None;
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
             match exclusion(entry, &constraints, request) {
                 Some(excluded) => {
-                    let reason = match excluded {
-                        Excluded::Unfit(reason) => reason,
+                    let (reason, ends) = match excluded {
+                        Excluded::Unfit(reason) => (reason, LeaseEndReason::RequirementsChanged),
+                        // A policy setting is among the hard requirements a
+                        // decision reads, so one that now forbids a held route
+                        // changed what its task requires.
                         Excluded::Forbidden(reason) => {
                             forbidden = true;
-                            reason
+                            (reason, LeaseEndReason::RequirementsChanged)
+                        }
+                        Excluded::Pinned(reason) => {
+                            forbidden = true;
+                            (reason, LeaseEndReason::Pin)
                         }
                     };
+                    if held == Some(entry.id()) {
+                        // A route already attempted for this invocation
+                        // failed it, whatever else would now exclude it.
+                        held_ends = Some(if request.already_tried.contains(&entry.id()) {
+                            LeaseEndReason::RouteFailed
+                        } else {
+                            ends
+                        });
+                    }
                     exclusions.push(RouteExclusion {
                         model_id: entry.model_id(),
                         deployment_id: entry.id(),
@@ -388,6 +448,9 @@ impl Router {
                 .into_iter()
                 .partition(|v| native(v.entry, request.schema));
             for v in fallback {
+                if held == Some(v.entry.id()) {
+                    held_ends = Some(LeaseEndReason::RequirementsChanged);
+                }
                 exclusions.push(RouteExclusion {
                     model_id: v.entry.model_id(),
                     deployment_id: v.entry.id(),
@@ -430,7 +493,7 @@ impl Router {
                 .max_by_key(|(v, score)| (**score, std::cmp::Reverse(v.order)))
                 .map(|(v, score)| (v, *score))
         };
-        let (mut winner, winner_score) = best(&|_| true).expect("a viable candidate");
+        let (mut winner, mut winner_score) = best(&|_| true).expect("a viable candidate");
         // A local candidate within the margin of the best is chosen instead of
         // it.
         if preferences.local_first_margin > 0
@@ -441,22 +504,59 @@ impl Router {
                     * u128::from(100 - preferences.local_first_margin.min(100))
         {
             winner = local;
+            winner_score = local_score;
         }
 
-        Ok(RouteDecision {
-            id,
-            inference_intent_id: intent.id,
-            selected_model_id: winner.entry.model_id(),
-            selected_deployment_id: winner.entry.id(),
-            // The selected binding is recorded, never its material.
-            selected_credential_binding_id: winner.entry.credential_binding_id,
-            candidate_scores,
-            exclusions,
-            reasoning_effort: winner.effort,
-            route_lease_id: None,
-            policy_version: self.policy_version(request),
-            created_at: now,
-            fallback_step: None,
+        // A lease keeps its route against anything short of a material
+        // advantage. Its route is viable here, or `held_ends` says why not; one
+        // no longer in the registry changed with what the host was configured
+        // to route among.
+        let lease = match request.lease {
+            None => LeaseVerdict::Unheld,
+            Some(lease) => match held_ends {
+                Some(reason) => LeaseVerdict::Ended(reason),
+                None => match viable
+                    .iter()
+                    .position(|v| v.entry.id() == lease.deployment_id)
+                {
+                    None => LeaseVerdict::Ended(LeaseEndReason::RequirementsChanged),
+                    Some(at) if viable[at].entry.id() == winner.entry.id() => LeaseVerdict::Held,
+                    Some(at) => {
+                        let held_score = scores[at];
+                        if u128::from(winner_score) * 100
+                            >= u128::from(held_score) * u128::from(100 + BETTER_ROUTE_MARGIN)
+                            && winner_score > held_score
+                        {
+                            LeaseVerdict::Ended(LeaseEndReason::BetterRoute)
+                        } else {
+                            winner = &viable[at];
+                            LeaseVerdict::Held
+                        }
+                    }
+                },
+            },
+        };
+
+        Ok(Routed {
+            decision: RouteDecision {
+                id,
+                inference_intent_id: intent.id,
+                selected_model_id: winner.entry.model_id(),
+                selected_deployment_id: winner.entry.id(),
+                // The selected binding is recorded, never its material.
+                selected_credential_binding_id: winner.entry.credential_binding_id,
+                candidate_scores,
+                exclusions,
+                reasoning_effort: winner.effort,
+                route_lease_id: match lease {
+                    LeaseVerdict::Held => request.lease.map(|lease| lease.id),
+                    LeaseVerdict::Unheld | LeaseVerdict::Ended(_) => None,
+                },
+                policy_version: self.policy_version(request),
+                created_at: now,
+                fallback_step: None,
+            },
+            lease,
         })
     }
 
@@ -469,9 +569,13 @@ impl Router {
         let pin = request
             .pin
             .map_or_else(String::new, |pin| format!("{:?}:{}", pin.kind, pin.target));
+        let lease = request
+            .lease
+            .map_or_else(String::new, |lease| lease.deployment_id.to_string());
         let read = format!(
             "catalog={}\ncost_weight={}\nlocal_first_margin={}\nfallback={}\ncloud={}\n\
-             anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}",
+             anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}\n\
+             lease={lease}\nbetter_route_margin={BETTER_ROUTE_MARGIN}",
             self.registry.digest(),
             preferences.cost_weight,
             preferences.local_first_margin,
@@ -564,7 +668,7 @@ fn exclusion(
             RoutePinKind::Provider => pin.target == provider.config_name(),
         };
         if !within {
-            return Some(Excluded::Forbidden(format!(
+            return Some(Excluded::Pinned(format!(
                 "the session is pinned to {} `{}`",
                 match pin.kind {
                     RoutePinKind::Model => "model",
@@ -983,15 +1087,17 @@ mod tests {
     ) -> Result<RouteDecision, RoutingError> {
         let intent = intent(InferenceRequirements::default());
         let demand = demand(1_000, Vec::new());
-        router.route(
-            RouteDecisionId::generate(),
-            &RouteRequest {
-                permissions,
-                pin,
-                ..RouteRequest::new(&intent, &demand)
-            },
-            Timestamp::UNIX_EPOCH,
-        )
+        router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest {
+                    permissions,
+                    pin,
+                    ..RouteRequest::new(&intent, &demand)
+                },
+                Timestamp::UNIX_EPOCH,
+            )
+            .map(|routed| routed.decision)
     }
 
     fn pin(kind: RoutePinKind, target: &str) -> RoutePin {
@@ -1250,7 +1356,8 @@ mod tests {
                 },
                 Timestamp::UNIX_EPOCH,
             )
-            .unwrap();
+            .unwrap()
+            .decision;
         assert_eq!(decision.selected_deployment_id, local_id);
         assert!(decision.exclusions[0].reason.starts_with("PRICE_UNKNOWN"));
     }
@@ -1329,7 +1436,8 @@ mod tests {
                 },
                 Timestamp::UNIX_EPOCH,
             )
-            .unwrap();
+            .unwrap()
+            .decision;
         assert_eq!(decision.selected_deployment_id, wanted);
     }
 
@@ -1354,7 +1462,8 @@ mod tests {
                 },
                 Timestamp::UNIX_EPOCH,
             )
-            .unwrap();
+            .unwrap()
+            .decision;
         assert_eq!(decision.selected_deployment_id, wanted);
         assert!(
             decision
@@ -1392,7 +1501,8 @@ mod tests {
                 },
                 Timestamp::UNIX_EPOCH,
             )
-            .unwrap();
+            .unwrap()
+            .decision;
         assert_eq!(
             decision.selected_deployment_id, wanted,
             "score decides as before"
@@ -1617,5 +1727,225 @@ mod tests {
                 .unwrap_err(),
             RoutingError::EmptyRegistry
         );
+    }
+
+    /// A lease holding `entry`'s route.
+    fn lease_on(entry: &RegisteredDeployment) -> RouteLease {
+        RouteLease {
+            id: oath_core::ids::RouteLeaseId::generate(),
+            session_id: SessionId::generate(),
+            agent_id: Some(AgentId::generate()),
+            task_id: None,
+            workload_class: WorkloadClass::AgentForeground,
+            model_id: entry.model_id(),
+            deployment_id: entry.id(),
+            started_at: Timestamp::UNIX_EPOCH,
+            ended_at: None,
+            end_reason: None,
+        }
+    }
+
+    fn route_held(
+        router: &Router,
+        lease: Option<&RouteLease>,
+        mandatory: u64,
+        permissions: RoutingPermissions,
+        pin: Option<&RoutePin>,
+        already_tried: &[DeploymentId],
+    ) -> Routed {
+        let intent = intent(InferenceRequirements::default());
+        let demand = demand(mandatory, Vec::new());
+        router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest {
+                    permissions,
+                    pin,
+                    already_tried,
+                    lease,
+                    ..RouteRequest::new(&intent, &demand)
+                },
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap()
+    }
+
+    // A lease does not switch for a small score difference. Another candidate
+    // must score at least a fifth higher, and the decision that keeps the route
+    // names the lease.
+    #[test]
+    fn a_held_route_is_kept_against_anything_short_of_a_fifth_better() {
+        let held = entry(constraints(128_000, true), 100);
+        let lease = lease_on(&held);
+        let close = entry(constraints(128_000, true), 119);
+        let router = Router::new(ModelRegistry::new(vec![held, close]));
+        let kept = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::NONE,
+            None,
+            &[],
+        );
+        assert_eq!(kept.lease, LeaseVerdict::Held);
+        assert_eq!(kept.decision.selected_deployment_id, lease.deployment_id);
+        assert_eq!(kept.decision.route_lease_id, Some(lease.id));
+
+        let held = entry(constraints(128_000, true), 100);
+        let lease = lease_on(&held);
+        let better = entry(constraints(128_000, true), 120);
+        let better_id = better.id();
+        let router = Router::new(ModelRegistry::new(vec![held, better]));
+        let moved = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::NONE,
+            None,
+            &[],
+        );
+        assert_eq!(
+            moved.lease,
+            LeaseVerdict::Ended(LeaseEndReason::BetterRoute)
+        );
+        assert_eq!(moved.decision.selected_deployment_id, better_id);
+        assert_eq!(moved.decision.route_lease_id, None, "it begins another");
+    }
+
+    // "requirements change": a held route that can no longer hold what the task
+    // now needs ends its lease, and the decision chooses afresh among what can.
+    #[test]
+    fn a_held_route_that_no_longer_meets_the_requirements_ends_its_lease() {
+        let held = entry(constraints(16_000, true), 100);
+        let lease = lease_on(&held);
+        let roomy = entry(constraints(128_000, true), 50);
+        let roomy_id = roomy.id();
+        let router = Router::new(ModelRegistry::new(vec![held, roomy]));
+        let routed = route_held(
+            &router,
+            Some(&lease),
+            15_000,
+            RoutingPermissions::NONE,
+            None,
+            &[],
+        );
+        assert_eq!(
+            routed.lease,
+            LeaseVerdict::Ended(LeaseEndReason::RequirementsChanged)
+        );
+        assert_eq!(routed.decision.selected_deployment_id, roomy_id);
+    }
+
+    // A policy setting is among the requirements a decision reads: one that now
+    // forbids a held route ends its lease as a changed requirement, since the
+    // closed reasons name no other.
+    #[test]
+    fn a_setting_that_now_forbids_a_held_route_ends_its_lease_as_changed_requirements() {
+        let held = cloud("sonnet", 100);
+        let lease = lease_on(&held);
+        let local = lan("qwen", 10);
+        let local_id = local.id();
+        let router = Router::new(ModelRegistry::new(vec![held, local]));
+        let denied = RoutingPermissions {
+            cloud: false,
+            ..RoutingPermissions::SILENCE
+        };
+        let routed = route_held(&router, Some(&lease), 100, denied, None, &[]);
+        assert_eq!(
+            routed.lease,
+            LeaseVerdict::Ended(LeaseEndReason::RequirementsChanged)
+        );
+        assert_eq!(routed.decision.selected_deployment_id, local_id);
+    }
+
+    // A person's pin elsewhere ends the lease, as `PIN`.
+    #[test]
+    fn a_pin_elsewhere_ends_a_lease_as_pinned() {
+        let held = cloud("sonnet", 100);
+        let lease = lease_on(&held);
+        let other = cloud("haiku", 10);
+        let other_id = other.id();
+        let router = Router::new(ModelRegistry::new(vec![held, other]));
+        let to_haiku = pin(RoutePinKind::Model, "haiku");
+        let routed = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::SILENCE,
+            Some(&to_haiku),
+            &[],
+        );
+        assert_eq!(routed.lease, LeaseVerdict::Ended(LeaseEndReason::Pin));
+        assert_eq!(routed.decision.selected_deployment_id, other_id);
+    }
+
+    // A route that failed its invocation ends its lease as `ROUTE_FAILED`,
+    // whatever else would now exclude it.
+    #[test]
+    fn a_held_route_already_attempted_ends_its_lease_as_failed() {
+        let held = entry(constraints(128_000, true), 100);
+        let lease = lease_on(&held);
+        let other = entry(constraints(128_000, true), 10);
+        let router = Router::new(ModelRegistry::new(vec![held, other]));
+        let routed = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::NONE,
+            None,
+            &[lease.deployment_id],
+        );
+        assert_eq!(
+            routed.lease,
+            LeaseVerdict::Ended(LeaseEndReason::RouteFailed)
+        );
+        assert_ne!(routed.decision.selected_deployment_id, lease.deployment_id);
+    }
+
+    // A decision made with no lease begins one; one made under a lease
+    // read it, so its policy version differs.
+    #[test]
+    fn a_decision_with_no_lease_begins_one_and_a_held_one_is_part_of_what_it_read() {
+        let only = entry(constraints(128_000, true), 100);
+        let lease = lease_on(&only);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let fresh = route_held(&router, None, 100, RoutingPermissions::NONE, None, &[]);
+        assert_eq!(fresh.lease, LeaseVerdict::Unheld);
+        assert_eq!(fresh.decision.route_lease_id, None);
+        let held = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::NONE,
+            None,
+            &[],
+        );
+        assert_eq!(held.lease, LeaseVerdict::Held);
+        assert_ne!(fresh.decision.policy_version, held.decision.policy_version);
+    }
+
+    // Over: local-first is a preference in scoring, and a lease is kept against
+    // a local candidate that does not score a fifth higher.
+    #[test]
+    fn local_first_does_not_take_a_held_route_from_its_lease() {
+        let held = cloud("sonnet", 100);
+        let lease = lease_on(&held);
+        let local = lan("qwen", 95);
+        let router = Router::new(ModelRegistry::new(vec![held, local]).with_preferences(
+            RoutingPreferences {
+                cost_weight: 0,
+                local_first_margin: 25,
+            },
+        ));
+        let routed = route_held(
+            &router,
+            Some(&lease),
+            100,
+            RoutingPermissions::SILENCE,
+            None,
+            &[],
+        );
+        assert_eq!(routed.lease, LeaseVerdict::Held);
+        assert_eq!(routed.decision.selected_deployment_id, lease.deployment_id);
     }
 }

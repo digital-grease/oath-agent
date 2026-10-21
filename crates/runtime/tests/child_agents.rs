@@ -112,6 +112,30 @@ impl Lab {
         children.into_iter().next().unwrap()
     }
 
+    /// The leases `agent` began, as they stand now.
+    fn leases_of(
+        &self,
+        session_id: SessionId,
+        agent: AgentId,
+    ) -> Vec<oath_core::inference::RouteLease> {
+        self.events(session_id)
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::RouteLeaseStarted(started)
+                    if started.lease.agent_id == Some(agent) =>
+                {
+                    Some(started.lease.id)
+                }
+                _ => None,
+            })
+            .map(|id| {
+                oath_store::repository::catalog::get_lease(&self.db.reader().unwrap(), id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
     /// The manifests of every model call `agent` made, in order.
     fn manifests_of(&self, session_id: SessionId, agent: AgentId) -> Vec<ContextManifest> {
         let reader = self.db.reader().unwrap();
@@ -353,6 +377,19 @@ async fn a_joined_child_runs_completes_and_its_result_resumes_the_waiting_parent
     assert!(events.iter().any(|e| matches!(&e.payload,
         DomainEvent::TurnWaiting(w) if w.agent_ids == vec![child.id])));
 
+    // The child held a lease of its own for its task, which its task's
+    // completion ended; its parent's is its parent's.
+    let leases = lab.leases_of(session_id, child.id);
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    assert_eq!(leases[0].task_id, Some(child.task_id));
+    assert_eq!(
+        leases[0].end_reason,
+        Some(oath_core::inference::LeaseEndReason::TaskEnded)
+    );
+    let parents = lab.leases_of(session_id, lab.root(session_id));
+    assert_eq!(parents.len(), 1);
+    assert_ne!(parents[0].task_id, leases[0].task_id);
+
     // And resumed with the result as its join's observation, compiled as a
     // subagent's result rather than as anything with more standing.
     let root = lab.root(session_id);
@@ -490,6 +527,13 @@ async fn a_child_that_does_not_complete_ends_failed_and_its_parent_hears_so() {
     );
     let seen = lab.observation(session_id, lab.root(session_id), "agents.join");
     assert!(seen.contains("FAILED"), "{seen}");
+    // Its lease ends with it, though its own turn left its task open.
+    let leases = lab.leases_of(session_id, child.id);
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    assert_eq!(
+        leases[0].end_reason,
+        Some(oath_core::inference::LeaseEndReason::TaskEnded)
+    );
 }
 
 // A task with a result schema completes only with its result delivered.

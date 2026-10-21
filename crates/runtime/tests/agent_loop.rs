@@ -277,6 +277,9 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
         // update, evented like any other execution-state change.
         "task.state.updated",
         "context.demand.planned",
+        // The agent's first decision for its task begins the lease that
+        // holds its route, committed with it.
+        "inference.route.lease.started",
         "inference.route.selected",
         "context.compilation.started",
         "context.compiled",
@@ -369,6 +372,9 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         // it is built, so a decision names a record.
         "inference.model.recorded",
         "inference.deployment.recorded",
+        // And the lease that holds an agent's route for its task.
+        "inference.route.lease.started",
+        "inference.route.lease.ended",
     ];
     for envelope in h.all_events() {
         assert!(

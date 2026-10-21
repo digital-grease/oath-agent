@@ -326,19 +326,40 @@ impl ModelCurator {
             },
             false,
         );
-        let route = self
+        // The curator holds a lease per workload for its pass, which the pass's
+        // end ends.
+        let holder = crate::leases::Holder {
+            principal_id: Some(origin.principal_id),
+            session_id,
+            agent_id: None,
+            task_id: None,
+            workload,
+        };
+        let lease = crate::leases::held(self.writer.database(), &holder).map_err(failed)?;
+        let routed = self
             .router
             .route(
                 route_id,
                 &RouteRequest {
                     permissions,
+                    lease: lease.as_ref(),
                     ..RouteRequest::new(&intent, &demand)
                 },
                 now,
             )
             .map_err(|e| e.to_string())?;
-        last = Some(
-            self.record(
+        let mut route = routed.decision;
+        let (mut batch, cause) = crate::leases::follow(
+            &self.writer,
+            now,
+            &holder,
+            lease.as_ref(),
+            routed.lease,
+            &mut route,
+            last,
+        );
+        batch.push((
+            self.builder(
                 origin,
                 StreamRef::session(session_id),
                 DomainEvent::RouteSelected(oath_core::event::RouteSelected {
@@ -348,11 +369,17 @@ impl ModelCurator {
                     selected_deployment_id: route.selected_deployment_id,
                     reasoning_effort: route.reasoning_effort,
                 }),
-                last,
-                vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+                cause,
             )
-            .map_err(failed)?,
-        );
+            .build(),
+            vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+        ));
+        last = self
+            .writer
+            .commit_all(batch)
+            .map_err(|e| failed(e.into()))?
+            .pop()
+            .map(|committed| committed.id);
         let entry = self
             .router
             .registry()
@@ -519,6 +546,25 @@ impl ModelCurator {
         text.ok_or_else(|| "the curator's model call failed".to_owned())
     }
 
+    /// End the lease the curator held for `workload` in `origin`'s session,
+    /// its pass over. A store that cannot record it leaves the lease for the
+    /// session's close, or the next host's start, to end.
+    pub(crate) fn end_pass(&self, origin: &Origin, workload: WorkloadClass) {
+        let Some(session_id) = origin.session_id else {
+            return;
+        };
+        if let Err(error) = crate::leases::end_pass(
+            self.writer.database(),
+            &self.writer,
+            self.clock.as_ref(),
+            origin.principal_id,
+            session_id,
+            workload,
+        ) {
+            tracing::warn!(%error, "the curator's lease could not be ended");
+        }
+    }
+
     fn record(
         &self,
         origin: &Origin,
@@ -527,6 +573,17 @@ impl ModelCurator {
         caused_by: Option<EventId>,
         mutations: Vec<StateMutation>,
     ) -> RuntimeResult<EventId> {
+        let builder = self.builder(origin, stream, payload, caused_by);
+        Ok(self.writer.commit(builder.build(), mutations)?.id)
+    }
+
+    fn builder(
+        &self,
+        origin: &Origin,
+        stream: StreamRef,
+        payload: DomainEvent,
+        caused_by: Option<EventId>,
+    ) -> oath_core::event::NewEventBuilder {
         let mut builder =
             NewEvent::builder(stream, self.clock.now(), payload).principal(origin.principal_id);
         if let Some(id) = origin.session_id {
@@ -538,7 +595,7 @@ impl ModelCurator {
         if let Some(id) = caused_by {
             builder = builder.caused_by(id);
         }
-        Ok(self.writer.commit(builder.build(), mutations)?.id)
+        builder
     }
 }
 

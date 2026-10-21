@@ -175,6 +175,38 @@ impl Lab {
             .unwrap()
             .unwrap()
     }
+
+    /// Every decision recorded, in order.
+    fn routes(&self) -> Vec<oath_core::inference::RouteDecision> {
+        self.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::RouteSelected(r) => Some(r.route_decision_id),
+                _ => None,
+            })
+            .map(|id| {
+                inference::get_route(&self.db.reader().unwrap(), id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// Every lease begun, in order, as it stands now.
+    fn leases(&self) -> Vec<oath_core::inference::RouteLease> {
+        self.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::RouteLeaseStarted(started) => Some(started.lease.id),
+                _ => None,
+            })
+            .map(|id| {
+                catalog::get_lease(&self.db.reader().unwrap(), id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
 }
 
 fn scripted_file(entries: &[(&str, &Path, &str)]) -> String {
@@ -567,6 +599,31 @@ async fn only_a_deployment_naming_a_memory_workload_curates() {
             .iter()
             .any(|e| e.deployment_id == curator_id)
     );
+
+    // The curator held a lease of its own for the pass, naming no agent, and
+    // the pass's end ended it.
+    let curators: Vec<_> = lab
+        .leases()
+        .into_iter()
+        .filter(|lease| lease.agent_id.is_none())
+        .collect();
+    assert_eq!(curators.len(), 1, "{curators:?}");
+    let pass = &curators[0];
+    assert_eq!(pass.deployment_id, curator_id);
+    assert_eq!(
+        pass.workload_class,
+        oath_core::inference::WorkloadClass::MemoryExtraction
+    );
+    assert_eq!(pass.task_id, None);
+    assert_eq!(
+        pass.end_reason,
+        Some(oath_core::inference::LeaseEndReason::TaskEnded)
+    );
+    assert!(
+        lab.routes()
+            .iter()
+            .any(|d| d.selected_deployment_id == curator_id && d.route_lease_id == Some(pass.id))
+    );
 }
 
 // With no deployment naming a memory workload, the rules curate alone and an
@@ -875,4 +932,148 @@ async fn an_invocation_is_costed_at_its_deployments_configured_price() {
         invocation.usage.cost_source,
         Some(oath_core::inference::CostSource::Price)
     );
+}
+
+/// One scripted model of default quality, `homelab`, and a better one,
+/// `preferred`, of the model `second`.
+fn two_qualities(agent: &Path, other: &Path) -> String {
+    format!(
+        "{}\n[models.second]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+         output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 500 }}\n\
+         [deployments.preferred]\nmodel = \"second\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+        scripted_file(&[("homelab", agent, "")]),
+        other.display()
+    )
+}
+
+// An agent holds one lease for its task, and every decision its turns make
+// under it names it; the session's close ends it, since nothing of the session
+// holds a route past it.
+#[tokio::test]
+async fn a_tasks_turns_hold_one_lease_until_its_session_closes() {
+    let lab = Lab::new();
+    let script = lab.script("agent", &[respond("one"), respond("two")]);
+    lab.models(&scripted_file(&[("homelab", &script, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    for message in ["first", "second"] {
+        let outcome = rt
+            .prompt(session, message, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::TurnComplete,
+            "{:?}",
+            outcome.failure
+        );
+    }
+
+    let leases = lab.leases();
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    let lease = &leases[0];
+    let record = oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.agent_id, record.root_agent_id);
+    assert_eq!(lease.task_id, record.current_task_id);
+    assert_eq!(lease.session_id, session);
+    assert_eq!(lease.ended_at, None, "held between the task's turns");
+    let routes = lab.routes();
+    assert_eq!(routes.len(), 2);
+    assert!(routes.iter().all(|d| d.route_lease_id == Some(lease.id)));
+
+    rt.close_session(record.principal_id, session, &Cancellation::new())
+        .await
+        .unwrap();
+    let ended = catalog::get_lease(&lab.db.reader().unwrap(), lease.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ended.end_reason,
+        Some(oath_core::inference::LeaseEndReason::TaskEnded)
+    );
+    assert!(ended.ended_at.is_some());
+}
+
+// A person's pin elsewhere ends a task's lease, `PIN`, and the decision that
+// follows begins another within the pin and names it.
+#[tokio::test]
+async fn a_pin_elsewhere_ends_a_tasks_lease_and_the_next_decision_begins_another() {
+    let lab = Lab::new();
+    let agent = lab.script("agent", &[respond("pinned")]);
+    let other = lab.script("other", &[respond("preferred")]);
+    lab.models(&two_qualities(&agent, &other));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    let first = rt
+        .prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(first.assistant_message.as_deref(), Some("preferred"));
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Model,
+        "fake",
+    );
+    let second = rt
+        .prompt(session, "again", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(second.assistant_message.as_deref(), Some("pinned"));
+
+    let leases = lab.leases();
+    assert_eq!(leases.len(), 2, "{leases:?}");
+    let reader = lab.db.reader().unwrap();
+    let homelab = catalog::find_deployment(&reader, "homelab")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        leases[0].end_reason,
+        Some(oath_core::inference::LeaseEndReason::Pin)
+    );
+    assert_eq!(leases[1].deployment_id, homelab.id);
+    assert_eq!(leases[1].ended_at, None);
+    assert_eq!(leases[1].task_id, leases[0].task_id, "the same task");
+    let routes = lab.routes();
+    assert_eq!(routes[0].route_lease_id, Some(leases[0].id));
+    assert_eq!(routes[1].route_lease_id, Some(leases[1].id));
+}
+
+// A lease a stopped host left open ends, `HOST_RESTART`, when the next host
+// starts, and that host's first decision begins another.
+#[tokio::test]
+async fn a_stopped_hosts_leases_end_at_the_next_start() {
+    let lab = Lab::new();
+    let script = lab.script("agent", &[respond("ready")]);
+    lab.models(&scripted_file(&[("homelab", &script, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    rt.prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    drop(rt);
+
+    assert_eq!(
+        oath_runtime::leases::recover_leases(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap(),
+        1
+    );
+    assert_eq!(
+        oath_runtime::leases::recover_leases(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap(),
+        0,
+        "a lease ends once"
+    );
+    let rt = lab.runtime();
+    rt.prompt(session, "hello again", Cancellation::new())
+        .await
+        .unwrap();
+    let leases = lab.leases();
+    assert_eq!(leases.len(), 2, "{leases:?}");
+    assert_eq!(
+        leases[0].end_reason,
+        Some(oath_core::inference::LeaseEndReason::HostRestart)
+    );
+    assert_eq!(leases[1].ended_at, None);
+    assert_eq!(lab.routes()[1].route_lease_id, Some(leases[1].id));
 }

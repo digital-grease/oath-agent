@@ -251,6 +251,8 @@ impl Daemon {
         // And a process a predecessor left running is LOST: nothing supervised
         // it once its host stopped.
         oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())?;
+        // And a route lease it held ends: what held it stopped with it.
+        oath_runtime::leases::recover_leases(&db, &writer, clock.as_ref())?;
         // And memory's work a predecessor left part done: a decision's
         // records, and the purges a forget asked for.
         oath_runtime::memory::MemoryHost::new(
