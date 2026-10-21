@@ -70,7 +70,9 @@ pub struct ExtensionHost {
     pub(crate) skills: Arc<RwLock<Option<crate::skills::SkillLauncher>>>,
 }
 
-/// The most selected tools offered at once. **Provisional.**
+/// The most selected tools offered at once. **Provisional**: a task uses a
+/// handful of tools, and sixteen schemas of the acceptance catalog's size are
+/// under a thousand tokens, a sixth of its hundred.
 pub const MAX_SELECTED_TOOLS: usize = 16;
 
 /// An MCP tool's call, authorized and ready to send.
@@ -910,9 +912,23 @@ impl ExtensionHost {
                 .into_iter()
                 .find(|s| s.local_name == call.tool.local_name)
                 .map_or(now, |s| s.selected_at);
+        // The operation records which integration answered, at which
+        // configuration, as a skill's records its version and digest.
+        let identity = &call.extension.identity;
         Ok(ToolResult {
-            observation: outcome.observation,
-            value: outcome.structured.unwrap_or(serde_json::Value::Null),
+            observation: format!(
+                "integration {} {}, {}, returned: {}",
+                identity.qualified(),
+                identity.digest,
+                call.tool.local_name,
+                outcome.observation
+            ),
+            value: serde_json::json!({
+                "integration": identity.qualified(),
+                "version": identity.version,
+                "digest": identity.digest.to_string(),
+                "result": outcome.structured.unwrap_or(serde_json::Value::Null),
+            }),
             state: vec![StateMutation::RecordIntegrationSelection(Box::new(
                 oath_core::extension::IntegrationSelection {
                     agent_id: context.agent_id,

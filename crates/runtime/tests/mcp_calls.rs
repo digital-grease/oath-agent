@@ -357,6 +357,25 @@ async fn a_selected_tool_is_called_once_a_person_answers() {
     assert!(ok, "{result}");
     assert!(result.contains("issue 7 is open"), "{result}");
     assert!(result.contains("stored as artifact"), "{result}");
+    // The operation records which integration answered, by its identity and the
+    // digest of the configuration it was called at.
+    let record = oath_store::repository::extension::get(
+        &lab.db.reader().unwrap(),
+        oath_store::repository::extension::find_integration(&lab.db.reader().unwrap(), "tracker")
+            .unwrap()
+            .unwrap()
+            .extension_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        result.starts_with(&format!(
+            "integration {} {}, mcp.tracker.get_issue, returned: ",
+            record.identity.qualified(),
+            record.identity.digest
+        )),
+        "{result}"
+    );
 
     // The credential: the gateway's, the binding's, on every request to the
     // server, and held by the integration session, never an agent.
