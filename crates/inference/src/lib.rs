@@ -30,8 +30,10 @@
 //! it; moved the first live adapter, with the credential path puts in the
 //! inference broker. That milestone adds [`anthropic`], the Anthropic Messages
 //! adapter, over the HTTPS transport in [`http`], with its credential read per
-//! call by a [`credential`] resolver from the Secret Service keyring or an
-//! environment variable. It changed what is registered, not what surrounds it.
+//! call through a resolver from the Secret Service keyring or an environment
+//! variable. It changed what is registered, not what surrounds it. The bindings
+//! are [`credential`]'s; the resolver over the keyring and the environment is
+//! `oath-execution`'s, shared with the MCP gateway.
 //!
 //! # Embeddings
 //!

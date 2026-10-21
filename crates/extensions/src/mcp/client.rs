@@ -19,19 +19,28 @@ use super::transport::Transport;
 /// The protocol revisions this client speaks, the latest first.
 pub const REVISIONS: [&str; 2] = ["2025-06-18", "2025-03-26"];
 
-/// The most tools one catalog lists. **Provisional.**
+/// The most tools one catalog lists. **Provisional**: ten times the
+/// hundred-tool catalog, so a real server is never cut short while a runaway
+/// one cannot fill the store.
 pub const MAX_TOOLS: usize = 1000;
 
-/// The most pages one listing reads. **Provisional.**
+/// The most pages one listing reads. **Provisional**: enough for [`MAX_TOOLS`]
+/// at the few dozen tools a server sends on a page, and a stop for a cursor
+/// that never ends.
 pub const MAX_PAGES: usize = 32;
 
-/// How long a server has to start and initialize. **Provisional.**
+/// How long a server has to start and initialize. **Provisional**: a local
+/// server that starts an interpreter, or a remote one across the internet,
+/// answers in a second or two; ten is room for a slow start without leaving a
+/// turn waiting on a server that never will.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a listing may take. **Provisional**: as an initialization.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a tool call may take. **Provisional.**
+/// How long a tool call may take. **Provisional**: a call that searches or
+/// fetches remotely takes seconds; a minute allows a slow one, and past it the
+/// call is `UNKNOWN` rather than a turn held indefinitely.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a server said of itself at initialization.

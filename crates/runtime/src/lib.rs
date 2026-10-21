@@ -68,6 +68,16 @@
 //! reads to the agent compiled for, and [`working_memory`] is each agent's own
 //! disposable notes, written by `memory.note`.
 //!
+//! The root agent meets the host's extensions. [`extensions`] keeps what the host
+//! found and takes part now: the catalog fragment, `integrations.search_tools`,
+//! `integrations.use` and `skills.activate`, an activated skill's body compiled into
+//! context and its directory mounted in the agent's processes, an MCP tool's call
+//! authorized by its classification, and a person's list, enable and disable.
+//! [`gateway`] reaches each integration's server, starting a local one in a sandbox
+//! of its own with the session's grants narrowed to what it was configured for, and
+//! [`skills`] runs an executable skill's export with its caller's grants within the
+//! skill's ceiling. Children meet no extensions yet.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

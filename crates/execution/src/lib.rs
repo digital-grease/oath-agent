@@ -44,11 +44,17 @@
 //! * [`background`] — the long-running processes the supervisor holds for the
 //!   agent that started them, read from cursors and ended with their host;
 //! * [`python`] — the managed Python runtime, provisioned by `uv`, and the
-//!   host's end of a kernel: the protocol, framing and client. It knows nothing
-//!   of sessions or events: what a kernel's host call may do is the caller's to
-//!   decide and record;
+//!   host's end of a kernel: the protocol, framing and client an executable
+//!   skill's own environment and the runner its invocation speaks. It knows
+//!   nothing of sessions or events: what a kernel's or a skill's host call may
+//!   do is the caller's to decide and record;
 //! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
-//!   publish journal and the recovery a host runs before it serves.
+//!   publish journal and the recovery a host runs before it serves;
+//! * [`package`] — an extension's package, read through the same no-follow
+//!   directory handles, so a link in it is refused rather than followed;
+//! * [`credential`] — the host's credential resolver, over the Secret Service
+//!   keyring and the environment, which the provider adapter and the MCP
+//!   gateway share.
 //!
 //! # What is still deliberately absent
 //!

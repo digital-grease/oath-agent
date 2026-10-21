@@ -31,7 +31,9 @@ use crate::refusal::Refusal;
 /// The schema version this build reads.
 pub const SCHEMA_VERSION: i64 = 1;
 
-/// The longest description kept. **Provisional.**
+/// The longest description kept. **Provisional**: the catalog's own bound,
+/// [`crate::catalog::MAX_DESCRIPTION_CHARS`], so nothing kept is longer than is
+/// ever shown.
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 
 /// The largest configuration file read. **Provisional**: a configuration is

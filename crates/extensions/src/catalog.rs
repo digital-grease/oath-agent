@@ -18,10 +18,14 @@ use std::collections::BTreeSet;
 /// The catalog fragment's bound. **Provisional**: a few dozen one-line entries.
 pub const MAX_CATALOG_BYTES: usize = 2048;
 
-/// The most results a search returns. **Provisional.**
+/// The most results a search returns. **Provisional**: enough to choose among,
+/// and few enough that a search result costs a model far less than the schemas
+/// the catalog keeps out of its context.
 pub const MAX_SEARCH_RESULTS: usize = 8;
 
-/// The longest description shown. **Provisional.**
+/// The longest description shown. **Provisional**: two or three sentences,
+/// which is what a description needs to tell tools apart; longer is a server's
+/// prose in the model's context.
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 
 /// The longest query read. **Provisional**: a query is a few words.

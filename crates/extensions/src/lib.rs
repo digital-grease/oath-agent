@@ -2,18 +2,22 @@
 //!
 //! # Ownership
 //!
-//! This crate owns the skill catalog, the executable skill manager, plugin
-//! interfaces and host, the MCP gateway, and the runtime-facing parts of the
-//! A2A and ACP adapters.
+//! This crate owns what an extension *is*: finding and reading skills and MCP
+//! integrations, the skill catalog and its search, enablement, install, and
+//! the MCP client. What *runs* them is the runtime's, since it needs sessions
+//! and the broker: the MCP gateway and its local servers are
+//! `oath_runtime::gateway`, and the executable skill manager is
+//! `oath_runtime::skills`. Plugin interfaces and host, and the A2A and ACP
+//! adapters, are.
 //!
-//! The design makes declarative skills, executable skills, external integrations, and runtime plugins
-//! four *distinct trust classes*. Matter here too: MCP, A2A, and ACP are boundary adapters and MUST
-//! NOT define the internal architecture, so what this crate reads is converted into the domain's own
-//! records ([`oath_core::extension`]) at the edge, never carried inward as a protocol's shapes.
+//! The design makes declarative skills, executable skills, external
+//! integrations, and runtime plugins four *distinct trust classes*. Matter here
+//! too: MCP, A2A, and ACP are boundary adapters and MUST NOT define the
+//! internal architecture, so what this crate reads is converted into the
+//! domain's own records ([`oath_core::extension`]) at the edge, never carried
+//! inward as a protocol's shapes.
 //!
-//! # What has built so far
-//!
-//! Finding extensions and recording them:
+//! # What built
 //!
 //! - [`frontmatter`]: a `SKILL.md`'s front matter, read as the small part of
 //!   YAML the Agent Skills format uses, and nothing more;
@@ -26,15 +30,20 @@
 //!   directories, read through no-follow handles, with a project's paths
 //!   kept within it and names shared across sources refused;
 //! - [`mod@sync`]: what was found, recorded with its events;
+//! - [`catalog`]: the catalog fragment, its search over integrations' tools,
+//!   skills and executable skills' exports, and their bounds;
+//! - [`enablement`]: a person's enable and disable at a digest, and a
+//!   project's `.oath/extensions.lock`;
+//! - [`install`]: copying an executable skill's package into the data
+//!   directory, where its environment is built from;
 //! - [`mcp`]: the MCP client, over stdio and streamable HTTP, and an
 //!   integration's catalog, listed and recorded.
 //!
-//! The gateway's servers and their sandboxes, the catalog and discovery tools, and executable skills'
-//! environments and invocations follow in later units of the milestone.
 //! Runtime plugins, A2A and ACP are.
 //!
-//! Nothing here grants authority. A skill's text, a manifest's ceiling and a server's annotations are
-//! what an extension says about itself; what it may do is the broker's to decide.
+//! Nothing here grants authority. A skill's text, a manifest's ceiling and a
+//! server's annotations are what an extension says about itself; what it may do
+//! is the broker's to decide.
 
 #![forbid(unsafe_code)]
 
