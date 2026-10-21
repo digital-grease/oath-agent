@@ -286,11 +286,18 @@ pub enum StateMutation {
         /// The class a `FAILED` attempt ended.
         error_class: Option<oath_core::inference::RetryReason>,
     },
-    /// Record a model as declared. Commits with `inference.model.recorded`.
+    /// Record a model as declared, its `DECLARED` claims replacing those of
+    /// an earlier declaration. Commits with `inference.model.recorded`.
     RecordModel(Box<oath_core::inference::ModelDescriptor>),
-    /// Record a deployment as declared. Commits with
+    /// Record a deployment as declared, with what its declaration claims of
+    /// it replacing what an earlier one claimed. Commits with
     /// `inference.deployment.recorded`.
-    RecordDeployment(Box<oath_core::inference::DeploymentDescriptor>),
+    RecordDeployment {
+        /// The deployment.
+        deployment: Box<oath_core::inference::DeploymentDescriptor>,
+        /// Its declaration's claims, each `DECLARED` and of this deployment.
+        declared_claims: Vec<oath_core::inference::CapabilityClaim>,
+    },
     /// Mark a deployment no longer declared `UNAVAILABLE`. Commits with
     /// `inference.deployment.unavailable`.
     MarkDeploymentUnavailable(oath_core::ids::DeploymentId),
@@ -1257,7 +1264,10 @@ fn apply_mutation(
             )?;
         }
         StateMutation::RecordModel(m) => catalog::record_model(tx, m)?,
-        StateMutation::RecordDeployment(d) => catalog::record_deployment(tx, d)?,
+        StateMutation::RecordDeployment {
+            deployment,
+            declared_claims,
+        } => catalog::record_deployment(tx, deployment, declared_claims)?,
         StateMutation::MarkDeploymentUnavailable(id) => catalog::mark_unavailable(tx, *id)?,
         StateMutation::RecordCapabilityClaim(c) => catalog::record_claim(tx, c)?,
         StateMutation::StartRouteLease(l) => catalog::start_lease(tx, l)?,

@@ -1,0 +1,805 @@
+//! The deployments a host routes to: declared, recorded, and built into the
+//! registries its routers choose.
+//!
+//! ```text
+//! /etc/oath/models.toml                 SYSTEM
+//! $XDG_CONFIG_HOME/oath/models.toml     USER, replacing the system's by name
+//! ```
+//!
+//! Read from the directories extensions and credential bindings are, and
+//! never from a project's: a project can never declare a deployment or
+//! change an endpoint. Configuring one is the consent to send a workspace's
+//! content to it, and naming a memory workload the consent to send memory
+//! there.
+//!
+//! The command line's flags remain, as a shorthand for one deployment of the
+//! agent's and one of the curator's. A host given the agent's flags routes
+//! the agent to that one and does not read `models.toml` for it.
+//!
+//! Every declared model and deployment is recorded when the host is built,
+//! each found by its name, so a route decision names a record a later host
+//! can read. A change is recorded again under the same identity, and a
+//! deployment a file declared and no longer declares is kept, `UNAVAILABLE`.
+//! A shorthand's records carry no configuration digest, and a host reading
+//! the files leaves them as they are.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use oath_core::event::{
+    DomainEvent, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
+    InferenceModelRecorded, NewEvent, StreamRef,
+};
+use oath_core::inference::{
+    CapabilityClaim, CapabilityClaimSource, ClaimSubject, CredentialStatus, DeploymentDescriptor,
+    DeploymentStatus, ModelConstraints, ModelDescriptor, ModelLifecycle, Pricing, ProviderKind,
+    WorkloadClass, deployment_binding_target,
+};
+use oath_core::time::{Clock, Timestamp};
+use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
+use oath_inference::catalog::{ModelRegistry, RegisteredDeployment, constraints_of};
+use oath_inference::configuration::{
+    self, Capabilities, Declarations, DeploymentDeclaration, MAX_MODELS_BYTES, ModelDeclaration,
+};
+use oath_inference::contract::ProviderAdapter;
+use oath_inference::credential::{CredentialBinding, CredentialKind, CredentialResolver};
+use oath_inference::{ScriptFile, ScriptedModel};
+use oath_store::repository::{catalog, credential};
+use oath_store::{Database, EventWriter, StateMutation};
+
+use crate::config::{ModelSource, RuntimeConfig};
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// The file's name in each configuration directory.
+pub const MODELS_FILE: &str = "models.toml";
+
+/// The largest script a configured scripted deployment names.
+/// **Provisional**: a script is a development fixture, and four megabytes
+/// holds far more turns than any test writes.
+pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The shorthand's deployments, by role, each named for what it is.
+const AGENT_SCRIPTED: &str = "scripted";
+const AGENT_ANTHROPIC: &str = "anthropic";
+const CURATOR_SCRIPTED: &str = "scripted-curator";
+const CURATOR_ANTHROPIC: &str = "anthropic-curator";
+
+/// What `directories`' `models.toml` files declare together: the system's,
+/// then the person's in its place by name.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Configuration`] naming the file for one that
+/// cannot be read or is refused, and for declarations that do not hold
+/// together.
+pub fn read_declarations(
+    directories: &oath_extensions::ExtensionDirectories,
+) -> RuntimeResult<Declarations> {
+    let system = directories
+        .system
+        .as_deref()
+        .map(|dir| read_file(dir, "the system's"))
+        .transpose()?
+        .unwrap_or_default();
+    let user = directories
+        .user
+        .as_deref()
+        .map(|dir| read_file(dir, "your"))
+        .transpose()?
+        .unwrap_or_default();
+    configuration::merge(system, user).map_err(|e| configuration_error("models.toml", &e))
+}
+
+fn read_file(dir: &Path, whose: &str) -> RuntimeResult<Declarations> {
+    let path = dir.join(MODELS_FILE);
+    let what = format!("{whose} {MODELS_FILE}");
+    let text = match read_bounded(&path, MAX_MODELS_BYTES) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Declarations::default()),
+        Err(reason) => {
+            return Err(RuntimeError::Configuration(format!("{what}: {reason}")));
+        }
+    };
+    configuration::read(&text).map_err(|e| configuration_error(&what, &e))
+}
+
+fn configuration_error(what: &str, error: &configuration::ConfigurationError) -> RuntimeError {
+    RuntimeError::Configuration(format!("{what}: {error}"))
+}
+
+/// A file's text, `None` when it does not exist. A link is followed, as
+/// the system's configuration commonly is one; a file over `max` bytes, or
+/// not UTF-8, is refused.
+fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("it cannot be read".to_owned()),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("it is not a file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "it cannot be read".to_owned())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("it is larger than {max} bytes"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "it is not UTF-8".to_owned())
+}
+
+/// The registries a host's routers choose from.
+#[derive(Debug)]
+pub(crate) struct Registries {
+    /// The agent's: every deployment of an agent workload.
+    pub(crate) agent: ModelRegistry,
+    /// The curator's, where any deployment serves a memory workload.
+    pub(crate) curator: Option<ModelRegistry>,
+}
+
+/// One deployment planned: what declares it and how its adapter is built.
+#[derive(Debug, Clone)]
+struct Planned {
+    model: ModelDeclaration,
+    deployment: DeploymentDeclaration,
+    /// Whether a file declared it, so its records carry its digest.
+    from_file: bool,
+    adapter: AdapterPlan,
+}
+
+#[derive(Debug, Clone)]
+enum AdapterPlan {
+    /// The shorthand's scripted model, its script given as text.
+    Script(String),
+    /// A configured scripted deployment, its script read from its path.
+    ScriptFile,
+    /// The shorthand's Anthropic deployment, as the flags built it.
+    Anthropic(Box<AnthropicDeployment>),
+    /// A configured live deployment, its binding read from the store.
+    Configured,
+}
+
+/// What a planned deployment became: its records and its adapter.
+struct Built {
+    model: ModelDescriptor,
+    deployment: DeploymentDescriptor,
+    adapter: Arc<dyn ProviderAdapter>,
+    /// The binding its route decisions name: the stored one, or the
+    /// shorthand's, minted by the flags as it was before bindings were
+    /// stored and named by no record, so its deployment names none.
+    decision_binding: Option<oath_core::ids::CredentialBindingId>,
+}
+
+/// Record what `config` declares and build the registries over it.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Configuration`] for a declaration that cannot be
+/// honoured: a binding not declared for its deployment, a provider this
+/// build has no adapter for, a script that cannot be read; and the store's
+/// error if a record cannot be committed.
+pub(crate) fn load(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    config: &RuntimeConfig,
+    resolver: &Arc<dyn CredentialResolver>,
+) -> RuntimeResult<Registries> {
+    let (agent, from_files) = match &config.model {
+        ModelSource::Configured => (
+            plan_declarations(read_declarations(&config.extension_directories)?),
+            true,
+        ),
+        shorthand => (vec![plan_shorthand(shorthand, Role::Agent)?], false),
+    };
+    let curator = match &config.curator {
+        None => None,
+        Some(ModelSource::Configured) => {
+            return Err(RuntimeError::Configuration(
+                "the curator's deployments are declared in models.toml by the memory \
+                 workloads they serve, not named apart"
+                    .to_owned(),
+            ));
+        }
+        Some(shorthand) => Some(plan_shorthand(shorthand, Role::Curator)?),
+    };
+    if let Some(curator) = &curator
+        && let Some(clash) = agent.iter().find(|p| p.model.name == curator.model.name)
+        && !same_model(&clash.model, &curator.model)
+    {
+        return Err(RuntimeError::Configuration(format!(
+            "the agent's and the curator's flags name model `{}` with different limits; \
+             a model has one",
+            curator.model.name
+        )));
+    }
+
+    let mut transport = None;
+    let mut built_agent = Vec::new();
+    for planned in &agent {
+        built_agent.push(record_and_build(
+            db,
+            writer,
+            clock,
+            planned,
+            resolver,
+            &mut transport,
+        )?);
+    }
+    let built_curator = curator
+        .as_ref()
+        .map(|planned| record_and_build(db, writer, clock, planned, resolver, &mut transport))
+        .transpose()?;
+    if from_files {
+        mark_undeclared(db, writer, clock, &agent)?;
+    }
+
+    let registry = |built: &[&Built]| {
+        ModelRegistry::new(
+            built
+                .iter()
+                .map(|b| {
+                    let mut entry = RegisteredDeployment::new(
+                        b.model.clone(),
+                        b.deployment.clone(),
+                        Arc::clone(&b.adapter),
+                    );
+                    if let Some(binding) = b.decision_binding {
+                        entry = entry.with_credential_binding(binding);
+                    }
+                    entry
+                })
+                .collect(),
+        )
+    };
+    let agent_refs: Vec<&Built> = built_agent.iter().collect();
+    let curator = match &built_curator {
+        Some(curator) => Some(registry(&[curator])),
+        // From the files, the curator routes among the deployments that
+        // name a memory workload, and there is none without one.
+        None if from_files
+            && built_agent.iter().any(|b| {
+                b.deployment.serves(WorkloadClass::MemoryExtraction)
+                    || b.deployment.serves(WorkloadClass::MemoryConsolidation)
+            }) =>
+        {
+            Some(registry(&agent_refs))
+        }
+        None => None,
+    };
+    Ok(Registries {
+        agent: registry(&agent_refs),
+        curator,
+    })
+}
+
+fn same_model(a: &ModelDeclaration, b: &ModelDeclaration) -> bool {
+    a.context_limit == b.context_limit
+        && a.output_limit == b.output_limit
+        && a.modalities == b.modalities
+}
+
+fn plan_declarations(declarations: Declarations) -> Vec<Planned> {
+    declarations
+        .deployments
+        .iter()
+        .map(|deployment| Planned {
+            model: declarations
+                .model(&deployment.model)
+                .expect("merge checked every deployment's model")
+                .clone(),
+            deployment: deployment.clone(),
+            from_file: true,
+            adapter: if deployment.provider == ProviderKind::Scripted {
+                AdapterPlan::ScriptFile
+            } else {
+                AdapterPlan::Configured
+            },
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Agent,
+    Curator,
+}
+
+/// The flags' one deployment, declared as a file would declare it, with
+/// what its adapter can do as its deployment's claims.
+fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
+    let workloads = match role {
+        Role::Agent => Vec::new(),
+        Role::Curator => vec![
+            WorkloadClass::MemoryExtraction,
+            WorkloadClass::MemoryConsolidation,
+        ],
+    };
+    let (name, model_name, family, version, constraints, adapter, provider, provider_model) =
+        match source {
+            ModelSource::Scripted { script } => {
+                let constraints = scripted(script)?.constraints();
+                let name = match role {
+                    Role::Agent => AGENT_SCRIPTED,
+                    Role::Curator => CURATOR_SCRIPTED,
+                };
+                (
+                    name,
+                    name.to_owned(),
+                    "scripted".to_owned(),
+                    "1".to_owned(),
+                    constraints,
+                    AdapterPlan::Script(script.clone()),
+                    ProviderKind::Scripted,
+                    String::new(),
+                )
+            }
+            ModelSource::Anthropic(deployment) => {
+                if !oath_core::inference::valid_catalog_name(&deployment.model) {
+                    return Err(RuntimeError::Configuration(format!(
+                        "`{}` is not a model's name: it is lowercase letters, digits, `-`, \
+                         `.` and `_`",
+                        deployment.model.escape_debug()
+                    )));
+                }
+                (
+                    match role {
+                        Role::Agent => AGENT_ANTHROPIC,
+                        Role::Curator => CURATOR_ANTHROPIC,
+                    },
+                    deployment.model.clone(),
+                    ProviderKind::Anthropic.config_name().to_owned(),
+                    deployment.model.clone(),
+                    deployment.constraints.clone(),
+                    AdapterPlan::Anthropic(Box::new(deployment.clone())),
+                    ProviderKind::Anthropic,
+                    deployment.model.clone(),
+                )
+            }
+            ModelSource::Configured => unreachable!("the caller reads the files instead"),
+        };
+    let endpoint = match &adapter {
+        AdapterPlan::Anthropic(deployment) => deployment.endpoint.clone(),
+        _ => "in-process".to_owned(),
+    };
+    Ok(Planned {
+        model: ModelDeclaration {
+            name: model_name.clone(),
+            family,
+            version,
+            provider_agnostic_name: None,
+            modalities: constraints.supported_modalities.clone(),
+            context_limit: constraints.context_limit,
+            output_limit: constraints.output_limit,
+            lifecycle: ModelLifecycle::Active,
+            capabilities: Capabilities::default(),
+            quality: Vec::new(),
+            digest: String::new(),
+        },
+        deployment: DeploymentDeclaration {
+            name: name.to_owned(),
+            model: model_name.clone(),
+            provider,
+            provider_model,
+            endpoint,
+            credential: None,
+            script: None,
+            region: None,
+            service_tier: None,
+            context_limit: None,
+            slots: None,
+            local_network: false,
+            pricing: None,
+            policy_tags: Vec::new(),
+            workloads,
+            capabilities: Capabilities {
+                tools: Some(constraints.supports_tools),
+                structured_output: Some(constraints.supports_structured_output),
+                reasoning: Some(constraints.supported_reasoning.clone()),
+            },
+            timeout: None,
+            digest: String::new(),
+        },
+        from_file: false,
+        adapter,
+    })
+}
+
+/// The scripted model a script describes, with the window and the schema
+/// support it sets.
+fn scripted(script: &str) -> RuntimeResult<ScriptedModel> {
+    let file = ScriptFile::parse(script).map_err(|e| {
+        RuntimeError::Configuration(format!("the model script is not valid: {e}"))
+    })?;
+    let context_limit = file.context_limit;
+    let structured_output = file.structured_output;
+    let model = ScriptedModel::new(file.into_turns());
+    let mut constraints = model.constraints();
+    if let Some(context_limit) = context_limit {
+        constraints.context_limit = context_limit;
+    }
+    if let Some(structured_output) = structured_output {
+        constraints.supports_structured_output = structured_output;
+    }
+    Ok(model.with_constraints(constraints))
+}
+
+fn record_and_build(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    planned: &Planned,
+    resolver: &Arc<dyn CredentialResolver>,
+    transport: &mut Option<Arc<oath_inference::http::HyperTransport>>,
+) -> RuntimeResult<Built> {
+    let binding = match &planned.deployment.credential {
+        Some(name) => Some(stored_binding(db, &planned.deployment.name, name)?),
+        None => None,
+    };
+    let model = record_model(db, writer, clock, planned)?;
+    let deployment = record_deployment(
+        db,
+        writer,
+        clock,
+        planned,
+        model.id,
+        binding.as_ref().map(|b| b.id),
+    )?;
+    let deployment_claims = catalog::claims(
+        &db.reader()?,
+        ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )?;
+    let constraints = constraints_of(&model, &deployment, &deployment_claims);
+    let decision_binding = match &planned.adapter {
+        AdapterPlan::Anthropic(shorthand) => Some(shorthand.binding.id),
+        _ => deployment.credential_binding_id,
+    };
+    let adapter = adapter(planned, &deployment, constraints, binding, resolver, transport)?;
+    Ok(Built {
+        model,
+        deployment,
+        adapter,
+        decision_binding,
+    })
+}
+
+/// The stored binding a deployment's `credential` names, which must be one
+/// `credentials.toml` declares for that deployment.
+fn stored_binding(
+    db: &Database,
+    deployment: &str,
+    name: &str,
+) -> RuntimeResult<oath_core::inference::CredentialBinding> {
+    let found = credential::find(&db.reader()?, name)?
+        .filter(|b| b.status == CredentialStatus::Active)
+        .ok_or_else(|| {
+            RuntimeError::Configuration(format!(
+                "deployment `{deployment}` names credential `{name}`, which credentials.toml \
+                 does not declare"
+            ))
+        })?;
+    if found.provider_or_integration != deployment_binding_target(deployment) {
+        return Err(RuntimeError::Configuration(format!(
+            "deployment `{deployment}` names credential `{name}`, which credentials.toml \
+             declares for something else; a binding names the `deployment` it is for"
+        )));
+    }
+    Ok(found)
+}
+
+fn record_model(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    planned: &Planned,
+) -> RuntimeResult<ModelDescriptor> {
+    let declared = &planned.model;
+    let stored = catalog::find_model(&db.reader()?, &declared.name)?;
+    let id = stored
+        .as_ref()
+        .map_or_else(|| writer.ids().next(), |m| m.id);
+    let subject = ClaimSubject::Model { model_id: id };
+    let stored_declared: Vec<CapabilityClaim> = stored
+        .as_ref()
+        .map(|m| declared_of(&m.capability_claims))
+        .unwrap_or_default();
+    let model = ModelDescriptor {
+        id,
+        name: declared.name.clone(),
+        family: declared.family.clone(),
+        version: declared.version.clone(),
+        provider_agnostic_name: declared.provider_agnostic_name.clone(),
+        modalities: declared.modalities.clone(),
+        context_limit: declared.context_limit,
+        output_limit: declared.output_limit,
+        capability_claims: keep_observed(
+            declared.capabilities.claims(subject, clock.now()),
+            &stored_declared,
+        ),
+        benchmark_scores: declared.quality.clone(),
+        lifecycle_status: declared.lifecycle,
+        config_digest: planned.from_file.then(|| declared.digest.clone()),
+    };
+    // Claims compare as a set: the store reads them back by capability.
+    let unchanged = stored.as_ref().is_some_and(|stored| {
+        let mut stored = stored.clone();
+        stored.capability_claims = model.capability_claims.clone();
+        stored == model && same_claims(&stored_declared, &model.capability_claims)
+    });
+    if !unchanged {
+        writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                clock.now(),
+                DomainEvent::InferenceModelRecorded(InferenceModelRecorded {
+                    model: model.clone(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RecordModel(Box::new(model.clone()))],
+        )?;
+    }
+    // Read back, so the model the registry holds carries every claim the
+    // store has of it.
+    Ok(catalog::get_model(&db.reader()?, id)?.unwrap_or(model))
+}
+
+fn record_deployment(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    planned: &Planned,
+    model_id: oath_core::ids::ModelId,
+    credential_binding_id: Option<oath_core::ids::CredentialBindingId>,
+) -> RuntimeResult<DeploymentDescriptor> {
+    let declared = &planned.deployment;
+    let reader = db.reader()?;
+    let stored = catalog::find_deployment(&reader, &declared.name)?;
+    let id = stored
+        .as_ref()
+        .map_or_else(|| writer.ids().next(), |d| d.id);
+    let subject = ClaimSubject::Deployment { deployment_id: id };
+    let stored_declared = match &stored {
+        Some(_) => declared_of(&catalog::claims(&reader, subject)?),
+        None => Vec::new(),
+    };
+    drop(reader);
+    let pricing = declared.pricing.as_ref().map(|p| {
+        let mut pricing = Pricing {
+            effective_from: p.effective_from.unwrap_or_else(|| clock.now()),
+            input_micros_per_mtok: p.input_micros_per_mtok,
+            output_micros_per_mtok: p.output_micros_per_mtok,
+            cached_input_micros_per_mtok: p.cached_input_micros_per_mtok,
+            cache_write_micros_per_mtok: p.cache_write_micros_per_mtok,
+            reasoning_micros_per_mtok: p.reasoning_micros_per_mtok,
+        };
+        // A price the file does not date took effect when first recorded,
+        // and stays dated so while it is unchanged.
+        if p.effective_from.is_none()
+            && let Some(before) = stored.as_ref().and_then(|d| d.pricing.as_ref())
+            && same_prices(before, &pricing)
+        {
+            pricing.effective_from = before.effective_from;
+        }
+        pricing
+    });
+    let deployment = DeploymentDescriptor {
+        id,
+        name: declared.name.clone(),
+        model_id,
+        provider: declared.provider,
+        provider_model: declared.provider_model.clone(),
+        endpoint: declared.endpoint.clone(),
+        region: declared.region.clone(),
+        credential_binding_id,
+        credential_pool_id: None,
+        service_tier: declared.service_tier.clone(),
+        context_override: declared.context_limit,
+        slots: declared.slots,
+        local_network: declared.local_network,
+        pricing,
+        policy_tags: declared.policy_tags.clone(),
+        workloads: declared.workloads.clone(),
+        status: DeploymentStatus::Available,
+        config_digest: planned.from_file.then(|| declared.digest.clone()),
+    };
+    let declared_claims = keep_observed(
+        declared.capabilities.claims(subject, clock.now()),
+        &stored_declared,
+    );
+    let unchanged =
+        stored.as_ref() == Some(&deployment) && same_claims(&stored_declared, &declared_claims);
+    if !unchanged {
+        writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                clock.now(),
+                DomainEvent::InferenceDeploymentRecorded(InferenceDeploymentRecorded {
+                    deployment: deployment.clone(),
+                    declared_claims: declared_claims.clone(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RecordDeployment {
+                deployment: Box::new(deployment.clone()),
+                declared_claims,
+            }],
+        )?;
+    }
+    Ok(deployment)
+}
+
+fn same_prices(a: &Pricing, b: &Pricing) -> bool {
+    a.input_micros_per_mtok == b.input_micros_per_mtok
+        && a.output_micros_per_mtok == b.output_micros_per_mtok
+        && a.cached_input_micros_per_mtok == b.cached_input_micros_per_mtok
+        && a.cache_write_micros_per_mtok == b.cache_write_micros_per_mtok
+        && a.reasoning_micros_per_mtok == b.reasoning_micros_per_mtok
+}
+
+fn declared_of(claims: &[CapabilityClaim]) -> Vec<CapabilityClaim> {
+    claims
+        .iter()
+        .filter(|c| c.source == CapabilityClaimSource::Declared)
+        .cloned()
+        .collect()
+}
+
+/// A claim declared as before keeps when it was first declared, so a host
+/// that starts again records nothing.
+fn keep_observed(
+    mut claims: Vec<CapabilityClaim>,
+    stored: &[CapabilityClaim],
+) -> Vec<CapabilityClaim> {
+    for claim in &mut claims {
+        if let Some(before) = stored
+            .iter()
+            .find(|s| s.capability == claim.capability && s.value == claim.value)
+        {
+            claim.observed_at = before.observed_at;
+        }
+    }
+    claims
+}
+
+fn same_claims(a: &[CapabilityClaim], b: &[CapabilityClaim]) -> bool {
+    let key = |claims: &[CapabilityClaim]| {
+        let mut keys: Vec<(String, String, Timestamp)> = claims
+            .iter()
+            .map(|c| (c.capability.clone(), c.value.to_string(), c.observed_at))
+            .collect();
+        keys.sort();
+        keys
+    };
+    key(a) == key(b)
+}
+
+/// Mark `UNAVAILABLE` every deployment a file declared and no file declares
+/// now. The shorthand's, which no file declared, are left as they are.
+fn mark_undeclared(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    declared: &[Planned],
+) -> RuntimeResult<()> {
+    let stored = catalog::list_deployments(&db.reader()?)?;
+    for deployment in stored {
+        if deployment.status == DeploymentStatus::Unavailable
+            || deployment.config_digest.is_none()
+            || declared.iter().any(|p| p.deployment.name == deployment.name)
+        {
+            continue;
+        }
+        writer.commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                clock.now(),
+                DomainEvent::InferenceDeploymentUnavailable(InferenceDeploymentUnavailable {
+                    deployment_id: deployment.id,
+                    name: deployment.name.clone(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::MarkDeploymentUnavailable(deployment.id)],
+        )?;
+    }
+    Ok(())
+}
+
+fn adapter(
+    planned: &Planned,
+    deployment: &DeploymentDescriptor,
+    constraints: ModelConstraints,
+    binding: Option<oath_core::inference::CredentialBinding>,
+    resolver: &Arc<dyn CredentialResolver>,
+    transport: &mut Option<Arc<oath_inference::http::HyperTransport>>,
+) -> RuntimeResult<Arc<dyn ProviderAdapter>> {
+    let mut https = || -> RuntimeResult<Arc<oath_inference::http::HyperTransport>> {
+        if let Some(transport) = transport {
+            return Ok(Arc::clone(transport));
+        }
+        let built = Arc::new(oath_inference::http::HyperTransport::new().map_err(|e| {
+            RuntimeError::Configuration(format!("the HTTPS transport could not be built: {e}"))
+        })?);
+        *transport = Some(Arc::clone(&built));
+        Ok(built)
+    };
+    match &planned.adapter {
+        AdapterPlan::Script(script) => Ok(Arc::new(scripted(script)?)),
+        AdapterPlan::ScriptFile => {
+            let path = planned
+                .deployment
+                .script
+                .as_deref()
+                .expect("a scripted declaration names its script");
+            let text = read_bounded(path, MAX_SCRIPT_BYTES)
+                .and_then(|text| text.ok_or_else(|| "it does not exist".to_owned()))
+                .map_err(|reason| {
+                    RuntimeError::Configuration(format!(
+                        "deployment `{}`'s script: {reason}",
+                        deployment.name
+                    ))
+                })?;
+            let file = ScriptFile::parse(&text).map_err(|e| {
+                RuntimeError::Configuration(format!(
+                    "deployment `{}`'s script is not valid: {e}",
+                    deployment.name
+                ))
+            })?;
+            if file.context_limit.is_some() || file.structured_output.is_some() {
+                return Err(RuntimeError::Configuration(format!(
+                    "deployment `{}`'s script sets what models.toml declares; its window \
+                     and capabilities are its model's and its deployment's",
+                    deployment.name
+                )));
+            }
+            Ok(Arc::new(
+                ScriptedModel::new(file.into_turns()).with_constraints(constraints),
+            ))
+        }
+        AdapterPlan::Anthropic(shorthand) => Ok(Arc::new(AnthropicAdapter::new(
+            (**shorthand).clone(),
+            // The resolver is the host's: it reads the credential at the
+            // moment of a call, and the loop that drives the adapter never
+            // holds the material.
+            Arc::clone(resolver),
+            https()?,
+        ))),
+        AdapterPlan::Configured => match deployment.provider {
+            ProviderKind::Anthropic => {
+                let binding = binding.expect("a live deployment of Anthropic names its binding");
+                Ok(Arc::new(AnthropicAdapter::new(
+                    AnthropicDeployment {
+                        model: deployment.provider_model.clone(),
+                        endpoint: deployment.endpoint.clone(),
+                        constraints,
+                        binding: CredentialBinding {
+                            id: binding.id,
+                            name: binding.name,
+                            kind: CredentialKind::ApiKey,
+                            provider: ProviderKind::Anthropic.config_name().to_owned(),
+                            sources: binding.storage_ref,
+                        },
+                        timeout: planned
+                            .deployment
+                            .timeout
+                            .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
+                    },
+                    Arc::clone(resolver),
+                    https()?,
+                )))
+            }
+            other => Err(RuntimeError::Configuration(format!(
+                "deployment `{}` is of {}, which this build has no adapter for yet",
+                deployment.name,
+                other.config_name()
+            ))),
+        },
+    }
+}

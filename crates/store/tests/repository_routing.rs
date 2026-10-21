@@ -64,6 +64,7 @@ fn deployment(h: &Harness, name: &str, model_id: ModelId) -> DeploymentDescripto
         name: name.into(),
         model_id,
         provider: ProviderKind::OpenaiCompatible,
+        provider_model: "qwen2.5-coder-32b".into(),
         endpoint: "http://192.168.1.20:8000/v1".into(),
         region: None,
         credential_binding_id: None,
@@ -99,15 +100,25 @@ fn record_model(h: &Harness, model: &ModelDescriptor) -> Result<(), StoreError> 
 }
 
 fn record_deployment(h: &Harness, deployment: &DeploymentDescriptor) -> Result<(), StoreError> {
+    declare_deployment(h, deployment, Vec::new())
+}
+
+fn declare_deployment(
+    h: &Harness,
+    deployment: &DeploymentDescriptor,
+    declared_claims: Vec<CapabilityClaim>,
+) -> Result<(), StoreError> {
     commit(
         h,
         StreamRef::system(),
         DomainEvent::InferenceDeploymentRecorded(InferenceDeploymentRecorded {
             deployment: deployment.clone(),
+            declared_claims: declared_claims.clone(),
         }),
-        vec![StateMutation::RecordDeployment(Box::new(
-            deployment.clone(),
-        ))],
+        vec![StateMutation::RecordDeployment {
+            deployment: Box::new(deployment.clone()),
+            declared_claims,
+        }],
     )
 }
 
@@ -361,6 +372,108 @@ fn claims_keep_their_subject_and_source_and_a_finding_replaces_only_its_own() {
         on_deployment[1].test_version.as_deref(),
         Some("contracts-1")
     );
+}
+
+// A declaration says all it claims. Recording a model or a deployment again
+// replaces its declared claims, so one taken out of the file is no longer
+// claimed, and leaves a probe's finding as it was.
+#[test]
+fn a_declaration_recorded_again_replaces_its_claims_and_keeps_a_probes() {
+    let h = Harness::new();
+    let mut m = model(&h, "frontier");
+    let of_model = ClaimSubject::Model { model_id: m.id };
+    m.capability_claims = vec![
+        claim(of_model, "tools", CapabilityClaimSource::Declared, &h),
+        claim(of_model, "reasoning", CapabilityClaimSource::Declared, &h),
+    ];
+    record_model(&h, &m).unwrap();
+    let d = deployment(&h, "homelab", m.id);
+    let of_deployment = ClaimSubject::Deployment {
+        deployment_id: d.id,
+    };
+    declare_deployment(
+        &h,
+        &d,
+        vec![claim(
+            of_deployment,
+            "tools",
+            CapabilityClaimSource::Declared,
+            &h,
+        )],
+    )
+    .unwrap();
+    record_claim(
+        &h,
+        &claim(
+            of_deployment,
+            "structured_output",
+            CapabilityClaimSource::Discovered,
+            &h,
+        ),
+    )
+    .unwrap();
+
+    m.capability_claims.truncate(1);
+    record_model(&h, &m).unwrap();
+    record_deployment(&h, &d).unwrap();
+
+    let reader = h.db.reader().unwrap();
+    let on_model = catalog::find_model(&reader, "frontier")
+        .unwrap()
+        .unwrap()
+        .capability_claims;
+    assert_eq!(
+        on_model.iter().map(|c| c.capability.as_str()).collect::<Vec<_>>(),
+        ["tools"]
+    );
+    let on_deployment = catalog::claims(&reader, of_deployment).unwrap();
+    assert_eq!(
+        on_deployment
+            .iter()
+            .map(|c| (c.capability.as_str(), c.source))
+            .collect::<Vec<_>>(),
+        [("structured_output", CapabilityClaimSource::Discovered)]
+    );
+}
+
+// A declaration claims only of what it declares, and only as a declaration; a
+// probe's finding travels by its own event.
+#[test]
+fn a_declaration_claiming_of_another_subject_or_as_a_finding_is_refused() {
+    let h = Harness::new();
+    let (m, d) = catalogued(&h);
+    let other = ClaimSubject::Model { model_id: m.id };
+    assert!(matches!(
+        declare_deployment(
+            &h,
+            &d,
+            vec![claim(other, "tools", CapabilityClaimSource::Declared, &h)]
+        ),
+        Err(StoreError::Domain(_))
+    ));
+    let own = ClaimSubject::Deployment {
+        deployment_id: d.id,
+    };
+    assert!(matches!(
+        declare_deployment(
+            &h,
+            &d,
+            vec![claim(own, "tools", CapabilityClaimSource::Discovered, &h)]
+        ),
+        Err(StoreError::Domain(_))
+    ));
+}
+
+// A live deployment names the model its provider is asked for.
+#[test]
+fn a_live_deployment_without_its_providers_model_name_is_refused() {
+    let h = Harness::new();
+    let (m, _) = catalogued(&h);
+    let mut unnamed = deployment(&h, "unnamed", m.id);
+    unnamed.provider_model = String::new();
+    assert!(record_deployment(&h, &unnamed).is_err());
+    unnamed.provider = ProviderKind::Scripted;
+    record_deployment(&h, &unnamed).unwrap();
 }
 
 // Only a contract suite's pass is verified, and it names the suite.

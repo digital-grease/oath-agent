@@ -78,6 +78,12 @@
 //! [`skills`] runs an executable skill's export with its caller's grants within the
 //! skill's ceiling. Children meet no extensions yet.
 //!
+//! [`models`] reads the deployments `models.toml` declares, records each model and
+//! deployment by its name with what it declares it can do, and builds the registries
+//! the agent's and the curator's routers choose from, a provider's key bound to its
+//! deployment in `credentials.toml`. The command line's flags remain a shorthand for
+//! one.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -116,6 +122,7 @@ pub mod kernels;
 pub mod memory;
 pub mod memory_tools;
 pub mod messages;
+pub mod models;
 pub mod observation;
 mod pause;
 pub mod policy_files;

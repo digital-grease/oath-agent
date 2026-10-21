@@ -365,6 +365,10 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         // starts.
         "capability.grant.issued",
         "capability.grant.revoked",
+        // The design records the model and the deployment a host routes to when
+        // it is built, so a decision names a record.
+        "inference.model.recorded",
+        "inference.deployment.recorded",
     ];
     for envelope in h.all_events() {
         assert!(

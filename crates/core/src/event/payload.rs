@@ -603,17 +603,21 @@ pub struct CredentialBindingRevoked {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InferenceModelRecorded {
-    /// The model as recorded, its claims recorded beside it.
+    /// The model as recorded. Its `DECLARED` claims are its declaration's,
+    /// replacing an earlier declaration's.
     pub model: crate::inference::ModelDescriptor,
 }
 
 /// A deployment declared in configuration was recorded, or what changed in
 /// it, a price among them. On the system stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InferenceDeploymentRecorded {
     /// The deployment as recorded.
     pub deployment: crate::inference::DeploymentDescriptor,
+    /// What its declaration claims of it, `DECLARED`, replacing what an
+    /// earlier declaration claimed. A probe's findings are recorded apart.
+    pub declared_claims: Vec<crate::inference::CapabilityClaim>,
 }
 
 /// A recorded deployment is no longer declared. On the system stream; it is
@@ -2868,6 +2872,7 @@ mod tests {
             DomainEvent::InferenceModelRecorded(InferenceModelRecorded { model: model() }),
             DomainEvent::InferenceDeploymentRecorded(InferenceDeploymentRecorded {
                 deployment: deployment(),
+                declared_claims: Vec::new(),
             }),
             DomainEvent::InferenceDeploymentUnavailable(InferenceDeploymentUnavailable {
                 deployment_id: crate::ids::DeploymentId::generate(),
@@ -2948,6 +2953,7 @@ mod tests {
             name: "primary".into(),
             model_id: crate::ids::ModelId::generate(),
             provider: crate::inference::ProviderKind::Anthropic,
+            provider_model: "m".into(),
             endpoint: "https://api.example".into(),
             region: None,
             credential_binding_id: None,

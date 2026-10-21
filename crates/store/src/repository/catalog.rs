@@ -5,7 +5,10 @@
 //! host is built; each is found by its configured name, which is its identity
 //! across starts. One no longer declared is kept, so what used it stays
 //! explicable. A model's claims are rows of their own and are read back onto
-//! it. Health has no table: it is a host's observation.
+//! it. A declaration's claims, `DECLARED`, are recorded with the model or the
+//! deployment that carries them and replace an earlier declaration's, so a
+//! claim taken out of the file is taken out of the record; a probe's are
+//! recorded one by one. Health has no table: it is a host's observation.
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -14,8 +17,8 @@ use oath_core::ids::{
     TaskId,
 };
 use oath_core::inference::{
-    CapabilityClaim, ClaimSubject, DeploymentDescriptor, DeploymentStatus, LeaseEndReason,
-    ModelDescriptor, RouteLease,
+    CapabilityClaim, CapabilityClaimSource, ClaimSubject, DeploymentDescriptor, DeploymentStatus,
+    LeaseEndReason, ModelDescriptor, RouteLease,
 };
 use oath_core::time::Timestamp;
 
@@ -38,7 +41,7 @@ const MODEL_COLUMNS: &str = "id, name, family, version, provider_agnostic_name, 
 const DEPLOYMENT_COLUMNS: &str = "id, name, model_id, provider, endpoint, region, \
                                   credential_binding_id, credential_pool_id, service_tier, \
                                   context_override, slots, local_network, pricing, policy_tags, \
-                                  workloads, status, config_digest";
+                                  workloads, status, config_digest, provider_model";
 
 const LEASE_COLUMNS: &str = "id, session_id, agent_id, task_id, workload_class, model_id, \
                              deployment_id, started_at, ended_at, end_reason";
@@ -48,13 +51,21 @@ const LEASE_COLUMNS: &str = "id, session_id, agent_id, task_id, workload_class, 
 // --------------------------------------------------------------------------------
 
 /// Record a model as declared, or what changed in it. Commits with
-/// `inference.model.recorded`. Its claims are recorded one by one, with
-/// `inference.capability.recorded`; those it carries are not written here.
+/// `inference.model.recorded`. The `DECLARED` claims it carries replace its
+/// stored ones; any other it carries, read back from a probe, is not written
+/// here.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::AlreadyExists`] for a name another model has.
+/// Returns [`StoreError::AlreadyExists`] for a name another model has, and
+/// [`StoreError::Domain`] for a declared claim of another subject.
 pub(crate) fn record_model(tx: &Transaction<'_>, model: &ModelDescriptor) -> StoreResult<()> {
+    let declared: Vec<CapabilityClaim> = model
+        .capability_claims
+        .iter()
+        .filter(|c| c.source == CapabilityClaimSource::Declared)
+        .cloned()
+        .collect();
     tx.execute(
         &format!(
             "INSERT INTO models ({MODEL_COLUMNS})
@@ -82,8 +93,8 @@ pub(crate) fn record_model(tx: &Transaction<'_>, model: &ModelDescriptor) -> Sto
             model.config_digest,
         ],
     )
-    .map(|_| ())
-    .map_err(|e| classify_insert_error("model", model.name.clone(), e))
+    .map_err(|e| classify_insert_error("model", model.name.clone(), e))?;
+    replace_declared(tx, ClaimSubject::Model { model_id: model.id }, &declared)
 }
 
 /// The model with a configured name, its claims read onto it.
@@ -172,15 +183,18 @@ fn model_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ModelDescriptor> {
 // --------------------------------------------------------------------------------
 
 /// Record a deployment as declared, or what changed in it, its price among
-/// them. Commits with `inference.deployment.recorded`.
+/// them, with its declaration's claims replacing an earlier one's. Commits
+/// with `inference.deployment.recorded`.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::AlreadyExists`] for a name another deployment has,
-/// and [`StoreError::MissingReference`] for an unknown model or binding.
+/// [`StoreError::MissingReference`] for an unknown model or binding, and
+/// [`StoreError::Domain`] for a claim that is not a declaration of it.
 pub(crate) fn record_deployment(
     tx: &Transaction<'_>,
     deployment: &DeploymentDescriptor,
+    declared_claims: &[CapabilityClaim],
 ) -> StoreResult<()> {
     let pricing = deployment
         .pricing
@@ -190,10 +204,12 @@ pub(crate) fn record_deployment(
     tx.execute(
         &format!(
             "INSERT INTO deployments ({DEPLOYMENT_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, model_id = excluded.model_id,
-                provider = excluded.provider, endpoint = excluded.endpoint,
+                provider = excluded.provider, provider_model = excluded.provider_model,
+                endpoint = excluded.endpoint,
                 region = excluded.region,
                 credential_binding_id = excluded.credential_binding_id,
                 credential_pool_id = excluded.credential_pool_id,
@@ -224,10 +240,47 @@ pub(crate) fn record_deployment(
             json_to_sql(DEPLOYMENTS, "workloads", &deployment.workloads)?,
             enum_to_sql(&deployment.status)?,
             deployment.config_digest,
+            deployment.provider_model,
         ],
     )
-    .map(|_| ())
-    .map_err(|e| classify_insert_error("deployment", deployment.name.clone(), e))
+    .map_err(|e| classify_insert_error("deployment", deployment.name.clone(), e))?;
+    replace_declared(
+        tx,
+        ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+        declared_claims,
+    )
+}
+
+/// Replace `subject`'s `DECLARED` claims with `declared`: a declaration says
+/// all it claims, so what it no longer says is no longer claimed. A probe's
+/// and a verification's are left as they are.
+fn replace_declared(
+    tx: &Transaction<'_>,
+    subject: ClaimSubject,
+    declared: &[CapabilityClaim],
+) -> StoreResult<()> {
+    if declared
+        .iter()
+        .any(|c| c.subject != subject || c.source != CapabilityClaimSource::Declared)
+    {
+        return Err(oath_core::error::DomainError::Malformed {
+            field: "capability_claim.subject",
+            reason: "a declaration claims only of what it declares, and only DECLARED",
+        }
+        .into());
+    }
+    let (kind, id) = subject_to_sql(subject);
+    tx.execute(
+        "DELETE FROM capability_claims
+         WHERE subject_kind = ?1 AND subject_id = ?2 AND source = 'DECLARED'",
+        params![kind, id],
+    )?;
+    for claim in declared {
+        record_claim(tx, claim)?;
+    }
+    Ok(())
 }
 
 /// Mark a deployment no longer declared `UNAVAILABLE`. Commits with
@@ -340,6 +393,7 @@ fn deployment_from_row(row: &rusqlite::Row<'_>) -> StoreResult<DeploymentDescrip
         workloads: json_from_sql(DEPLOYMENTS, "workloads", &column::<String>(row, 14)?)?,
         status: enum_from_sql(DEPLOYMENTS, "status", &column::<String>(row, 15)?)?,
         config_digest: opt_text(row, 16)?,
+        provider_model: column(row, 17)?,
     })
 }
 
@@ -362,7 +416,7 @@ fn subject_to_sql(subject: ClaimSubject) -> (&'static str, String) {
 /// Returns [`StoreError::Domain`] for a verified claim with no suite version,
 /// or another with one.
 pub(crate) fn record_claim(tx: &Transaction<'_>, claim: &CapabilityClaim) -> StoreResult<()> {
-    let verified = claim.source == oath_core::inference::CapabilityClaimSource::Verified;
+    let verified = claim.source == CapabilityClaimSource::Verified;
     if verified != claim.test_version.is_some() {
         return Err(oath_core::error::DomainError::Malformed {
             field: "capability_claim.test_version",

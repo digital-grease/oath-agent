@@ -183,7 +183,7 @@ fn sync_bindings(
             id: existing.map_or_else(|| writer.ids().next(), |b| b.id),
             name: declaration.name.clone(),
             credential_type: declaration.credential_type,
-            provider_or_integration: declaration.integration.clone(),
+            provider_or_integration: declaration.target.recorded(),
             principal_id: existing.map_or(principal, |b| b.principal_id),
             storage_ref: declaration.storage_ref.clone(),
             policy_tags: existing.map(|b| b.policy_tags.clone()).unwrap_or_default(),

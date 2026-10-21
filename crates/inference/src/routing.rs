@@ -206,6 +206,14 @@ impl Router {
             let constraints = entry.adapter.constraints();
             let exclusion = if already_tried.contains(&entry.id()) {
                 Some("already attempted for this invocation".to_owned())
+            } else if !entry.deployment.serves(intent.workload_class) {
+                // A deployment serves only what its configuration names, and a
+                // memory workload only where it is named, since naming it is
+                // consent to send memory there.
+                Some(format!(
+                    "it does not serve {} invocations",
+                    workload_name(intent.workload_class)
+                ))
             } else {
                 hard_filter(
                     &constraints,
@@ -288,6 +296,14 @@ impl Router {
             fallback_step: None,
         })
     }
+}
+
+/// A workload class by its durable name.
+fn workload_name(workload: oath_core::inference::WorkloadClass) -> String {
+    serde_json::to_value(workload)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{workload:?}"))
 }
 
 /// Whether `entry` can natively constrain its output to the requested schema.
@@ -444,6 +460,7 @@ mod tests {
                 name: "scripted".into(),
                 model_id,
                 provider: oath_core::inference::ProviderKind::Scripted,
+                provider_model: String::new(),
                 endpoint: "in-process".into(),
                 region: None,
                 credential_pool_id: None,
@@ -520,6 +537,47 @@ mod tests {
         let mut d = demand(100, Vec::new());
         d.structured_output_required = true;
         d
+    }
+
+    // A deployment serves only the workloads it names, and memory only where
+    // named, since naming one is consent to send memory content to it.
+    #[test]
+    fn a_deployment_serves_only_its_workloads_and_memory_only_where_named() {
+        let any = entry(constraints(128_000, true), 50);
+        let mut memory = entry(constraints(128_000, true), 90);
+        memory.deployment.workloads = vec![WorkloadClass::MemoryExtraction];
+        let (any_id, memory_id) = (any.id(), memory.id());
+        let router = Router::new(ModelRegistry::new(vec![any, memory]));
+
+        let foreground = router
+            .select(
+                RouteDecisionId::generate(),
+                &intent(InferenceRequirements::default()),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(foreground.selected_deployment_id, any_id, "despite scoring lower");
+        assert!(
+            foreground
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == memory_id
+                    && e.reason.contains("AGENT_FOREGROUND"))
+        );
+
+        let mut curation = intent(InferenceRequirements::default());
+        curation.workload_class = WorkloadClass::MemoryExtraction;
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &curation,
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, memory_id);
+        assert!(decision.exclusions.iter().any(|e| e.deployment_id == any_id));
     }
 
     #[test]

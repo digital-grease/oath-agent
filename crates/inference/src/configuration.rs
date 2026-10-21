@@ -1,0 +1,1062 @@
+//! The models and deployments a host's configuration declares.
+//!
+//! ```toml
+//! schema_version = 1
+//!
+//! [models.sonnet]
+//! family = "claude"
+//! version = "4.5"
+//! context_limit = 200000
+//! output_limit = 64000
+//! modalities = ["TEXT", "IMAGE"]               # TEXT alone by default
+//! tools = true                                  # each a DECLARED claim
+//! structured_output = true
+//! reasoning = ["OFF", "LOW", "MEDIUM", "HIGH"]
+//! quality = { AGENT_FOREGROUND = 90 }           # per workload class
+//!
+//! [deployments.sonnet-direct]
+//! model = "sonnet"
+//! provider = "anthropic"
+//! provider_model = "claude-sonnet-4-5"          # the name the API knows
+//! credential = "anthropic"                      # a binding in credentials.toml
+//! pricing = { input = 3.0, output = 15.0 }      # per million tokens
+//! workloads = ["AGENT_FOREGROUND", "MEMORY_EXTRACTION"]
+//! ```
+//!
+//! The file names where material is, never the material, and a project can
+//! never declare a deployment: this module reads text and does not say whose it
+//! is, which the host does by reading only the system's and the person's
+//! directories. A file that does not parse, holds a key this build does not
+//! read, or names something it does not declare refuses the host, rather than
+//! routing without what it meant to say.
+//!
+//! What a model can do is its operator's word, `DECLARED`: the flags a model or
+//! a deployment declares become its claims, and a deployment's are read before
+//! its model's.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use oath_core::artifact::{ContentDigest, DigestAlgorithm};
+use oath_core::inference::{
+    CapabilityClaim, CapabilityClaimSource, ClaimSubject, Modality, ModelLifecycle, PolicyTag,
+    ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability,
+    valid_catalog_name,
+};
+use oath_core::time::Timestamp;
+
+/// The schema version this build reads.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The largest `models.toml` read. **Provisional**: a deployment is a dozen
+/// lines, and a host declaring a hundred is far beyond any this milestone
+/// imagines.
+pub const MAX_MODELS_BYTES: u64 = 256 * 1024;
+
+/// The Responses endpoint a deployment of `openai` names when it names none.
+pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+
+/// The longest a configured timeout may be. **Provisional**: an hour is
+/// longer than any one call this harness makes should take.
+pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
+
+/// The most calls a deployment may declare it takes at once.
+/// **Provisional**: the host has four model slots, and a deployment's own bound
+/// only narrows them.
+pub const MAX_SLOTS: u32 = 64;
+
+/// The highest configured quality. **Provisional**: a bound so that a
+/// number an operator wrote cannot overflow a weighted score.
+pub const MAX_QUALITY: u32 = 10_000;
+
+/// What a model or a deployment declares it can do, each `None` where the
+/// declaration says nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Whether it calls tools.
+    pub tools: Option<bool>,
+    /// Whether it constrains its output to a schema.
+    pub structured_output: Option<bool>,
+    /// The reasoning levels it takes.
+    pub reasoning: Option<Vec<ReasoningIntensity>>,
+}
+
+impl Capabilities {
+    /// What it declares, as `DECLARED` claims of `subject`.
+    #[must_use]
+    pub fn claims(&self, subject: ClaimSubject, observed_at: Timestamp) -> Vec<CapabilityClaim> {
+        let claim = |name: &str, value: serde_json::Value| CapabilityClaim {
+            subject,
+            capability: name.to_owned(),
+            value,
+            source: CapabilityClaimSource::Declared,
+            observed_at,
+            test_version: None,
+        };
+        let mut out = Vec::new();
+        if let Some(tools) = self.tools {
+            out.push(claim(capability::TOOLS, tools.into()));
+        }
+        if let Some(structured) = self.structured_output {
+            out.push(claim(capability::STRUCTURED_OUTPUT, structured.into()));
+        }
+        if let Some(levels) = &self.reasoning {
+            out.push(claim(
+                capability::REASONING,
+                serde_json::to_value(levels).expect("reasoning levels serialize"),
+            ));
+        }
+        out
+    }
+}
+
+/// A model as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDeclaration {
+    /// Its configured name, its identity.
+    pub name: String,
+    /// Its family, what a verifier's preference compares.
+    pub family: String,
+    /// Its version within the family.
+    pub version: String,
+    /// The name it is known by across providers, if it has one.
+    pub provider_agnostic_name: Option<String>,
+    /// What it takes.
+    pub modalities: Vec<Modality>,
+    /// Its context window, in tokens.
+    pub context_limit: u64,
+    /// The most it writes in one call, in tokens.
+    pub output_limit: u64,
+    /// Whether it may be routed to.
+    pub lifecycle: ModelLifecycle,
+    /// What it declares it can do.
+    pub capabilities: Capabilities,
+    /// Its configured quality per workload class.
+    pub quality: Vec<WorkloadScore>,
+    /// The digest of its entry.
+    pub digest: String,
+}
+
+/// A deployment's prices as declared, in micro-units of the accounting
+/// currency per million tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredPricing {
+    /// When they took effect, if the file says.
+    pub effective_from: Option<Timestamp>,
+    /// Per million input tokens.
+    pub input_micros_per_mtok: u64,
+    /// Per million output tokens.
+    pub output_micros_per_mtok: u64,
+    /// Per million cached input tokens, where priced apart.
+    pub cached_input_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to cache, where priced apart.
+    pub cache_write_micros_per_mtok: Option<u64>,
+    /// Per million reasoning tokens, where priced apart.
+    pub reasoning_micros_per_mtok: Option<u64>,
+}
+
+/// A deployment as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentDeclaration {
+    /// Its configured name, its identity.
+    pub name: String,
+    /// The model it serves, by its configured name.
+    pub model: String,
+    /// What its adapter speaks.
+    pub provider: ProviderKind,
+    /// The name its provider knows the model by; empty for the scripted
+    /// model, which is asked for nothing by name.
+    pub provider_model: String,
+    /// Where its adapter sends; `in-process` for the scripted model.
+    pub endpoint: String,
+    /// The credential binding its calls use, by name.
+    pub credential: Option<String>,
+    /// A scripted deployment's script.
+    pub script: Option<PathBuf>,
+    /// Where it is served.
+    pub region: Option<String>,
+    /// Its provider's service tier.
+    pub service_tier: Option<String>,
+    /// Its window, where narrower than its model's.
+    pub context_limit: Option<u64>,
+    /// How many calls it takes at once.
+    pub slots: Option<u32>,
+    /// Whether plain HTTP to a private address is permitted.
+    pub local_network: bool,
+    /// Its prices.
+    pub pricing: Option<DeclaredPricing>,
+    /// The operator's policy labels; never `LOCAL`, `LAN` or `CLOUD`, which
+    /// are derived.
+    pub policy_tags: Vec<PolicyTag>,
+    /// The workload classes it serves; none means every agent workload and
+    /// no memory one.
+    pub workloads: Vec<WorkloadClass>,
+    /// What it declares it can do, read before its model's.
+    pub capabilities: Capabilities,
+    /// How long one call may take, if not the adapter's default.
+    pub timeout: Option<Duration>,
+    /// The digest of its entry.
+    pub digest: String,
+}
+
+/// What one or more files declare, in the order the router breaks a tie: the
+/// system's file before the person's, each by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Declarations {
+    /// The models.
+    pub models: Vec<ModelDeclaration>,
+    /// The deployments.
+    pub deployments: Vec<DeploymentDeclaration>,
+}
+
+impl Declarations {
+    /// Whether nothing is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.deployments.is_empty()
+    }
+
+    /// The model named `name`.
+    #[must_use]
+    pub fn model(&self, name: &str) -> Option<&ModelDeclaration> {
+        self.models.iter().find(|m| m.name == name)
+    }
+}
+
+/// Why a file, or what several declare together, is refused. It names
+/// entries and keys, never a value, so that a key pasted into the wrong
+/// place is not echoed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigurationError(String);
+
+impl ConfigurationError {
+    fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, ConfigurationError>;
+
+/// Read one `models.toml`. A deployment of a model another file declares is
+/// checked by [`merge`].
+///
+/// # Errors
+///
+/// Returns a [`ConfigurationError`] for a file that does not parse, names
+/// the wrong schema version, or holds an entry that is wrong in itself.
+pub fn read(text: &str) -> Result<Declarations> {
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|_| ConfigurationError::new("models.toml does not parse as TOML"))?;
+    if table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        != Some(SCHEMA_VERSION)
+    {
+        return Err(ConfigurationError::new(
+            "models.toml's `schema_version` is 1",
+        ));
+    }
+    if let Some(key) = table
+        .keys()
+        .find(|k| !matches!(k.as_str(), "schema_version" | "models" | "deployments"))
+    {
+        return Err(ConfigurationError::new(format!(
+            "models.toml holds `schema_version`, `models` and `deployments`, and not {}",
+            quoted_key(key)
+        )));
+    }
+    let mut out = Declarations::default();
+    for (name, entry) in section(&table, "models")? {
+        out.models.push(model(name, entry)?);
+    }
+    for (name, entry) in section(&table, "deployments")? {
+        out.deployments.push(deployment(name, entry)?);
+    }
+    Ok(out)
+}
+
+/// The system's declarations and the person's together. A name the person
+/// declares replaces the system's entry of that name whole, and sorts with the
+/// person's.
+///
+/// # Errors
+///
+/// Returns a [`ConfigurationError`] for a deployment of a model neither
+/// declares, or one whose window is wider than its model's.
+pub fn merge(system: Declarations, user: Declarations) -> Result<Declarations> {
+    let user_models: BTreeSet<&str> = user.models.iter().map(|m| m.name.as_str()).collect();
+    let user_deployments: BTreeSet<&str> =
+        user.deployments.iter().map(|d| d.name.as_str()).collect();
+    let mut models: Vec<ModelDeclaration> = system
+        .models
+        .iter()
+        .filter(|m| !user_models.contains(m.name.as_str()))
+        .cloned()
+        .collect();
+    models.extend(user.models.iter().cloned());
+    let mut deployments: Vec<DeploymentDeclaration> = system
+        .deployments
+        .iter()
+        .filter(|d| !user_deployments.contains(d.name.as_str()))
+        .cloned()
+        .collect();
+    deployments.extend(user.deployments.iter().cloned());
+    let merged = Declarations {
+        models,
+        deployments,
+    };
+    check(&merged)?;
+    Ok(merged)
+}
+
+/// Whether every deployment names a model declared beside it, with a window
+/// no wider than the model's.
+///
+/// # Errors
+///
+/// Returns a [`ConfigurationError`] naming the first that does not.
+pub fn check(declarations: &Declarations) -> Result<()> {
+    for deployment in &declarations.deployments {
+        let Some(model) = declarations.model(&deployment.model) else {
+            return Err(ConfigurationError::new(format!(
+                "deployment `{}` serves model `{}`, which no models.toml declares",
+                deployment.name, deployment.model
+            )));
+        };
+        if deployment
+            .context_limit
+            .is_some_and(|limit| limit > model.context_limit)
+        {
+            return Err(ConfigurationError::new(format!(
+                "deployment `{}` declares a context_limit wider than model `{}`'s",
+                deployment.name, model.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn section<'t>(table: &'t toml::Table, key: &str) -> Result<Vec<(&'t String, &'t toml::Table)>> {
+    match table.get(key) {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Table(entries)) => entries
+            .iter()
+            .map(|(name, entry)| match entry {
+                toml::Value::Table(entry) => Ok((name, entry)),
+                _ => Err(ConfigurationError::new(format!(
+                    "`{key}.{}` is a table",
+                    shown_name(name)
+                ))),
+            })
+            .collect(),
+        Some(_) => Err(ConfigurationError::new(format!(
+            "`{key}` is a table of entries"
+        ))),
+    }
+}
+
+const MODEL_KEYS: &[&str] = &[
+    "family",
+    "version",
+    "provider_agnostic_name",
+    "modalities",
+    "context_limit",
+    "output_limit",
+    "lifecycle",
+    "tools",
+    "structured_output",
+    "reasoning",
+    "quality",
+];
+
+const DEPLOYMENT_KEYS: &[&str] = &[
+    "model",
+    "provider",
+    "provider_model",
+    "endpoint",
+    "credential",
+    "script",
+    "region",
+    "service_tier",
+    "context_limit",
+    "slots",
+    "local_network",
+    "pricing",
+    "policy_tags",
+    "workloads",
+    "tools",
+    "structured_output",
+    "reasoning",
+    "timeout_seconds",
+];
+
+/// The fields of one entry, each read once, with what it is called in a
+/// refusal.
+struct Entry<'t> {
+    what: String,
+    table: &'t toml::Table,
+}
+
+impl<'t> Entry<'t> {
+    fn new(kind: &str, name: &str, table: &'t toml::Table, known: &[&str]) -> Result<Self> {
+        if !valid_catalog_name(name) {
+            return Err(ConfigurationError::new(format!(
+                "a {kind}'s name is 1 to 64 lowercase letters, digits, `-`, `.` and `_`, \
+                 beginning with a letter or a digit"
+            )));
+        }
+        let what = format!("{kind} `{name}`");
+        if let Some(key) = table.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(ConfigurationError::new(format!(
+                "{what} holds {}, which this build does not read",
+                quoted_key(key)
+            )));
+        }
+        Ok(Self { what, table })
+    }
+
+    fn fail<T>(&self, reason: impl std::fmt::Display) -> Result<T> {
+        Err(ConfigurationError::new(format!("{}: {reason}", self.what)))
+    }
+
+    fn text(&self, key: &str, max: usize) -> Result<Option<String>> {
+        match self.table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(s))
+                if !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control) =>
+            {
+                Ok(Some(s.clone()))
+            }
+            Some(_) => self.fail(format!("`{key}` is text of 1 to {max} characters")),
+        }
+    }
+
+    fn required_text(&self, key: &str, max: usize) -> Result<String> {
+        match self.text(key, max)? {
+            Some(s) => Ok(s),
+            None => self.fail(format!("`{key}` is required")),
+        }
+    }
+
+    fn positive(&self, key: &str, max: u64) -> Result<Option<u64>> {
+        match self.table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::Integer(n)) if *n > 0 && n.unsigned_abs() <= max => {
+                Ok(Some(n.unsigned_abs()))
+            }
+            Some(_) => self.fail(format!("`{key}` is a whole number from 1 to {max}")),
+        }
+    }
+
+    fn required_positive(&self, key: &str) -> Result<u64> {
+        match self.positive(key, i64::MAX.unsigned_abs())? {
+            Some(n) => Ok(n),
+            None => self.fail(format!("`{key}` is required")),
+        }
+    }
+
+    fn flag(&self, key: &str) -> Result<Option<bool>> {
+        match self.table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
+            Some(_) => self.fail(format!("`{key}` is true or false")),
+        }
+    }
+
+    /// A list of a closed vocabulary's names, in their durable spelling,
+    /// without repeats.
+    fn names<T>(&self, key: &str) -> Result<Option<Vec<T>>>
+    where
+        T: serde::de::DeserializeOwned + PartialEq,
+    {
+        let Some(value) = self.table.get(key) else {
+            return Ok(None);
+        };
+        let Some(items) = value.as_array() else {
+            return self.fail(format!("`{key}` is a list of names"));
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let Some(parsed) = item.as_str().and_then(vocabulary::<T>) else {
+                return self.fail(format!("`{key}` holds a name this build does not know"));
+            };
+            if !out.contains(&parsed) {
+                out.push(parsed);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn capabilities(&self) -> Result<Capabilities> {
+        Ok(Capabilities {
+            tools: self.flag("tools")?,
+            structured_output: self.flag("structured_output")?,
+            reasoning: self.names("reasoning")?,
+        })
+    }
+}
+
+fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
+    let entry = Entry::new("model", name, table, MODEL_KEYS)?;
+    let modalities = entry
+        .names::<Modality>("modalities")?
+        .unwrap_or_else(|| vec![Modality::Text]);
+    if modalities.is_empty() {
+        return entry.fail("`modalities` names at least one");
+    }
+    let lifecycle = match entry.text("lifecycle", 32)?.as_deref() {
+        None | Some("ACTIVE") => ModelLifecycle::Active,
+        Some("DEPRECATED") => ModelLifecycle::Deprecated,
+        Some("DISABLED") => ModelLifecycle::Disabled,
+        Some(_) => return entry.fail("`lifecycle` is ACTIVE, DEPRECATED or DISABLED"),
+    };
+    let quality = match table.get("quality") {
+        None => Vec::new(),
+        Some(toml::Value::Table(scores)) => {
+            let mut out = Vec::new();
+            for (workload, score) in scores {
+                let Some(workload_class) = vocabulary::<WorkloadClass>(workload) else {
+                    return entry.fail("`quality` names a workload class this build does not know");
+                };
+                let Some(score) = score
+                    .as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= MAX_QUALITY)
+                else {
+                    return entry.fail(format!(
+                        "`quality` gives each workload a whole number from 0 to {MAX_QUALITY}"
+                    ));
+                };
+                out.push(WorkloadScore {
+                    workload_class,
+                    score,
+                });
+            }
+            out
+        }
+        Some(_) => return entry.fail("`quality` is a table of workload classes"),
+    };
+    Ok(ModelDeclaration {
+        name: name.to_owned(),
+        family: entry.required_text("family", 64)?,
+        version: entry.required_text("version", 64)?,
+        provider_agnostic_name: entry.text("provider_agnostic_name", 128)?,
+        modalities,
+        context_limit: entry.required_positive("context_limit")?,
+        output_limit: entry.required_positive("output_limit")?,
+        lifecycle,
+        capabilities: entry.capabilities()?,
+        quality,
+        digest: digest(table),
+    })
+}
+
+fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> {
+    let entry = Entry::new("deployment", name, table, DEPLOYMENT_KEYS)?;
+    let model = entry.required_text("model", 64)?;
+    if !valid_catalog_name(&model) {
+        return entry.fail("`model` names a model by its configured name");
+    }
+    let provider = match entry.required_text("provider", 32)?.as_str() {
+        "anthropic" => ProviderKind::Anthropic,
+        "openai" => ProviderKind::Openai,
+        "openai_compatible" => ProviderKind::OpenaiCompatible,
+        "scripted" => ProviderKind::Scripted,
+        _ => {
+            return entry.fail("`provider` is anthropic, openai, openai_compatible or scripted");
+        }
+    };
+    let local_network = entry.flag("local_network")?.unwrap_or(false);
+    let credential = entry.text("credential", 64)?;
+    if credential
+        .as_deref()
+        .is_some_and(|c| !oath_core::extension::valid_skill_name(c))
+    {
+        return entry.fail("`credential` names a binding in credentials.toml");
+    }
+    let (provider_model, endpoint, script) = if provider == ProviderKind::Scripted {
+        for key in ["provider_model", "endpoint", "credential", "local_network"] {
+            if table.contains_key(key) {
+                return entry.fail(format!(
+                    "a scripted deployment sends nothing anywhere and has no `{key}`"
+                ));
+            }
+        }
+        let Some(script) = entry.text("script", 4096)?.map(PathBuf::from) else {
+            return entry.fail("a scripted deployment names its `script`");
+        };
+        if !script.is_absolute() {
+            return entry.fail("`script` is an absolute path");
+        }
+        (String::new(), "in-process".to_owned(), Some(script))
+    } else {
+        if table.contains_key("script") {
+            return entry.fail("only a scripted deployment has a `script`");
+        }
+        let endpoint = match (entry.text("endpoint", 2048)?, provider) {
+            (Some(endpoint), _) => endpoint,
+            (None, ProviderKind::Anthropic) => crate::anthropic::DEFAULT_ENDPOINT.to_owned(),
+            (None, ProviderKind::Openai) => OPENAI_DEFAULT_ENDPOINT.to_owned(),
+            (None, _) => return entry.fail("`endpoint` is required"),
+        };
+        check_endpoint(&entry, &endpoint, local_network)?;
+        if credential.is_none() && provider != ProviderKind::OpenaiCompatible {
+            return entry.fail(format!(
+                "a deployment of {} names its `credential`",
+                provider.config_name()
+            ));
+        }
+        (entry.required_text("provider_model", 256)?, endpoint, None)
+    };
+    let policy_tags = entry.names::<PolicyTag>("policy_tags")?.unwrap_or_default();
+    if policy_tags.iter().any(|t| t.is_location()) {
+        return entry.fail(
+            "LOCAL, LAN and CLOUD come from the address a deployment is reached at, \
+             and are never declared",
+        );
+    }
+    let workloads = entry
+        .names::<WorkloadClass>("workloads")?
+        .unwrap_or_default();
+    if workloads.contains(&WorkloadClass::Embedding) {
+        return entry.fail("an embedding source is configured apart, and is not routed");
+    }
+    let slots = entry
+        .positive("slots", u64::from(MAX_SLOTS))?
+        .map(|n| u32::try_from(n).expect("bounded by MAX_SLOTS"));
+    Ok(DeploymentDeclaration {
+        name: name.to_owned(),
+        model,
+        provider,
+        provider_model,
+        endpoint,
+        credential,
+        script,
+        region: entry.text("region", 64)?,
+        service_tier: entry.text("service_tier", 64)?,
+        context_limit: entry.positive("context_limit", i64::MAX.unsigned_abs())?,
+        slots,
+        local_network,
+        pricing: pricing(&entry)?,
+        policy_tags,
+        workloads,
+        capabilities: entry.capabilities()?,
+        timeout: entry
+            .positive("timeout_seconds", MAX_TIMEOUT_SECONDS)?
+            .map(Duration::from_secs),
+        digest: digest(table),
+    })
+}
+
+/// HTTPS anywhere, or plain HTTP to a loopback address, as the transport
+/// has it. Plain HTTP to a private address is flag, which arrives with the
+/// compatible adapter.
+fn check_endpoint(entry: &Entry<'_>, endpoint: &str, local_network: bool) -> Result<()> {
+    if local_network {
+        return entry.fail(
+            "`local_network` arrives with the compatible adapter, and this build does not \
+             take it",
+        );
+    }
+    match crate::http::check_url(endpoint) {
+        Ok(uri) if uri.host().is_some() => Ok(()),
+        Ok(_) => entry.fail("`endpoint` names a host"),
+        Err(_) => entry.fail("`endpoint` is an HTTPS URL, or plain HTTP to a loopback address"),
+    }
+}
+
+fn pricing(entry: &Entry<'_>) -> Result<Option<DeclaredPricing>> {
+    let Some(value) = entry.table.get("pricing") else {
+        return Ok(None);
+    };
+    let Some(table) = value.as_table() else {
+        return entry.fail("`pricing` is a table of prices per million tokens");
+    };
+    if table.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "input" | "output" | "cached_input" | "cache_write" | "reasoning" | "effective_from"
+        )
+    }) {
+        return entry.fail(
+            "`pricing` names `input`, `output`, `cached_input`, `cache_write`, `reasoning` \
+             and `effective_from` only",
+        );
+    }
+    let price = |key: &str| -> Result<Option<u64>> {
+        let Some(value) = table.get(key) else {
+            return Ok(None);
+        };
+        let units = match value {
+            toml::Value::Integer(n) => i64_to_f64(*n),
+            toml::Value::Float(f) => *f,
+            _ => f64::NAN,
+        };
+        // A million currency units per million tokens is a bound no price
+        // reaches, and keeps the micro-units well inside a u64.
+        if !(0.0..=1_000_000.0).contains(&units) {
+            return entry.fail(format!(
+                "`pricing.{key}` is a price per million tokens, from 0 to 1000000"
+            ));
+        }
+        Ok(Some(micros(units)))
+    };
+    let required = |key: &str| -> Result<u64> {
+        price(key)?.map_or_else(|| entry.fail(format!("`pricing.{key}` is required")), Ok)
+    };
+    let effective_from = match table.get("effective_from") {
+        None => None,
+        Some(toml::Value::Datetime(when)) => Some(timestamp(entry, when)?),
+        Some(_) => return entry.fail("`pricing.effective_from` is a date"),
+    };
+    Ok(Some(DeclaredPricing {
+        effective_from,
+        input_micros_per_mtok: required("input")?,
+        output_micros_per_mtok: required("output")?,
+        cached_input_micros_per_mtok: price("cached_input")?,
+        cache_write_micros_per_mtok: price("cache_write")?,
+        reasoning_micros_per_mtok: price("reasoning")?,
+    }))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn i64_to_f64(n: i64) -> f64 {
+    // Exact for every price the range check admits.
+    n as f64
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn micros(units: f64) -> u64 {
+    // In range by the caller's check, so neither truncation nor sign is lost.
+    (units * 1_000_000.0).round() as u64
+}
+
+/// A TOML date, or date and time, as a timestamp: a date alone is its
+/// midnight in UTC, and a time without an offset is UTC.
+fn timestamp(entry: &Entry<'_>, when: &toml::value::Datetime) -> Result<Timestamp> {
+    let Some(date) = when.date else {
+        return entry.fail("`pricing.effective_from` is a date");
+    };
+    let time = when.time.unwrap_or(toml::value::Time {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanosecond: 0,
+    });
+    let offset = match when.offset {
+        None | Some(toml::value::Offset::Z) => "Z".to_owned(),
+        Some(toml::value::Offset::Custom { minutes }) => {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let minutes = minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+        }
+    };
+    let text = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{offset}",
+        date.year, date.month, date.day, time.hour, time.minute, time.second
+    );
+    Timestamp::parse_rfc3339(&text).or_else(|_| entry.fail("`pricing.effective_from` is a date"))
+}
+
+/// A closed vocabulary's member by its durable name.
+fn vocabulary<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// An entry's digest, over its parsed form so that formatting and comments
+/// do not change it. The TOML table's keys are ordered, so equal entries
+/// digest equally.
+fn digest(table: &toml::Table) -> String {
+    let canonical = serde_json::to_vec(table).expect("a TOML table serializes");
+    ContentDigest::new(
+        DigestAlgorithm::Blake3,
+        blake3::hash(&canonical).as_bytes().to_vec(),
+    )
+    .expect("a BLAKE3 hash is 32 bytes")
+    .to_string()
+}
+
+/// A key as a refusal shows it: named when it reads as one, since anything
+/// else may be a value pasted where a key belongs.
+fn quoted_key(key: &str) -> String {
+    let plain = key.len() <= 32
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        format!("`{key}`")
+    } else {
+        "a key".to_owned()
+    }
+}
+
+fn shown_name(name: &str) -> &str {
+    if valid_catalog_name(name) {
+        name
+    } else {
+        "<entry>"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = r#"
+schema_version = 1
+
+[models.sonnet]
+family = "claude"
+version = "4.5"
+context_limit = 200000
+output_limit = 64000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+reasoning = ["OFF", "LOW"]
+quality = { AGENT_FOREGROUND = 90, VERIFICATION = 70 }
+
+[deployments.sonnet-direct]
+model = "sonnet"
+provider = "anthropic"
+provider_model = "claude-sonnet-4-5"
+credential = "anthropic"
+policy_tags = ["NO_EXTERNAL_RETENTION"]
+workloads = ["AGENT_FOREGROUND", "MEMORY_EXTRACTION"]
+pricing = { input = 3.0, output = 15, cached_input = 0.3, effective_from = 2026-01-01 }
+slots = 2
+timeout_seconds = 120
+"#;
+
+    fn with(extra_model: &str, extra_deployment: &str) -> String {
+        FILE.replace(
+            "[deployments.sonnet-direct]",
+            &format!("{extra_model}\n[deployments.sonnet-direct]\n{extra_deployment}"),
+        )
+    }
+
+    // A model and a deployment, every field read.
+    #[test]
+    fn a_model_and_its_deployment_are_read_whole() {
+        let declared = read(FILE).unwrap();
+        let model = &declared.models[0];
+        assert_eq!(model.name, "sonnet");
+        assert_eq!(model.modalities, [Modality::Text, Modality::Image]);
+        assert_eq!(model.lifecycle, ModelLifecycle::Active);
+        assert_eq!(model.capabilities.tools, Some(true));
+        assert_eq!(model.capabilities.structured_output, None);
+        assert_eq!(
+            model.capabilities.reasoning,
+            Some(vec![ReasoningIntensity::Off, ReasoningIntensity::Low])
+        );
+        assert_eq!(model.quality.len(), 2);
+        assert!(model.digest.starts_with("blake3:"));
+
+        let deployment = &declared.deployments[0];
+        assert_eq!(deployment.provider, ProviderKind::Anthropic);
+        assert_eq!(deployment.provider_model, "claude-sonnet-4-5");
+        assert_eq!(deployment.endpoint, crate::anthropic::DEFAULT_ENDPOINT);
+        assert_eq!(deployment.credential.as_deref(), Some("anthropic"));
+        assert_eq!(deployment.slots, Some(2));
+        assert_eq!(deployment.timeout, Some(Duration::from_secs(120)));
+        assert_eq!(
+            deployment.workloads,
+            [
+                WorkloadClass::AgentForeground,
+                WorkloadClass::MemoryExtraction
+            ]
+        );
+        let pricing = deployment.pricing.as_ref().unwrap();
+        assert_eq!(pricing.input_micros_per_mtok, 3_000_000);
+        assert_eq!(pricing.output_micros_per_mtok, 15_000_000);
+        assert_eq!(pricing.cached_input_micros_per_mtok, Some(300_000));
+        assert_eq!(
+            pricing.effective_from,
+            Some(Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap())
+        );
+        check(&declared).unwrap();
+    }
+
+    // What a declaration says it can do becomes its DECLARED claims, and what
+    // it does not say is not claimed.
+    #[test]
+    fn declared_capabilities_become_declared_claims_and_silence_claims_nothing() {
+        let model = read(FILE).unwrap().models.remove(0);
+        let subject = ClaimSubject::Model {
+            model_id: oath_core::ids::ModelId::generate(),
+        };
+        let claims = model
+            .capabilities
+            .claims(subject, Timestamp::UNIX_EPOCH);
+        assert_eq!(
+            claims
+                .iter()
+                .map(|c| (c.capability.as_str(), c.value.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (capability::TOOLS, serde_json::json!(true)),
+                (capability::REASONING, serde_json::json!(["OFF", "LOW"])),
+            ]
+        );
+        assert!(
+            claims
+                .iter()
+                .all(|c| c.source == CapabilityClaimSource::Declared && c.test_version.is_none())
+        );
+    }
+
+    // A key this build does not read refuses the file rather than being
+    // ignored, and a refusal never echoes what may be a value.
+    #[test]
+    fn an_unknown_key_refuses_the_file_without_echoing_a_value() {
+        let unknown = with("", "max_tokens = 3\n");
+        assert!(
+            read(&unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("`max_tokens`")
+        );
+        let secret = format!("{}{}", "sk-ant-", "x".repeat(24));
+        let pasted = with("", &format!("\"{secret}\" = 1\n"));
+        let error = read(&pasted).unwrap_err().to_string();
+        assert!(!error.contains(&secret), "{error}");
+        let routing = format!("{FILE}\n[routing]\npreset = \"x\"\n");
+        assert!(read(&routing).is_err());
+    }
+
+    // A live deployment names its credential, which the file only names; the
+    // scripted model names none and sends nothing.
+    #[test]
+    fn a_live_deployment_names_its_credential_and_a_scripted_one_its_script() {
+        let without = FILE.replace("credential = \"anthropic\"\n", "");
+        assert!(read(&without).is_err());
+        let scripted = r#"
+schema_version = 1
+[models.fake]
+family = "scripted"
+version = "1"
+context_limit = 1000
+output_limit = 100
+[deployments.fake]
+model = "fake"
+provider = "scripted"
+script = "/tmp/turns.json"
+"#;
+        let declared = read(scripted).unwrap();
+        assert_eq!(declared.deployments[0].endpoint, "in-process");
+        assert_eq!(declared.deployments[0].provider_model, "");
+        let relative = scripted.replace("/tmp/turns.json", "turns.json");
+        assert!(read(&relative).is_err());
+        let with_endpoint = format!("{scripted}endpoint = \"https://x.example\"\n");
+        assert!(read(&with_endpoint).is_err());
+    }
+
+    // HTTPS, or plain HTTP to loopback only; the LAN flag arrives with the
+    // compatible adapter.
+    #[test]
+    fn an_endpoint_is_https_or_plain_http_to_loopback() {
+        for (endpoint, ok) in [
+            ("https://api.example/v1/messages", true),
+            ("http://127.0.0.1:8080/v1/messages", true),
+            ("http://[::1]:8080/v1/messages", true),
+            ("http://localhost:8080/v1/messages", true),
+            ("http://192.168.1.20:8000/v1", false),
+            ("ftp://api.example", false),
+            ("not a url", false),
+        ] {
+            let text = with("", &format!("endpoint = \"{endpoint}\"\n"));
+            assert_eq!(read(&text).is_ok(), ok, "{endpoint}");
+        }
+        let lan = with(
+            "",
+            "endpoint = \"http://192.168.1.20:8000/v1\"\nlocal_network = true\n",
+        );
+        assert!(read(&lan).is_err());
+    }
+
+    // Where a deployment is reached is derived, never declared.
+    #[test]
+    fn a_location_tag_is_never_declared() {
+        let text = FILE.replace("[\"NO_EXTERNAL_RETENTION\"]", "[\"LOCAL\"]");
+        assert!(read(&text).is_err());
+    }
+
+    // Embedding sources are not routed.
+    #[test]
+    fn an_embedding_workload_is_refused() {
+        let text = FILE.replace("\"MEMORY_EXTRACTION\"]", "\"EMBEDDING\"]");
+        assert!(read(&text).is_err());
+    }
+
+    // A person's entry replaces the system's of that name whole and sorts with
+    // the person's; the system's file comes first.
+    #[test]
+    fn a_persons_entry_replaces_the_systems_whole_and_sorts_with_theirs() {
+        let system = read(FILE).unwrap();
+        let other = r#"
+schema_version = 1
+[deployments.aaa-local]
+model = "sonnet"
+provider = "anthropic"
+provider_model = "claude-sonnet-4-5"
+credential = "anthropic"
+[deployments.sonnet-direct]
+model = "sonnet"
+provider = "anthropic"
+provider_model = "claude-sonnet-4-5-20250929"
+credential = "work"
+"#;
+        let user = read(other).unwrap();
+        let merged = merge(system, user).unwrap();
+        assert_eq!(
+            merged
+                .deployments
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["aaa-local", "sonnet-direct"]
+        );
+        let replaced = &merged.deployments[1];
+        assert_eq!(replaced.credential.as_deref(), Some("work"));
+        assert_eq!(replaced.pricing, None, "replaced whole, not merged by field");
+        assert_eq!(merged.models.len(), 1);
+    }
+
+    // A deployment of a model no file declares refuses the host.
+    #[test]
+    fn a_deployment_of_an_undeclared_model_or_a_wider_window_is_refused() {
+        let text = FILE.replace("model = \"sonnet\"", "model = \"opus\"");
+        let error = merge(Declarations::default(), read(&text).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("`opus`"));
+        let wider = with("", "context_limit = 400000\n");
+        assert!(merge(Declarations::default(), read(&wider).unwrap()).is_err());
+        let narrower = with("", "context_limit = 32000\n");
+        assert!(merge(Declarations::default(), read(&narrower).unwrap()).is_ok());
+    }
+
+    // The digest is of what an entry says, not how it is written, so a
+    // comment or a reordering records nothing again.
+    #[test]
+    fn an_entrys_digest_is_of_what_it_says() {
+        let first = read(FILE).unwrap();
+        let reordered = FILE.replace(
+            "family = \"claude\"\nversion = \"4.5\"",
+            "version = \"4.5\" # a comment\nfamily = \"claude\"",
+        );
+        let second = read(&reordered).unwrap();
+        assert_eq!(first.models[0].digest, second.models[0].digest);
+        let changed = read(&FILE.replace("output_limit = 64000", "output_limit = 32000")).unwrap();
+        assert_ne!(first.models[0].digest, changed.models[0].digest);
+        assert_eq!(first.deployments[0].digest, changed.deployments[0].digest);
+    }
+
+    #[test]
+    fn a_file_of_another_schema_version_or_shape_is_refused() {
+        assert!(read("schema_version = 2\n").is_err());
+        assert!(read("models = 1\nschema_version = 1\n").is_err());
+        assert!(read("not toml [").is_err());
+        assert!(read("schema_version = 1\n").unwrap().is_empty());
+    }
+}

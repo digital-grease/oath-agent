@@ -8,17 +8,25 @@
 //! type = "API_KEY"                                     # the default
 //! keyring = { service = "oath", account = "github" }  # read first
 //! environment = "GITHUB_TOKEN"                         # read second
+//!
+//! [credentials.anthropic]
+//! deployment = "sonnet"                                # or the deployment it is for
+//! environment = "ANTHROPIC_API_KEY"
 //! ```
+//!
+//! A binding is for one integration or one deployment, never both, and is recorded so
+//! that neither can be handed the other's: a deployment's names
+//! [`deployment_binding_target`] as what it is for.
 //!
 //! A binding names where its material is read from and never holds it: a key that
 //! could carry a secret, `token`, `value`, `secret`, `password` or anything else
-//! unknown, refuses the binding rather than warning, so a secret pasted into the
-//! file is never read, stored or recorded. Bindings come from the system's and the
-//! user's configuration only, never a project's.
+//! unknown, refuses the binding rather than warning, so a secret pasted into the file
+//! is never read, stored or recorded. Bindings come from the system's and the user's
+//! configuration only, never a project's.
 
 use std::collections::BTreeMap;
 
-use oath_core::inference::{CredentialSource, CredentialType};
+use oath_core::inference::{CredentialSource, CredentialType, deployment_binding_target};
 
 use crate::refusal::Refusal;
 
@@ -28,13 +36,34 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// The largest file read. **Provisional**: a binding is four lines.
 pub const MAX_CREDENTIALS_BYTES: u64 = 64 * 1024;
 
+/// What a binding is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindingTarget {
+    /// An MCP integration, by its configured name.
+    Integration(String),
+    /// A deployment, by its configured name in `models.toml`.
+    Deployment(String),
+}
+
+impl BindingTarget {
+    /// What the stored binding records as its `provider_or_integration`.
+    #[must_use]
+    pub fn recorded(&self) -> String {
+        match self {
+            Self::Integration(name) => name.clone(),
+            Self::Deployment(name) => deployment_binding_target(name),
+        }
+    }
+}
+
 /// A binding as declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
-    /// Its name, which an integration's `credential` names.
+    /// Its name, which an integration's or a deployment's `credential`
+    /// names.
     pub name: String,
-    /// The integration it is for.
-    pub integration: String,
+    /// What it is for.
+    pub target: BindingTarget,
     /// The kind of credential.
     pub credential_type: CredentialType,
     /// Where its material is read from, in order.
@@ -106,20 +135,35 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     if entry.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "integration" | "type" | "keyring" | "environment"
+            "integration" | "deployment" | "type" | "keyring" | "environment"
         )
     }) {
         return Err(refuse(
-            "a binding names `integration`, `type`, `keyring` and `environment` only, \
-             never the material",
+            "a binding names `integration` or `deployment`, `type`, `keyring` and \
+             `environment` only, never the material",
         ));
     }
-    let integration = entry
-        .get("integration")
-        .and_then(toml::Value::as_str)
-        .filter(|i| crate::integration::valid_name(i))
-        .ok_or_else(|| refuse("a binding names the `integration` it is for"))?
-        .to_owned();
+    let target = match (entry.get("integration"), entry.get("deployment")) {
+        (Some(integration), None) => BindingTarget::Integration(
+            integration
+                .as_str()
+                .filter(|i| crate::integration::valid_name(i))
+                .ok_or_else(|| refuse("a binding names the `integration` it is for"))?
+                .to_owned(),
+        ),
+        (None, Some(deployment)) => BindingTarget::Deployment(
+            deployment
+                .as_str()
+                .filter(|d| oath_core::inference::valid_catalog_name(d))
+                .ok_or_else(|| refuse("a binding names the `deployment` it is for"))?
+                .to_owned(),
+        ),
+        _ => {
+            return Err(refuse(
+                "a binding names the one `integration` or `deployment` it is for",
+            ));
+        }
+    };
     let credential_type = match entry.get("type").map(|v| v.as_str()) {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
         _ => {
@@ -168,7 +212,7 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     }
     Ok(Declared {
         name: name.to_owned(),
-        integration,
+        target,
         credential_type,
         storage_ref,
     })
@@ -247,6 +291,32 @@ mod tests {
         assert_eq!(read(none).unwrap().refused.len(), 1);
         let oauth = format!("{FILE}type = \"OAUTH\"\n");
         assert_eq!(read(&oauth).unwrap().refused.len(), 1);
+    }
+
+    // A provider's binding names its deployment, and is recorded in a form no
+    // integration's name takes.
+    #[test]
+    fn a_binding_for_a_deployment_is_recorded_apart_from_an_integrations() {
+        let text = "schema_version = 1\n[credentials.anthropic]\ndeployment = \"sonnet-4.5\"\nenvironment = \"ANTHROPIC_API_KEY\"\n";
+        let declared = read(text).unwrap();
+        let binding = &declared.bindings[0];
+        assert_eq!(binding.target, BindingTarget::Deployment("sonnet-4.5".into()));
+        assert_eq!(binding.target.recorded(), "deployment:sonnet-4.5");
+        assert_eq!(
+            BindingTarget::Integration("github".into()).recorded(),
+            "github"
+        );
+    }
+
+    // A binding is for one thing.
+    #[test]
+    fn a_binding_for_both_or_neither_is_refused() {
+        let both = "schema_version = 1\n[credentials.x]\nintegration = \"github\"\ndeployment = \"sonnet\"\nenvironment = \"X\"\n";
+        assert_eq!(read(both).unwrap().refused.len(), 1);
+        let neither = "schema_version = 1\n[credentials.x]\nenvironment = \"X\"\n";
+        assert_eq!(read(neither).unwrap().refused.len(), 1);
+        let malformed = "schema_version = 1\n[credentials.x]\ndeployment = \"Sonnet 4\"\nenvironment = \"X\"\n";
+        assert_eq!(read(malformed).unwrap().refused.len(), 1);
     }
 
     // A name both the system and the user declare is refused in both.

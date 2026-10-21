@@ -243,6 +243,34 @@ pub struct CapabilityClaim {
     pub test_version: Option<String>,
 }
 
+/// The capabilities a claim names in this build. A claim's `capability` stays
+/// an open string, so that a later build's claim is still readable; the router
+/// reads only these.
+pub mod capability {
+    /// Whether it calls tools: a flag.
+    pub const TOOLS: &str = "tools";
+    /// Whether it constrains its output to a schema: a flag.
+    pub const STRUCTURED_OUTPUT: &str = "structured_output";
+    /// The reasoning levels it takes: a list of levels.
+    pub const REASONING: &str = "reasoning";
+}
+
+/// Whether `name` may name a model or a deployment in configuration: 1 to
+/// 64 lowercase letters, digits, `-`, `.` and `_`, beginning with a letter
+/// or a digit. Wider than a skill's name, since a model's is often written
+/// with a version's dots.
+#[must_use]
+pub fn valid_catalog_name(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+}
+
 /// A model's configured quality for one workload class (`benchmark_scores`): a
 /// number an operator wrote, higher preferred, until harness evals measure one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +465,10 @@ pub struct DeploymentDescriptor {
     pub model_id: ModelId,
     /// What its adapter speaks. A protocol property, never a trust guarantee.
     pub provider: ProviderKind,
+    /// The name its provider knows the model by, sent with every call. One
+    /// model has a name of its own and is served under another by each
+    /// provider.
+    pub provider_model: String,
     /// Endpoint the adapter talks to.
     pub endpoint: String,
     /// Serving region, where it matters for data residency.
@@ -498,7 +530,8 @@ pub struct CredentialBinding {
     pub name: String,
     /// What kind of credential this is.
     pub credential_type: CredentialType,
-    /// Which provider or integration it authenticates to.
+    /// Which provider or integration it authenticates to: an integration's
+    /// name, or [`deployment_binding_target`] of a deployment's.
     pub provider_or_integration: String,
     /// Whose credential it is.
     pub principal_id: PrincipalId,
@@ -509,6 +542,15 @@ pub struct CredentialBinding {
     pub policy_tags: Vec<String>,
     /// Whether it may currently be used.
     pub status: CredentialStatus,
+}
+
+/// What a deployment's binding records as its `provider_or_integration`:
+/// `deployment:<name>`, a form no integration's name can take, so that an
+/// integration naming a provider's binding is refused rather than handed the
+/// provider's key.
+#[must_use]
+pub fn deployment_binding_target(deployment: &str) -> String {
+    format!("deployment:{deployment}")
 }
 
 /// Where a credential's material may be read from (`storage_ref`). A name,
@@ -1011,6 +1053,7 @@ mod tests {
             name: "d".into(),
             model_id: ModelId::generate(),
             provider: ProviderKind::Anthropic,
+            provider_model: "m".into(),
             endpoint: "https://api.example".into(),
             region: None,
             credential_binding_id: None,
@@ -1076,6 +1119,27 @@ mod tests {
             "openai_compatible"
         );
         assert_eq!(ProviderKind::Openai.config_name(), "openai");
+    }
+
+    // A model's name may carry a version's dots, and never a path, a space or
+    // an upper-case letter.
+    #[test]
+    fn a_catalog_name_is_lowercase_and_may_carry_dots() {
+        for good in ["gpt-4.1", "claude-sonnet-4-5", "qwen2.5_coder", "7b"] {
+            assert!(valid_catalog_name(good), "{good}");
+        }
+        for bad in ["", "-a", ".a", "Model", "a b", "a/b", "a:b", &"a".repeat(65)] {
+            assert!(!valid_catalog_name(bad), "{bad}");
+        }
+    }
+
+    // A deployment's binding is recorded in a form no integration's name takes,
+    // so the two can never be confused.
+    #[test]
+    fn a_deployments_binding_target_is_never_an_integrations_name() {
+        let target = deployment_binding_target("local");
+        assert_eq!(target, "deployment:local");
+        assert!(!crate::extension::valid_skill_name(&target));
     }
 
     // Every usage written before cost had a source still reads.

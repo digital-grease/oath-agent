@@ -32,10 +32,9 @@ use oath_core::agent::{
 use oath_core::capability::CapabilityGrant;
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
-    AgentId, AgentProfileId, EventId, IdSource, OperationId, PrincipalId, SessionId, TaskId,
-    WorkspaceId,
+    AgentId, AgentProfileId, EventId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
-use oath_core::inference::{DeploymentDescriptor, InferenceRequirements, ModelDescriptor};
+use oath_core::inference::InferenceRequirements;
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
@@ -45,15 +44,14 @@ use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
 use oath_execution::{BubblewrapBackend, ProcessSupervisor, SandboxBackend};
 use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
-use oath_inference::catalog::{ModelRegistry, RegisteredDeployment};
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator};
-use oath_inference::{Router, ScriptFile, ScriptedModel};
+use oath_inference::Router;
 use oath_store::artifact::ArtifactStore;
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation};
 
-use crate::config::{ModelSource, RuntimeConfig};
+use crate::config::RuntimeConfig;
 
 /// The label shown for the principal a host acts for.
 ///
@@ -1940,37 +1938,27 @@ impl InProcessSessionRuntime {
             .as_ref()
             .map(|source| build_embedder(source, Arc::clone(&resolver)))
             .transpose()?;
-        // The curator's model is a deployment of its own, routed by a router
-        // of its own: an agent's turn is never routed to it, nor it to the
-        // agent's model.
+        // Every deployment declared is recorded before any session runs, so
+        // a route decision names a record. The curator's are its own registry
+        // until it is routed with every other workload.
+        let registries =
+            crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
-        let curator = config
-            .curator
-            .as_ref()
-            .map(|model| {
-                let router = Router::new(build_registry(
-                    model,
-                    writer.ids().as_ref(),
-                    Arc::clone(&resolver),
-                )?);
-                // The curator's demand is planned, as an agent's is, with the
-                // most conservative estimator its router holds; its
-                // compilation uses the selected route's.
-                let estimator = ConservativeEstimator::of(&router);
-                Ok::<_, RuntimeError>(Arc::new(crate::curator::ModelCurator::new(
-                    router,
-                    Arc::new(estimator),
-                    Arc::clone(&writer),
-                    Arc::clone(&clock),
-                    Arc::clone(&model_slots),
-                )))
-            })
-            .transpose()?;
-        let router = Router::new(build_registry(
-            &config.model,
-            writer.ids().as_ref(),
-            resolver,
-        )?);
+        let curator = registries.curator.map(|registry| {
+            let router = Router::new(registry);
+            // The curator's demand is planned, as an agent's is, with the
+            // most conservative estimator its router holds; its compilation
+            // uses the selected route's.
+            let estimator = ConservativeEstimator::of(&router);
+            Arc::new(crate::curator::ModelCurator::new(
+                router,
+                Arc::new(estimator),
+                Arc::clone(&writer),
+                Arc::clone(&clock),
+                Arc::clone(&model_slots),
+            ))
+        });
+        let router = Router::new(registries.agent);
         let events = SqliteEventStore::from_writer(&writer);
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused
@@ -3751,139 +3739,6 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     fn estimate(&self, text: &str) -> u64 {
         self.adapter.estimate_text_tokens(text)
     }
-}
-
-pub(crate) fn build_registry(
-    model: &ModelSource,
-    ids: &dyn IdSource,
-    resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
-) -> RuntimeResult<ModelRegistry> {
-    match model {
-        ModelSource::Scripted { script } => {
-            let file = ScriptFile::parse(script).map_err(|e| {
-                RuntimeError::Configuration(format!("the model script is not valid: {e}"))
-            })?;
-            let context_limit = file.context_limit;
-            let structured_output = file.structured_output;
-            let mut model = ScriptedModel::new(file.into_turns());
-            let mut constraints = model.constraints();
-            if let Some(context_limit) = context_limit {
-                constraints.context_limit = context_limit;
-            }
-            if let Some(structured_output) = structured_output {
-                constraints.supports_structured_output = structured_output;
-            }
-            model = model.with_constraints(constraints);
-            let adapter = Arc::new(model);
-            let constraints = adapter.constraints();
-            let model_id: oath_core::ids::ModelId = ids.next();
-            Ok(ModelRegistry::new(vec![RegisteredDeployment::new(
-                ModelDescriptor {
-                    id: model_id,
-                    name: "scripted".to_owned(),
-                    family: "scripted".to_owned(),
-                    version: "1".to_owned(),
-                    provider_agnostic_name: None,
-                    modalities: constraints.supported_modalities.clone(),
-                    context_limit: constraints.context_limit,
-                    output_limit: constraints.output_limit,
-                    // A claim is DECLARED until the provider contract suite
-                    // proves it. Nothing has been verified here.
-                    capability_claims: Vec::new(),
-                    benchmark_scores: Vec::new(),
-                    lifecycle_status: oath_core::inference::ModelLifecycle::Active,
-                    config_digest: None,
-                },
-                DeploymentDescriptor {
-                    id: ids.next(),
-                    name: "scripted".to_owned(),
-                    model_id,
-                    provider: oath_core::inference::ProviderKind::Scripted,
-                    endpoint: "in-process".to_owned(),
-                    region: None,
-                    credential_pool_id: None,
-                    service_tier: None,
-                    policy_tags: Vec::new(),
-                    credential_binding_id: None,
-                    context_override: None,
-                    slots: None,
-                    local_network: false,
-                    pricing: None,
-                    workloads: Vec::new(),
-                    status: oath_core::inference::DeploymentStatus::Available,
-                    config_digest: None,
-                },
-                adapter,
-            )]))
-        }
-        ModelSource::Anthropic(deployment) => {
-            let transport = oath_inference::http::HyperTransport::new().map_err(|e| {
-                RuntimeError::Configuration(format!("the HTTPS transport could not be built: {e}"))
-            })?;
-            let binding_id = deployment.binding.id;
-            let adapter = Arc::new(oath_inference::anthropic::AnthropicAdapter::new(
-                deployment.clone(),
-                // The resolver is the host's: it reads the credential at the
-                // moment of a call, and the loop that drives the adapter never
-                // holds the material.
-                resolver,
-                Arc::new(transport),
-            ));
-            Ok(ModelRegistry::new(vec![
-                live_deployment(adapter, &deployment.model, &deployment.endpoint, ids)
-                    .with_credential_binding(binding_id),
-            ]))
-        }
-    }
-}
-
-/// Register a live deployment under the descriptors ask for.
-fn live_deployment(
-    adapter: Arc<dyn oath_inference::contract::ProviderAdapter>,
-    model: &str,
-    endpoint: &str,
-    ids: &dyn IdSource,
-) -> RegisteredDeployment {
-    let constraints = adapter.constraints();
-    let model_id: oath_core::ids::ModelId = ids.next();
-    RegisteredDeployment::new(
-        ModelDescriptor {
-            id: model_id,
-            name: model.to_owned(),
-            family: adapter.name().to_owned(),
-            version: model.to_owned(),
-            provider_agnostic_name: None,
-            modalities: constraints.supported_modalities.clone(),
-            context_limit: constraints.context_limit,
-            output_limit: constraints.output_limit,
-            // The operator's declaration, until the provider contract suite
-            // proves it.
-            capability_claims: Vec::new(),
-            benchmark_scores: Vec::new(),
-            lifecycle_status: oath_core::inference::ModelLifecycle::Active,
-            config_digest: None,
-        },
-        DeploymentDescriptor {
-            id: ids.next(),
-            name: adapter.name().to_owned(),
-            model_id,
-            provider: adapter.provider_kind(),
-            endpoint: endpoint.to_owned(),
-            region: None,
-            credential_pool_id: None,
-            service_tier: None,
-            policy_tags: Vec::new(),
-            credential_binding_id: None,
-            context_override: None,
-            slots: None,
-            local_network: false,
-            pricing: None,
-            workloads: Vec::new(),
-            status: oath_core::inference::DeploymentStatus::Available,
-            config_digest: None,
-        },
-        adapter,
-    )
 }
 
 #[cfg(test)]

@@ -110,6 +110,19 @@ fn a_binding_for_another_integration_is_refused() {
     ));
 }
 
+// A provider's key is never handed to an integration, even one named as its
+// deployment is.
+#[test]
+fn a_deployments_binding_is_refused_to_an_integration_of_the_same_name() {
+    let (_dir, db, writer, clock) = store();
+    let target = oath_core::inference::deployment_binding_target("local");
+    record(&writer, &clock, &binding("provider-key", &target), true);
+    assert!(matches!(
+        resolve_stored(&db, &Echo, "provider-key", "local"),
+        Err(StoredCredentialError::OtherIntegration { .. })
+    ));
+}
+
 // A revoked binding, or none at all, resolves nothing.
 #[test]
 fn a_revoked_or_unknown_binding_resolves_nothing() {

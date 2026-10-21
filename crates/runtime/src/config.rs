@@ -47,8 +47,10 @@ rather than trying a different route to the same effect.";
 
 /// Where the model behind a session comes from.
 ///
-/// The deterministic scripted model, for development and tests, or a live
-/// Anthropic deployment the operator configured.
+/// The deployments `models.toml` declares, or one named on the command line:
+/// the deterministic scripted model, for development and tests, or a live
+/// Anthropic deployment the operator configured. The second two are a shorthand
+/// for one deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelSource {
@@ -65,6 +67,13 @@ pub enum ModelSource {
     /// consent to send workspace content to that endpoint, which is why a
     /// workspace can never supply one.
     Anthropic(oath_inference::anthropic::AnthropicDeployment),
+    /// The deployments `models.toml` declares in the system's and the
+    /// person's configuration directories,
+    /// [`RuntimeConfig::extension_directories`]'s, each with its credential
+    /// bound in `credentials.toml` beside them. Never a project's: configuring
+    /// a deployment is the consent to send to it. None configured, nothing is
+    /// routed to.
+    Configured,
 }
 
 /// Everything a session runtime needs to be built.
@@ -103,9 +112,11 @@ pub struct RuntimeConfig {
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
-    /// The model that curates memory, if any: a deployment for
-    /// `MEMORY_EXTRACTION`, separate from the agent's. `None`: the rules curate
-    /// alone, and an inference stays shadow.
+    /// The model that curates memory, if named on the command line: a
+    /// deployment for `MEMORY_EXTRACTION` and `MEMORY_CONSOLIDATION`, separate
+    /// from the agent's. `None`: the deployments [`ModelSource::Configured`]
+    /// declares for a memory workload curate, and with none, the rules curate
+    /// alone and an inference stays shadow.
     pub curator: Option<ModelSource>,
 }
 

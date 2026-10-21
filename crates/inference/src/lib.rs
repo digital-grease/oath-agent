@@ -41,13 +41,20 @@
 //! OpenAI-compatible endpoint, and the pinned local model with its verified
 //! download. Memory owns what a vector means; this crate only produces one.
 //!
-//! Model catalog discovery, health tracking, quota, stickiness, and the fallback
-//! chain likewise arrive.
+//! # Configuration
+//!
+//! The design adds [`configuration`]: the models and deployments `models.toml`
+//! declares, read and checked, with what each declares it can do as its claims.
+//! Recording them and building their adapters is the runtime's.
+//!
+//! Probing, health tracking, quota, stickiness, and the fallback chain
+//! likewise arrive.
 
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
 pub mod catalog;
+pub mod configuration;
 pub mod contract;
 pub mod credential;
 pub mod embedding;

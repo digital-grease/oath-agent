@@ -160,6 +160,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0021_routing.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 22,
+        name: "provider_model",
+        sql: include_str!("migrations/0022_provider_model.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

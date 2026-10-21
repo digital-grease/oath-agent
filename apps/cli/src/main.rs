@@ -43,10 +43,14 @@
 //!
 //! # Where the model comes from
 //!
-//! `--anthropic-model` names a live Anthropic deployment, with its limits
-//! declared by the operator and its key read from the keyring or an
-//! environment variable by the host's resolver. `--model-script` drives the
-//! deterministic scripted model instead, for development and tests.
+//! The deployments `models.toml` declares, in the system's and the person's
+//! configuration directories, each with its credential bound in
+//! `credentials.toml`. The flags remain as a shorthand for one deployment, and a
+//! command given them routes the agent to that one alone: `--anthropic-model`
+//! names a live Anthropic deployment, with its limits declared by the operator
+//! and its key read from the keyring or an environment variable by the host's
+//! resolver, and `--model-script` drives the deterministic scripted model
+//! instead, for development and tests.
 
 // A command-line program's output *is* stdout and stderr. The workspace lint
 // exists to keep library and daemon code from printing; here it would only
@@ -91,8 +95,10 @@ const FAILURE: u8 = 1;
                   what it did. `daemon run` serves the same sessions to clients over a \
                   socket, and `--socket` or `--daemon` sends a session command there \
                   instead of running it here.\n\n\
-                  A session is driven by a live Anthropic model (--anthropic-model) or \
-                  by a model script (--model-script)."
+                  A session is routed to the deployments models.toml declares in \
+                  /etc/oath or ~/.config/oath, or to the one deployment the command line \
+                  names: a live Anthropic model (--anthropic-model) or a model script \
+                  (--model-script)."
 )]
 struct Cli {
     /// Override the data directory holding the database and artifact store.
@@ -672,10 +678,10 @@ struct RunArgs {
 
     /// A model script, in the scripted-model file form.
     ///
-    /// The deterministic model, for development and tests. One of this and
-    /// `--anthropic-model` is required wherever this process hosts the
-    /// runtime, and neither is used with `--socket`, where the daemon holds
-    /// the model.
+    /// The deterministic model, for development and tests. With this or
+    /// `--anthropic-model`, the agent is routed to that one deployment, and
+    /// without either to those `models.toml` declares. Neither is used with
+    /// `--socket`, where the daemon holds the model.
     #[arg(long, value_name = "FILE", conflicts_with = "anthropic_model")]
     model_script: Option<PathBuf>,
 
@@ -2272,9 +2278,27 @@ fn model_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
     }
 }
 
-/// The model a command that hosts the runtime must have been given.
+/// The model a command that hosts the runtime routes to: the flags'
+/// deployment, or those `models.toml` declares.
+fn host_model(run: &RunArgs) -> Result<ModelSource, CliError> {
+    Ok(model_source(run)?.unwrap_or(ModelSource::Configured))
+}
+
+/// The model a command that runs a turn must have: the flags' deployment, or
+/// at least one `models.toml` declares. A file that is refused refuses the
+/// command, naming why.
 fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
-    model_source(run)?.ok_or(CliError::ModelRequired)
+    let model = host_model(run)?;
+    if model == ModelSource::Configured
+        && oath_runtime::models::read_declarations(
+            &oath_runtime::extensions::ExtensionDirectories::host(),
+        )?
+        .deployments
+        .is_empty()
+    {
+        return Err(CliError::ModelRequired);
+    }
+    Ok(model)
 }
 
 fn open_database(cli: &Cli) -> Result<Database, CliError> {
@@ -2310,11 +2334,10 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         .map_err(CliError::Store)?,
     );
 
-    // A command that invokes no model is given an empty script: an unplanned
-    // model call then fails loudly, which is what the scripted model is for.
-    let model = model_source(run)?.unwrap_or(ModelSource::Scripted {
-        script: "{\"turns\":[]}".to_owned(),
-    });
+    // A command that invokes no model is still a host, and records what
+    // models.toml declares; with nothing declared, an unplanned model call
+    // fails loudly, finding no deployment.
+    let model = host_model(run)?;
     let mut config = runtime_config(&run.workspace, model, &run.allow)?
         .with_python(&data_dir)
         .with_state_dir(&data_dir);
@@ -3317,8 +3340,9 @@ enum CliError {
     TurnDidNotComplete { outcome: String },
 
     #[error(
-        "this command runs the agent in this process and needs --model-script or \
-         --anthropic-model; with --socket the daemon supplies the model"
+        "this command runs the agent in this process and needs a deployment: declare one in \
+         models.toml, or name one with --model-script or --anthropic-model; with --socket the \
+         daemon supplies the model"
     )]
     ModelRequired,
 

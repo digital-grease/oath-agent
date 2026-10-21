@@ -4,6 +4,8 @@
 //! this is where the first two are bound to the adapter that can actually reach
 //! them.
 //!
+//! [`constraints_of`] reads what a deployment can do from its records, them.
+//!
 //! # Scope
 //!
 //! A registry, and nothing behind it. Discovery, probing, and verification,
@@ -15,9 +17,53 @@
 use std::sync::Arc;
 
 use oath_core::ids::{DeploymentId, ModelId};
-use oath_core::inference::{DeploymentDescriptor, ModelDescriptor};
+use oath_core::inference::{
+    CapabilityClaim, DeploymentDescriptor, ModelConstraints, ModelDescriptor, ReasoningIntensity,
+    capability,
+};
 
 use crate::contract::ProviderAdapter;
+
+/// What a deployment can do, as its records say.
+///
+/// Its window is its own where it declares a narrower one than its model's.
+/// Each capability is read from the deployment's strongest claim, a
+/// verification before a finding before a declaration, and then from its
+/// model's; with neither it is taken as absent, and reasoning as `OFF` alone,
+/// which sends nothing. A claim whose value is not of its capability's shape
+/// is no claim, so a malformed one narrows rather than widens.
+#[must_use]
+pub fn constraints_of(
+    model: &ModelDescriptor,
+    deployment: &DeploymentDescriptor,
+    deployment_claims: &[CapabilityClaim],
+) -> ModelConstraints {
+    fn strongest<'c>(claims: &'c [CapabilityClaim], name: &str) -> Option<&'c serde_json::Value> {
+        claims
+            .iter()
+            .filter(|c| c.capability == name)
+            .max_by_key(|c| c.source)
+            .map(|c| &c.value)
+    }
+    let read = |name: &str| {
+        strongest(deployment_claims, name).or_else(|| strongest(&model.capability_claims, name))
+    };
+    let flag = |name: &str| read(name).and_then(serde_json::Value::as_bool);
+    let reasoning = read(capability::REASONING)
+        .and_then(|v| serde_json::from_value::<Vec<ReasoningIntensity>>(v.clone()).ok())
+        .filter(|levels| !levels.is_empty())
+        .unwrap_or_else(|| vec![ReasoningIntensity::Off]);
+    ModelConstraints {
+        context_limit: deployment
+            .context_override
+            .map_or(model.context_limit, |limit| limit.min(model.context_limit)),
+        output_limit: model.output_limit,
+        supported_modalities: model.modalities.clone(),
+        supported_reasoning: reasoning,
+        supports_tools: flag(capability::TOOLS).unwrap_or(false),
+        supports_structured_output: flag(capability::STRUCTURED_OUTPUT).unwrap_or(false),
+    }
+}
 
 /// One model, served one way, reachable through one adapter.
 #[derive(Debug, Clone)]
@@ -166,6 +212,7 @@ mod tests {
                 name: "scripted".into(),
                 model_id,
                 provider: oath_core::inference::ProviderKind::Scripted,
+                provider_model: String::new(),
                 endpoint: "in-process".into(),
                 region: None,
                 credential_pool_id: None,
@@ -183,6 +230,91 @@ mod tests {
             Arc::new(ScriptedModel::new(Vec::new())),
         )
         .with_quality(quality)
+    }
+
+    fn claim(
+        subject: oath_core::inference::ClaimSubject,
+        name: &str,
+        value: serde_json::Value,
+        source: oath_core::inference::CapabilityClaimSource,
+    ) -> CapabilityClaim {
+        CapabilityClaim {
+            subject,
+            capability: name.into(),
+            value,
+            source,
+            observed_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            test_version: (source == oath_core::inference::CapabilityClaimSource::Verified)
+                .then(|| "contracts-1".into()),
+        }
+    }
+
+    // A deployment's claim is read before its model's, and the strongest of its
+    // claims wins.
+    #[test]
+    fn a_deployments_strongest_claim_is_read_before_its_models() {
+        use oath_core::inference::{CapabilityClaimSource as Source, ClaimSubject};
+        let mut entry = deployment(100);
+        let of_model = ClaimSubject::Model {
+            model_id: entry.model.id,
+        };
+        let of_deployment = ClaimSubject::Deployment {
+            deployment_id: entry.deployment.id,
+        };
+        entry.model.capability_claims = vec![
+            claim(of_model, capability::TOOLS, true.into(), Source::Declared),
+            claim(
+                of_model,
+                capability::STRUCTURED_OUTPUT,
+                true.into(),
+                Source::Declared,
+            ),
+            claim(
+                of_model,
+                capability::REASONING,
+                serde_json::json!(["OFF", "HIGH"]),
+                Source::Declared,
+            ),
+        ];
+        entry.deployment.context_override = Some(32_000);
+        let found = [
+            claim(of_deployment, capability::TOOLS, true.into(), Source::Declared),
+            claim(of_deployment, capability::TOOLS, false.into(), Source::Verified),
+        ];
+        let constraints = constraints_of(&entry.model, &entry.deployment, &found);
+        assert!(!constraints.supports_tools, "the verification wins");
+        assert!(constraints.supports_structured_output, "the model's, unshadowed");
+        assert_eq!(
+            constraints.supported_reasoning,
+            [ReasoningIntensity::Off, ReasoningIntensity::High]
+        );
+        assert_eq!(constraints.context_limit, 32_000);
+    }
+
+    // Silence claims nothing, and a malformed claim is no claim.
+    #[test]
+    fn silence_or_a_malformed_claim_narrows_to_nothing() {
+        use oath_core::inference::{CapabilityClaimSource as Source, ClaimSubject};
+        let mut entry = deployment(100);
+        let constraints = constraints_of(&entry.model, &entry.deployment, &[]);
+        assert!(!constraints.supports_tools);
+        assert!(!constraints.supports_structured_output);
+        assert_eq!(constraints.supported_reasoning, [ReasoningIntensity::Off]);
+        let of_model = ClaimSubject::Model {
+            model_id: entry.model.id,
+        };
+        entry.model.capability_claims = vec![
+            claim(of_model, capability::TOOLS, "yes".into(), Source::Declared),
+            claim(
+                of_model,
+                capability::REASONING,
+                serde_json::json!(["SOME"]),
+                Source::Declared,
+            ),
+        ];
+        let constraints = constraints_of(&entry.model, &entry.deployment, &[]);
+        assert!(!constraints.supports_tools);
+        assert_eq!(constraints.supported_reasoning, [ReasoningIntensity::Off]);
     }
 
     #[test]
