@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use oath_core::ids::{DeploymentId, ModelId};
 use oath_core::inference::{
-    CapabilityClaim, DeploymentDescriptor, ModelConstraints, ModelDescriptor, ReasoningIntensity,
-    capability,
+    CapabilityClaim, CostSource, DeploymentDescriptor, ModelConstraints, ModelDescriptor, Pricing,
+    ReasoningIntensity, Usage, capability,
 };
 
 use crate::contract::ProviderAdapter;
@@ -63,6 +63,46 @@ pub fn constraints_of(
         supports_tools: flag(capability::TOOLS).unwrap_or(false),
         supports_structured_output: flag(capability::STRUCTURED_OUTPUT).unwrap_or(false),
     }
+}
+
+/// `usage` with its cost, from the deployment's configured prices where its
+/// provider reported none.
+///
+/// A provider's own figure wins and is marked as the provider's. Only counts
+/// the provider reported are priced: an estimate charges nothing. Cached
+/// input and cache writes take their own price where configured and the
+/// input price where not; reasoning tokens, which `Usage` holds only where
+/// billed apart from output, are charged only where priced apart. A part of
+/// a micro-unit is charged as a whole one, so a ceiling is never passed by
+/// rounding.
+#[must_use]
+pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
+    if usage.cost_micros.is_some() {
+        usage.cost_source.get_or_insert(CostSource::Provider);
+        return usage;
+    }
+    let Some(pricing) = pricing.filter(|_| usage.provider_reported) else {
+        return usage;
+    };
+    let tokens = |count: Option<u64>, price: Option<u64>, otherwise: u64| {
+        u128::from(count.unwrap_or(0)) * u128::from(price.unwrap_or(otherwise))
+    };
+    let total = u128::from(usage.input_tokens) * u128::from(pricing.input_micros_per_mtok)
+        + u128::from(usage.output_tokens) * u128::from(pricing.output_micros_per_mtok)
+        + tokens(
+            usage.cached_input_tokens,
+            pricing.cached_input_micros_per_mtok,
+            pricing.input_micros_per_mtok,
+        )
+        + tokens(
+            usage.cache_write_tokens,
+            pricing.cache_write_micros_per_mtok,
+            pricing.input_micros_per_mtok,
+        )
+        + tokens(usage.reasoning_tokens, pricing.reasoning_micros_per_mtok, 0);
+    usage.cost_micros = Some(u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX));
+    usage.cost_source = Some(CostSource::Price);
+    usage
 }
 
 /// One model, served one way, reachable through one adapter.
@@ -141,10 +181,12 @@ impl RegisteredDeployment {
     }
 }
 
-/// Every deployment the host knows about.
+/// Every deployment the host knows about, and what it prefers among them.
 #[derive(Debug, Clone, Default)]
 pub struct ModelRegistry {
     deployments: Vec<RegisteredDeployment>,
+    preferences: crate::routing::RoutingPreferences,
+    digest: String,
 }
 
 impl ModelRegistry {
@@ -154,7 +196,42 @@ impl ModelRegistry {
     /// registry built the same way twice routes the same way twice.
     #[must_use]
     pub fn new(deployments: Vec<RegisteredDeployment>) -> Self {
-        Self { deployments }
+        Self {
+            deployments,
+            preferences: crate::routing::RoutingPreferences::default(),
+            digest: String::new(),
+        }
+    }
+
+    /// Prefer among candidates as `preferences` say.
+    #[must_use]
+    pub const fn with_preferences(
+        mut self,
+        preferences: crate::routing::RoutingPreferences,
+    ) -> Self {
+        self.preferences = preferences;
+        self
+    }
+
+    /// Name the configuration it was built from by `digest`, which every
+    /// route decision's `policy_version` covers.
+    #[must_use]
+    pub fn with_digest(mut self, digest: impl Into<String>) -> Self {
+        self.digest = digest.into();
+        self
+    }
+
+    /// What it prefers among candidates.
+    #[must_use]
+    pub const fn preferences(&self) -> crate::routing::RoutingPreferences {
+        self.preferences
+    }
+
+    /// The digest of the configuration it was built from; empty when
+    /// nothing named one.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     /// Add a deployment.
@@ -328,6 +405,76 @@ mod tests {
         let constraints = constraints_of(&entry.model, &entry.deployment, &[]);
         assert!(!constraints.supports_tools);
         assert_eq!(constraints.supported_reasoning, [ReasoningIntensity::Off]);
+    }
+
+    fn price() -> Pricing {
+        Pricing {
+            effective_from: oath_core::time::Timestamp::UNIX_EPOCH,
+            input_micros_per_mtok: 3_000_000,
+            output_micros_per_mtok: 15_000_000,
+            cached_input_micros_per_mtok: Some(300_000),
+            cache_write_micros_per_mtok: None,
+            reasoning_micros_per_mtok: None,
+        }
+    }
+
+    // A reported usage is charged at the configured price, each token class at
+    // its own, and says so.
+    #[test]
+    fn a_reported_usage_is_priced_and_says_where_its_cost_came_from() {
+        let usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: Some(2_000),
+            cache_write_tokens: Some(10),
+            reasoning_tokens: Some(50),
+            provider_reported: true,
+            ..Usage::default()
+        };
+        let priced = priced(usage, Some(&price()));
+        // 3000 + 1500 + 600 + 30, reasoning unpriced apart.
+        assert_eq!(priced.cost_micros, Some(5_130));
+        assert_eq!(priced.cost_source, Some(CostSource::Price));
+        let mut dearer = price();
+        dearer.reasoning_micros_per_mtok = Some(20_000_000);
+        assert_eq!(priced_with(usage, &dearer), Some(6_130));
+    }
+
+    fn priced_with(usage: Usage, pricing: &Pricing) -> Option<u64> {
+        priced(usage, Some(pricing)).cost_micros
+    }
+
+    // A provider's own figure wins, an estimate charges nothing, and an
+    // unpriced deployment's cost stays unknown.
+    #[test]
+    fn a_providers_figure_wins_and_an_estimate_or_no_price_charges_nothing() {
+        let reported = Usage {
+            input_tokens: 1,
+            cost_micros: Some(7),
+            provider_reported: true,
+            ..Usage::default()
+        };
+        let kept = priced(reported, Some(&price()));
+        assert_eq!(kept.cost_micros, Some(7));
+        assert_eq!(kept.cost_source, Some(CostSource::Provider));
+        let estimated = Usage {
+            input_tokens: 1_000,
+            ..Usage::default()
+        };
+        assert_eq!(priced(estimated, Some(&price())).cost_micros, None);
+        let unpriced = Usage {
+            input_tokens: 1_000,
+            provider_reported: true,
+            ..Usage::default()
+        };
+        assert_eq!(priced(unpriced, None), unpriced);
+        // A part of a micro-unit is charged whole.
+        let one = Usage {
+            input_tokens: 1,
+            provider_reported: true,
+            ..Usage::default()
+        };
+        assert_eq!(priced(one, Some(&price())).cost_micros, Some(3));
     }
 
     #[test]

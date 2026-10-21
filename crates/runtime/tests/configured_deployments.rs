@@ -585,3 +585,294 @@ async fn without_a_memory_deployment_the_rules_curate_alone() {
         memory_repo::proposals_for_session(&lab.db.reader().unwrap(), session, None).unwrap();
     assert_eq!(proposals[0].status, ProposalStatus::Shadow);
 }
+
+/// Deny `setting` by a trusted global rule.
+fn deny(lab: &Lab, setting: oath_core::capability::PolicySetting) {
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+    };
+    let rule = PolicyRule {
+        id: oath_core::ids::PolicyRuleId::generate(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Deny,
+        matcher: PolicyMatcher::Setting { setting },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: Timestamp::UNIX_EPOCH,
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                Timestamp::UNIX_EPOCH,
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+}
+
+/// Pin `session` as a person would.
+fn pin(
+    lab: &Lab,
+    session: oath_core::ids::SessionId,
+    kind: oath_core::session::RoutePinKind,
+    target: &str,
+) {
+    let pin = oath_core::session::RoutePin {
+        kind,
+        target: target.into(),
+        principal_id: oath_core::principal::LOCAL_USER,
+        set_at: Timestamp::UNIX_EPOCH,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::session(session),
+                Timestamp::UNIX_EPOCH,
+                DomainEvent::SessionRoutePinned(oath_core::event::SessionRoutePinned {
+                    session_id: session,
+                    pin: pin.clone(),
+                }),
+            )
+            .build(),
+            vec![oath_store::StateMutation::SetSessionRoutePin {
+                session_id: session,
+                pin: Some(Box::new(pin)),
+            }],
+        )
+        .unwrap();
+}
+
+/// Two Anthropic deployments of one model, one at the loopback server and
+/// one in the cloud, both bound to the same key.
+fn local_and_cloud(lab: &Lab, url: &str, extra: &str) {
+    lab.models(&format!(
+        "{}\n[deployments.cloud]\nmodel = \"sonnet\"\nprovider = \"anthropic\"\n\
+         provider_model = \"claude-sonnet-4-5\"\nendpoint = \"https://api.example/v1/messages\"\n\
+         credential = \"cloud-key\"\n{extra}",
+        anthropic_file(url).replace(
+            "credential = \"work-key\"\n",
+            &format!("credential = \"work-key\"\n{extra}")
+        )
+    ));
+    lab.credentials(
+        "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n\
+         [credentials.cloud-key]\ndeployment = \"cloud\"\nenvironment = \"K\"\n",
+    );
+}
+
+// Where a deployment is reached is recorded beside what its operator declared,
+// from its address.
+#[test]
+fn a_deployment_records_where_its_address_says_it_is_reached() {
+    let lab = Lab::new();
+    local_and_cloud(&lab, "http://127.0.0.1:9/v1/messages", "");
+    drop(lab.runtime());
+    let reader = lab.db.reader().unwrap();
+    let tags = |name: &str| {
+        catalog::find_deployment(&reader, name)
+            .unwrap()
+            .unwrap()
+            .policy_tags
+    };
+    assert_eq!(tags("direct"), [oath_core::inference::PolicyTag::Local]);
+    assert_eq!(tags("cloud"), [oath_core::inference::PolicyTag::Cloud]);
+}
+
+// With the cloud denied, a turn routes to the local deployment though the cloud
+// one is configured first, and the cloud one is recorded excluded by the
+// setting.
+#[tokio::test]
+async fn with_the_cloud_denied_a_turn_routes_to_the_local_deployment() {
+    let lab = Lab::new();
+    let (url, seen) = messages_server("local").await;
+    local_and_cloud(&lab, &url, "");
+    deny(&lab, oath_core::capability::PolicySetting::RoutingCloud);
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let route = lab.route();
+    let reader = lab.db.reader().unwrap();
+    let local = catalog::find_deployment(&reader, "direct")
+        .unwrap()
+        .unwrap();
+    let cloud = catalog::find_deployment(&reader, "cloud").unwrap().unwrap();
+    assert_eq!(route.selected_deployment_id, local.id);
+    assert!(
+        route
+            .exclusions
+            .iter()
+            .any(|e| e.deployment_id == cloud.id && e.reason.contains("inference.routing.cloud"))
+    );
+}
+
+// A provider denied leaves no route, and the turn ends blocked by policy,
+// having sent nothing.
+#[tokio::test]
+async fn a_denied_provider_leaving_no_route_blocks_the_turn() {
+    let lab = Lab::new();
+    let (url, seen) = messages_server("never").await;
+    local_and_cloud(&lab, &url, "");
+    deny(
+        &lab,
+        oath_core::capability::PolicySetting::ProviderAnthropic,
+    );
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::PolicyBlocked,
+        "{:?}",
+        outcome.failure
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+// A session's pin keeps its turns within it, and one nothing satisfies blocks
+// the turn rather than escaping.
+#[tokio::test]
+async fn a_sessions_pin_is_kept_and_one_nothing_satisfies_blocks() {
+    let lab = Lab::new();
+    let agent = lab.script("agent", &[respond("pinned")]);
+    let other = lab.script("other", &[respond("unpinned")]);
+    lab.models(&format!(
+        "{}\n[models.second]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+         output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 500 }}\n\
+         [deployments.preferred]\nmodel = \"second\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+        scripted_file(&[("homelab", &agent, "")]),
+        other.display()
+    ));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Model,
+        "fake",
+    );
+    let outcome = rt
+        .prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("pinned"),
+        "despite the other's quality"
+    );
+
+    let session = rt.create_session("work").await.unwrap();
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Provider,
+        "anthropic",
+    );
+    let outcome = rt
+        .prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::PolicyBlocked,
+        "{:?}",
+        outcome.failure
+    );
+}
+
+// A model's configured quality for the workload decides between candidates, and
+// the decision's policy version is the digest of the configuration it read.
+#[tokio::test]
+async fn configured_quality_decides_and_the_decision_names_what_it_read() {
+    let lab = Lab::new();
+    let low = lab.script("low", &[respond("low")]);
+    let high = lab.script("high", &[respond("high")]);
+    let file = |second_quality: u32| {
+        format!(
+            "{}\n[models.second]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+             output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = {second_quality} }}\n\
+             [deployments.second]\nmodel = \"second\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+            scripted_file(&[("first", &low, "")]),
+            high.display()
+        )
+    };
+    lab.models(&file(500));
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(outcome.assistant_message.as_deref(), Some("high"));
+    let version = lab.route().policy_version;
+    assert!(version.starts_with("blake3:"), "{version}");
+    drop(rt);
+
+    lab.models(&file(501));
+    let rt = lab.runtime();
+    let _ = turn(&rt, "hello").await;
+    let versions: Vec<String> = lab
+        .events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::RouteSelected(r) => Some(r.route_decision_id),
+            _ => None,
+        })
+        .map(|id| {
+            inference::get_route(&lab.db.reader().unwrap(), id)
+                .unwrap()
+                .unwrap()
+                .policy_version
+        })
+        .collect();
+    assert_eq!(versions.len(), 2);
+    assert_ne!(versions[0], versions[1], "the configuration changed");
+}
+
+// An invocation its provider did not cost is costed at the deployment's
+// configured price, and says the price is where it came from.
+#[tokio::test]
+async fn an_invocation_is_costed_at_its_deployments_configured_price() {
+    let lab = Lab::new();
+    let (url, _) = messages_server("ready").await;
+    lab.models(&format!(
+        "{}pricing = {{ input = 3.0, output = 15.0 }}\n",
+        anthropic_file(&url)
+    ));
+    lab.credentials(
+        "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n",
+    );
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "are you ready?").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let invocation_id = lab
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::InferenceInvocationStarted(s) => Some(s.invocation_id),
+            _ => None,
+        })
+        .unwrap();
+    let invocation = inference::get_invocation(&lab.db.reader().unwrap(), invocation_id)
+        .unwrap()
+        .unwrap();
+    // Ten input tokens at 3 and one output token at 15, per million.
+    assert_eq!(invocation.usage.cost_micros, Some(45));
+    assert_eq!(
+        invocation.usage.cost_source,
+        Some(oath_core::inference::CostSource::Price)
+    );
+}

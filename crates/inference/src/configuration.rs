@@ -21,18 +21,23 @@
 //! credential = "anthropic"                      # a binding in credentials.toml
 //! pricing = { input = 3.0, output = 15.0 }      # per million tokens
 //! workloads = ["AGENT_FOREGROUND", "MEMORY_EXTRACTION"]
+//!
+//! [routing]
+//! preset = "balanced"                           # or frontier, cheap, local-first
+//! cost_weight = 20                              # percent; overrides the preset's
+//! local_first_margin = 0                        # percent
 //! ```
 //!
 //! The file names where material is, never the material, and a project can
 //! never declare a deployment: this module reads text and does not say whose it
 //! is, which the host does by reading only the system's and the person's
-//! directories. A file that does not parse, holds a key this build does not
-//! read, or names something it does not declare refuses the host, rather than
-//! routing without what it meant to say.
+//! directories. A file that does not parse, holds a key this build does not read,
+//! or names something it does not declare refuses the host, rather than routing
+//! without what it meant to say.
 //!
-//! What a model can do is its operator's word, `DECLARED`: the flags a model or
-//! a deployment declares become its claims, and a deployment's are read before
-//! its model's.
+//! What a model can do is its operator's word, `DECLARED`: the flags a model or a
+//! deployment declares become its claims, and a deployment's are read before its
+//! model's.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -44,6 +49,8 @@ use oath_core::inference::{
     ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability, valid_catalog_name,
 };
 use oath_core::time::Timestamp;
+
+use crate::routing::{Preset, RoutingPreferences};
 
 /// The schema version this build reads.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -199,6 +206,15 @@ pub struct DeploymentDeclaration {
     pub digest: String,
 }
 
+/// What `[routing]` declares: preferences, never policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingDeclaration {
+    /// Its preset with what it names explicitly over it.
+    pub preferences: RoutingPreferences,
+    /// The digest of the section.
+    pub digest: String,
+}
+
 /// What one or more files declare, in the order the router breaks a tie: the
 /// system's file before the person's, each by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -207,13 +223,24 @@ pub struct Declarations {
     pub models: Vec<ModelDeclaration>,
     /// The deployments.
     pub deployments: Vec<DeploymentDeclaration>,
+    /// Routing's preferences, if a file declares them.
+    pub routing: Option<RoutingDeclaration>,
 }
 
 impl Declarations {
     /// Whether nothing is declared.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.models.is_empty() && self.deployments.is_empty()
+        self.models.is_empty() && self.deployments.is_empty() && self.routing.is_none()
+    }
+
+    /// The preferences routing chooses among candidates by: those a file
+    /// declares, or the default preset's.
+    #[must_use]
+    pub fn preferences(&self) -> RoutingPreferences {
+        self.routing
+            .as_ref()
+            .map_or_else(RoutingPreferences::default, |r| r.preferences)
     }
 
     /// The model named `name`.
@@ -257,16 +284,25 @@ pub fn read(text: &str) -> Result<Declarations> {
             "models.toml's `schema_version` is 1",
         ));
     }
-    if let Some(key) = table
-        .keys()
-        .find(|k| !matches!(k.as_str(), "schema_version" | "models" | "deployments"))
-    {
+    if let Some(key) = table.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "schema_version" | "models" | "deployments" | "routing"
+        )
+    }) {
         return Err(ConfigurationError::new(format!(
-            "models.toml holds `schema_version`, `models` and `deployments`, and not {}",
+            "models.toml holds `schema_version`, `models`, `deployments` and `routing`, and not {}",
             quoted_key(key)
         )));
     }
-    let mut out = Declarations::default();
+    let mut out = Declarations {
+        routing: match table.get("routing") {
+            None => None,
+            Some(toml::Value::Table(section)) => Some(routing(section)?),
+            Some(_) => return Err(ConfigurationError::new("`routing` is a table")),
+        },
+        ..Declarations::default()
+    };
     for (name, entry) in section(&table, "models")? {
         out.models.push(model(name, entry)?);
     }
@@ -305,6 +341,8 @@ pub fn merge(system: Declarations, user: Declarations) -> Result<Declarations> {
     let merged = Declarations {
         models,
         deployments,
+        // A person's `[routing]` replaces the system's whole, as an entry does.
+        routing: user.routing.or(system.routing),
     };
     check(&merged)?;
     Ok(merged)
@@ -495,6 +533,96 @@ impl<'t> Entry<'t> {
             reasoning: self.names("reasoning")?,
         })
     }
+}
+
+/// The most a percentage in `[routing]` may be.
+const MAX_PERCENT: u64 = 100;
+
+fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
+    let what = |reason: &str| ConfigurationError::new(format!("`routing`: {reason}"));
+    if let Some(key) = table
+        .keys()
+        .find(|k| !matches!(k.as_str(), "preset" | "cost_weight" | "local_first_margin"))
+    {
+        return Err(what(&format!(
+            "holds {}, which this build does not read",
+            quoted_key(key)
+        )));
+    }
+    let mut preferences = match table.get("preset") {
+        None => RoutingPreferences::default(),
+        Some(toml::Value::String(name)) => match Preset::from_name(name) {
+            Some(preset) => preset.preferences(),
+            None if matches!(name.as_str(), "offline" | "private") => {
+                return Err(what(
+                    "keeping inference off the cloud is policy, the setting \
+                     inference.routing.cloud denied, not a preset",
+                ));
+            }
+            None if name == "fast" => {
+                return Err(what(
+                    "`fast` waits for observed latency, which this build has not",
+                ));
+            }
+            None => {
+                return Err(what("`preset` is balanced, frontier, cheap or local-first"));
+            }
+        },
+        Some(_) => return Err(what("`preset` is a preset's name")),
+    };
+    let percent = |key: &str| -> Result<Option<u32>> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::Integer(n))
+                if (0..=i64::try_from(MAX_PERCENT).expect("small")).contains(n) =>
+            {
+                Ok(Some(u32::try_from(*n).expect("in range")))
+            }
+            Some(_) => Err(what(&format!(
+                "`{key}` is a whole percentage, from 0 to 100"
+            ))),
+        }
+    };
+    if let Some(weight) = percent("cost_weight")? {
+        preferences.cost_weight = weight;
+    }
+    if let Some(margin) = percent("local_first_margin")? {
+        preferences.local_first_margin = margin;
+    }
+    Ok(RoutingDeclaration {
+        preferences,
+        digest: digest(table),
+    })
+}
+
+/// Where a deployment at `endpoint` is reached, as far as its address says
+/// before any connection: `LOCAL` for a loopback address or `localhost`,
+/// `LAN` for a private or link-local address, and `CLOUD` for anything
+/// else, a name included, until a connection resolves it. The scripted model is
+/// reached nowhere.
+#[must_use]
+pub fn location(provider: ProviderKind, endpoint: &str) -> Option<PolicyTag> {
+    if provider == ProviderKind::Scripted {
+        return None;
+    }
+    let host = endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(str::to_owned))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(PolicyTag::Local);
+    }
+    Some(match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => PolicyTag::Local,
+        Ok(std::net::IpAddr::V4(v4)) if v4.is_private() || v4.is_link_local() => PolicyTag::Lan,
+        Ok(std::net::IpAddr::V6(v6))
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 =>
+        {
+            PolicyTag::Lan
+        }
+        _ => PolicyTag::Cloud,
+    })
 }
 
 fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
@@ -921,6 +1049,8 @@ timeout_seconds = 120
         assert!(!error.contains(&secret), "{error}");
         let routing = format!("{FILE}\n[routing]\npreset = \"x\"\n");
         assert!(read(&routing).is_err());
+        let unknown = format!("{FILE}\n[routing]\nlatency_weight = 3\n");
+        assert!(read(&unknown).is_err());
     }
 
     // A live deployment names its credential, which the file only names; the
@@ -1050,6 +1180,50 @@ credential = "work"
         let changed = read(&FILE.replace("output_limit = 64000", "output_limit = 32000")).unwrap();
         assert_ne!(first.models[0].digest, changed.models[0].digest);
         assert_eq!(first.deployments[0].digest, changed.deployments[0].digest);
+    }
+
+    // A preset compiles into weights, and what the section names explicitly
+    // stands over the preset's; a person's section replaces the system's whole.
+    #[test]
+    fn routing_compiles_its_preset_and_takes_what_it_names_over_it() {
+        let text = format!("{FILE}\n[routing]\npreset = \"local-first\"\ncost_weight = 5\n");
+        let declared = read(&text).unwrap();
+        assert_eq!(
+            declared.preferences(),
+            RoutingPreferences {
+                cost_weight: 5,
+                local_first_margin: Preset::LocalFirst.preferences().local_first_margin,
+            }
+        );
+        assert_eq!(
+            read(FILE).unwrap().preferences(),
+            RoutingPreferences::default()
+        );
+        let person = read("schema_version = 1\n[routing]\npreset = \"frontier\"\n").unwrap();
+        let merged = merge(declared, person).unwrap();
+        assert_eq!(merged.preferences(), Preset::Frontier.preferences());
+        for refused in ["offline", "private", "fast", "quickest"] {
+            let text = format!("schema_version = 1\n[routing]\npreset = \"{refused}\"\n");
+            assert!(read(&text).is_err(), "{refused}");
+        }
+        let over = "schema_version = 1\n[routing]\nlocal_first_margin = 101\n";
+        assert!(read(over).is_err());
+    }
+
+    // Before a connection, an address says where a deployment is; a name is
+    // taken as the cloud until one resolves it.
+    #[test]
+    fn a_deployments_place_is_read_from_its_address() {
+        let at = |endpoint: &str| location(ProviderKind::OpenaiCompatible, endpoint);
+        assert_eq!(at("http://127.0.0.1:8080/v1"), Some(PolicyTag::Local));
+        assert_eq!(at("http://localhost:8080/v1"), Some(PolicyTag::Local));
+        assert_eq!(at("http://[::1]:8080/v1"), Some(PolicyTag::Local));
+        assert_eq!(at("https://192.168.1.20/v1"), Some(PolicyTag::Lan));
+        assert_eq!(at("https://10.0.0.5/v1"), Some(PolicyTag::Lan));
+        assert_eq!(at("https://[fd00::5]/v1"), Some(PolicyTag::Lan));
+        assert_eq!(at("https://gpu.home.arpa/v1"), Some(PolicyTag::Cloud));
+        assert_eq!(at("https://8.8.8.8/v1"), Some(PolicyTag::Cloud));
+        assert_eq!(location(ProviderKind::Scripted, "in-process"), None);
     }
 
     #[test]

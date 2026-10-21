@@ -30,8 +30,9 @@ use oath_core::inference::{
 };
 use oath_core::memory::{CurationAction, MemoryProposal};
 use oath_core::time::Clock;
+use oath_inference::catalog::priced;
 use oath_inference::contract::{InferenceOutputItem, InferenceRequest};
-use oath_inference::routing::{Router, RoutingPermissions};
+use oath_inference::routing::{RouteRequest, Router};
 use oath_store::{EventStore, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
@@ -312,15 +313,27 @@ impl ModelCurator {
             created_at: now,
         };
         let route_id: RouteDecisionId = self.writer.ids().next();
+        // Policy narrows the curator's routes as it does an agent's; a
+        // session's pin is its agents', and memory goes only where
+        // configuration consented to send it.
+        let permissions = crate::models::permissions(
+            self.writer.database(),
+            oath_execution::setting::SettingContext {
+                principal_id: origin.principal_id,
+                session_id: Some(session_id),
+                task_id: None,
+                workspace_id: origin.project,
+            },
+            false,
+        );
         let route = self
             .router
-            .select_with(
+            .route(
                 route_id,
-                &intent,
-                &demand,
-                None,
-                RoutingPermissions::NONE,
-                &[],
+                &RouteRequest {
+                    permissions,
+                    ..RouteRequest::new(&intent, &demand)
+                },
                 now,
             )
             .map_err(|e| e.to_string())?;
@@ -445,6 +458,7 @@ impl ModelCurator {
             adapter.invoke(request).await
         })
         .await;
+        let pricing = entry.deployment.pricing.clone();
         let (status, usage, finish_reason, text) = match answered {
             Ok(Ok(result)) => {
                 let text: String = result
@@ -459,14 +473,17 @@ impl ModelCurator {
                     .join("\n");
                 (
                     InvocationStatus::Completed,
-                    result.usage,
+                    priced(result.usage, pricing.as_ref()),
                     result.finish_reason,
                     Some(text),
                 )
             }
             Ok(Err(error)) => (
                 InvocationStatus::Failed,
-                error.usage.as_deref().cloned().unwrap_or_default(),
+                priced(
+                    error.usage.as_deref().cloned().unwrap_or_default(),
+                    pricing.as_ref(),
+                ),
                 FinishReason::Error,
                 None,
             ),

@@ -43,6 +43,7 @@ use oath_inference::configuration::{
 };
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::credential::{CredentialBinding, CredentialKind, CredentialResolver};
+use oath_inference::routing::{RoutingPermissions, RoutingPreferences};
 use oath_inference::{ScriptFile, ScriptedModel};
 use oath_store::repository::{catalog, credential};
 use oath_store::{Database, EventWriter, StateMutation};
@@ -141,6 +142,28 @@ pub(crate) struct Registries {
     pub(crate) curator: Option<ModelRegistry>,
 }
 
+/// What policy permits routing to do for one invocation in `context`: each
+/// setting evaluated under the restrictive merge, a `DENY` from any rule
+/// deciding. Fallback parsing is asked only when a schema is required, the one
+/// case it changes. Fails closed: policy that cannot be read permits nothing.
+pub(crate) fn permissions(
+    db: &Database,
+    context: oath_execution::setting::SettingContext,
+    schema_required: bool,
+) -> RoutingPermissions {
+    use oath_core::capability::PolicySetting;
+    let permits =
+        |setting: PolicySetting| oath_execution::setting::permits_or_not(db, setting, context);
+    RoutingPermissions {
+        structured_output_fallback: schema_required
+            && permits(PolicySetting::StructuredOutputFallbackParsing),
+        cloud: permits(PolicySetting::RoutingCloud),
+        anthropic: permits(PolicySetting::ProviderAnthropic),
+        openai: permits(PolicySetting::ProviderOpenai),
+        openai_compatible: permits(PolicySetting::ProviderOpenaiCompatible),
+    }
+}
+
 /// One deployment planned: what declares it and how its adapter is built.
 #[derive(Debug, Clone)]
 struct Planned {
@@ -189,12 +212,17 @@ pub(crate) fn load(
     config: &RuntimeConfig,
     resolver: &Arc<dyn CredentialResolver>,
 ) -> RuntimeResult<Registries> {
-    let (agent, from_files) = match &config.model {
-        ModelSource::Configured => (
-            plan_declarations(read_declarations(&config.extension_directories)?),
-            true,
+    let (agent, from_files, preferences) = match &config.model {
+        ModelSource::Configured => {
+            let declarations = read_declarations(&config.extension_directories)?;
+            let preferences = declarations.preferences();
+            (plan_declarations(declarations), true, preferences)
+        }
+        shorthand => (
+            vec![plan_shorthand(shorthand, Role::Agent)?],
+            false,
+            RoutingPreferences::default(),
         ),
-        shorthand => (vec![plan_shorthand(shorthand, Role::Agent)?], false),
     };
     let curator = match &config.curator {
         None => None,
@@ -255,6 +283,8 @@ pub(crate) fn load(
                 })
                 .collect(),
         )
+        .with_preferences(preferences)
+        .with_digest(catalog_digest(built, preferences))
     };
     let agent_refs: Vec<&Built> = built_agent.iter().collect();
     let curator = match &built_curator {
@@ -275,6 +305,20 @@ pub(crate) fn load(
         agent: registry(&agent_refs),
         curator,
     })
+}
+
+/// The digest of what a registry holds, as recorded, and the preferences it
+/// chooses by: what every route decision over it read of the configuration.
+fn catalog_digest(built: &[&Built], preferences: RoutingPreferences) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for b in built {
+        let records =
+            serde_json::to_vec(&(&b.model, &b.deployment)).expect("catalog records serialize");
+        hasher.update(&records);
+        hasher.update(b"\n");
+    }
+    hasher.update(format!("{preferences:?}").as_bytes());
+    format!("blake3:{}", hasher.finalize().to_hex())
 }
 
 fn same_model(a: &ModelDeclaration, b: &ModelDeclaration) -> bool {
@@ -610,7 +654,12 @@ fn record_deployment(
         slots: declared.slots,
         local_network: declared.local_network,
         pricing,
-        policy_tags: declared.policy_tags.clone(),
+        // Where it is reached, as its address says, beside what the
+        // operator declared.
+        policy_tags: configuration::location(declared.provider, &declared.endpoint)
+            .into_iter()
+            .chain(declared.policy_tags.iter().copied())
+            .collect(),
         workloads: declared.workloads.clone(),
         status: DeploymentStatus::Available,
         config_digest: planned.from_file.then(|| declared.digest.clone()),

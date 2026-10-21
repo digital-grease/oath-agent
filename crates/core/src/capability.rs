@@ -821,6 +821,20 @@ pub enum PolicySetting {
     /// execution that needs it. Provisioning consults it.
     #[serde(rename = "runtime.python.auto_install")]
     PythonAutoInstall,
+    /// Whether a deployment reached in the cloud may be routed. Denied, only
+    /// one reached at a loopback or a private address remains. Routing consults
+    /// it, per invocation.
+    #[serde(rename = "inference.routing.cloud")]
+    RoutingCloud,
+    /// Whether Anthropic's deployments may be routed to.
+    #[serde(rename = "inference.provider.anthropic")]
+    ProviderAnthropic,
+    /// Whether OpenAI's deployments may be routed to.
+    #[serde(rename = "inference.provider.openai")]
+    ProviderOpenai,
+    /// Whether a compatible server's deployments may be routed to.
+    #[serde(rename = "inference.provider.openai_compatible")]
+    ProviderOpenaiCompatible,
 }
 
 impl PolicySetting {
@@ -830,6 +844,10 @@ impl PolicySetting {
         match self {
             Self::StructuredOutputFallbackParsing => "inference.structured_output.fallback_parsing",
             Self::PythonAutoInstall => "runtime.python.auto_install",
+            Self::RoutingCloud => "inference.routing.cloud",
+            Self::ProviderAnthropic => "inference.provider.anthropic",
+            Self::ProviderOpenai => "inference.provider.openai",
+            Self::ProviderOpenaiCompatible => "inference.provider.openai_compatible",
         }
     }
 
@@ -837,12 +855,18 @@ impl PolicySetting {
     /// in force speaks about it.
     ///
     /// Fallback parsing is never assumed. Automatic provisioning is on unless
-    /// denied. Either way a `DENY` decides.
+    /// denied. The cloud and each provider are permitted unless denied, so that
+    /// a `DENY` is the narrowing answer a project may give. Either way a `DENY`
+    /// decides.
     #[must_use]
     pub const fn permitted_by_default(self) -> bool {
         match self {
             Self::StructuredOutputFallbackParsing => false,
-            Self::PythonAutoInstall => true,
+            Self::PythonAutoInstall
+            | Self::RoutingCloud
+            | Self::ProviderAnthropic
+            | Self::ProviderOpenai
+            | Self::ProviderOpenaiCompatible => true,
         }
     }
 
@@ -852,6 +876,10 @@ impl PolicySetting {
         [
             Self::StructuredOutputFallbackParsing,
             Self::PythonAutoInstall,
+            Self::RoutingCloud,
+            Self::ProviderAnthropic,
+            Self::ProviderOpenai,
+            Self::ProviderOpenaiCompatible,
         ]
         .into_iter()
         .find(|s| s.name() == name)

@@ -1,52 +1,47 @@
 //! Deterministic route selection.
 //!
-//! Routing is deterministic policy, not model judgement. V1 is a deterministic hard
-//! filter and a static quality score, route changes to be auditable.
+//! Routing is deterministic policy, not model judgement. V1 is a deterministic hard filter
+//! and a static quality score, route changes to be auditable.
 //!
-//! The design is what makes that last part real: every decision records the
-//! candidates it *excluded* and why. A router that reports only its winner cannot
-//! be debugged, because the interesting question when routing goes wrong is always
-//! about the candidate that should have won.
+//! The design is what makes that last part real: every decision records the candidates it
+//! *excluded* and why. A router that reports only its winner cannot be debugged, because
+//! the interesting question when routing goes wrong is always about the candidate that
+//! should have won.
 //!
 //! # Order of operations
 //!
 //! ```text
-//! hard filter          eliminate candidates that cannot satisfy the request
+//! hard filter          eliminate candidates that cannot satisfy the request:
+//!      ↓               what it serves, what it can do, its lifecycle, a
+//!      ↓               price a cost ceiling needs, policy, a person's pin
+//! score                its model's configured quality for the workload,
+//!      ↓               discounted by its expected cost as configured
+//! local first          a local candidate within the configured margin wins
 //!      ↓
-//! static score         rank the survivors
-//!      ↓
-//! deterministic tie    registration order
+//! deterministic tie    configuration order
 //! ```
 //!
-//! Hard policy is never softened by scoring. A candidate eliminated by the filter
-//! does not come back because it scored well.
+//! Hard policy is never softened by scoring. A candidate eliminated by the filter does not
+//! come back because it scored well.
 //!
-//! # What does not do
+//! # What is not here yet
 //!
-//! No health, no quota, no stickiness, no cost or latency weighting, no
-//! fallback chain, no user model pin. The design places all of those alongside the
-//! second provider that gives them something to choose between.
-//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit
-//! must be able to send the loop back to routing — and it is a re-filter rather
-//! than a fallback chain.
+//! The design builds this in units. Health, the fallback chain, latency and the lease that
+//! holds a route arrive with the units after this one; quota has no milestone yet.
+//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit must be
+//! able to send the loop back to routing — and it is a re-filter rather than a fallback
+//! chain.
 
 use oath_core::context::ContextDemand;
 use oath_core::ids::{DeploymentId, RouteDecisionId};
 use oath_core::inference::{
-    CandidateScore, InferenceIntent, ModelConstraints, ReasoningIntensity, RouteDecision,
-    RouteExclusion,
+    CandidateScore, InferenceIntent, ModelConstraints, ModelLifecycle, PolicyTag, ProviderKind,
+    ReasoningIntensity, RouteDecision, RouteExclusion,
 };
+use oath_core::session::{RoutePin, RoutePinKind};
 use oath_core::time::Timestamp;
 
 use crate::catalog::{ModelRegistry, RegisteredDeployment};
-
-/// The policy version recorded on every decision this build makes.
-///
-/// **Provisional.** A `RouteDecision` a `policy_version` and does not say how it
-/// is minted. A build-scoped constant is the honest answer while the policy is
-/// compiled in: it changes when the policy changes, which is what the field is
-/// for. A configured policy will supply its own.
-pub const POLICY_VERSION: &str = "m1-static-deterministic";
 
 /// Why no route could be selected.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -61,6 +56,18 @@ pub enum RoutingError {
         exclusions: Vec<RouteExclusion>,
     },
 
+    /// Every candidate that could have served was excluded by a policy
+    /// setting or a person's pin, which a turn reports as policy blocking it
+    /// rather than as a failure.
+    #[error(
+        "policy or the session's pin leaves no deployment; {} candidate(s) excluded",
+        exclusions.len()
+    )]
+    PolicyBlocked {
+        /// What was considered, and why each was excluded.
+        exclusions: Vec<RouteExclusion>,
+    },
+
     /// The registry holds nothing at all.
     #[error("no deployment is registered")]
     EmptyRegistry,
@@ -71,19 +78,162 @@ pub enum RoutingError {
 /// The router does not read policy itself: it is a pure function of the
 /// registry and the request, so the caller evaluates policy and passes the
 /// answer in. The default permits nothing, which is the safe direction for
-/// every field.
+/// every field; [`RoutingPermissions::SILENCE`] is what policy answers when no
+/// rule speaks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoutingPermissions {
     /// Whether a candidate that cannot natively honour a requested schema may
     /// answer it by fallback parsing.
     pub structured_output_fallback: bool,
+    /// Whether a deployment reached in the cloud may be routed to
+    /// (`inference.routing.cloud`). Denied, only one reached at a loopback or a
+    /// private address remains.
+    pub cloud: bool,
+    /// Whether Anthropic's deployments may be (`inference.provider.anthropic`).
+    pub anthropic: bool,
+    /// Whether OpenAI's may be (`inference.provider.openai`).
+    pub openai: bool,
+    /// Whether a compatible server's may be
+    /// (`inference.provider.openai_compatible`).
+    pub openai_compatible: bool,
 }
 
 impl RoutingPermissions {
-    /// Nothing permitted.
+    /// Nothing permitted: only the scripted model, which sends nothing
+    /// anywhere, can be routed to.
     pub const NONE: Self = Self {
         structured_output_fallback: false,
+        cloud: false,
+        anthropic: false,
+        openai: false,
+        openai_compatible: false,
     };
+
+    /// What policy answers when no rule speaks: every provider and the
+    /// cloud, and no fallback parsing.
+    pub const SILENCE: Self = Self {
+        structured_output_fallback: false,
+        cloud: true,
+        anthropic: true,
+        openai: true,
+        openai_compatible: true,
+    };
+
+    /// Whether `provider`'s deployments may be routed to. The scripted model
+    /// is never subject to a provider setting, since it sends nothing.
+    #[must_use]
+    pub const fn provider(&self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Anthropic => self.anthropic,
+            ProviderKind::Openai => self.openai,
+            ProviderKind::OpenaiCompatible => self.openai_compatible,
+            ProviderKind::Scripted => true,
+        }
+    }
+}
+
+/// What a host prefers among the candidates the hard filter leaves:
+/// configuration, never policy, so a preference never excludes anything.
+///
+/// Both are whole percentages, so that no floating-point comparison decides
+/// a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutingPreferences {
+    /// How much of a candidate's quality its expected cost may take, as a
+    /// percentage: the most expensive candidate loses this share, the free
+    /// one none.
+    pub cost_weight: u32,
+    /// Within what percentage of the best candidate's score a local one is
+    /// chosen instead. Zero chooses on score alone.
+    pub local_first_margin: u32,
+}
+
+impl Default for RoutingPreferences {
+    fn default() -> Self {
+        Preset::Balanced.preferences()
+    }
+}
+
+/// A named set of preferences, which compiles into weights and nothing else.
+///
+/// **Provisional**, each preset's numbers: presets and not their values. `fast`
+/// waits for observed latency, and `offline` and `private` are policy,
+/// `inference.routing.cloud` denied, not preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Quality first, with cost a modest discount. The default.
+    Balanced,
+    /// Quality alone.
+    Frontier,
+    /// Cost weighed heavily.
+    Cheap,
+    /// Balanced, with a local candidate chosen within a quarter of the best.
+    LocalFirst,
+}
+
+impl Preset {
+    /// The preset a configuration names, by its name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "balanced" => Some(Self::Balanced),
+            "frontier" => Some(Self::Frontier),
+            "cheap" => Some(Self::Cheap),
+            "local-first" => Some(Self::LocalFirst),
+            _ => None,
+        }
+    }
+
+    /// What it compiles into.
+    #[must_use]
+    pub const fn preferences(self) -> RoutingPreferences {
+        let (cost_weight, local_first_margin) = match self {
+            Self::Balanced => (20, 0),
+            Self::Frontier => (0, 0),
+            Self::Cheap => (80, 0),
+            Self::LocalFirst => (20, 25),
+        };
+        RoutingPreferences {
+            cost_weight,
+            local_first_margin,
+        }
+    }
+}
+
+/// One routing question: what is asked, and what constrains the answer.
+#[derive(Debug, Clone)]
+pub struct RouteRequest<'a> {
+    /// What the invocation is for and needs.
+    pub intent: &'a InferenceIntent,
+    /// The pre-route demand.
+    pub demand: &'a ContextDemand,
+    /// The output schema, where one is required.
+    pub schema: Option<&'a serde_json::Value>,
+    /// What policy permits.
+    pub permissions: RoutingPermissions,
+    /// The session's pin, which a route must keep within.
+    pub pin: Option<&'a RoutePin>,
+    /// Whether a cost ceiling applies, so that a deployment whose cost
+    /// cannot be known cannot be chosen.
+    pub cost_ceiling: bool,
+    /// Deployments already tried for this invocation.
+    pub already_tried: &'a [DeploymentId],
+}
+
+impl<'a> RouteRequest<'a> {
+    /// A request permitting nothing, pinned to nothing, with no ceiling.
+    #[must_use]
+    pub const fn new(intent: &'a InferenceIntent, demand: &'a ContextDemand) -> Self {
+        Self {
+            intent,
+            demand,
+            schema: None,
+            permissions: RoutingPermissions::NONE,
+            pin: None,
+            cost_ceiling: false,
+            already_tried: &[],
+        }
+    }
 }
 
 /// How a route will produce a value for `schema`.
@@ -105,6 +255,27 @@ pub struct Router {
     registry: ModelRegistry,
 }
 
+/// Why a candidate was excluded, and whether policy did it.
+enum Excluded {
+    /// It cannot do what is asked, or is not configured to.
+    Unfit(String),
+    /// A policy setting or a pin forbids it.
+    Forbidden(String),
+}
+
+/// A candidate the hard filter admitted.
+struct Viable<'r> {
+    entry: &'r RegisteredDeployment,
+    effort: ReasoningIntensity,
+    order: usize,
+    quality: u32,
+    cost: Option<u64>,
+}
+
+/// Scores are a model's quality in thousandths, so a discount of a whole
+/// percentage of a relative cost in thousandths stays an integer.
+const SCORE_SCALE: u64 = 1_000;
+
 impl Router {
     /// A router over `registry`.
     #[must_use]
@@ -118,12 +289,12 @@ impl Router {
         &self.registry
     }
 
-    /// Choose a route for `intent`, given the pre-route `demand`.
+    /// Choose a route for `intent`, given the pre-route `demand`, with
+    /// nothing permitted and no pin.
     ///
     /// # Errors
     ///
-    /// Returns [`RoutingError::NoCandidate`] carrying every exclusion reason, or
-    /// [`RoutingError::EmptyRegistry`].
+    /// As [`Router::route`].
     pub fn select(
         &self,
         id: RouteDecisionId,
@@ -131,27 +302,7 @@ impl Router {
         demand: &ContextDemand,
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, None, RoutingPermissions::NONE, &[], now)
-    }
-
-    /// Choose a route under what policy permits for this invocation, ignoring
-    /// deployments already tried for it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Router::select`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn select_with(
-        &self,
-        id: RouteDecisionId,
-        intent: &InferenceIntent,
-        demand: &ContextDemand,
-        schema: Option<&serde_json::Value>,
-        permissions: RoutingPermissions,
-        already_tried: &[DeploymentId],
-        now: Timestamp,
-    ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(id, intent, demand, schema, permissions, already_tried, now)
+        self.route(id, &RouteRequest::new(intent, demand), now)
     }
 
     /// Choose a route, ignoring deployments that have already been tried.
@@ -162,7 +313,7 @@ impl Router {
     ///
     /// # Errors
     ///
-    /// As [`Router::select`].
+    /// As [`Router::route`].
     pub fn reconsider(
         &self,
         id: RouteDecisionId,
@@ -171,75 +322,58 @@ impl Router {
         already_tried: &[DeploymentId],
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
-        self.select_excluding(
-            id,
-            intent,
-            demand,
-            None,
-            RoutingPermissions::NONE,
-            already_tried,
-            now,
-        )
+        let mut request = RouteRequest::new(intent, demand);
+        request.already_tried = already_tried;
+        self.route(id, &request, now)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn select_excluding(
+    /// Choose a route for `request`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError::PolicyBlocked`] when policy or a pin excluded
+    /// every candidate that could otherwise have served,
+    /// [`RoutingError::NoCandidate`] carrying every exclusion reason, or
+    /// [`RoutingError::EmptyRegistry`].
+    pub fn route(
         &self,
         id: RouteDecisionId,
-        intent: &InferenceIntent,
-        demand: &ContextDemand,
-        schema: Option<&serde_json::Value>,
-        permissions: RoutingPermissions,
-        already_tried: &[DeploymentId],
+        request: &RouteRequest<'_>,
         now: Timestamp,
     ) -> Result<RouteDecision, RoutingError> {
         if self.registry.is_empty() {
             return Err(RoutingError::EmptyRegistry);
         }
-
-        let mut candidate_scores: Vec<CandidateScore> = Vec::new();
+        let intent = request.intent;
         let mut exclusions: Vec<RouteExclusion> = Vec::new();
-        let mut viable: Vec<(&RegisteredDeployment, ReasoningIntensity, usize)> = Vec::new();
-        // Mutable: the native preference below may narrow it.
+        let mut viable: Vec<Viable<'_>> = Vec::new();
+        let mut forbidden = false;
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
-            let exclusion = if already_tried.contains(&entry.id()) {
-                Some("already attempted for this invocation".to_owned())
-            } else if !entry.deployment.serves(intent.workload_class) {
-                // A deployment serves only what its configuration names, and a
-                // memory workload only where it is named, since naming it is
-                // consent to send memory there.
-                Some(format!(
-                    "it does not serve {} invocations",
-                    workload_name(intent.workload_class)
-                ))
-            } else {
-                hard_filter(
-                    &constraints,
-                    native(entry, schema),
-                    intent,
-                    demand,
-                    permissions,
-                )
-            };
-
-            match exclusion {
-                Some(reason) => exclusions.push(RouteExclusion {
-                    model_id: entry.model_id(),
-                    deployment_id: entry.id(),
-                    reason,
-                }),
-                None => {
-                    let effort = effective_reasoning(&constraints, intent)
-                        .expect("the hard filter admitted a supported level");
-                    candidate_scores.push(CandidateScore {
+            match exclusion(entry, &constraints, request) {
+                Some(excluded) => {
+                    let reason = match excluded {
+                        Excluded::Unfit(reason) => reason,
+                        Excluded::Forbidden(reason) => {
+                            forbidden = true;
+                            reason
+                        }
+                    };
+                    exclusions.push(RouteExclusion {
                         model_id: entry.model_id(),
                         deployment_id: entry.id(),
-                        score: f64::from(entry.quality),
+                        reason,
                     });
-                    viable.push((entry, effort, order));
                 }
+                None => viable.push(Viable {
+                    entry,
+                    effort: effective_reasoning(&constraints, intent)
+                        .expect("the hard filter admitted a supported level"),
+                    order,
+                    quality: quality(entry, intent),
+                    cost: expected_cost(entry, request.demand),
+                }),
             }
         }
 
@@ -247,17 +381,16 @@ impl Router {
         // it. A candidate admitted only because fallback parsing is permitted
         // gives way to any that can constrain natively, and the decision says
         // so rather than letting a score decide it quietly.
-        let schema_required =
-            intent.requirements.requires_structured_output || demand.structured_output_required;
-        if schema_required && viable.iter().any(|(entry, _, _)| native(entry, schema)) {
+        let schema_required = intent.requirements.requires_structured_output
+            || request.demand.structured_output_required;
+        if schema_required && viable.iter().any(|v| native(v.entry, request.schema)) {
             let (native, fallback): (Vec<_>, Vec<_>) = viable
                 .into_iter()
-                .partition(|(entry, _, _)| native(entry, schema));
-            for (entry, _, _) in fallback {
-                candidate_scores.retain(|c| c.deployment_id != entry.id());
+                .partition(|v| native(v.entry, request.schema));
+            for v in fallback {
                 exclusions.push(RouteExclusion {
-                    model_id: entry.model_id(),
-                    deployment_id: entry.id(),
+                    model_id: v.entry.model_id(),
+                    deployment_id: v.entry.id(),
                     reason: "admitted only by fallback parsing, and a candidate that \
                              constrains its output natively is available"
                         .to_owned(),
@@ -266,36 +399,247 @@ impl Router {
             viable = native;
         }
 
-        // Highest score wins; registration order breaks a tie. Both halves are
-        // total orders over integers, so there is no floating-point comparison
-        // deciding a route.
-        let winner = viable
-            .into_iter()
-            .max_by_key(|(entry, _, order)| (entry.quality, std::cmp::Reverse(*order)));
+        if viable.is_empty() {
+            return Err(if forbidden {
+                RoutingError::PolicyBlocked { exclusions }
+            } else {
+                RoutingError::NoCandidate { exclusions }
+            });
+        }
 
-        let Some((entry, reasoning_effort, _)) = winner else {
-            return Err(RoutingError::NoCandidate { exclusions });
+        let preferences = self.registry.preferences();
+        let scores = score(&viable, preferences);
+        let candidate_scores = viable
+            .iter()
+            .zip(&scores)
+            .map(|(v, score)| CandidateScore {
+                model_id: v.entry.model_id(),
+                deployment_id: v.entry.id(),
+                #[allow(clippy::cast_precision_loss)]
+                score: *score as f64 / SCORE_SCALE as f64,
+            })
+            .collect();
+
+        // Highest score wins; configuration order breaks a tie. Both halves
+        // are total orders over integers.
+        let best = |admit: &dyn Fn(&Viable<'_>) -> bool| {
+            viable
+                .iter()
+                .zip(&scores)
+                .filter(|(v, _)| admit(v))
+                .max_by_key(|(v, score)| (**score, std::cmp::Reverse(v.order)))
+                .map(|(v, score)| (v, *score))
         };
+        let (mut winner, winner_score) = best(&|_| true).expect("a viable candidate");
+        // A local candidate within the margin of the best is chosen instead of
+        // it.
+        if preferences.local_first_margin > 0
+            && !is_local(winner.entry)
+            && let Some((local, local_score)) = best(&|v| is_local(v.entry))
+            && u128::from(local_score) * 100
+                >= u128::from(winner_score)
+                    * u128::from(100 - preferences.local_first_margin.min(100))
+        {
+            winner = local;
+        }
 
         Ok(RouteDecision {
             id,
             inference_intent_id: intent.id,
-            selected_model_id: entry.model_id(),
-            selected_deployment_id: entry.id(),
-            // The selected binding is recorded, never its material. Pools and
-            // rotation arrive with stored bindings.
-            selected_credential_binding_id: entry.credential_binding_id,
+            selected_model_id: winner.entry.model_id(),
+            selected_deployment_id: winner.entry.id(),
+            // The selected binding is recorded, never its material.
+            selected_credential_binding_id: winner.entry.credential_binding_id,
             candidate_scores,
             exclusions,
-            reasoning_effort,
-            // Stability lease arrives with route stickiness. A router that
-            // never switches has nothing to hold.
+            reasoning_effort: winner.effort,
             route_lease_id: None,
-            policy_version: POLICY_VERSION.to_owned(),
+            policy_version: self.policy_version(request),
             created_at: now,
             fallback_step: None,
         })
     }
+
+    /// The digest of everything a decision read: the catalog and the
+    /// preferences configuration declared, what policy permitted, the pin,
+    /// and whether a ceiling applied.
+    fn policy_version(&self, request: &RouteRequest<'_>) -> String {
+        let p = request.permissions;
+        let preferences = self.registry.preferences();
+        let pin = request
+            .pin
+            .map_or_else(String::new, |pin| format!("{:?}:{}", pin.kind, pin.target));
+        let read = format!(
+            "catalog={}\ncost_weight={}\nlocal_first_margin={}\nfallback={}\ncloud={}\n\
+             anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}",
+            self.registry.digest(),
+            preferences.cost_weight,
+            preferences.local_first_margin,
+            p.structured_output_fallback,
+            p.cloud,
+            p.anthropic,
+            p.openai,
+            p.openai_compatible,
+            request.cost_ceiling,
+        );
+        format!("blake3:{}", blake3::hash(read.as_bytes()).to_hex())
+    }
+}
+
+/// Why `entry` is excluded from `request`, if it is. What it serves and can
+/// do is asked first, then what policy and the pin allow, so that a request
+/// nothing could serve is never reported as policy's doing.
+fn exclusion(
+    entry: &RegisteredDeployment,
+    constraints: &ModelConstraints,
+    request: &RouteRequest<'_>,
+) -> Option<Excluded> {
+    let intent = request.intent;
+    if request.already_tried.contains(&entry.id()) {
+        return Some(Excluded::Unfit(
+            "already attempted for this invocation".to_owned(),
+        ));
+    }
+    // A deployment serves only what its configuration names, and a memory
+    // workload only where it is named, since naming it is consent to send
+    // memory there.
+    if !entry.deployment.serves(intent.workload_class) {
+        return Some(Excluded::Unfit(format!(
+            "it does not serve {} invocations",
+            workload_name(intent.workload_class)
+        )));
+    }
+    if let Some(reason) = hard_filter(
+        constraints,
+        native(entry, request.schema),
+        intent,
+        request.demand,
+        request.permissions,
+    ) {
+        return Some(Excluded::Unfit(reason));
+    }
+    let pinned_here = request
+        .pin
+        .is_some_and(|pin| pin.kind == RoutePinKind::Model && pin.target == entry.model.name);
+    // A disabled model is never routed to, and a deprecated one only where a
+    // person pinned it.
+    match entry.model.lifecycle_status {
+        ModelLifecycle::Active => {}
+        ModelLifecycle::Deprecated if pinned_here => {}
+        ModelLifecycle::Deprecated => {
+            return Some(Excluded::Unfit(
+                "its model is deprecated, and routed to only where pinned".to_owned(),
+            ));
+        }
+        _ => {
+            return Some(Excluded::Unfit(
+                "its model is not to be routed to".to_owned(),
+            ));
+        }
+    }
+    // "budget impossible".
+    if request.cost_ceiling && expected_cost(entry, request.demand).is_none() {
+        return Some(Excluded::Unfit(
+            "PRICE_UNKNOWN: a cost ceiling applies, and it has no configured price".to_owned(),
+        ));
+    }
+    let provider = entry.deployment.provider;
+    if !request.permissions.provider(provider) {
+        return Some(Excluded::Forbidden(format!(
+            "the policy setting inference.provider.{} denies it",
+            provider.config_name()
+        )));
+    }
+    if !request.permissions.cloud && provider != ProviderKind::Scripted && !is_local(entry) {
+        return Some(Excluded::Forbidden(
+            "the policy setting inference.routing.cloud denies it, and it is not reached at \
+             a loopback or a private address"
+                .to_owned(),
+        ));
+    }
+    // A pin is hard; nothing outside it is a candidate.
+    if let Some(pin) = request.pin {
+        let within = match pin.kind {
+            RoutePinKind::Model => pin.target == entry.model.name,
+            RoutePinKind::Provider => pin.target == provider.config_name(),
+        };
+        if !within {
+            return Some(Excluded::Forbidden(format!(
+                "the session is pinned to {} `{}`",
+                match pin.kind {
+                    RoutePinKind::Model => "model",
+                    RoutePinKind::Provider => "provider",
+                },
+                pin.target
+            )));
+        }
+    }
+    None
+}
+
+/// Whether `entry` is reached at a loopback or a private address. A
+/// deployment whose place is not known is not local.
+fn is_local(entry: &RegisteredDeployment) -> bool {
+    entry
+        .deployment
+        .policy_tags
+        .iter()
+        .any(|t| matches!(t, PolicyTag::Local | PolicyTag::Lan))
+}
+
+/// Its model's configured quality for the workload, or the registered
+/// default where none is configured.
+fn quality(entry: &RegisteredDeployment, intent: &InferenceIntent) -> u32 {
+    entry
+        .model
+        .benchmark_scores
+        .iter()
+        .find(|s| s.workload_class == intent.workload_class)
+        .map_or(entry.quality, |s| s.score)
+}
+
+/// What one invocation is expected to cost, in micro-units, from the
+/// demand's planned tokens and the configured price. A deployment with no
+/// price costs nothing where it sends nothing off the host's network; anywhere
+/// else its cost is unknown.
+fn expected_cost(entry: &RegisteredDeployment, demand: &ContextDemand) -> Option<u64> {
+    let Some(pricing) = &entry.deployment.pricing else {
+        return (entry.deployment.provider == ProviderKind::Scripted || is_local(entry))
+            .then_some(0);
+    };
+    let input = u128::from(
+        demand
+            .estimated_mandatory_tokens
+            .saturating_add(demand.estimated_desired_tokens),
+    );
+    let output = u128::from(demand.expected_output_tokens);
+    let micros = (input * u128::from(pricing.input_micros_per_mtok)
+        + output * u128::from(pricing.output_micros_per_mtok))
+        / 1_000_000;
+    Some(u64::try_from(micros).unwrap_or(u64::MAX))
+}
+
+/// Each viable candidate's score: its quality, in thousandths, less the
+/// configured share of it for its cost relative to the dearest candidate's.
+/// A candidate whose cost is unknown is taken as the dearest.
+fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
+    let dearest = viable.iter().filter_map(|v| v.cost).max().unwrap_or(0);
+    let weight = u64::from(preferences.cost_weight.min(100));
+    viable
+        .iter()
+        .map(|v| {
+            let relative = match v.cost {
+                None => SCORE_SCALE,
+                Some(_) if dearest == 0 => 0,
+                Some(cost) => {
+                    u64::try_from(u128::from(cost) * u128::from(SCORE_SCALE) / u128::from(dearest))
+                        .unwrap_or(SCORE_SCALE)
+                }
+            };
+            let kept = 100 * SCORE_SCALE - weight * relative;
+            u64::from(v.quality) * kept / 100
+        })
+        .collect()
 }
 
 /// A workload class by its durable name.
@@ -436,6 +780,7 @@ mod tests {
     use oath_core::inference::{
         DeploymentDescriptor, InferenceRequirements, Modality, ModelDescriptor, WorkloadClass,
     };
+    use oath_core::session::{RoutePin, RoutePinKind};
     use std::sync::Arc;
 
     fn entry(constraints: ModelConstraints, quality: u32) -> RegisteredDeployment {
@@ -587,6 +932,364 @@ mod tests {
         );
     }
 
+    /// A deployment of `provider`, reached `at` and priced per million
+    /// input and output tokens, of a model named `model`.
+    fn placed(
+        provider: oath_core::inference::ProviderKind,
+        at: Option<oath_core::inference::PolicyTag>,
+        price: Option<(u64, u64)>,
+        model: &str,
+        quality: u32,
+    ) -> RegisteredDeployment {
+        let mut entry = entry(constraints(128_000, true), quality);
+        entry.deployment.provider = provider;
+        entry.deployment.policy_tags = at.into_iter().collect();
+        entry.deployment.pricing = price.map(|(input, output)| oath_core::inference::Pricing {
+            effective_from: Timestamp::UNIX_EPOCH,
+            input_micros_per_mtok: input,
+            output_micros_per_mtok: output,
+            cached_input_micros_per_mtok: None,
+            cache_write_micros_per_mtok: None,
+            reasoning_micros_per_mtok: None,
+        });
+        entry.model.name = model.into();
+        entry
+    }
+
+    fn cloud(model: &str, quality: u32) -> RegisteredDeployment {
+        placed(
+            oath_core::inference::ProviderKind::Anthropic,
+            Some(oath_core::inference::PolicyTag::Cloud),
+            Some((3_000_000, 15_000_000)),
+            model,
+            quality,
+        )
+    }
+
+    fn lan(model: &str, quality: u32) -> RegisteredDeployment {
+        placed(
+            oath_core::inference::ProviderKind::OpenaiCompatible,
+            Some(oath_core::inference::PolicyTag::Lan),
+            None,
+            model,
+            quality,
+        )
+    }
+
+    fn route_with(
+        router: &Router,
+        permissions: RoutingPermissions,
+        pin: Option<&RoutePin>,
+    ) -> Result<RouteDecision, RoutingError> {
+        let intent = intent(InferenceRequirements::default());
+        let demand = demand(1_000, Vec::new());
+        router.route(
+            RouteDecisionId::generate(),
+            &RouteRequest {
+                permissions,
+                pin,
+                ..RouteRequest::new(&intent, &demand)
+            },
+            Timestamp::UNIX_EPOCH,
+        )
+    }
+
+    fn pin(kind: RoutePinKind, target: &str) -> RoutePin {
+        RoutePin {
+            kind,
+            target: target.into(),
+            principal_id: oath_core::principal::LOCAL_USER,
+            set_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    // A provider's setting denied removes its deployments, and a turn left with
+    // none is blocked by policy, not failed; the scripted model is never
+    // subject to it.
+    #[test]
+    fn a_denied_provider_is_excluded_and_leaving_none_is_policys_doing() {
+        let router = Router::new(ModelRegistry::new(vec![cloud("sonnet", 100)]));
+        let denied = RoutingPermissions {
+            anthropic: false,
+            ..RoutingPermissions::SILENCE
+        };
+        let Err(RoutingError::PolicyBlocked { exclusions }) = route_with(&router, denied, None)
+        else {
+            panic!("expected policy to block");
+        };
+        assert!(
+            exclusions[0]
+                .reason
+                .contains("inference.provider.anthropic")
+        );
+        let scripted = Router::new(ModelRegistry::new(vec![entry(
+            constraints(128_000, true),
+            1,
+        )]));
+        assert!(route_with(&scripted, RoutingPermissions::NONE, None).is_ok());
+    }
+
+    // With the cloud denied, only a deployment reached at a loopback or a
+    // private address remains, and every cloud one is recorded excluded.
+    #[test]
+    fn with_the_cloud_denied_only_a_local_deployment_is_routed_to() {
+        let local = lan("qwen", 10);
+        let wanted = local.id();
+        let router = Router::new(ModelRegistry::new(vec![cloud("sonnet", 100), local]));
+        let denied = RoutingPermissions {
+            cloud: false,
+            ..RoutingPermissions::SILENCE
+        };
+        let decision = route_with(&router, denied, None).unwrap();
+        assert_eq!(decision.selected_deployment_id, wanted);
+        assert!(
+            decision.exclusions[0]
+                .reason
+                .contains("inference.routing.cloud")
+        );
+        // A deployment whose place is not known is not taken as local.
+        let unplaced = placed(
+            oath_core::inference::ProviderKind::OpenaiCompatible,
+            None,
+            None,
+            "qwen",
+            10,
+        );
+        let router = Router::new(ModelRegistry::new(vec![unplaced]));
+        assert!(matches!(
+            route_with(&router, denied, None),
+            Err(RoutingError::PolicyBlocked { .. })
+        ));
+    }
+
+    // A pin is hard. A model pin keeps to that model, a provider pin to that
+    // provider, and one nothing satisfies blocks rather than escaping.
+    #[test]
+    fn a_pin_keeps_routing_within_it_and_one_nothing_satisfies_blocks() {
+        let haiku = cloud("haiku", 10);
+        let qwen = lan("qwen", 20);
+        let (haiku_id, qwen_id) = (haiku.id(), qwen.id());
+        let router = Router::new(ModelRegistry::new(vec![cloud("sonnet", 100), haiku, qwen]));
+        let silence = RoutingPermissions::SILENCE;
+        let to_haiku = pin(RoutePinKind::Model, "haiku");
+        assert_eq!(
+            route_with(&router, silence, Some(&to_haiku))
+                .unwrap()
+                .selected_deployment_id,
+            haiku_id
+        );
+        let to_compatible = pin(RoutePinKind::Provider, "openai_compatible");
+        assert_eq!(
+            route_with(&router, silence, Some(&to_compatible))
+                .unwrap()
+                .selected_deployment_id,
+            qwen_id
+        );
+        let nowhere = pin(RoutePinKind::Model, "opus");
+        assert!(matches!(
+            route_with(&router, silence, Some(&nowhere)),
+            Err(RoutingError::PolicyBlocked { .. })
+        ));
+    }
+
+    // A disabled model is never routed to; a deprecated one only where a person
+    // pinned it.
+    #[test]
+    fn a_disabled_model_is_never_routed_to_and_a_deprecated_one_only_when_pinned() {
+        let mut old = cloud("old", 100);
+        old.model.lifecycle_status = ModelLifecycle::Deprecated;
+        let mut off = cloud("off", 100);
+        off.model.lifecycle_status = ModelLifecycle::Disabled;
+        let current = cloud("current", 10);
+        let (old_id, current_id) = (old.id(), current.id());
+        let router = Router::new(ModelRegistry::new(vec![old, off, current]));
+        let silence = RoutingPermissions::SILENCE;
+        assert_eq!(
+            route_with(&router, silence, None)
+                .unwrap()
+                .selected_deployment_id,
+            current_id
+        );
+        let to_old = pin(RoutePinKind::Model, "old");
+        assert_eq!(
+            route_with(&router, silence, Some(&to_old))
+                .unwrap()
+                .selected_deployment_id,
+            old_id
+        );
+        let to_off = pin(RoutePinKind::Model, "off");
+        assert!(route_with(&router, silence, Some(&to_off)).is_err());
+    }
+
+    // A model's configured quality for the workload decides, and the registered
+    // default stands where it configures none.
+    #[test]
+    fn a_models_quality_for_the_workload_decides() {
+        let mut strong = cloud("strong", 1);
+        strong.model.benchmark_scores = vec![oath_core::inference::WorkloadScore {
+            workload_class: WorkloadClass::AgentForeground,
+            score: 200,
+        }];
+        let wanted = strong.id();
+        let router = Router::new(
+            ModelRegistry::new(vec![cloud("default", 100), strong])
+                .with_preferences(Preset::Frontier.preferences()),
+        );
+        assert_eq!(
+            route_with(&router, RoutingPermissions::SILENCE, None)
+                .unwrap()
+                .selected_deployment_id,
+            wanted
+        );
+    }
+
+    // Cost is a preference. Weighted, a cheaper candidate of near quality wins;
+    // unweighted, quality alone decides.
+    #[test]
+    fn cost_weighs_as_configured_and_never_excludes() {
+        let dear = cloud("dear", 100);
+        let mut cheap = cloud("cheap", 90);
+        cheap
+            .deployment
+            .pricing
+            .as_mut()
+            .unwrap()
+            .input_micros_per_mtok = 300_000;
+        cheap
+            .deployment
+            .pricing
+            .as_mut()
+            .unwrap()
+            .output_micros_per_mtok = 1_500_000;
+        let (dear_id, cheap_id) = (dear.id(), cheap.id());
+        let both = || vec![dear.clone(), cheap.clone()];
+        let balanced = Router::new(ModelRegistry::new(both()));
+        let decision = route_with(&balanced, RoutingPermissions::SILENCE, None).unwrap();
+        assert_eq!(decision.selected_deployment_id, cheap_id);
+        assert_eq!(
+            decision.candidate_scores.len(),
+            2,
+            "the dearer is scored, not excluded"
+        );
+        let frontier = Router::new(
+            ModelRegistry::new(both()).with_preferences(Preset::Frontier.preferences()),
+        );
+        assert_eq!(
+            route_with(&frontier, RoutingPermissions::SILENCE, None)
+                .unwrap()
+                .selected_deployment_id,
+            dear_id
+        );
+    }
+
+    // A local candidate within the margin of the best wins, and one outside it
+    // does not.
+    #[test]
+    fn a_local_candidate_within_the_margin_is_chosen() {
+        let frontier = Preset::Frontier.preferences();
+        let local_first = RoutingPreferences {
+            local_first_margin: 25,
+            ..frontier
+        };
+        let near = lan("qwen", 80);
+        let near_id = near.id();
+        let router = |local: RegisteredDeployment, preferences| {
+            Router::new(
+                ModelRegistry::new(vec![cloud("sonnet", 100), local]).with_preferences(preferences),
+            )
+        };
+        assert_eq!(
+            route_with(
+                &router(near.clone(), local_first),
+                RoutingPermissions::SILENCE,
+                None
+            )
+            .unwrap()
+            .selected_deployment_id,
+            near_id
+        );
+        assert_ne!(
+            route_with(&router(near, frontier), RoutingPermissions::SILENCE, None)
+                .unwrap()
+                .selected_deployment_id,
+            near_id
+        );
+        let far = lan("tiny", 50);
+        let far_id = far.id();
+        assert_ne!(
+            route_with(&router(far, local_first), RoutingPermissions::SILENCE, None)
+                .unwrap()
+                .selected_deployment_id,
+            far_id
+        );
+    }
+
+    // Under a cost ceiling, a cloud deployment with no price is excluded, since
+    // its cost could not be enforced; a local one costs nothing.
+    #[test]
+    fn under_a_cost_ceiling_an_unpriced_cloud_deployment_is_excluded() {
+        let unpriced = placed(
+            oath_core::inference::ProviderKind::Anthropic,
+            Some(oath_core::inference::PolicyTag::Cloud),
+            None,
+            "sonnet",
+            100,
+        );
+        let local = lan("qwen", 10);
+        let local_id = local.id();
+        let router = Router::new(ModelRegistry::new(vec![unpriced, local]));
+        let intent = intent(InferenceRequirements::default());
+        let demand = demand(1_000, Vec::new());
+        let decision = router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest {
+                    permissions: RoutingPermissions::SILENCE,
+                    cost_ceiling: true,
+                    ..RouteRequest::new(&intent, &demand)
+                },
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, local_id);
+        assert!(decision.exclusions[0].reason.starts_with("PRICE_UNKNOWN"));
+    }
+
+    // A decision's policy version is the digest of what it read, so the same
+    // configuration and policy give the same one, and a change to either gives
+    // another.
+    #[test]
+    fn a_decisions_policy_version_is_the_digest_of_what_it_read() {
+        let registry = ModelRegistry::new(vec![cloud("sonnet", 100)]).with_digest("blake3:aa");
+        let router = Router::new(registry.clone());
+        let silence = RoutingPermissions::SILENCE;
+        let first = route_with(&router, silence, None).unwrap().policy_version;
+        assert_eq!(
+            first,
+            route_with(&router, silence, None).unwrap().policy_version
+        );
+        let no_openai = RoutingPermissions {
+            openai: false,
+            ..silence
+        };
+        assert_ne!(
+            first,
+            route_with(&router, no_openai, None).unwrap().policy_version
+        );
+        let pinned = pin(RoutePinKind::Model, "sonnet");
+        assert_ne!(
+            first,
+            route_with(&router, silence, Some(&pinned))
+                .unwrap()
+                .policy_version
+        );
+        let other = Router::new(registry.with_digest("blake3:bb"));
+        assert_ne!(
+            first,
+            route_with(&other, silence, None).unwrap().policy_version
+        );
+    }
+
     #[test]
     fn a_candidate_that_cannot_constrain_output_is_excluded_by_default() {
         // Exclusion is the default; permission is explicit.
@@ -615,15 +1318,15 @@ mod tests {
         let wanted = only.id();
         let router = Router::new(ModelRegistry::new(vec![only]));
         let decision = router
-            .select_with(
+            .route(
                 RouteDecisionId::generate(),
-                &intent(InferenceRequirements::default()),
-                &schema_demand(),
-                None,
-                RoutingPermissions {
-                    structured_output_fallback: true,
+                &RouteRequest {
+                    permissions: RoutingPermissions {
+                        structured_output_fallback: true,
+                        ..RoutingPermissions::NONE
+                    },
+                    ..RouteRequest::new(&intent(InferenceRequirements::default()), &schema_demand())
                 },
-                &[],
                 Timestamp::UNIX_EPOCH,
             )
             .unwrap();
@@ -640,15 +1343,15 @@ mod tests {
         let wanted = native.id();
         let router = Router::new(ModelRegistry::new(vec![parsed, native]));
         let decision = router
-            .select_with(
+            .route(
                 RouteDecisionId::generate(),
-                &intent(InferenceRequirements::default()),
-                &schema_demand(),
-                None,
-                RoutingPermissions {
-                    structured_output_fallback: true,
+                &RouteRequest {
+                    permissions: RoutingPermissions {
+                        structured_output_fallback: true,
+                        ..RoutingPermissions::NONE
+                    },
+                    ..RouteRequest::new(&intent(InferenceRequirements::default()), &schema_demand())
                 },
-                &[],
                 Timestamp::UNIX_EPOCH,
             )
             .unwrap();
@@ -675,15 +1378,18 @@ mod tests {
         let native = entry(constraints(128_000, true), 10);
         let router = Router::new(ModelRegistry::new(vec![parsed, native]));
         let decision = router
-            .select_with(
+            .route(
                 RouteDecisionId::generate(),
-                &intent(InferenceRequirements::default()),
-                &demand(100, Vec::new()),
-                None,
-                RoutingPermissions {
-                    structured_output_fallback: true,
+                &RouteRequest {
+                    permissions: RoutingPermissions {
+                        structured_output_fallback: true,
+                        ..RoutingPermissions::NONE
+                    },
+                    ..RouteRequest::new(
+                        &intent(InferenceRequirements::default()),
+                        &demand(100, Vec::new()),
+                    )
                 },
-                &[],
                 Timestamp::UNIX_EPOCH,
             )
             .unwrap();
@@ -709,7 +1415,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decision.selected_deployment_id, wanted);
-        assert_eq!(decision.policy_version, POLICY_VERSION);
+        assert!(decision.policy_version.starts_with("blake3:"));
     }
 
     #[test]

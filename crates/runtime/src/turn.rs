@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
 use oath_cognition::task::{ProposalRejection, TaskStateProposal};
 use oath_core::artifact::{ArtifactRef, ArtifactRole};
-use oath_core::capability::PolicySetting;
 use oath_core::checkpoint::{CheckpointBody, ContextCheckpoint};
 use oath_core::context::ContextUnsatisfied;
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
@@ -49,6 +48,7 @@ use oath_core::time::Clock;
 use oath_execution::python::kernel::{Execution, HostCallHandler, Interrupted};
 use oath_execution::python::protocol::HostCallError;
 use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
+use oath_inference::catalog::priced;
 use oath_inference::contract::InferenceRequest;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
@@ -1395,21 +1395,31 @@ impl TurnRunner<'_> {
             // mandatory material — reconsider once with that route excluded.
             let mut tried: Vec<DeploymentId> = Vec::new();
             let mut unsatisfied: Option<ContextUnsatisfied> = None;
+            // A person's pin, read as the session holds it now.
+            let pin = oath_store::repository::session::get(
+                &self.writer.database().reader()?,
+                handle.session_id,
+            )?
+            .and_then(|session| session.route_pin);
             let (route, compiled, adapter) = loop {
                 let intent = self.intent(handle, &task, &demand);
                 let route_id: RouteDecisionId = self.writer.ids().next();
-                let permissions = self.routing_permissions(handle, &task, &demand);
-                let selected = self.router.select_with(
-                    route_id,
-                    &intent,
-                    &demand,
-                    progress.output_contract.as_ref().map(|c| &c.schema),
-                    permissions,
-                    &tried,
-                    self.clock.now(),
-                );
+                let request = oath_inference::routing::RouteRequest {
+                    schema: progress.output_contract.as_ref().map(|c| &c.schema),
+                    permissions: self.routing_permissions(handle, &task, &demand),
+                    pin: pin.as_ref(),
+                    cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
+                    already_tried: &tried,
+                    ..oath_inference::routing::RouteRequest::new(&intent, &demand)
+                };
+                let selected = self.router.route(route_id, &request, self.clock.now());
                 let route = match selected {
                     Ok(route) => route,
+                    // A pin, or policy, that leaves no route blocks the turn
+                    // rather than failing it.
+                    Err(blocked @ oath_inference::RoutingError::PolicyBlocked { .. }) => {
+                        return Err(StopReason::PolicyBlocked(blocked.to_string()));
+                    }
                     // When routing has nothing left *and* a compilation already
                     // told us why, the compiler's reason is the useful one. "No
                     // deployment satisfies the request" is true and says nothing
@@ -1675,6 +1685,26 @@ impl TurnRunner<'_> {
                 } => Some(answered),
                 () = self.cancellation.cancelled() => None,
             };
+            // A usage its provider did not cost is costed at the deployment's
+            // configured price, before anything records or charges it.
+            let pricing = self
+                .router
+                .registry()
+                .get(route.selected_deployment_id)
+                .and_then(|entry| entry.deployment.pricing.clone());
+            let answered = answered.map(|answered| {
+                answered
+                    .map(|mut result| {
+                        result.usage = priced(result.usage, pricing.as_ref());
+                        result
+                    })
+                    .map_err(|mut error| {
+                        if let Some(usage) = error.usage.as_deref_mut() {
+                            *usage = priced(*usage, pricing.as_ref());
+                        }
+                        error
+                    })
+            });
             let Some(answered) = answered else {
                 let _ = adapter.cancel(invocation_id).await;
                 self.close_invocation(
@@ -3575,32 +3605,24 @@ impl TurnRunner<'_> {
         }))
     }
 
-    /// What policy permits routing to do for this invocation.
-    ///
-    /// Asked only when a schema is required, because only then does the one
-    /// permission there is change anything. Fails closed: policy that cannot
-    /// be read permits nothing.
+    /// What policy permits routing to do for this invocation, asked afresh each
+    /// time, as fallback parsing always was.
     fn routing_permissions(
         &self,
         handle: &SessionHandle,
         task: &Task,
         demand: &oath_core::context::ContextDemand,
     ) -> RoutingPermissions {
-        if !demand.structured_output_required {
-            return RoutingPermissions::NONE;
-        }
-        RoutingPermissions {
-            structured_output_fallback: oath_execution::setting::permits_or_not(
-                self.writer.database(),
-                PolicySetting::StructuredOutputFallbackParsing,
-                SettingContext {
-                    principal_id: handle.principal_id,
-                    session_id: Some(handle.session_id),
-                    task_id: Some(task.id),
-                    workspace_id: Some(handle.workspace_id),
-                },
-            ),
-        }
+        crate::models::permissions(
+            self.writer.database(),
+            SettingContext {
+                principal_id: handle.principal_id,
+                session_id: Some(handle.session_id),
+                task_id: Some(task.id),
+                workspace_id: Some(handle.workspace_id),
+            },
+            demand.structured_output_required,
+        )
     }
 
     /// Validate what an invocation produced, and record the outcome.
