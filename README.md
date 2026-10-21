@@ -31,10 +31,12 @@ with nothing lost that the ledger holds. It hands typed tasks to child agents,
 with less authority and a share of its budget, several at once: a child that
 writes does so in its own overlay, and what it changed reaches the workspace
 only as a change set a verifier child has passed and a person has approved
-publishing.
+publishing. It uses the skills and MCP servers a person has configured, shown a
+bounded catalog and selecting only what it needs, each server and executable
+skill in a sandbox of its own with no more authority than its caller's.
 
 A milestone is complete only after two sweeps: an adversarial review whose
-findings survive independent refutation, and a documentation adherence check —
+findings survive independent refutation, and a documentation adherence check:
 `just conformance` for the mechanical half, reading for the judgment half..
 
 What works today:
@@ -114,6 +116,21 @@ What works today:
   asks and a verifier none; a parent and its children message each other, a
   child's question waking its parent while its siblings pause; and a join
   over many children shows each in a line;
+- skills and MCP: the root agent sees one bounded catalog of the declarative
+  skills and MCP servers configured for the system, the person and a trusted
+  project; it searches tools with `integrations.search_tools`, selects them
+  with `integrations.use`, each offered with the call rather than written into
+  its context, and takes up a skill with `skills.activate`, its directory
+  mounted read-only for the agent's processes. A remote server is reached over
+  streamable HTTP with a stored credential only the gateway uses; a local one
+  runs over stdio in a sandbox of its own with no network. Each MCP tool is a
+  read or a write as a person classified it, asked about first unless they
+  have answered for it, and a call cut off after it was sent is recorded
+  `UNKNOWN`. An executable skill, installed only by a person's
+  `oath extension install` into an environment of its own, runs in its own
+  sandbox with its caller's grants within its ceiling, as a direct tool or
+  from the kernel. A project's code takes part only once a person enables it,
+  with `oath extension enable`, at the digest they were shown;
 - working memory: each agent keeps tentative, private notes with
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
@@ -137,13 +154,13 @@ What works today:
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
-  `context`, `agent` and `python` subcommands,
+  `context`, `agent`, `python` and `extension` subcommands,
   running each session either in process or through the daemon.
 
-What deliberately does not exist yet: more than one child at a time, children
-that write, and messages between agents; MCP; and multi-provider routing, so a
-session's route is never switched mid-session and compaction is triggered by
-length alone..
+What deliberately does not exist yet: project instructions, and skills and MCP
+tools for child agents; MCP resources, prompts and OAuth; and multi-provider
+routing, so a session's route is never switched mid-session and compaction is
+triggered by length alone..
 
 ## Building
 
@@ -155,10 +172,11 @@ no system SQLite. Without bubblewrap everything builds, every process is
 refused rather than run unconfined, and the sandbox's adversarial tests fail
 rather than skip; without `uv` the binary runs, and Python and its tests fail
 rather than skip. `oath python install` provisions the runtime once, with
-network access; nothing installs anything at build time. Memory needs nothing
-more. Recall by meaning is optional: an OpenAI-compatible embedding endpoint,
-or a local model that `oath memory install-embedder` fetches once and checks
-against pinned digests.
+network access, and `oath extension install` makes an executable skill's
+environment the same way; nothing installs anything at build time. Memory needs
+nothing more. Recall by meaning is optional: an OpenAI-compatible embedding
+endpoint, or a local model that `oath memory install-embedder` fetches once and
+checks against pinned digests.
 
 ```console
 $ cargo build --workspace
@@ -170,6 +188,12 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Skills and MCP: the catalog and its discovery tools, remote and local MCP
+  servers, executable skills and their environments, and what its sweep found.
+- Write-isolated agents and orchestration: change sets verified before they are
+  published, children running at once, messages, and what its sweep found.
+- Child agents: admission, read-only children one at a time, working memory,
+  and what its sweep found.
 - Context compiler v2: budgets and reasons, gists, freshness, checkpoints, the
   `history.*` tools, `context.inspect` and `memory.inspect`, and what its sweep
   found.
