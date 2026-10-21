@@ -304,11 +304,17 @@ impl oath_extensions::mcp::Transport for HangsOnInitialized {
 }
 
 // Initialization is bounded as a whole, the `initialized` notification
-// included, so a server that never finishes taking it cannot hold the host.
+// included, so a server that never finishes taking it cannot hold the host past
+// the bound. The clock is paused, so the time it was given is exact.
 #[tokio::test(start_paused = true)]
-async fn an_initialization_that_never_finishes_is_given_up() {
+async fn an_initialization_that_never_finishes_is_given_up_at_its_bound() {
+    let started = tokio::time::Instant::now();
     let connected = McpClient::connect(HangsOnInitialized).await;
     assert_eq!(connected.unwrap_err(), McpError::Timeout);
+    assert_eq!(
+        started.elapsed(),
+        oath_extensions::mcp::client::INITIALIZE_TIMEOUT
+    );
 }
 
 // Notifications that arrive while an answer is awaited are kept by name, each

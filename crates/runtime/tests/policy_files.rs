@@ -796,6 +796,75 @@ fn a_rule_naming_an_integration_is_scoped_to_it() {
     );
 }
 
+// A name may be held by more than one record, and a rule means the integration
+// the host found, even when a stale record of the name was recorded after it.
+#[test]
+fn a_rule_naming_an_integration_means_the_one_the_host_found() {
+    use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("extensions/integrations")).unwrap();
+    lab.write(
+        "extensions/integrations/github.toml",
+        "schema_version = 1\ntransport = \"stdio\"\ncommand = [\"/usr/bin/true\"]\n",
+    );
+    let (host, notices) = oath_runtime::extensions::ExtensionHost::load(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+        oath_extensions::ExtensionDirectories {
+            system: None,
+            user: Some(lab.path("extensions")),
+            project: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let found = host.found_integration("github").unwrap();
+    // A record of the same name, found nowhere now and recorded later, which
+    // the store alone would choose.
+    let stale = recorded_integration(&lab, "github");
+    assert_eq!(
+        oath_store::repository::extension::find_integration(&lab.db.reader().unwrap(), "github")
+            .unwrap()
+            .map(|i| i.extension_id),
+        Some(stale)
+    );
+    lab.write(
+        "user/mcp.toml",
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"integration.mcp.write\"\nintegration = \"github\"\n",
+    );
+    let root = lab.root("project");
+    let report = load(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &root,
+        &lab.directories(),
+        Some(&host),
+    )
+    .unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let scopes: Vec<ResourceScope> = lab
+        .in_force()
+        .into_iter()
+        .filter_map(|rule| match rule.matcher {
+            PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope },
+                ..
+            } => Some(resource_scope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scopes,
+        [ResourceScope::Integration {
+            integration_id: found,
+            tool: None
+        }]
+    );
+}
+
 // A rule naming an integration no record has is not loaded, and the host is
 // told; the file's other rules still load.
 #[test]

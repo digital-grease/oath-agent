@@ -84,9 +84,13 @@ for line in sys.stdin:
         result = {"tools": [{"name": "probe", "description": "Probe the sandbox.",
                              "inputSchema": {"type": "object"}},
                             {"name": "crash", "description": "Die with the call in hand.",
+                             "inputSchema": {"type": "object"}},
+                            {"name": "garble", "description": "Answer with no tool's result.",
                              "inputSchema": {"type": "object"}}]}
     elif method == "tools/call" and message["params"]["name"] == "crash":
         os._exit(3)
+    elif method == "tools/call" and message["params"]["name"] == "garble":
+        result = {"content": [{"type": "text"}]}
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": json.dumps(probe())}]}
     elif method == "ping":
@@ -584,6 +588,42 @@ async fn a_write_whose_server_dies_mid_call_is_unknown_and_the_server_starts_aga
     assert!(
         servers.iter().all(|p| p.status != ProcessStatus::Running),
         "{servers:?}"
+    );
+    rt.shutdown().await;
+}
+
+// An answer that is not a tool's result leaves the exchange at an unknown
+// place, so the write is UNKNOWN, and the connection is not used again though
+// its server still runs: the next call starts the server afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_whose_answer_was_unreadable_is_not_used_again() {
+    let lab = Lab::new(&[("probe", "none")]);
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "garble"})),
+            call("integrations.use", json!({"tool": "mcp.probe.garble"})),
+            call("mcp.probe.garble", json!({})),
+            call("mcp.probe.garble", json!({})),
+            text("done"),
+        ],
+        &["integration.catalog.read"],
+    );
+    let session_id = rt.create_session("garble").await.unwrap();
+    probe_answered(&lab, &rt, session_id, ApprovalResolution::AllowedSession).await;
+    let unknown = lab
+        .events(session_id)
+        .iter()
+        .filter(|e| {
+            matches!(&e.payload, DomainEvent::OperationFailed(f)
+                if f.status == oath_core::operation::OperationStatus::Unknown)
+        })
+        .count();
+    assert_eq!(unknown, 2, "each unreadable answer to a write is UNKNOWN");
+    let servers = lab.servers(session_id);
+    assert_eq!(
+        servers.len(),
+        2,
+        "the first server was stopped, not asked again: {servers:?}"
     );
     rt.shutdown().await;
 }
