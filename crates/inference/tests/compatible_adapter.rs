@@ -15,7 +15,7 @@ use std::time::Duration;
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
 use oath_core::inference::{
-    FinishReason, Modality, ModelConstraints, ProviderKind, ReasoningIntensity,
+    FinishReason, Modality, ModelConstraints, PolicyTag, ProviderKind, ReasoningIntensity,
 };
 use oath_inference::compatible::{CompatibleAdapter, CompatibleDeployment};
 use oath_inference::contract::{
@@ -323,6 +323,43 @@ async fn a_flagged_deployment_reaches_a_server_on_this_hosts_network() {
         .await
         .unwrap();
     assert_eq!(result.text(), "from the box");
+}
+
+// With the cloud denied, an unflagged deployment's call connects only on this
+// host's network, plain HTTP still only to loopback; an answer, and an error
+// the server returned, say where the connection went.
+#[tokio::test]
+async fn a_call_confined_by_policy_connects_only_here_and_says_where_it_went() {
+    let server = support::Server::start(ok(said("from here")), PATH).await;
+    let result = plain(&server.url)
+        .invoke(request(ReasoningIntensity::Off).within_this_network(true))
+        .await
+        .unwrap();
+    assert_eq!(result.text(), "from here");
+    assert_eq!(result.reached, Some(PolicyTag::Local));
+
+    let busy = support::Server::start(
+        failing(503, json!({ "error": { "message": "loading model" } })),
+        PATH,
+    )
+    .await;
+    let error = plain(&busy.url)
+        .invoke(request(ReasoningIntensity::Off))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reached, Some(PolicyTag::Local));
+
+    for off in [
+        "https://8.8.8.8/v1/chat/completions",
+        "http://192.168.1.20:8000/v1/chat/completions",
+    ] {
+        let error = plain(off)
+            .invoke(request(ReasoningIntensity::Off).within_this_network(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::InvalidRequest, "{off}");
+        assert_eq!(error.reached, None, "{off} connected nowhere");
+    }
 }
 
 // ── What is made of the answer ────────────────────────────────────────────

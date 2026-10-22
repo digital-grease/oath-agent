@@ -2072,3 +2072,67 @@ async fn a_compatible_deployment_on_this_hosts_network_answers_with_no_key() {
     let invocation = lab.invocations().pop().unwrap();
     assert!(!invocation.usage.provider_reported);
 }
+
+// Where a deployment is is where its connections go. A deployment named by a
+// host its endpoint cannot place is recorded where its operator's flag puts it,
+// `LAN`, until a call reaches it on this machine, and is then recorded again,
+// `LOCAL`, before anything routes again; another call there records nothing
+// more. The host, `127.1`, is a name to the endpoint's rule, which reads only
+// an address's full form, and 127.0.0.1 to the system's resolver, which reads
+// the short one too.
+#[tokio::test]
+async fn a_deployment_is_recorded_again_where_its_connection_went() {
+    use oath_core::inference::PolicyTag;
+    let lab = Lab::new();
+    let (url, seen) = loopback_server(
+        "/v1/chat/completions",
+        vec![(200, chat_answer("from the box"))],
+    )
+    .await;
+    let named = url.replace("127.0.0.1", "127.1");
+    lab.models(&format!(
+        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+         context_limit = 32000\noutput_limit = 2048\ntools = true\n\
+         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3:8b\"\nendpoint = \"{named}\"\nlocal_network = true\n"
+    ));
+    let rt = lab.runtime();
+    let place = || {
+        catalog::find_deployment(&lab.db.reader().unwrap(), "box")
+            .unwrap()
+            .unwrap()
+            .place()
+    };
+    assert_eq!(place(), Some(PolicyTag::Lan), "as its flag places it");
+    let recorded = lab.count("inference.deployment.recorded");
+
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(place(), Some(PolicyTag::Local), "where the call went");
+    assert_eq!(lab.count("inference.deployment.recorded"), recorded + 1);
+    let again = lab
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e.payload {
+            DomainEvent::InferenceDeploymentRecorded(r) => Some(r.deployment),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(again.policy_tags, [PolicyTag::Local]);
+    assert!(again.local_network, "nothing else of it changed");
+
+    let (_, outcome) = turn(&rt, "and again").await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        lab.count("inference.deployment.recorded"),
+        recorded + 1,
+        "no change, no record"
+    );
+}

@@ -921,6 +921,72 @@ fn adapter(
     }
 }
 
+/// Note where a call to `deployment` went, and where that changes where it
+/// is, record it again, its location tag replaced and nothing else changed,
+/// before the router reads it. A call that connected nowhere says nothing.
+/// Recorded on the system's stream, as the deployment's records are.
+///
+/// # Errors
+///
+/// Returns the store's error, leaving where the host knows it to be as it
+/// was, so that the next call to see the change records it.
+pub(crate) fn record_place(
+    writer: &EventWriter,
+    now: oath_core::time::Timestamp,
+    router: &oath_inference::Router,
+    deployment: oath_core::ids::DeploymentId,
+    reached: Option<oath_core::inference::PolicyTag>,
+    caused_by: Option<oath_core::ids::EventId>,
+) -> RuntimeResult<()> {
+    let (Some(place), Some(entry)) = (reached, router.registry().get(deployment)) else {
+        return Ok(());
+    };
+    router
+        .health()
+        .reached(deployment, place, entry.deployment.place(), |place| {
+            let reader = writer.database().reader()?;
+            let Some(mut stored) = catalog::get_deployment(&reader, deployment)? else {
+                return Ok(());
+            };
+            let declared_claims = declared_of(&catalog::claims(
+                &reader,
+                ClaimSubject::Deployment {
+                    deployment_id: deployment,
+                },
+            )?);
+            drop(reader);
+            stored.policy_tags = std::iter::once(place)
+                .chain(
+                    stored
+                        .policy_tags
+                        .iter()
+                        .copied()
+                        .filter(|t| !t.is_location()),
+                )
+                .collect();
+            let mut builder = NewEvent::builder(
+                StreamRef::system(),
+                now,
+                DomainEvent::InferenceDeploymentRecorded(InferenceDeploymentRecorded {
+                    deployment: stored.clone(),
+                    declared_claims: declared_claims.clone(),
+                }),
+            );
+            if let Some(cause) = caused_by {
+                builder = builder.caused_by(cause);
+            }
+            writer.commit(
+                builder.build(),
+                vec![StateMutation::RecordDeployment {
+                    deployment: Box::new(stored),
+                    declared_claims,
+                }],
+            )?;
+            Ok::<(), RuntimeError>(())
+        })?;
+    Ok(())
+}
+
 /// Record a change of a deployment's health as
 /// `inference.deployment.health.changed`, on the system's stream: health is the
 /// host's, not any session's.

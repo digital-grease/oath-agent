@@ -514,6 +514,13 @@ impl DeploymentDescriptor {
             self.workloads.contains(&workload)
         }
     }
+
+    /// Where it is reached, as recorded: its one `LOCAL`, `LAN` or `CLOUD`
+    /// tag, none for the scripted model, which is reached nowhere.
+    #[must_use]
+    pub fn place(&self) -> Option<PolicyTag> {
+        self.policy_tags.iter().copied().find(|t| t.is_location())
+    }
 }
 
 /// A stable host-side reference to one credential or identity source.

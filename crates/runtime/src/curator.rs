@@ -559,8 +559,11 @@ impl ModelCurator {
                 .map_err(failed)?,
             );
 
+            // With the cloud denied, the call connects only on this host's
+            // network, as an agent's does.
             let request =
-                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
+                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
+                    .within_this_network(!permissions.cloud);
             let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // How long it took is timed from the slot's grant, as an agent's
             // call is.
@@ -585,6 +588,20 @@ impl ModelCurator {
                 self.clock.now().saturating_duration_since(began)
             });
             let pricing = entry.deployment.pricing.clone();
+            // Where the call's connection went is where its deployment is,
+            // as an agent's call says.
+            crate::models::record_place(
+                &self.writer,
+                self.clock.now(),
+                &self.router,
+                route.selected_deployment_id,
+                match &answered {
+                    Ok(result) => result.reached,
+                    Err(error) => error.reached,
+                },
+                last,
+            )
+            .map_err(failed)?;
             // Its calls are the deployment's as an agent's are, and teach the
             // host the same of its health; a refusal teaches it nothing.
             let observed = match &answered {

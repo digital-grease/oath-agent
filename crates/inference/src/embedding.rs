@@ -669,6 +669,7 @@ mod tests {
                 status: 200,
                 headers: Vec::new(),
                 body: self.body.clone().into_bytes(),
+                peer: None,
             })
         }
     }

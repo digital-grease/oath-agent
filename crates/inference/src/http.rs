@@ -22,6 +22,13 @@
 //! host named by its address is checked before connecting, since no resolver is
 //! asked.
 //!
+//! # Where it went
+//!
+//! A response carries the address its connection reached, which
+//! [`place_of`] reads as `LOCAL`, `LAN` or `CLOUD`: where a deployment is
+//! reached is what its connections reach, not what its endpoint's name
+//! suggests.
+//!
 //! # Bounded
 //!
 //! The response body is read up to [`MAX_RESPONSE_BYTES`], and the whole
@@ -66,6 +73,8 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+    /// The address the connection reached, where the transport knows it.
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 impl HttpResponse {
@@ -91,6 +100,11 @@ pub enum TransportError {
     /// The exchange did not finish in time.
     #[error("timed out after {0:?}")]
     Timeout(Duration),
+    /// A request confined to this host's network named a host that
+    /// resolves to no address there: refused before connecting, and where
+    /// the host is, as far as the request could tell.
+    #[error("refused before connecting: {0}")]
+    OutsideThisNetwork(String),
     /// The response could not be read.
     #[error("the response could not be read: {0}")]
     Read(String),
@@ -195,6 +209,25 @@ pub fn on_this_network(ip: std::net::IpAddr) -> bool {
                     .to_ipv4_mapped()
                     .is_some_and(|v4| on_this_network(std::net::IpAddr::V4(v4)))
         }
+    }
+}
+
+/// Where an address is: `LOCAL` for loopback, `LAN` for the rest of this host's
+/// network, and `CLOUD` for anything else. An IPv4 address mapped into IPv6 is
+/// where the IPv4 address is.
+#[must_use]
+pub fn place_of(ip: std::net::IpAddr) -> oath_core::inference::PolicyTag {
+    use oath_core::inference::PolicyTag;
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 @ std::net::IpAddr::V4(_) => v4,
+    };
+    if ip.is_loopback() {
+        PolicyTag::Local
+    } else if on_this_network(ip) {
+        PolicyTag::Lan
+    } else {
+        PolicyTag::Cloud
     }
 }
 
@@ -340,6 +373,10 @@ impl HttpTransport for HyperTransport {
                 Reach::ThisNetwork { .. } => self.this_network.request(request).await,
             };
             let response = sent.map_err(|e| connect_error(&e))?;
+            let peer = response
+                .extensions()
+                .get::<hyper_util::client::legacy::connect::HttpInfo>()
+                .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
             let status = response.status().as_u16();
             let headers = response
                 .headers()
@@ -360,6 +397,7 @@ impl HttpTransport for HyperTransport {
                 status,
                 headers,
                 body,
+                peer,
             })
         };
         tokio::time::timeout(timeout, exchange)
@@ -375,7 +413,7 @@ fn connect_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
     let mut source = Some(error);
     while let Some(current) = source {
         if let Some(outside) = current.downcast_ref::<OutsideThisNetwork>() {
-            return TransportError::Refused(outside.to_string());
+            return TransportError::OutsideThisNetwork(outside.to_string());
         }
         source = current.source();
     }
@@ -628,7 +666,7 @@ mod tests {
         struct Wrapping(#[source] OutsideThisNetwork);
         assert!(matches!(
             connect_error(&Wrapping(outside)),
-            TransportError::Refused(message) if message.contains("public.example")
+            TransportError::OutsideThisNetwork(message) if message.contains("public.example")
         ));
     }
 
@@ -644,6 +682,29 @@ mod tests {
             !local.is_empty() && local.iter().all(|a| a.ip().is_loopback()),
             "{local:?}"
         );
+    }
+
+    // Where a connection went is read from its address.
+    #[test]
+    fn an_address_is_local_on_the_network_or_in_the_cloud() {
+        use oath_core::inference::PolicyTag;
+        for (ip, place) in [
+            ("127.0.0.1", PolicyTag::Local),
+            ("::1", PolicyTag::Local),
+            ("::ffff:127.0.0.1", PolicyTag::Local),
+            ("192.168.1.20", PolicyTag::Lan),
+            ("10.0.0.5", PolicyTag::Lan),
+            ("169.254.0.7", PolicyTag::Lan),
+            ("fd00::5", PolicyTag::Lan),
+            ("fe80::1", PolicyTag::Lan),
+            ("::ffff:192.168.1.1", PolicyTag::Lan),
+            ("8.8.8.8", PolicyTag::Cloud),
+            ("100.64.0.1", PolicyTag::Cloud),
+            ("2001:db8::1", PolicyTag::Cloud),
+            ("::ffff:8.8.8.8", PolicyTag::Cloud),
+        ] {
+            assert_eq!(place_of(ip.parse().unwrap()), place, "{ip}");
+        }
     }
 
     #[test]

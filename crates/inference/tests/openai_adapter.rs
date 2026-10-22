@@ -16,7 +16,7 @@ use std::time::Duration;
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
 use oath_core::inference::{
-    FinishReason, Modality, ModelConstraints, ProviderKind, ReasoningIntensity,
+    FinishReason, Modality, ModelConstraints, PolicyTag, ProviderKind, ReasoningIntensity,
 };
 use oath_inference::contract::{
     InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
@@ -358,6 +358,29 @@ async fn plain_http_off_this_machine_is_refused_before_connecting() {
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::InvalidRequest);
     assert!(error.message.contains("loopback"), "{}", error.message);
+}
+
+// With the cloud denied, a call connects only on this host's network, and an
+// answer says where its connection went.
+#[tokio::test]
+async fn a_call_confined_to_this_network_connects_nowhere_else_and_says_where_it_went() {
+    let server = Server::start(Reply::ok(answer(json!([said("three files")])))).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(request().within_this_network(true))
+        .await
+        .unwrap();
+    assert_eq!(result.reached, Some(PolicyTag::Local));
+    let error = adapter_at("https://8.8.8.8/v1/responses", Some(KEY))
+        .invoke(request().within_this_network(true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::InvalidRequest);
+    assert!(
+        error.message.contains("not on this host's network"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.reached, None, "it connected nowhere");
 }
 
 #[tokio::test]

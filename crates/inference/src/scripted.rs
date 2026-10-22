@@ -398,6 +398,8 @@ impl ScriptedModel {
             provider_request_id: scripted.provider_request_id,
             provider_response_id: scripted.provider_response_id,
             provider_state: scripted.provider_state,
+            // The scripted model connects nowhere.
+            reached: None,
         })
     }
 

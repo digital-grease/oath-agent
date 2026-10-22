@@ -174,6 +174,10 @@ pub struct ProviderError {
     /// the adapter as it classifies the failure, so nothing parses
     /// [`Self::message`].
     pub reported_input_tokens: Option<u64>,
+    /// Where the call's connection went, where it connected before it
+    /// failed, as [`crate::contract::InferenceResult::reached`]: a provider
+    /// that answered with an error was still reached there.
+    pub reached: Option<oath_core::inference::PolicyTag>,
 }
 
 impl ProviderError {
@@ -187,6 +191,7 @@ impl ProviderError {
             retry_after_ms: None,
             usage: None,
             reported_input_tokens: None,
+            reached: None,
         }
     }
 
@@ -208,6 +213,13 @@ impl ProviderError {
     #[must_use]
     pub const fn with_reported_input_tokens(mut self, tokens: u64) -> Self {
         self.reported_input_tokens = Some(tokens);
+        self
+    }
+
+    /// Attach where the call's connection went.
+    #[must_use]
+    pub const fn with_reached(mut self, reached: Option<oath_core::inference::PolicyTag>) -> Self {
+        self.reached = reached;
         self
     }
 

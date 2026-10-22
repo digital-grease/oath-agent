@@ -50,7 +50,7 @@ use crate::contract::{
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
-use crate::wire::{Rendered, bounded, split, tool_names, transport_error};
+use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
 
 /// The Messages API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
@@ -243,11 +243,14 @@ impl AnthropicAdapter {
                 headers,
                 body,
                 self.deployment.timeout,
-                Reach::Anywhere,
+                reach(Reach::Anywhere, request),
             )
             .await
             .map_err(transport_error)?;
-        normalize(request, &response, &names, request.output_schema.is_some())
+        reached_through(
+            &response,
+            normalize(request, &response, &names, request.output_schema.is_some()),
+        )
     }
 }
 
@@ -470,6 +473,7 @@ fn normalize_answer(
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
+        reached: None,
     })
 }
 

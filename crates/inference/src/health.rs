@@ -29,13 +29,20 @@
 //! deployment for the host's life, by the ratio of its count to the host's
 //! estimate: an observation, as health is, never a claim recorded of the
 //! deployment.
+//!
+//! Where each deployment's last connection went, `LOCAL`, `LAN` or `CLOUD`,
+//! is kept beside its health, since the router reads it as it reads health.
+//! Unlike health it is the deployment's record: a change is recorded again, and
+//! [`Health::reached`] has the caller record it before the router reads it,
+//! under a lock of its own, so that two calls seeing it change at once record
+//! it once and in the order they saw it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use oath_core::ids::{DeploymentId, RouteLeaseId};
-use oath_core::inference::HealthState;
+use oath_core::inference::{HealthState, PolicyTag};
 use oath_core::time::Timestamp;
 
 use crate::error::ErrorClass;
@@ -203,6 +210,9 @@ struct Book {
 #[derive(Debug, Default)]
 pub struct Health {
     book: Mutex<Book>,
+    /// Where each deployment's last connection went, for those this host
+    /// saw one of.
+    places: Mutex<BTreeMap<DeploymentId, PolicyTag>>,
 }
 
 impl Health {
@@ -407,6 +417,46 @@ impl Health {
     #[must_use]
     pub fn estimate_scale(&self, deployment: DeploymentId) -> Option<(u64, u64)> {
         self.book().estimate_scale.get(&deployment).copied()
+    }
+
+    /// Where `deployment`'s last connection went, as this host saw it;
+    /// nothing for one it has not seen connect.
+    #[must_use]
+    pub fn place(&self, deployment: DeploymentId) -> Option<PolicyTag> {
+        self.places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&deployment)
+            .copied()
+    }
+
+    /// Note that a call to `deployment` reached `place`, where it was last
+    /// known to be `known` if this host has seen none of its connections.
+    /// Where that changes where it is, `record` records it first, and only
+    /// what it recorded is kept, so that a failed record is tried again by
+    /// the next call to see it. Says whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `record`'s error, keeping what was known.
+    pub fn reached<E>(
+        &self,
+        deployment: DeploymentId,
+        place: PolicyTag,
+        known: Option<PolicyTag>,
+        record: impl FnOnce(PolicyTag) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut places = self
+            .places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if places.get(&deployment).copied().or(known) == Some(place) {
+            places.insert(deployment, place);
+            return Ok(false);
+        }
+        record(place)?;
+        places.insert(deployment, place);
+        Ok(true)
     }
 
     /// Note the state `deployment` was in as `lease` began on it.
@@ -683,6 +733,46 @@ mod tests {
             health.estimate_scale(d),
             Some((400, 200)),
             "no estimate, no ratio"
+        );
+    }
+
+    // Where a deployment is changes only by a record of it, made once per
+    // change and in the order the calls saw it; a record that fails leaves it
+    // as it was, for the next call to record.
+    #[test]
+    fn a_change_of_place_is_recorded_once_and_only_what_was_recorded_is_kept() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let mut records = Vec::new();
+        let mut record = |place| -> Result<(), ()> {
+            records.push(place);
+            Ok(())
+        };
+        assert_eq!(health.place(d), None);
+        assert_eq!(
+            health.reached(d, PolicyTag::Cloud, Some(PolicyTag::Cloud), &mut record),
+            Ok(false),
+            "where it was registered is no change"
+        );
+        assert_eq!(health.place(d), Some(PolicyTag::Cloud));
+        assert_eq!(
+            health.reached(d, PolicyTag::Lan, Some(PolicyTag::Cloud), &mut record),
+            Ok(true)
+        );
+        assert_eq!(
+            health.reached(d, PolicyTag::Lan, Some(PolicyTag::Cloud), &mut record),
+            Ok(false),
+            "what this host saw last stands over what was registered"
+        );
+        assert_eq!(records, [PolicyTag::Lan]);
+        assert_eq!(
+            health.reached(d, PolicyTag::Cloud, None, |_| Err("the store is busy")),
+            Err("the store is busy")
+        );
+        assert_eq!(
+            health.place(d),
+            Some(PolicyTag::Lan),
+            "a failed record changes nothing"
         );
     }
 }

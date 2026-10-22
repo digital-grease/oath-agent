@@ -1815,7 +1815,10 @@ impl TurnRunner<'_> {
                 compiled.context.clone(),
                 route.reasoning_effort,
             )
-            .with_tools(self.offered_tools(handle.agent_id, progress.task.id));
+            .with_tools(self.offered_tools(handle.agent_id, progress.task.id))
+            // With the cloud denied, the call connects only on this host's
+            // network, wherever its deployment's name resolves now.
+            .within_this_network(!permissions.cloud);
             if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
                 (&progress.output_contract, mechanism)
             {
@@ -1881,6 +1884,19 @@ impl TurnRunner<'_> {
                 )?;
                 return Ok(LoopOutcome::Cancelled);
             };
+            // Where the call's connection went is where its deployment is, and
+            // a change is recorded before anything routes again.
+            crate::models::record_place(
+                self.writer,
+                self.clock.now(),
+                self.router,
+                route.selected_deployment_id,
+                match &answered {
+                    Ok(result) => result.reached,
+                    Err(error) => error.reached,
+                },
+                Some(progress.last_event),
+            )?;
             // A cancellation raised as the answer arrived wins over it: the
             // answer is not acted on, and its usage is still accounted for.
             if self.cancellation.is_cancelled() {
@@ -4685,6 +4701,7 @@ fn refusal_result(
         provider_request_id: None,
         provider_response_id: None,
         provider_state: None,
+        reached: error.reached,
     }
 }
 

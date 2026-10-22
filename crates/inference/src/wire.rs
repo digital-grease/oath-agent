@@ -11,9 +11,9 @@ use std::collections::HashMap;
 
 use oath_core::context::SemanticRole;
 
-use crate::contract::{InferenceRequest, ToolDescriptor};
+use crate::contract::{InferenceRequest, InferenceResult, ToolDescriptor};
 use crate::error::{ErrorClass, ProviderError};
-use crate::http::TransportError;
+use crate::http::{HttpResponse, Reach, TransportError};
 
 /// How much of a provider's error message is kept.
 ///
@@ -158,19 +158,89 @@ pub(crate) fn bounded(text: &str) -> String {
     format!("{}…", &text[..end])
 }
 
-/// A transport's failure as a provider's.
+/// A transport's failure as a provider's. A host confined to this network that
+/// resolves only outside it is a request that cannot be met, and is where it
+/// resolves: `CLOUD`, which the host records, so that the next decision under a
+/// denied `inference.routing.cloud` does not choose it again.
 pub(crate) fn transport_error(error: TransportError) -> ProviderError {
-    let class = match &error {
-        TransportError::Refused(_) => ErrorClass::InvalidRequest,
-        TransportError::Connect(_) | TransportError::Read(_) => ErrorClass::Network,
-        TransportError::Timeout(_) => ErrorClass::Timeout,
+    let (class, reached) = match &error {
+        TransportError::Refused(_) => (ErrorClass::InvalidRequest, None),
+        TransportError::OutsideThisNetwork(_) => (
+            ErrorClass::InvalidRequest,
+            Some(oath_core::inference::PolicyTag::Cloud),
+        ),
+        TransportError::Connect(_) | TransportError::Read(_) => (ErrorClass::Network, None),
+        TransportError::Timeout(_) => (ErrorClass::Timeout, None),
     };
-    ProviderError::new(class, error.to_string())
+    ProviderError::new(class, error.to_string()).with_reached(reached)
+}
+
+/// Where a call to a deployment that may connect as `own` permits may
+/// connect: so, and only to this host's network where the request is
+/// confined to it. Plain HTTP stays as `own` has it.
+pub(crate) const fn reach(own: Reach, request: &InferenceRequest) -> Reach {
+    match (request.this_network_only, own) {
+        (false, own) | (true, own @ Reach::ThisNetwork { .. }) => own,
+        (true, Reach::Anywhere) => Reach::ThisNetwork { plain_http: false },
+    }
+}
+
+/// `outcome`, saying where `response`'s connection went: a provider that
+/// answered, even with an error, was reached there.
+pub(crate) fn reached_through(
+    response: &HttpResponse,
+    outcome: Result<InferenceResult, ProviderError>,
+) -> Result<InferenceResult, ProviderError> {
+    let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
+    match outcome {
+        Ok(mut result) => {
+            result.reached = reached;
+            Ok(result)
+        }
+        Err(error) => Err(error.with_reached(reached)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A call the policy confines connects only on this host's network, plain
+    // HTTP as its deployment has it; a name that resolves only outside is where
+    // it resolves.
+    #[test]
+    fn a_confined_call_reaches_only_this_network_and_a_name_outside_it_is_cloud() {
+        let request = |confined| {
+            InferenceRequest::new(
+                oath_core::ids::InvocationId::generate(),
+                oath_core::context::SemanticContext::new(
+                    oath_core::ids::ContextManifestId::generate(),
+                    Vec::new(),
+                ),
+                oath_core::inference::ReasoningIntensity::Off,
+            )
+            .within_this_network(confined)
+        };
+        let flagged = Reach::ThisNetwork { plain_http: true };
+        assert_eq!(reach(Reach::Anywhere, &request(false)), Reach::Anywhere);
+        assert_eq!(
+            reach(Reach::Anywhere, &request(true)),
+            Reach::ThisNetwork { plain_http: false }
+        );
+        assert_eq!(reach(flagged, &request(true)), flagged);
+        assert_eq!(reach(flagged, &request(false)), flagged);
+
+        let outside = transport_error(TransportError::OutsideThisNetwork("gpu.example".to_owned()));
+        assert_eq!(outside.class, ErrorClass::InvalidRequest);
+        assert_eq!(
+            outside.reached,
+            Some(oath_core::inference::PolicyTag::Cloud)
+        );
+        assert_eq!(
+            transport_error(TransportError::Connect("refused".to_owned())).reached,
+            None
+        );
+    }
 
     #[test]
     fn every_semantic_role_has_its_own_element_name() {

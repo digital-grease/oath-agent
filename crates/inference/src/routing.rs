@@ -361,6 +361,8 @@ struct Viable<'r> {
     /// Its observed median latency, if it was seen to answer.
     latency: Option<std::time::Duration>,
     health: HealthState,
+    /// Whether it is reached at a loopback or a private address.
+    local: bool,
 }
 
 /// Scores are a model's quality in thousandths, so a discount of a whole
@@ -375,6 +377,18 @@ impl Router {
             registry,
             health: Arc::new(Health::new()),
         }
+    }
+
+    /// Whether `entry` is reached at a loopback or a private address: where
+    /// its last connection went, as this host saw it, or else where it was
+    /// recorded. A deployment whose place is not known is not local.
+    fn is_local(&self, entry: &RegisteredDeployment) -> bool {
+        matches!(
+            self.health
+                .place(entry.id())
+                .or_else(|| entry.deployment.place()),
+            Some(PolicyTag::Local | PolicyTag::Lan)
+        )
     }
 
     /// The same router, reading `health`, which a host shares among every
@@ -468,9 +482,10 @@ impl Router {
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
+            let local = self.is_local(entry);
             // Health is asked last, so a trial is claimed only by a
             // candidate everything else admits.
-            let judged = exclusion(entry, &constraints, request, minimum).map_or_else(
+            let judged = exclusion(entry, &constraints, request, minimum, local).map_or_else(
                 || match self.health.admit(entry.id(), now) {
                     Admission::Admitted(state) => {
                         if state == HealthState::OpenCircuit {
@@ -529,9 +544,10 @@ impl Router {
                         .expect("the hard filter admitted a supported level"),
                     order,
                     quality: quality(entry, intent),
-                    cost: expected_cost(entry, request.demand),
+                    cost: expected_cost(entry, request.demand, local),
                     latency: self.health.latency(entry.id()),
                     health,
+                    local,
                 }),
             }
         }
@@ -599,8 +615,8 @@ impl Router {
         // A local candidate within the margin of the best is chosen instead of
         // it.
         if preferences.local_first_margin > 0
-            && !is_local(winner.entry)
-            && let Some((local, local_score)) = best(&|v| is_local(v.entry))
+            && !winner.local
+            && let Some((local, local_score)) = best(&|v| v.local)
             && u128::from(local_score) * 100
                 >= u128::from(winner_score)
                     * u128::from(100 - preferences.local_first_margin.min(100))
@@ -726,6 +742,7 @@ fn exclusion(
     constraints: &ModelConstraints,
     request: &RouteRequest<'_>,
     minimum: Option<u32>,
+    local: bool,
 ) -> Option<Excluded> {
     let intent = request.intent;
     if request.already_tried.contains(&entry.id()) {
@@ -776,7 +793,7 @@ fn exclusion(
         }
     }
     // "budget impossible".
-    if request.cost_ceiling && expected_cost(entry, request.demand).is_none() {
+    if request.cost_ceiling && expected_cost(entry, request.demand, local).is_none() {
         return Some(Excluded::Unfit(
             "PRICE_UNKNOWN: a cost ceiling applies, and it has no configured price".to_owned(),
         ));
@@ -788,7 +805,7 @@ fn exclusion(
             provider.config_name()
         )));
     }
-    if !request.permissions.cloud && provider != ProviderKind::Scripted && !is_local(entry) {
+    if !request.permissions.cloud && provider != ProviderKind::Scripted && !local {
         return Some(Excluded::Forbidden(
             "the policy setting inference.routing.cloud denies it, and it is not reached at \
              a loopback or a private address"
@@ -862,16 +879,6 @@ fn outside_step(
     outside.map(|reason| Excluded::Unfit(reason.to_owned()))
 }
 
-/// Whether `entry` is reached at a loopback or a private address. A
-/// deployment whose place is not known is not local.
-fn is_local(entry: &RegisteredDeployment) -> bool {
-    entry
-        .deployment
-        .policy_tags
-        .iter()
-        .any(|t| matches!(t, PolicyTag::Local | PolicyTag::Lan))
-}
-
 /// Its model's configured quality for the workload, or the registered
 /// default where none is configured.
 fn quality(entry: &RegisteredDeployment, intent: &InferenceIntent) -> u32 {
@@ -887,10 +894,9 @@ fn quality(entry: &RegisteredDeployment, intent: &InferenceIntent) -> u32 {
 /// demand's planned tokens and the configured price. A deployment with no
 /// price costs nothing where it sends nothing off the host's network; anywhere
 /// else its cost is unknown.
-fn expected_cost(entry: &RegisteredDeployment, demand: &ContextDemand) -> Option<u64> {
+fn expected_cost(entry: &RegisteredDeployment, demand: &ContextDemand, local: bool) -> Option<u64> {
     let Some(pricing) = &entry.deployment.pricing else {
-        return (entry.deployment.provider == ProviderKind::Scripted || is_local(entry))
-            .then_some(0);
+        return (entry.deployment.provider == ProviderKind::Scripted || local).then_some(0);
     };
     let input = u128::from(
         demand
@@ -1374,6 +1380,44 @@ mod tests {
             route_with(&router, denied, None),
             Err(RoutingError::PolicyBlocked { .. })
         ));
+    }
+
+    // Where a deployment is is where its last connection went. A name recorded
+    // in the cloud that a connection found on this host's network is routed to
+    // with the cloud denied, and one recorded on the network that a connection
+    // found outside it no longer is.
+    #[test]
+    fn where_a_connection_went_decides_over_where_the_endpoint_suggested() {
+        use oath_core::inference::PolicyTag;
+        let named = cloud("sonnet", 100);
+        let on_network = lan("qwen", 10);
+        let (named_id, on_network_id) = (named.id(), on_network.id());
+        let router = Router::new(ModelRegistry::new(vec![named, on_network]));
+        let denied = RoutingPermissions {
+            cloud: false,
+            ..RoutingPermissions::SILENCE
+        };
+        let reached = |id, place| {
+            router
+                .health()
+                .reached(id, place, None, |_| Ok::<(), ()>(()))
+                .unwrap();
+        };
+        reached(named_id, PolicyTag::Lan);
+        assert_eq!(
+            route_with(&router, denied, None)
+                .unwrap()
+                .selected_deployment_id,
+            named_id,
+            "the better model, found on this host's network"
+        );
+        reached(named_id, PolicyTag::Cloud);
+        reached(on_network_id, PolicyTag::Cloud);
+        let blocked = route_with(&router, denied, None).unwrap_err();
+        assert!(
+            matches!(&blocked, RoutingError::PolicyBlocked { exclusions } if exclusions.len() == 2),
+            "{blocked:?}"
+        );
     }
 
     // A pin is hard. A model pin keeps to that model, a provider pin to that

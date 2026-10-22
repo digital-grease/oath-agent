@@ -642,10 +642,11 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
 /// Where a deployment at `endpoint` is reached, as far as its address says
 /// before any connection: `LOCAL` for a loopback address or `localhost`,
 /// `LAN` for a private or link-local address, and `CLOUD` for anything
-/// else, a name included, until a connection resolves it. A deployment its
-/// operator confined to this host's network with `local_network` is `LAN`
-/// wherever it is not `LOCAL`, since the transport connects it nowhere else.
-/// The scripted model is reached nowhere.
+/// else, a name included, until a connection resolves it; a connection's
+/// address then says, and the host records it. A deployment its operator
+/// confined to this host's network with `local_network` is `LAN` wherever it is
+/// not `LOCAL`, since the transport connects it nowhere else. The scripted
+/// model is reached nowhere.
 #[must_use]
 pub fn location(provider: ProviderKind, endpoint: &str, local_network: bool) -> Option<PolicyTag> {
     if provider == ProviderKind::Scripted {
@@ -660,15 +661,12 @@ pub fn location(provider: ProviderKind, endpoint: &str, local_network: bool) -> 
         return Some(PolicyTag::Local);
     }
     Some(match host.parse::<std::net::IpAddr>() {
-        Ok(ip) if ip.is_loopback() => PolicyTag::Local,
-        _ if local_network => PolicyTag::Lan,
-        Ok(std::net::IpAddr::V4(v4)) if v4.is_private() || v4.is_link_local() => PolicyTag::Lan,
-        Ok(std::net::IpAddr::V6(v6))
-            if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 =>
-        {
-            PolicyTag::Lan
-        }
-        _ => PolicyTag::Cloud,
+        Ok(ip) => match crate::http::place_of(ip) {
+            PolicyTag::Cloud if local_network => PolicyTag::Lan,
+            place => place,
+        },
+        Err(_) if local_network => PolicyTag::Lan,
+        Err(_) => PolicyTag::Cloud,
     })
 }
 

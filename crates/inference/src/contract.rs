@@ -74,6 +74,13 @@ pub struct InferenceRequest {
     ///
     /// Optional by construction: correctness never depends on it.
     pub provider_state: Option<ProviderStateRef>,
+    /// Whether the call may connect only to this host's network, whatever
+    /// its deployment's name resolves to now: what a denied
+    /// `inference.routing.cloud` holds every call to, since the router
+    /// chose a deployment last reached there and a name can resolve
+    /// elsewhere. An adapter that connects nowhere ignores it.
+    #[serde(default)]
+    pub this_network_only: bool,
 }
 
 impl InferenceRequest {
@@ -92,6 +99,7 @@ impl InferenceRequest {
             output_schema: None,
             max_output_tokens: None,
             provider_state: None,
+            this_network_only: false,
         }
     }
 
@@ -106,6 +114,14 @@ impl InferenceRequest {
     #[must_use]
     pub fn with_output_schema(mut self, schema: serde_json::Value) -> Self {
         self.output_schema = Some(schema);
+        self
+    }
+
+    /// Connect only to this host's network, as a denied
+    /// `inference.routing.cloud` requires, where `confined`.
+    #[must_use]
+    pub const fn within_this_network(mut self, confined: bool) -> Self {
+        self.this_network_only = confined;
         self
     }
 }
@@ -183,6 +199,11 @@ pub struct InferenceResult {
     pub provider_response_id: Option<String>,
     /// A continuation handle for a subsequent call on the same route.
     pub provider_state: Option<ProviderStateRef>,
+    /// Where the call's connection went: `LOCAL`, `LAN` or `CLOUD`, read
+    /// from the address it reached. None for a call that connected nowhere, as
+    /// the scripted model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<oath_core::inference::PolicyTag>,
 }
 
 impl InferenceResult {
