@@ -669,7 +669,8 @@ impl ModelCurator {
                 model_id: route.selected_model_id,
                 provider: entry.deployment.provider,
             };
-            let (chain, last_error) = attempting.get_or_insert_with(|| (Chain::new(), String::new()));
+            let (chain, last_error) =
+                attempting.get_or_insert_with(|| (Chain::new(), String::new()));
             // Its class alone: what the curator says of a failure becomes a
             // curation's reason, which never quotes a provider's words.
             *last_error = format!("{:?}", error.class);

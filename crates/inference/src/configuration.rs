@@ -578,11 +578,7 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     if let Some(key) = table.keys().find(|k| {
         !matches!(
             k.as_str(),
-            "preset"
-                | "cost_weight"
-                | "latency_weight"
-                | "local_first_margin"
-                | "minimum_quality"
+            "preset" | "cost_weight" | "latency_weight" | "local_first_margin" | "minimum_quality"
         )
     }) {
         return Err(what(&format!(

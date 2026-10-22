@@ -140,7 +140,11 @@ impl Chain {
     /// only where [`steps`] admits it. A step that finds no route gives way to
     /// the next.
     #[must_use]
-    pub fn next_steps(&self, degraded_permitted: bool, has_minimum: bool) -> VecDeque<FallbackStep> {
+    pub fn next_steps(
+        &self,
+        degraded_permitted: bool,
+        has_minimum: bool,
+    ) -> VecDeque<FallbackStep> {
         let mut next: VecDeque<_> = steps(degraded_permitted, has_minimum).into();
         if self.retrying {
             next.push_front(FallbackStep::SameRoute);

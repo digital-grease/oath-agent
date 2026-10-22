@@ -1651,8 +1651,10 @@ async fn a_rate_limit_the_curator_meets_cools_the_route_for_the_agent_too() {
         .unwrap()
         .id;
     assert!(
-        lab.health().iter().any(|h| h.deployment_id == shared_id
-            && h.to == oath_core::inference::HealthState::Cooldown),
+        lab.health()
+            .iter()
+            .any(|h| h.deployment_id == shared_id
+                && h.to == oath_core::inference::HealthState::Cooldown),
         "{:?}",
         lab.health()
     );

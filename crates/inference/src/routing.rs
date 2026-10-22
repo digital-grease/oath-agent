@@ -941,7 +941,8 @@ fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
             });
             let kept = 100 * SCORE_SCALE - cost_weight * cost;
             let score = u64::from(v.quality) * kept / 100;
-            let score = score * (100 * SCORE_SCALE - latency_weight * latency) / (100 * SCORE_SCALE);
+            let score =
+                score * (100 * SCORE_SCALE - latency_weight * latency) / (100 * SCORE_SCALE);
             // Deployment score: a degraded deployment loses part of its score,
             // and an unknown one routes as healthy does.
             if v.health == HealthState::Degraded {
@@ -1516,8 +1517,7 @@ mod tests {
         let (slow_id, quick_id) = (slow.id(), quick.id());
         let routed = |preferences: RoutingPreferences, health: Arc<Health>| {
             let router = Router::new(
-                ModelRegistry::new(vec![slow.clone(), quick.clone()])
-                    .with_preferences(preferences),
+                ModelRegistry::new(vec![slow.clone(), quick.clone()]).with_preferences(preferences),
             )
             .with_health(health);
             route_with(&router, RoutingPermissions::SILENCE, None).unwrap()
@@ -2282,9 +2282,13 @@ mod tests {
         health.record(rejected_id, failing(ErrorClass::Authentication), now);
         for _ in 0..crate::health::DEGRADED_FAILURES {
             health.record(degraded_id, failing(ErrorClass::Overloaded), now);
-            health.record(degraded_id, crate::health::Observed::Answered {
-                latency: std::time::Duration::ZERO,
-            }, now);
+            health.record(
+                degraded_id,
+                crate::health::Observed::Answered {
+                    latency: std::time::Duration::ZERO,
+                },
+                now,
+            );
         }
         let router = Router::new(ModelRegistry::new(vec![
             cooling, open, rejected, degraded, healthy,
@@ -2437,9 +2441,13 @@ mod tests {
         let now = Timestamp::UNIX_EPOCH;
         for _ in 0..crate::health::DEGRADED_FAILURES {
             health.record(held_id, failing(ErrorClass::Overloaded), now);
-            health.record(held_id, crate::health::Observed::Answered {
-                latency: std::time::Duration::ZERO,
-            }, now);
+            health.record(
+                held_id,
+                crate::health::Observed::Answered {
+                    latency: std::time::Duration::ZERO,
+                },
+                now,
+            );
         }
         assert_eq!(
             route_held(
