@@ -1,5 +1,5 @@
 //! The deployments a host routes to: declared, recorded, and built into the
-//! registries its routers choose.
+//! one registry its router chooses from for every workload.
 //!
 //! ```text
 //! /etc/oath/models.toml                 SYSTEM
@@ -133,13 +133,15 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
         .map_err(|_| "it is not UTF-8".to_owned())
 }
 
-/// The registries a host's routers choose from.
+/// What a host's one router chooses.
 #[derive(Debug)]
 pub(crate) struct Registries {
-    /// The agent's: every deployment of an agent workload.
-    pub(crate) agent: ModelRegistry,
-    /// The curator's, where any deployment serves a memory workload.
-    pub(crate) curator: Option<ModelRegistry>,
+    /// Every deployment, the agent's and the curator's: what each serves is
+    /// the router's hard filter.
+    pub(crate) registry: ModelRegistry,
+    /// Whether any deployment serves a memory workload, without which the
+    /// rules curate alone.
+    pub(crate) curates: bool,
 }
 
 /// What policy permits routing to do for one invocation in `context`: each
@@ -198,7 +200,7 @@ struct Built {
     decision_binding: Option<oath_core::ids::CredentialBindingId>,
 }
 
-/// Record what `config` declares and build the registries over it.
+/// Record what `config` declares and build the registry over it.
 ///
 /// # Errors
 ///
@@ -290,24 +292,17 @@ pub(crate) fn load(
         .with_minimum_quality(minimums.clone())
         .with_digest(catalog_digest(built, preferences, &minimums))
     };
-    let agent_refs: Vec<&Built> = built_agent.iter().collect();
-    let curator = match &built_curator {
-        Some(curator) => Some(registry(&[curator])),
-        // From the files, the curator routes among the deployments that
-        // name a memory workload, and there is none without one.
-        None if from_files
-            && built_agent.iter().any(|b| {
-                b.deployment.serves(WorkloadClass::MemoryExtraction)
-                    || b.deployment.serves(WorkloadClass::MemoryConsolidation)
-            }) =>
-        {
-            Some(registry(&agent_refs))
-        }
-        None => None,
-    };
+    // One registry for every workload: the curator's flags' deployment serves
+    // the memory workloads alone, so no agent's turn reaches it, and a file's
+    // deployments serve what each names.
+    let all: Vec<&Built> = built_agent.iter().chain(&built_curator).collect();
+    let curates = all.iter().any(|b| {
+        b.deployment.serves(WorkloadClass::MemoryExtraction)
+            || b.deployment.serves(WorkloadClass::MemoryConsolidation)
+    });
     Ok(Registries {
-        agent: registry(&agent_refs),
-        curator,
+        registry: registry(&all),
+        curates,
     })
 }
 

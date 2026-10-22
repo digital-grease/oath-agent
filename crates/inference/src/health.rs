@@ -20,6 +20,10 @@
 //! cancellation or a request that was wrong anywhere says nothing about it.
 //! A rejected credential is not a state but a mark the deployment keeps for
 //! the host's life.
+//!
+//! The window also holds how long each answered call took, and
+//! [`Health::latency`] is their median: what a latency weight weighs
+//! (`p50_latency`). A failure's duration is not an answer's and is not counted.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
@@ -63,8 +67,12 @@ pub const COOLDOWN_MAX: Duration = Duration::from_secs(600);
 /// What one call told the host about its deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observed {
-    /// It answered.
-    Answered,
+    /// It answered, taking this long from the request to the answer, a
+    /// model slot's wait not included.
+    Answered {
+        /// How long.
+        latency: Duration,
+    },
     /// It failed with this class, and the provider's retry hint if it gave
     /// one. Only an availability failure changes anything.
     Failed {
@@ -123,11 +131,19 @@ pub const fn severity(state: HealthState) -> u8 {
     }
 }
 
+/// One call in a deployment's window.
+#[derive(Debug, Clone, Copy)]
+struct Call {
+    answered: bool,
+    /// How long it took to answer; nothing for a failure.
+    latency: Option<Duration>,
+}
+
 #[derive(Debug, Clone)]
 struct Track {
     state: HealthState,
-    /// The latest calls, `true` for one that answered.
-    window: VecDeque<bool>,
+    /// The latest calls.
+    window: VecDeque<Call>,
     consecutive_failures: u32,
     /// When a `COOLDOWN` passes, or an `OPEN_CIRCUIT`'s hold ends.
     until: Option<Timestamp>,
@@ -148,16 +164,16 @@ impl Default for Track {
 }
 
 impl Track {
-    fn push(&mut self, answered: bool) {
+    fn push(&mut self, call: Call) {
         if self.window.len() == WINDOW {
             self.window.pop_front();
         }
-        self.window.push_back(answered);
+        self.window.push_back(call);
     }
 
     /// `HEALTHY` or `DEGRADED`, by the window alone.
     fn by_window(&self) -> HealthState {
-        if self.window.iter().filter(|answered| !**answered).count() >= DEGRADED_FAILURES {
+        if self.window.iter().filter(|call| !call.answered).count() >= DEGRADED_FAILURES {
             HealthState::Degraded
         } else {
             HealthState::Healthy
@@ -203,6 +219,26 @@ impl Health {
             .tracks
             .get(&deployment)
             .map_or(HealthState::Unknown, |t| t.state)
+    }
+
+    /// The median of how long `deployment`'s answered calls in its window
+    /// took, the lower of the middle two for an even count; nothing for one
+    /// not seen to answer.
+    #[must_use]
+    pub fn latency(&self, deployment: DeploymentId) -> Option<Duration> {
+        let book = self.book();
+        let mut latencies: Vec<Duration> = book
+            .tracks
+            .get(&deployment)?
+            .window
+            .iter()
+            .filter_map(|call| call.latency)
+            .collect();
+        if latencies.is_empty() {
+            return None;
+        }
+        latencies.sort_unstable();
+        Some(latencies[(latencies.len() - 1) / 2])
     }
 
     /// Whether `deployment` may be routed to at `now` (hard filter): not while
@@ -276,15 +312,19 @@ impl Health {
         let track = book.tracks.entry(deployment).or_default();
         let from = track.state;
         let (to, error_class) = match observed {
-            Observed::Answered => {
-                track.push(true);
+            Observed::Answered { latency } => {
+                let call = Call {
+                    answered: true,
+                    latency: Some(latency),
+                };
+                track.push(call);
                 track.consecutive_failures = 0;
                 track.until = None;
                 track.trial = false;
                 // An open circuit's trial succeeding closes it outright.
                 if from == HealthState::OpenCircuit {
                     track.window.clear();
-                    track.window.push_back(true);
+                    track.window.push_back(call);
                 }
                 (track.by_window(), None)
             }
@@ -292,7 +332,10 @@ impl Health {
                 class,
                 retry_after_ms,
             } => {
-                track.push(false);
+                track.push(Call {
+                    answered: false,
+                    latency: None,
+                });
                 track.consecutive_failures = track.consecutive_failures.saturating_add(1);
                 track.trial = false;
                 let to = if class == ErrorClass::RateLimit {
@@ -354,6 +397,10 @@ mod tests {
         Timestamp::UNIX_EPOCH.saturating_add(Duration::from_secs(seconds))
     }
 
+    const ANSWERED: Observed = Observed::Answered {
+        latency: Duration::ZERO,
+    };
+
     fn failed(class: ErrorClass) -> Observed {
         Observed::Failed {
             class,
@@ -393,7 +440,7 @@ mod tests {
             matches!(health.admit(d, at(63)), Admission::Refused(_)),
             "and only one"
         );
-        let closed = health.record(d, Observed::Answered, at(64)).unwrap();
+        let closed = health.record(d, ANSWERED, at(64)).unwrap();
         assert_eq!(closed.to, HealthState::Healthy);
     }
 
@@ -468,13 +515,13 @@ mod tests {
         };
         for _ in 0..DEGRADED_FAILURES - 1 {
             call(failed(ErrorClass::Overloaded));
-            call(Observed::Answered);
+            call(ANSWERED);
         }
         assert_eq!(health.state(d), HealthState::Healthy);
         call(failed(ErrorClass::Overloaded));
         assert_eq!(health.state(d), HealthState::Degraded);
         for _ in 0..WINDOW {
-            call(Observed::Answered);
+            call(ANSWERED);
         }
         assert_eq!(health.state(d), HealthState::Healthy);
     }
@@ -517,9 +564,56 @@ mod tests {
         assert_eq!(health.began(lease), HealthState::Unknown);
         for second in 0..DEGRADED_FAILURES as u64 {
             health.record(d, failed(ErrorClass::Overloaded), at(second * 10));
-            health.record(d, Observed::Answered, at(second * 10 + 1));
+            health.record(d, ANSWERED, at(second * 10 + 1));
         }
         health.lease_began(lease, d);
         assert_eq!(health.began(lease), HealthState::Degraded);
+    }
+
+    // Latency is the median of the window's answered calls, a failure's
+    // duration counting for nothing, and nothing until one answered.
+    #[test]
+    fn latency_is_the_median_of_the_windows_answers() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        assert_eq!(health.latency(d), None);
+        health.record(d, failed(ErrorClass::Timeout), at(0));
+        assert_eq!(health.latency(d), None, "a failure is no answer");
+        for (second, millis) in [(1, 900), (2, 100), (3, 300)] {
+            health.record(
+                d,
+                Observed::Answered {
+                    latency: Duration::from_millis(millis),
+                },
+                at(second),
+            );
+        }
+        assert_eq!(health.latency(d), Some(Duration::from_millis(300)));
+        health.record(
+            d,
+            Observed::Answered {
+                latency: Duration::from_millis(50),
+            },
+            at(4),
+        );
+        assert_eq!(
+            health.latency(d),
+            Some(Duration::from_millis(100)),
+            "the lower middle of an even count"
+        );
+        for second in 0..WINDOW as u64 {
+            health.record(
+                d,
+                Observed::Answered {
+                    latency: Duration::from_secs(2),
+                },
+                at(10 + second),
+            );
+        }
+        assert_eq!(
+            health.latency(d),
+            Some(Duration::from_secs(2)),
+            "only the window counts"
+        );
     }
 }

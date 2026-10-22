@@ -23,8 +23,10 @@
 //! workloads = ["AGENT_FOREGROUND", "MEMORY_EXTRACTION"]
 //!
 //! [routing]
-//! preset = "balanced"                           # or frontier, cheap, local-first
+//! preset = "balanced"                           # or frontier, cheap, fast,
+//!                                               # local-first
 //! cost_weight = 20                              # percent; overrides the preset's
+//! latency_weight = 0                            # percent
 //! local_first_margin = 0                        # percent
 //! minimum_quality = { AGENT_FOREGROUND = 80 }   # below it, only a permitted
 //!                                               # degraded fallback reaches
@@ -576,7 +578,11 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     if let Some(key) = table.keys().find(|k| {
         !matches!(
             k.as_str(),
-            "preset" | "cost_weight" | "local_first_margin" | "minimum_quality"
+            "preset"
+                | "cost_weight"
+                | "latency_weight"
+                | "local_first_margin"
+                | "minimum_quality"
         )
     }) {
         return Err(what(&format!(
@@ -594,13 +600,10 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
                      inference.routing.cloud denied, not a preset",
                 ));
             }
-            None if name == "fast" => {
-                return Err(what(
-                    "`fast` waits for observed latency, which this build has not",
-                ));
-            }
             None => {
-                return Err(what("`preset` is balanced, frontier, cheap or local-first"));
+                return Err(what(
+                    "`preset` is balanced, frontier, cheap, fast or local-first",
+                ));
             }
         },
         Some(_) => return Err(what("`preset` is a preset's name")),
@@ -620,6 +623,9 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     };
     if let Some(weight) = percent("cost_weight")? {
         preferences.cost_weight = weight;
+    }
+    if let Some(weight) = percent("latency_weight")? {
+        preferences.latency_weight = weight;
     }
     if let Some(margin) = percent("local_first_margin")? {
         preferences.local_first_margin = margin;
@@ -1081,7 +1087,7 @@ timeout_seconds = 120
         assert!(!error.contains(&secret), "{error}");
         let routing = format!("{FILE}\n[routing]\npreset = \"x\"\n");
         assert!(read(&routing).is_err());
-        let unknown = format!("{FILE}\n[routing]\nlatency_weight = 3\n");
+        let unknown = format!("{FILE}\n[routing]\nquota_weight = 3\n");
         assert!(read(&unknown).is_err());
     }
 
@@ -1214,8 +1220,6 @@ credential = "work"
         assert_eq!(first.deployments[0].digest, changed.deployments[0].digest);
     }
 
-    // A preset compiles into weights, and what the section names explicitly
-    // stands over the preset's; a person's section replaces the system's whole.
     // A workload's minimum quality is configured in `[routing]`, by workload
     // class, and a class the build does not know or a number out of range
     // refuses the file.
@@ -1240,17 +1244,24 @@ credential = "work"
         }
     }
 
+    // A preset compiles into weights, and what the section names explicitly
+    // stands over the preset's; a person's section replaces the system's whole.
     #[test]
     fn routing_compiles_its_preset_and_takes_what_it_names_over_it() {
-        let text = format!("{FILE}\n[routing]\npreset = \"local-first\"\ncost_weight = 5\n");
+        let text = format!(
+            "{FILE}\n[routing]\npreset = \"local-first\"\ncost_weight = 5\nlatency_weight = 30\n"
+        );
         let declared = read(&text).unwrap();
         assert_eq!(
             declared.preferences(),
             RoutingPreferences {
                 cost_weight: 5,
+                latency_weight: 30,
                 local_first_margin: Preset::LocalFirst.preferences().local_first_margin,
             }
         );
+        let fast = read("schema_version = 1\n[routing]\npreset = \"fast\"\n").unwrap();
+        assert_eq!(fast.preferences(), Preset::Fast.preferences());
         assert_eq!(
             read(FILE).unwrap().preferences(),
             RoutingPreferences::default()
@@ -1258,12 +1269,14 @@ credential = "work"
         let person = read("schema_version = 1\n[routing]\npreset = \"frontier\"\n").unwrap();
         let merged = merge(declared, person).unwrap();
         assert_eq!(merged.preferences(), Preset::Frontier.preferences());
-        for refused in ["offline", "private", "fast", "quickest"] {
+        for refused in ["offline", "private", "quickest"] {
             let text = format!("schema_version = 1\n[routing]\npreset = \"{refused}\"\n");
             assert!(read(&text).is_err(), "{refused}");
         }
-        let over = "schema_version = 1\n[routing]\nlocal_first_margin = 101\n";
-        assert!(read(over).is_err());
+        for over in ["local_first_margin = 101", "latency_weight = -1"] {
+            let text = format!("schema_version = 1\n[routing]\n{over}\n");
+            assert!(read(&text).is_err(), "{over}");
+        }
     }
 
     // Before a connection, an address says where a deployment is; a name is

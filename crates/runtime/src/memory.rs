@@ -335,7 +335,7 @@ impl MemoryHost {
                 () = cancellation.cancelled() => break,
             };
             let decision = match answered {
-                Ok(answer) => {
+                Ok((answer, version)) => {
                     // The model's word is not enough: the person's cited
                     // message must itself state the claim.
                     let cites_person = brief.evidence.iter().any(|(_, kind, text)| {
@@ -352,7 +352,7 @@ impl MemoryHost {
                     // The model's own reason is not recorded: a curation's
                     // reason names memories and evidence and never quotes
                     // content, and a model's prose may.
-                    .map(|d| (d, (CuratorKind::Model, curator.version().to_owned())))
+                    .map(|d| (d, (CuratorKind::Model, version)))
                     .map_err(str::to_owned)
                 }
                 Err(why) => Err(why),

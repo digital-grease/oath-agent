@@ -126,7 +126,16 @@ impl Lab {
         model: ModelSource,
         resolver: Arc<dyn CredentialResolver>,
     ) -> Result<InProcessSessionRuntime, RuntimeError> {
-        let config = RuntimeConfig::new(self.dir.path().join("work"), model)
+        self.try_runtime_with(model, None, resolver)
+    }
+
+    fn try_runtime_with(
+        &self,
+        model: ModelSource,
+        curator: Option<ModelSource>,
+        resolver: Arc<dyn CredentialResolver>,
+    ) -> Result<InProcessSessionRuntime, RuntimeError> {
+        let mut config = RuntimeConfig::new(self.dir.path().join("work"), model)
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {
@@ -139,6 +148,9 @@ impl Lab {
                 backoff: [std::time::Duration::ZERO; 2],
                 longest_wait: std::time::Duration::from_secs(30),
             });
+        if let Some(curator) = curator {
+            config = config.with_curator(curator);
+        }
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -1400,5 +1412,259 @@ async fn a_degraded_fallback_needs_the_setting_and_no_project_can_give_it() {
     assert_eq!(
         lab.routes().last().unwrap().fallback_step,
         Some(oath_core::inference::FallbackStep::DegradedModel)
+    );
+}
+
+const PROMOTE: &str =
+    r#"{"action":"PROMOTE","merge_into":null,"stated_by_person":true,"reason":"said"}"#;
+
+/// The curations of the session's one proposal, and its status.
+fn curated(
+    lab: &Lab,
+    session: oath_core::ids::SessionId,
+) -> (ProposalStatus, Vec<oath_core::memory::MemoryCuration>) {
+    let reader = lab.db.reader().unwrap();
+    let proposals = memory_repo::proposals_for_session(&reader, session, None).unwrap();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    (
+        proposals[0].status,
+        memory_repo::curations(&reader, proposals[0].id).unwrap(),
+    )
+}
+
+/// The curator's decisions, in order: those of no turn and no agent.
+fn curator_routes(lab: &Lab) -> Vec<oath_core::inference::RouteDecision> {
+    lab.events()
+        .iter()
+        .filter(|e| e.turn_id.is_none() && e.agent_id.is_none())
+        .filter_map(|e| match &e.payload {
+            DomainEvent::RouteSelected(r) => Some(r.route_decision_id),
+            _ => None,
+        })
+        .map(|id| {
+            inference::get_route(&lab.db.reader().unwrap(), id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+// The curator is routed by the one router and falls back as an agent does: its
+// failing route is retried twice, then given up for another model serving
+// memory, and the curation names the model that answered it.
+#[tokio::test]
+async fn the_curators_call_falls_back_as_an_agents_does() {
+    let lab = Lab::new();
+    let agent = lab.script(
+        "agent",
+        &[propose("releases ship on Tuesdays"), respond("noted")],
+    );
+    let failing = lab.script(
+        "failing",
+        &[fail("OVERLOADED"), fail("OVERLOADED"), fail("OVERLOADED")],
+    );
+    let spare = lab.script("spare", &[respond(PROMOTE)]);
+    let memory = "workloads = [\"MEMORY_EXTRACTION\", \"MEMORY_CONSOLIDATION\"]\n";
+    lab.models(&format!(
+        "{}\n[models.other]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+         output_limit = 8192\ntools = true\n\
+         [deployments.spare]\nmodel = \"other\"\nprovider = \"scripted\"\nscript = \"{}\"\n{memory}",
+        scripted_file(&[("agent", &agent, ""), ("failing", &failing, memory)]),
+        spare.display()
+    ));
+    let rt = lab.runtime();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+
+    let (status, curations) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Accepted, "{curations:?}");
+    assert_eq!(
+        curations.last().unwrap().curator_version,
+        "model/scripted-2",
+        "the model that answered"
+    );
+    let reader = lab.db.reader().unwrap();
+    let failing_id = catalog::find_deployment(&reader, "failing")
+        .unwrap()
+        .unwrap()
+        .id;
+    let spare_id = catalog::find_deployment(&reader, "spare")
+        .unwrap()
+        .unwrap()
+        .id;
+    use oath_core::inference::FallbackStep;
+    let routes = curator_routes(&lab);
+    assert_eq!(
+        routes.iter().map(|d| d.fallback_step).collect::<Vec<_>>(),
+        [
+            None,
+            Some(FallbackStep::SameRoute),
+            Some(FallbackStep::SameRoute),
+            Some(FallbackStep::CompatibleModel)
+        ]
+    );
+    assert_eq!(routes[0].selected_deployment_id, failing_id);
+    assert_eq!(routes[3].selected_deployment_id, spare_id);
+
+    // Each attempt is its own invocation, naming the one it retries, and the
+    // failed ones record their class.
+    let invocations: Vec<_> = lab
+        .invocations()
+        .into_iter()
+        .filter(|i| routes.iter().any(|d| d.id == i.route_decision_id))
+        .collect();
+    assert_eq!(invocations.len(), 4);
+    for pair in invocations.windows(2) {
+        assert_eq!(pair[1].retry_of_invocation_id, Some(pair[0].id));
+        assert_eq!(pair[1].attempt_index, pair[0].attempt_index + 1);
+        assert_eq!(
+            pair[0].error_class,
+            Some(oath_core::inference::RetryReason::Overloaded)
+        );
+    }
+    assert_eq!(invocations[3].error_class, None);
+}
+
+// A refusal returned to the curator is its model's answer: its invocation
+// completes as a refusal, no other route is asked, and the proposal stays
+// shadow.
+#[tokio::test]
+async fn a_curators_refusal_asks_no_one_else_and_keeps_the_proposal_shadow() {
+    let lab = Lab::new();
+    let agent = lab.script(
+        "agent",
+        &[propose("releases ship on Tuesdays"), respond("noted")],
+    );
+    let refusing = lab.script("refusing", &[fail("SAFETY_REFUSAL")]);
+    let spare = lab.script("spare", &[respond(PROMOTE)]);
+    let memory = "workloads = [\"MEMORY_EXTRACTION\"]\n";
+    lab.models(&scripted_file(&[
+        ("agent", &agent, ""),
+        ("refusing", &refusing, memory),
+        ("spare", &spare, memory),
+    ]));
+    let rt = lab.runtime();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+
+    let (status, _) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Shadow);
+    let routes = curator_routes(&lab);
+    assert_eq!(routes.len(), 1, "no other route asked");
+    let invocation = lab
+        .invocations()
+        .into_iter()
+        .find(|i| i.route_decision_id == routes[0].id)
+        .unwrap();
+    assert_eq!(
+        invocation.status,
+        oath_core::inference::InvocationStatus::Completed
+    );
+    assert_eq!(
+        invocation.finish_reason,
+        Some(oath_core::inference::FinishReason::Refusal)
+    );
+    assert_eq!(invocation.error_class, None);
+    assert!(
+        lab.health()
+            .iter()
+            .all(|h| h.deployment_id != routes[0].selected_deployment_id),
+        "a refusal says nothing of health"
+    );
+}
+
+// The flags' agent and curator deployments are routed by one router, each
+// recorded among the other's candidates and excluded by the workloads it
+// serves, so neither reaches the other's.
+#[tokio::test]
+async fn the_shorthands_agent_and_curator_share_one_router_and_never_each_others_route() {
+    let lab = Lab::new();
+    let script = |turns: &[serde_json::Value]| ModelSource::Scripted {
+        script: json!({ "turns": turns }).to_string(),
+    };
+    let rt = lab
+        .try_runtime_with(
+            script(&[propose("releases ship on Tuesdays"), respond("noted")]),
+            Some(script(&[respond(PROMOTE)])),
+            Arc::new(Resolver::default()),
+        )
+        .unwrap();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+    let (status, _) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Accepted);
+
+    let reader = lab.db.reader().unwrap();
+    let agent_id = catalog::find_deployment(&reader, "scripted")
+        .unwrap()
+        .unwrap()
+        .id;
+    let curator_id = catalog::find_deployment(&reader, "scripted-curator")
+        .unwrap()
+        .unwrap()
+        .id;
+    let curator = curator_routes(&lab);
+    assert_eq!(curator.len(), 1);
+    assert_eq!(curator[0].selected_deployment_id, curator_id);
+    assert!(
+        curator[0]
+            .exclusions
+            .iter()
+            .any(|e| e.deployment_id == agent_id)
+    );
+    let agent = lab.route();
+    assert_eq!(agent.selected_deployment_id, agent_id);
+    assert!(
+        agent
+            .exclusions
+            .iter()
+            .any(|e| e.deployment_id == curator_id)
+    );
+}
+
+// One host's observations serve every workload: a rate limit the curator met
+// cools a deployment the agent shares, and the agent's next turn routes
+// elsewhere.
+#[tokio::test]
+async fn a_rate_limit_the_curator_meets_cools_the_route_for_the_agent_too() {
+    let lab = Lab::new();
+    let shared = lab.script(
+        "shared",
+        &[
+            propose("releases ship on Tuesdays"),
+            respond("noted"),
+            fail("RATE_LIMIT"),
+        ],
+    );
+    let spare = lab.script("spare", &[respond("from the spare")]);
+    lab.models(&scripted_file(&[
+        (
+            "shared",
+            &shared,
+            "workloads = [\"AGENT_FOREGROUND\", \"MEMORY_EXTRACTION\"]\n",
+        ),
+        ("spare", &spare, ""),
+    ]));
+    let rt = lab.runtime();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+    let (status, curations) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Shadow, "{curations:?}");
+    let shared_id = catalog::find_deployment(&lab.db.reader().unwrap(), "shared")
+        .unwrap()
+        .unwrap()
+        .id;
+    assert!(
+        lab.health().iter().any(|h| h.deployment_id == shared_id
+            && h.to == oath_core::inference::HealthState::Cooldown),
+        "{:?}",
+        lab.health()
+    );
+
+    let outcome = rt
+        .prompt(session, "and on Fridays?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the spare"),
+        "{:?}",
+        outcome.failure
     );
 }

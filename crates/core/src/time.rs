@@ -78,6 +78,14 @@ impl Timestamp {
         )
     }
 
+    /// How long after `earlier` this moment is, or nothing if it is not
+    /// after it: a clock set back measures no time, never a negative one.
+    #[must_use]
+    pub fn saturating_duration_since(&self, earlier: Self) -> std::time::Duration {
+        let nanos = (self.unix_nanos() - earlier.unix_nanos()).max(0);
+        std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
     /// The canonical RFC 3339 UTC textual form, with nine subsecond digits.
     #[must_use]
     pub fn to_rfc3339(&self) -> String {
@@ -244,6 +252,22 @@ impl<T: Clock + ?Sized> Clock for std::sync::Arc<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A clock set back between two readings measures nothing, never a
+    // negative duration.
+    #[test]
+    fn a_duration_since_a_later_moment_is_none_of_it() {
+        let earlier = Timestamp::from_unix_nanos(1_000).unwrap();
+        let later = Timestamp::from_unix_nanos(4_500).unwrap();
+        assert_eq!(
+            later.saturating_duration_since(earlier),
+            std::time::Duration::from_nanos(3_500)
+        );
+        assert_eq!(
+            earlier.saturating_duration_since(later),
+            std::time::Duration::ZERO
+        );
+    }
 
     #[test]
     fn rfc3339_round_trips_through_serde() {

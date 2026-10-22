@@ -34,7 +34,7 @@ use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
     AgentId, AgentProfileId, EventId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
-use oath_core::inference::InferenceRequirements;
+use oath_core::inference::{InferenceRequirements, WorkloadClass};
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
@@ -432,7 +432,8 @@ pub struct InProcessSessionRuntime {
     events: SqliteEventStore,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
-    router: Router,
+    /// The host's one router, for every agent and the curator.
+    router: Arc<Router>,
     workspace_root: WorkspaceRoot,
     supervisor: Arc<ProcessSupervisor>,
     /// Each session's Python kernel, when the host runs Python.
@@ -1943,28 +1944,34 @@ impl InProcessSessionRuntime {
             .map(|source| build_embedder(source, Arc::clone(&resolver)))
             .transpose()?;
         // Every deployment declared is recorded before any session runs, so
-        // a route decision names a record. The curator's are its own registry
-        // until it is routed with every other workload.
-        let registries = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
+        // a route decision names a record, and one router routes every workload
+        // among them, reading the host's observations of each.
+        let loaded = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
-        // One host's observations of its deployments, read by every router
-        // it runs.
-        let health = Arc::new(oath_inference::health::Health::new());
-        let curator = registries.curator.map(|registry| {
-            let router = Router::new(registry).with_health(Arc::clone(&health));
+        let router = Arc::new(
+            Router::new(loaded.registry)
+                .with_health(Arc::new(oath_inference::health::Health::new())),
+        );
+        let curator = loaded.curates.then(|| {
             // The curator's demand is planned, as an agent's is, with the
-            // most conservative estimator its router holds; its compilation
-            // uses the selected route's.
-            let estimator = ConservativeEstimator::of(&router);
+            // most conservative estimator of the deployments that serve it;
+            // its compilation uses the selected route's.
+            let estimator = ConservativeEstimator::serving(
+                &router,
+                &[
+                    WorkloadClass::MemoryExtraction,
+                    WorkloadClass::MemoryConsolidation,
+                ],
+            );
             Arc::new(crate::curator::ModelCurator::new(
-                router,
+                Arc::clone(&router),
                 Arc::new(estimator),
                 Arc::clone(&writer),
                 Arc::clone(&clock),
                 Arc::clone(&model_slots),
+                config.retry_timing,
             ))
         });
-        let router = Router::new(registries.agent).with_health(health);
         let events = SqliteEventStore::from_writer(&writer);
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused
@@ -2631,10 +2638,10 @@ impl InProcessSessionRuntime {
     }
 
     /// The estimator a demand is planned with, before a route exists: the
-    /// most conservative of the registered deployments'. Final compilation
-    /// estimates with the selected deployment's own.
+    /// most conservative of the deployments that serve an agent's turn.
+    /// Final compilation estimates with the selected deployment's own.
     fn estimator(&self) -> ConservativeEstimator {
-        ConservativeEstimator::of(&self.router)
+        ConservativeEstimator::serving(&self.router, &[WorkloadClass::AgentForeground])
     }
 }
 
@@ -3726,13 +3733,15 @@ pub(crate) struct ConservativeEstimator {
 }
 
 impl ConservativeEstimator {
-    /// Over every deployment `router` holds.
-    pub(crate) fn of(router: &Router) -> Self {
+    /// Over the deployments `router` holds that serve any of `workloads`:
+    /// a route for one of them is never another's.
+    pub(crate) fn serving(router: &Router, workloads: &[WorkloadClass]) -> Self {
         Self {
             adapters: router
                 .registry()
                 .deployments()
                 .iter()
+                .filter(|entry| workloads.iter().any(|w| entry.deployment.serves(*w)))
                 .map(|entry| Arc::clone(&entry.adapter))
                 .collect(),
         }

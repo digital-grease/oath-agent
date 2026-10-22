@@ -159,6 +159,10 @@ pub struct RoutingPreferences {
     /// percentage: the most expensive candidate loses this share, the free
     /// one none.
     pub cost_weight: u32,
+    /// How much of what is left its observed latency may take, as a
+    /// percentage: the slowest candidate loses this share, and one not yet
+    /// seen to answer none.
+    pub latency_weight: u32,
     /// Within what percentage of the best candidate's score a local one is
     /// chosen instead. Zero chooses on score alone.
     pub local_first_margin: u32,
@@ -172,9 +176,9 @@ impl Default for RoutingPreferences {
 
 /// A named set of preferences, which compiles into weights and nothing else.
 ///
-/// **Provisional**, each preset's numbers: presets and not their values. `fast`
-/// waits for observed latency, and `offline` and `private` are policy,
-/// `inference.routing.cloud` denied, not preferences.
+/// **Provisional**, each preset's numbers: presets and not their values.
+/// `offline` and `private` are policy, `inference.routing.cloud` denied, not
+/// preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     /// Quality first, with cost a modest discount. The default.
@@ -183,6 +187,8 @@ pub enum Preset {
     Frontier,
     /// Cost weighed heavily.
     Cheap,
+    /// Balanced, with observed latency weighed heavily.
+    Fast,
     /// Balanced, with a local candidate chosen within a quarter of the best.
     LocalFirst,
 }
@@ -195,6 +201,7 @@ impl Preset {
             "balanced" => Some(Self::Balanced),
             "frontier" => Some(Self::Frontier),
             "cheap" => Some(Self::Cheap),
+            "fast" => Some(Self::Fast),
             "local-first" => Some(Self::LocalFirst),
             _ => None,
         }
@@ -203,14 +210,16 @@ impl Preset {
     /// What it compiles into.
     #[must_use]
     pub const fn preferences(self) -> RoutingPreferences {
-        let (cost_weight, local_first_margin) = match self {
-            Self::Balanced => (20, 0),
-            Self::Frontier => (0, 0),
-            Self::Cheap => (80, 0),
-            Self::LocalFirst => (20, 25),
+        let (cost_weight, latency_weight, local_first_margin) = match self {
+            Self::Balanced => (20, 0, 0),
+            Self::Frontier => (0, 0, 0),
+            Self::Cheap => (80, 0, 0),
+            Self::Fast => (20, 60, 0),
+            Self::LocalFirst => (20, 0, 25),
         };
         RoutingPreferences {
             cost_weight,
+            latency_weight,
             local_first_margin,
         }
     }
@@ -349,6 +358,8 @@ struct Viable<'r> {
     order: usize,
     quality: u32,
     cost: Option<u64>,
+    /// Its observed median latency, if it was seen to answer.
+    latency: Option<std::time::Duration>,
     health: HealthState,
 }
 
@@ -519,6 +530,7 @@ impl Router {
                     order,
                     quality: quality(entry, intent),
                     cost: expected_cost(entry, request.demand),
+                    latency: self.health.latency(entry.id()),
                     health,
                 }),
             }
@@ -684,13 +696,15 @@ impl Router {
             .minimum_quality(request.intent.workload_class)
             .map_or_else(String::new, |m| m.to_string());
         let read = format!(
-            "catalog={}\ncost_weight={}\nlocal_first_margin={}\nfallback={}\ncloud={}\n\
+            "catalog={}\ncost_weight={}\nlatency_weight={}\nlocal_first_margin={}\n\
+             fallback={}\ncloud={}\n\
              anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}\n\
              lease={lease}\nbetter_route_margin={BETTER_ROUTE_MARGIN}\n\
              degraded_fallback={}\nminimum_quality={minimum}\nstep={step}\n\
              degraded_keeps={DEGRADED_KEEPS}",
             self.registry.digest(),
             preferences.cost_weight,
+            preferences.latency_weight,
             preferences.local_first_margin,
             p.structured_output_fallback,
             p.cloud,
@@ -890,25 +904,44 @@ fn expected_cost(entry: &RegisteredDeployment, demand: &ContextDemand) -> Option
     Some(u64::try_from(micros).unwrap_or(u64::MAX))
 }
 
+/// `value` relative to `most`, in thousandths: `most` itself is the whole
+/// scale, and nothing is nothing.
+fn relative(value: u128, most: u128) -> u64 {
+    if most == 0 {
+        return 0;
+    }
+    u64::try_from((value * u128::from(SCORE_SCALE) / most).min(u128::from(SCORE_SCALE)))
+        .expect("at most the scale")
+}
+
 /// Each viable candidate's score: its quality, in thousandths, less the
-/// configured share of it for its cost relative to the dearest candidate's.
-/// A candidate whose cost is unknown is taken as the dearest.
+/// configured share of it for its cost relative to the dearest candidate's,
+/// then the configured share of what is left for its observed latency
+/// relative to the slowest candidate's. A candidate whose cost is unknown
+/// is taken as the dearest; one whose latency is unknown is taken as the
+/// fastest, as an `UNKNOWN` deployment routes as a healthy one, since a host
+/// must try a route once to learn anything of it.
 fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
     let dearest = viable.iter().filter_map(|v| v.cost).max().unwrap_or(0);
-    let weight = u64::from(preferences.cost_weight.min(100));
+    let slowest = viable
+        .iter()
+        .filter_map(|v| v.latency)
+        .max()
+        .unwrap_or_default();
+    let cost_weight = u64::from(preferences.cost_weight.min(100));
+    let latency_weight = u64::from(preferences.latency_weight.min(100));
     viable
         .iter()
         .map(|v| {
-            let relative = match v.cost {
-                None => SCORE_SCALE,
-                Some(_) if dearest == 0 => 0,
-                Some(cost) => {
-                    u64::try_from(u128::from(cost) * u128::from(SCORE_SCALE) / u128::from(dearest))
-                        .unwrap_or(SCORE_SCALE)
-                }
-            };
-            let kept = 100 * SCORE_SCALE - weight * relative;
+            let cost = v.cost.map_or(SCORE_SCALE, |cost| {
+                relative(u128::from(cost), u128::from(dearest))
+            });
+            let latency = v.latency.map_or(0, |latency| {
+                relative(latency.as_micros(), slowest.as_micros())
+            });
+            let kept = 100 * SCORE_SCALE - cost_weight * cost;
             let score = u64::from(v.quality) * kept / 100;
+            let score = score * (100 * SCORE_SCALE - latency_weight * latency) / (100 * SCORE_SCALE);
             // Deployment score: a degraded deployment loses part of its score,
             // and an unknown one routes as healthy does.
             if v.health == HealthState::Degraded {
@@ -1459,6 +1492,55 @@ mod tests {
                 .unwrap()
                 .selected_deployment_id,
             dear_id
+        );
+    }
+
+    // Latency is a preference, weighed only where configured. Under `fast`, a
+    // near candidate seen to answer quicker wins; one never seen to answer is
+    // not counted slow, since it must be tried once for anything to be known of
+    // it; and no weight leaves quality to decide.
+    #[test]
+    fn observed_latency_weighs_as_configured_and_never_excludes() {
+        use std::time::Duration;
+        let answered = |health: &Health, id, millis| {
+            health.record(
+                id,
+                crate::health::Observed::Answered {
+                    latency: Duration::from_millis(millis),
+                },
+                Timestamp::UNIX_EPOCH,
+            );
+        };
+        let slow = cloud("slow", 100);
+        let quick = cloud("quick", 90);
+        let (slow_id, quick_id) = (slow.id(), quick.id());
+        let routed = |preferences: RoutingPreferences, health: Arc<Health>| {
+            let router = Router::new(
+                ModelRegistry::new(vec![slow.clone(), quick.clone()])
+                    .with_preferences(preferences),
+            )
+            .with_health(health);
+            route_with(&router, RoutingPermissions::SILENCE, None).unwrap()
+        };
+
+        let health = Arc::new(Health::new());
+        answered(&health, slow_id, 8_000);
+        answered(&health, quick_id, 1_000);
+        let fast = routed(Preset::Fast.preferences(), Arc::clone(&health));
+        assert_eq!(fast.selected_deployment_id, quick_id);
+        assert_eq!(fast.candidate_scores.len(), 2, "the slower is scored");
+        assert_eq!(
+            routed(Preset::Balanced.preferences(), Arc::clone(&health)).selected_deployment_id,
+            slow_id,
+            "unweighted, quality decides"
+        );
+
+        let unseen = Arc::new(Health::new());
+        answered(&unseen, quick_id, 1_000);
+        assert_eq!(
+            routed(Preset::Fast.preferences(), unseen).selected_deployment_id,
+            slow_id,
+            "a deployment never seen to answer is not counted slow"
         );
     }
 
@@ -2107,8 +2189,8 @@ mod tests {
         let local = lan("qwen", 95);
         let router = Router::new(ModelRegistry::new(vec![held, local]).with_preferences(
             RoutingPreferences {
-                cost_weight: 0,
                 local_first_margin: 25,
+                ..Preset::Frontier.preferences()
             },
         ));
         let routed = route_held(
@@ -2200,7 +2282,9 @@ mod tests {
         health.record(rejected_id, failing(ErrorClass::Authentication), now);
         for _ in 0..crate::health::DEGRADED_FAILURES {
             health.record(degraded_id, failing(ErrorClass::Overloaded), now);
-            health.record(degraded_id, crate::health::Observed::Answered, now);
+            health.record(degraded_id, crate::health::Observed::Answered {
+                latency: std::time::Duration::ZERO,
+            }, now);
         }
         let router = Router::new(ModelRegistry::new(vec![
             cooling, open, rejected, degraded, healthy,
@@ -2353,7 +2437,9 @@ mod tests {
         let now = Timestamp::UNIX_EPOCH;
         for _ in 0..crate::health::DEGRADED_FAILURES {
             health.record(held_id, failing(ErrorClass::Overloaded), now);
-            health.record(held_id, crate::health::Observed::Answered, now);
+            health.record(held_id, crate::health::Observed::Answered {
+                latency: std::time::Duration::ZERO,
+            }, now);
         }
         assert_eq!(
             route_held(

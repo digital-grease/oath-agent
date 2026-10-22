@@ -79,11 +79,12 @@
 //! skill's ceiling. Children meet no extensions yet.
 //!
 //! [`models`] reads the deployments `models.toml` declares, records each model and
-//! deployment by its name with what it declares it can do, and builds the registries
-//! the agent's and the curator's routers choose from, a provider's key bound to its
-//! deployment in `credentials.toml`. The command line's flags remain a shorthand for
-//! one. [`leases`] records the lease that holds an agent's route for its task and
-//! the curator's for a pass, kept until a reason ends it.
+//! deployment by its name with what it declares it can do, and builds the one
+//! registry the host's router chooses from for the agent's workloads and the
+//! curator's alike, a provider's key bound to its deployment in `credentials.toml`.
+//! The command line's flags remain a shorthand for one of each. [`leases`] records
+//! the lease that holds an agent's route for its task and the curator's for a pass,
+//! kept until a reason ends it.
 //!
 //! # What is deliberately absent
 //!

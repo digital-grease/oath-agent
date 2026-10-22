@@ -1350,10 +1350,9 @@ impl TurnRunner<'_> {
         // The attempt index of the invocation in flight.
         let mut attempt_index;
         // A failed invocation's chain, carried to its next attempt and ended
-        // by an answer: whether that attempt retries the route that failed or
-        // falls back from it, and the failure it last met, which a chain left
-        // with nowhere to go reports.
-        let mut attempting: Option<(oath_inference::chain::Chain, bool, String)> = None;
+        // by an answer, and the failure it last met, which a chain left with
+        // nowhere to go reports.
+        let mut attempting: Option<(oath_inference::chain::Chain, String)> = None;
 
         loop {
             self.pass_gate().await;
@@ -1432,22 +1431,16 @@ impl TurnRunner<'_> {
             // step in turn until one finds a route.
             let mut steps: std::collections::VecDeque<Option<FallbackStep>> = match &attempting {
                 None => std::collections::VecDeque::from([None]),
-                Some((_, retry_same, _)) => {
+                Some((chain, _)) => {
                     let minimum = self
                         .router
                         .registry()
                         .minimum_quality(WorkloadClass::AgentForeground);
-                    let mut steps: std::collections::VecDeque<_> = oath_inference::chain::steps(
-                        permissions.degraded_fallback,
-                        minimum.is_some(),
-                    )
-                    .into_iter()
-                    .map(Some)
-                    .collect();
-                    if *retry_same {
-                        steps.push_front(Some(FallbackStep::SameRoute));
-                    }
-                    steps
+                    chain
+                        .next_steps(permissions.degraded_fallback, minimum.is_some())
+                        .into_iter()
+                        .map(Some)
+                        .collect()
                 }
             };
             let (route, compiled, adapter) = loop {
@@ -1463,7 +1456,6 @@ impl TurnRunner<'_> {
                     workload: intent.workload_class,
                 };
                 let lease = crate::leases::held(self.writer.database(), &holder)?;
-                let failed = attempting.as_ref().and_then(|(chain, ..)| chain.failed());
                 let step = steps.front().copied().flatten();
                 // What no step of this chain routes to: the routes it gave
                 // up, and any that could not hold this compilation.
@@ -1478,13 +1470,10 @@ impl TurnRunner<'_> {
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &excluded,
                     lease: lease.as_ref(),
-                    fallback: step.zip(failed).map(|(step, failed)| {
-                        oath_inference::routing::Fallback {
-                            step,
-                            deployment_id: failed.deployment_id,
-                            model_id: failed.model_id,
-                            provider: failed.provider,
-                        }
+                    fallback: step.and_then(|step| {
+                        attempting
+                            .as_ref()
+                            .and_then(|(chain, _)| chain.fallback(step))
                     }),
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
@@ -1495,8 +1484,9 @@ impl TurnRunner<'_> {
                     // retry that cannot be routed, its route cooling or its
                     // circuit open, gives the route up.
                     Err(_) if steps.len() > 1 => {
-                        if let (Some(FallbackStep::SameRoute), Some(failed), Some((chain, ..))) =
-                            (step, failed, attempting.as_mut())
+                        if let (Some(FallbackStep::SameRoute), Some((chain, _))) =
+                            (step, attempting.as_mut())
+                            && let Some(failed) = chain.failed()
                         {
                             chain.give_up(failed.deployment_id);
                         }
@@ -1506,7 +1496,7 @@ impl TurnRunner<'_> {
                     // After a failure, a turn with nowhere left to go failed,
                     // naming what was excluded and why, whatever excluded it.
                     Err(routing) if attempting.is_some() => {
-                        let last = attempting.as_ref().map_or("", |(_, _, last)| last.as_str());
+                        let last = attempting.as_ref().map_or("", |(_, last)| last.as_str());
                         return Err(StopReason::Failed(format!(
                             "the provider failed: {last}; and the fallback found no route: {}",
                             self.routing_detail(&routing)
@@ -1798,14 +1788,21 @@ impl TurnRunner<'_> {
             // it, asks the provider to stop, and records the invocation as
             // cancelled. Partial output is never final. One of the host's model
             // slots is held for the call and no longer: a turn waiting on
-            // anything else holds none.
+            // anything else holds none. How long it took is timed from the
+            // slot's grant, so a wait for one is not counted against the
+            // deployment.
+            let mut began = None;
             let answered = tokio::select! {
                 answered = async {
                     let _slot = self.model_slots.acquire().await.ok();
+                    began = Some(self.clock.now());
                     adapter.invoke(request).await
                 } => Some(answered),
                 () = self.cancellation.cancelled() => None,
             };
+            let latency = began.map_or_else(Default::default, |began| {
+                self.clock.now().saturating_duration_since(began)
+            });
             // A usage its provider did not cost is costed at the deployment's
             // configured price, before anything records or charges it.
             let pricing = self
@@ -1858,7 +1855,11 @@ impl TurnRunner<'_> {
             }
             let result = match answered {
                 Ok(result) => {
-                    self.observe(route.selected_deployment_id, Observed::Answered, progress)?;
+                    self.observe(
+                        route.selected_deployment_id,
+                        Observed::Answered { latency },
+                        progress,
+                    )?;
                     attempting = None;
                     result
                 }
@@ -1931,14 +1932,13 @@ impl TurnRunner<'_> {
                             e.deployment.provider
                         }),
                     };
-                    let (chain, retry_same, last) = attempting.get_or_insert_with(|| {
-                        (oath_inference::chain::Chain::new(), false, String::new())
+                    let (chain, last) = attempting.get_or_insert_with(|| {
+                        (oath_inference::chain::Chain::new(), String::new())
                     });
                     *last = format!("{error} ({:?})", error.class);
                     match chain.after(failed, error.class, error.retry_after_ms, self.retry_timing)
                     {
                         oath_inference::chain::Next::Retry { wait } => {
-                            *retry_same = true;
                             if !wait.is_zero() {
                                 tokio::select! {
                                     () = tokio::time::sleep(wait) => {}
@@ -1948,7 +1948,7 @@ impl TurnRunner<'_> {
                                 }
                             }
                         }
-                        oath_inference::chain::Next::Fallback => *retry_same = false,
+                        oath_inference::chain::Next::Fallback => {}
                         oath_inference::chain::Next::Stop(stopped) => {
                             return Err(StopReason::Failed(match stopped {
                                 oath_inference::chain::Stopped::Terminal => format!(

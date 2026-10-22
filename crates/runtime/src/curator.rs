@@ -7,6 +7,12 @@
 //! invocation, each naming the session the curator serves and no turn, agent or
 //! task.
 //!
+//! It is routed by the host's one router, among the deployments that serve
+//! its workload, and a failed call falls back as an agent's does: the same
+//! attempt chain, each attempt its own decision and invocation. A session's pin
+//! does not bound it: memory goes only where configuration consented to send
+//! it.
+//!
 //! What the model answers is a proposal about a proposal. It is read as a
 //! small JSON decision and passed back through the rules
 //! (`oath_cognition::memory::curate::admit_model_decision`) before anything is
@@ -22,24 +28,29 @@ use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimato
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::{ContentRef, DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
-    ContextDemandId, ContextManifestId, EventId, InvocationId, MemoryId, RouteDecisionId,
+    ContextDemandId, ContextManifestId, DeploymentId, EventId, InvocationId, MemoryId,
+    RouteDecisionId,
 };
 use oath_core::inference::{
-    FinishReason, InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
-    Usage, WorkloadClass,
+    FallbackStep, FinishReason, InferenceIntent, InferenceInvocation, InferenceRequirements,
+    InvocationStatus, RetryReason, Usage, WorkloadClass,
 };
 use oath_core::memory::{CurationAction, MemoryProposal};
 use oath_core::time::Clock;
 use oath_inference::catalog::priced;
+use oath_inference::chain::{Chain, FailedRoute, Next, RetryTiming, Stopped};
 use oath_inference::contract::{InferenceOutputItem, InferenceRequest};
+use oath_inference::health::Observed;
 use oath_inference::routing::{RouteRequest, Router};
+use oath_inference::{ErrorClass, ProviderError};
 use oath_store::{EventStore, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::memory::Origin;
 
-/// The longest one curator call may take. **Provisional:** a decision about
-/// one proposal is short; a curator slower than this is no curator.
+/// The longest one curator call may take, each attempt of its chain alike.
+/// **Provisional:** a decision about one proposal is short; a curator slower
+/// than this is no curator.
 pub const CURATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the curator is told: its task, its limits, and the one form of
@@ -117,19 +128,28 @@ pub struct ModelDecision {
     pub reason: String,
 }
 
-/// A model configured for `MEMORY_EXTRACTION`, and what its calls are
-/// recorded through.
+/// The curator's calls, routed among the deployments configured for the
+/// memory workloads, and what they are recorded through.
 #[derive(Debug)]
 pub struct ModelCurator {
-    router: Router,
+    /// The host's one router, an agent's too.
+    router: Arc<Router>,
     estimator: Arc<dyn TokenEstimator>,
     writer: Arc<EventWriter>,
     events: Arc<dyn EventStore>,
     clock: Arc<dyn Clock>,
-    version: String,
     /// The host's model slots: a curator's call waits for one as an agent's
     /// does.
     slots: Arc<tokio::sync::Semaphore>,
+    /// How long a failed call's chain waits before trying a route again.
+    retry_timing: RetryTiming,
+}
+
+/// What a curator's call answered: its text, and the curator's version, the
+/// model that answered it.
+struct Answer {
+    text: String,
+    version: String,
 }
 
 /// What the curator is shown about a proposal, gathered by the memory host.
@@ -144,18 +164,16 @@ pub struct CuratorBrief {
 }
 
 impl ModelCurator {
-    /// A curator over `router`, whose one deployment is the curator's model.
+    /// A curator routed by `router`, the host's one, among the deployments
+    /// that serve a memory workload.
     pub(crate) fn new(
-        router: Router,
+        router: Arc<Router>,
         estimator: Arc<dyn TokenEstimator>,
         writer: Arc<EventWriter>,
         clock: Arc<dyn Clock>,
         slots: Arc<tokio::sync::Semaphore>,
+        retry_timing: RetryTiming,
     ) -> Self {
-        let version = router.registry().deployments().first().map_or_else(
-            || "model/unknown".to_owned(),
-            |d| format!("model/{}-{}", d.model.family, d.model.version),
-        );
         let events: Arc<dyn EventStore> =
             Arc::new(oath_store::SqliteEventStore::from_writer(&writer));
         Self {
@@ -164,15 +182,9 @@ impl ModelCurator {
             writer,
             events,
             clock,
-            version,
             slots,
+            retry_timing,
         }
-    }
-
-    /// The curator's version, recorded on its curations.
-    #[must_use]
-    pub fn version(&self) -> &str {
-        &self.version
     }
 
     /// The events a cited event is, as the curator reads it.
@@ -194,15 +206,16 @@ impl ModelCurator {
         Some((kind.to_owned(), text))
     }
 
-    /// Ask the model about one proposal, recording the call. `Err` says why
+    /// Ask the model about one proposal, recording the call: its decision,
+    /// and the curator's version, naming the model that made it. `Err` says why
     /// no decision came back, quoting nothing of the proposal.
     pub(crate) async fn decide(
         &self,
         origin: &Origin,
         brief: &CuratorBrief,
         caused_by: Option<EventId>,
-    ) -> Result<ModelDecision, String> {
-        let text = self
+    ) -> Result<(ModelDecision, String), String> {
+        let answer = self
             .ask(
                 origin,
                 WorkloadClass::MemoryExtraction,
@@ -210,7 +223,7 @@ impl ModelCurator {
                 caused_by,
             )
             .await?;
-        read_decision(&text)
+        read_decision(&answer.text).map(|decision| (decision, answer.version))
     }
 
     /// Ask the model what a session's recent conversation holds that is worth
@@ -240,7 +253,7 @@ impl ModelCurator {
                 transcript,
             ),
         ];
-        let text = self
+        let answer = self
             .ask(
                 origin,
                 WorkloadClass::MemoryConsolidation,
@@ -248,17 +261,19 @@ impl ModelCurator {
                 caused_by,
             )
             .await?;
-        read_extracted(&text)
+        read_extracted(&answer.text)
     }
 
-    /// One recorded model call for a host workload; its answer's text.
+    /// One recorded model call for a host workload, and the attempts its
+    /// failures lead to: its answer's text, and the version of the model
+    /// that gave it.
     async fn ask(
         &self,
         origin: &Origin,
         workload: WorkloadClass,
         fragments: Vec<FragmentSource>,
         caused_by: Option<EventId>,
-    ) -> Result<String, String> {
+    ) -> Result<Answer, String> {
         let session_id = origin.session_id.ok_or("a curator serves a session")?;
         let situation = Situation {
             session_id,
@@ -273,59 +288,11 @@ impl ModelCurator {
         };
         let failed = |error: RuntimeError| error.to_string();
         let mut last = caused_by;
-        let now = self.clock.now();
-
-        let demand_id: ContextDemandId = self.writer.ids().next();
-        let demand = plan_demand(demand_id, &situation, self.estimator.as_ref(), now);
-        last = Some(
-            self.record(
-                origin,
-                StreamRef::session(session_id),
-                DomainEvent::ContextDemandPlanned(oath_core::event::ContextDemandPlanned {
-                    context_demand_id: demand_id,
-                    estimated_mandatory_tokens: demand.estimated_mandatory_tokens,
-                    estimated_desired_tokens: demand.estimated_desired_tokens,
-                    expected_output_tokens: demand.expected_output_tokens,
-                }),
-                last,
-                vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
-            )
-            .map_err(failed)?,
-        );
-
-        let intent = InferenceIntent {
-            id: self.writer.ids().next(),
-            workload_class: workload,
-            session_id,
-            agent_id: None,
-            task_id: None,
-            budget_id: None,
-            context_demand_id: Some(demand.id),
-            requirements: InferenceRequirements {
-                min_context_tokens: None,
-                min_output_tokens: demand.minimum_output_capacity,
-                required_modalities: demand.modality_requirements.clone(),
-                requires_tools: false,
-                requires_structured_output: false,
-                desired_reasoning: None,
-            },
-            desired_reasoning: None,
-            created_at: now,
-        };
-        let route_id: RouteDecisionId = self.writer.ids().next();
-        // Policy narrows the curator's routes as it does an agent's; a
-        // session's pin is its agents', and memory goes only where
-        // configuration consented to send it.
-        let permissions = crate::models::permissions(
-            self.writer.database(),
-            oath_execution::setting::SettingContext {
-                principal_id: origin.principal_id,
-                session_id: Some(session_id),
-                task_id: None,
-                workspace_id: origin.project,
-            },
-            false,
-        );
+        // A failed call's chain, carried to its next attempt, and the failure
+        // it last met, which a chain left with nowhere to go reports.
+        let mut attempting: Option<(Chain, String)> = None;
+        // The invocation the next attempt retries, why, and its index.
+        let mut retrying: Option<(InvocationId, RetryReason, u32)> = None;
         // The curator holds a lease per workload for its pass, which the pass's
         // end ends.
         let holder = crate::leases::Holder {
@@ -335,224 +302,422 @@ impl ModelCurator {
             task_id: None,
             workload,
         };
-        let lease = crate::leases::held(self.writer.database(), &holder).map_err(failed)?;
-        let routed = self
-            .router
-            .route(
-                route_id,
-                &RouteRequest {
+        let minimum = self.router.registry().minimum_quality(workload);
+
+        loop {
+            // Each attempt plans its demand again.
+            let now = self.clock.now();
+            let demand_id: ContextDemandId = self.writer.ids().next();
+            let demand = plan_demand(demand_id, &situation, self.estimator.as_ref(), now);
+            last = Some(
+                self.record(
+                    origin,
+                    StreamRef::session(session_id),
+                    DomainEvent::ContextDemandPlanned(oath_core::event::ContextDemandPlanned {
+                        context_demand_id: demand_id,
+                        estimated_mandatory_tokens: demand.estimated_mandatory_tokens,
+                        estimated_desired_tokens: demand.estimated_desired_tokens,
+                        expected_output_tokens: demand.expected_output_tokens,
+                    }),
+                    last,
+                    vec![StateMutation::InsertContextDemand(Box::new(demand.clone()))],
+                )
+                .map_err(failed)?,
+            );
+
+            let intent = InferenceIntent {
+                id: self.writer.ids().next(),
+                workload_class: workload,
+                session_id,
+                agent_id: None,
+                task_id: None,
+                budget_id: None,
+                context_demand_id: Some(demand.id),
+                requirements: InferenceRequirements {
+                    min_context_tokens: None,
+                    min_output_tokens: demand.minimum_output_capacity,
+                    required_modalities: demand.modality_requirements.clone(),
+                    requires_tools: false,
+                    requires_structured_output: false,
+                    desired_reasoning: None,
+                },
+                desired_reasoning: None,
+                created_at: now,
+            };
+            // Policy narrows the curator's routes as it does an agent's,
+            // evaluated once for this attempt; a session's pin is its agents',
+            // and memory goes only where configuration consented to send it.
+            let permissions = crate::models::permissions(
+                self.writer.database(),
+                oath_execution::setting::SettingContext {
+                    principal_id: origin.principal_id,
+                    session_id: Some(session_id),
+                    task_id: None,
+                    workspace_id: origin.project,
+                },
+                false,
+            );
+            // The steps this attempt routes through, as an agent's turn has
+            // them.
+            let mut steps: std::collections::VecDeque<Option<FallbackStep>> = match &attempting {
+                None => std::collections::VecDeque::from([None]),
+                Some((chain, _)) => chain
+                    .next_steps(permissions.degraded_fallback, minimum.is_some())
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+            };
+            let (mut route, lease, verdict) = loop {
+                let route_id: RouteDecisionId = self.writer.ids().next();
+                let lease = crate::leases::held(self.writer.database(), &holder).map_err(failed)?;
+                let step = steps.front().copied().flatten();
+                let given_up: Vec<DeploymentId> = attempting
+                    .as_ref()
+                    .map(|(chain, _)| chain.given_up().to_vec())
+                    .unwrap_or_default();
+                let request = RouteRequest {
                     permissions,
                     lease: lease.as_ref(),
+                    already_tried: &given_up,
+                    fallback: step.and_then(|step| {
+                        attempting
+                            .as_ref()
+                            .and_then(|(chain, _)| chain.fallback(step))
+                    }),
                     ..RouteRequest::new(&intent, &demand)
-                },
-                now,
-            )
-            .map_err(|e| e.to_string())?;
-        let mut route = routed.decision;
-        let begins = routed.lease != oath_inference::routing::LeaseVerdict::Held;
-        let (mut batch, cause) = crate::leases::follow(
-            &self.writer,
-            now,
-            &holder,
-            lease.as_ref(),
-            routed.lease,
-            &mut route,
-            last,
-        );
-        batch.push((
-            self.builder(
-                origin,
-                StreamRef::session(session_id),
-                DomainEvent::RouteSelected(oath_core::event::RouteSelected {
-                    route_decision_id: route.id,
-                    inference_intent_id: route.inference_intent_id,
-                    selected_model_id: route.selected_model_id,
-                    selected_deployment_id: route.selected_deployment_id,
-                    reasoning_effort: route.reasoning_effort,
-                }),
-                cause,
-            )
-            .build(),
-            vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
-        ));
-        last = self
-            .writer
-            .commit_all(batch)
-            .map_err(|e| failed(e.into()))?
-            .pop()
-            .map(|committed| committed.id);
-        if begins && let Some(lease_id) = route.route_lease_id {
-            self.router
-                .health()
-                .lease_began(lease_id, route.selected_deployment_id);
-        }
-        let entry = self
-            .router
-            .registry()
-            .get(route.selected_deployment_id)
-            .ok_or("the router chose a deployment it does not hold")?;
-        let adapter = Arc::clone(&entry.adapter);
-        last = Some(
-            self.record(
-                origin,
-                StreamRef::session(session_id),
-                DomainEvent::ContextCompilationStarted(
-                    oath_core::event::ContextCompilationStarted {
-                        context_demand_id: demand.id,
-                        route_decision_id: route.id,
-                    },
-                ),
+                };
+                match self.router.route(route_id, &request, self.clock.now()) {
+                    Ok(routed) => break (routed.decision, lease, routed.lease),
+                    // A step that finds nothing gives way to the next; a
+                    // retry its route's health will not admit gives the
+                    // route up.
+                    Err(_) if steps.len() > 1 => {
+                        if let (Some(FallbackStep::SameRoute), Some((chain, _))) =
+                            (step, attempting.as_mut())
+                            && let Some(failed) = chain.failed()
+                        {
+                            chain.give_up(failed.deployment_id);
+                        }
+                        steps.pop_front();
+                    }
+                    Err(routing) => {
+                        return Err(match &attempting {
+                            Some((_, last)) => format!(
+                                "the provider failed: {last}; and the fallback found no route: \
+                                 {routing}"
+                            ),
+                            None => routing.to_string(),
+                        });
+                    }
+                }
+            };
+            let begins = verdict != oath_inference::routing::LeaseVerdict::Held;
+            let (mut batch, cause) = crate::leases::follow(
+                &self.writer,
+                self.clock.now(),
+                &holder,
+                lease.as_ref(),
+                verdict,
+                &mut route,
                 last,
-                Vec::new(),
-            )
-            .map_err(failed)?,
-        );
-        let manifest_id: ContextManifestId = self.writer.ids().next();
-        let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter));
-        let compiled = Compiler::new(&route_estimator)
-            .with_ids(self.writer.ids().as_ref())
-            .compile(
-                manifest_id,
-                route.id,
-                &adapter.constraints(),
-                &demand,
-                &situation,
-                now,
-            )
-            .map_err(|condition| format!("the curator's context did not fit: {condition:?}"))?;
-        last = Some(
-            self.record(
-                origin,
-                StreamRef::session(session_id),
-                DomainEvent::ContextCompiled(oath_core::event::ContextCompiled {
-                    context_manifest_id: compiled.manifest.id,
-                    selected_fragment_count: compiled.manifest.selected_fragments.len() as u32,
-                    excluded_candidate_count: compiled.manifest.excluded_candidates.len() as u32,
-                    input_budget: compiled.manifest.input_budget,
-                    output_reserve: compiled.manifest.output_reserve,
-                }),
-                last,
-                vec![StateMutation::InsertContextManifest(Box::new(
-                    compiled.manifest.clone(),
-                ))],
-            )
-            .map_err(failed)?,
-        );
-
-        let invocation_id: InvocationId = self.writer.ids().next();
-        let first = oath_core::inference::first_attempt();
-        last = Some(
-            self.record(
-                origin,
-                StreamRef::inference(invocation_id),
-                DomainEvent::InferenceInvocationStarted(
-                    oath_core::event::InferenceInvocationStarted {
-                        invocation_id,
+            );
+            batch.push((
+                self.builder(
+                    origin,
+                    StreamRef::session(session_id),
+                    DomainEvent::RouteSelected(oath_core::event::RouteSelected {
                         route_decision_id: route.id,
-                        context_manifest_id: compiled.manifest.id,
-                        attempt_index: first,
-                        retry_of_invocation_id: None,
-                        retry_reason: None,
-                    },
-                ),
-                last,
-                vec![StateMutation::InsertInferenceInvocation(Box::new(
-                    InferenceInvocation {
-                        id: invocation_id,
-                        route_decision_id: route.id,
-                        context_manifest_id: compiled.manifest.id,
-                        status: InvocationStatus::Started,
-                        started_at: self.clock.now(),
-                        completed_at: None,
-                        usage: Usage::default(),
-                        finish_reason: None,
-                        provider_request_id: None,
-                        provider_response_id: None,
-                        provider_state_ref: None,
-                        structured_output_mechanism: None,
-                        output_schema_artifact_ref: None,
-                        output_schema_digest: None,
-                        attempt_index: first,
-                        retry_of_invocation_id: None,
-                        retry_reason: None,
-                        error_class: None,
-                    },
-                ))],
-            )
-            .map_err(failed)?,
-        );
-
-        let request =
-            InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
-        let answered = tokio::time::timeout(CURATOR_TIMEOUT, async {
-            // A host workload's call takes one of the host's model slots, as
-            // an agent's does; the wait for it counts against the timeout.
-            let _slot = self.slots.acquire().await.ok();
-            adapter.invoke(request).await
-        })
-        .await;
-        let pricing = entry.deployment.pricing.clone();
-        // Its calls are the deployment's as an agent's are, and teach the
-        // host the same of its health.
-        let observed = match &answered {
-            Ok(Ok(_)) => oath_inference::health::Observed::Answered,
-            Ok(Err(error)) => oath_inference::health::Observed::Failed {
-                class: error.class,
-                retry_after_ms: error.retry_after_ms,
-            },
-            Err(_) => oath_inference::health::Observed::Failed {
-                class: oath_inference::ErrorClass::Timeout,
-                retry_after_ms: None,
-            },
-        };
-        let error_class = match &answered {
-            Ok(Ok(_)) => None,
-            Ok(Err(error)) => Some(oath_core::inference::RetryReason::from(error.class)),
-            Err(_) => Some(oath_core::inference::RetryReason::Timeout),
-        };
-        if let Some(changed) =
-            self.router
-                .health()
-                .record(route.selected_deployment_id, observed, self.clock.now())
-        {
-            crate::models::record_health(&self.writer, self.clock.now(), &changed, last)
-                .map_err(failed)?;
-        }
-        let (status, usage, finish_reason, text) = match answered {
-            Ok(Ok(result)) => {
-                let text: String = result
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        InferenceOutputItem::AssistantText { text } => Some(text.clone()),
-                        InferenceOutputItem::StructuredOutput { value } => Some(value.to_string()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    InvocationStatus::Completed,
-                    priced(result.usage, pricing.as_ref()),
-                    result.finish_reason,
-                    Some(text),
+                        inference_intent_id: route.inference_intent_id,
+                        selected_model_id: route.selected_model_id,
+                        selected_deployment_id: route.selected_deployment_id,
+                        reasoning_effort: route.reasoning_effort,
+                    }),
+                    cause,
                 )
+                .build(),
+                vec![StateMutation::InsertRouteDecision(Box::new(route.clone()))],
+            ));
+            last = self
+                .writer
+                .commit_all(batch)
+                .map_err(|e| failed(e.into()))?
+                .pop()
+                .map(|committed| committed.id);
+            if begins && let Some(lease_id) = route.route_lease_id {
+                self.router
+                    .health()
+                    .lease_began(lease_id, route.selected_deployment_id);
             }
-            Ok(Err(error)) => (
-                InvocationStatus::Failed,
-                priced(
-                    error.usage.as_deref().cloned().unwrap_or_default(),
-                    pricing.as_ref(),
-                ),
-                FinishReason::Error,
-                None,
-            ),
-            Err(_) => (
-                InvocationStatus::Failed,
-                Usage::default(),
-                FinishReason::Error,
-                None,
-            ),
-        };
+            let entry = self
+                .router
+                .registry()
+                .get(route.selected_deployment_id)
+                .ok_or("the router chose a deployment it does not hold")?;
+            let adapter = Arc::clone(&entry.adapter);
+            let version = format!("model/{}-{}", entry.model.family, entry.model.version);
+            last = Some(
+                self.record(
+                    origin,
+                    StreamRef::session(session_id),
+                    DomainEvent::ContextCompilationStarted(
+                        oath_core::event::ContextCompilationStarted {
+                            context_demand_id: demand.id,
+                            route_decision_id: route.id,
+                        },
+                    ),
+                    last,
+                    Vec::new(),
+                )
+                .map_err(failed)?,
+            );
+            let manifest_id: ContextManifestId = self.writer.ids().next();
+            let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter));
+            let compiled = Compiler::new(&route_estimator)
+                .with_ids(self.writer.ids().as_ref())
+                .compile(
+                    manifest_id,
+                    route.id,
+                    &adapter.constraints(),
+                    &demand,
+                    &situation,
+                    self.clock.now(),
+                )
+                .map_err(|condition| format!("the curator's context did not fit: {condition:?}"))?;
+            last = Some(
+                self.record(
+                    origin,
+                    StreamRef::session(session_id),
+                    DomainEvent::ContextCompiled(oath_core::event::ContextCompiled {
+                        context_manifest_id: compiled.manifest.id,
+                        selected_fragment_count: compiled.manifest.selected_fragments.len() as u32,
+                        excluded_candidate_count: compiled.manifest.excluded_candidates.len()
+                            as u32,
+                        input_budget: compiled.manifest.input_budget,
+                        output_reserve: compiled.manifest.output_reserve,
+                    }),
+                    last,
+                    vec![StateMutation::InsertContextManifest(Box::new(
+                        compiled.manifest.clone(),
+                    ))],
+                )
+                .map_err(failed)?,
+            );
+
+            // Each attempt is a new invocation, naming the one it retries and
+            // why.
+            let invocation_id: InvocationId = self.writer.ids().next();
+            let retry = retrying.take();
+            let attempt_index =
+                retry.map_or(oath_core::inference::first_attempt(), |(_, _, index)| index);
+            let retry_of_invocation_id = retry.map(|(id, _, _)| id);
+            let retry_reason = retry.map(|(_, reason, _)| reason);
+            last = Some(
+                self.record(
+                    origin,
+                    StreamRef::inference(invocation_id),
+                    DomainEvent::InferenceInvocationStarted(
+                        oath_core::event::InferenceInvocationStarted {
+                            invocation_id,
+                            route_decision_id: route.id,
+                            context_manifest_id: compiled.manifest.id,
+                            attempt_index,
+                            retry_of_invocation_id,
+                            retry_reason,
+                        },
+                    ),
+                    last,
+                    vec![StateMutation::InsertInferenceInvocation(Box::new(
+                        InferenceInvocation {
+                            id: invocation_id,
+                            route_decision_id: route.id,
+                            context_manifest_id: compiled.manifest.id,
+                            status: InvocationStatus::Started,
+                            started_at: self.clock.now(),
+                            completed_at: None,
+                            usage: Usage::default(),
+                            finish_reason: None,
+                            provider_request_id: None,
+                            provider_response_id: None,
+                            provider_state_ref: None,
+                            structured_output_mechanism: None,
+                            output_schema_artifact_ref: None,
+                            output_schema_digest: None,
+                            attempt_index,
+                            retry_of_invocation_id,
+                            retry_reason,
+                            error_class: None,
+                        },
+                    ))],
+                )
+                .map_err(failed)?,
+            );
+
+            let request =
+                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
+            // How long it took is timed from the slot's grant, as an agent's
+            // call is.
+            let mut began = None;
+            let answered = tokio::time::timeout(CURATOR_TIMEOUT, async {
+                // A host workload's call takes one of the host's model slots,
+                // as an agent's does; the wait for it counts against the
+                // timeout.
+                let _slot = self.slots.acquire().await.ok();
+                began = Some(self.clock.now());
+                adapter.invoke(request).await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ProviderError::new(
+                    ErrorClass::Timeout,
+                    "the curator's model did not answer in time",
+                ))
+            });
+            let latency = began.map_or_else(Default::default, |began| {
+                self.clock.now().saturating_duration_since(began)
+            });
+            let pricing = entry.deployment.pricing.clone();
+            // Its calls are the deployment's as an agent's are, and teach the
+            // host the same of its health; a refusal teaches it nothing.
+            let observed = match &answered {
+                Ok(_) => Some(Observed::Answered { latency }),
+                Err(error) if error.class.is_refusal() => None,
+                Err(error) => Some(Observed::Failed {
+                    class: error.class,
+                    retry_after_ms: error.retry_after_ms,
+                }),
+            };
+            if let Some(observed) = observed
+                && let Some(changed) = self.router.health().record(
+                    route.selected_deployment_id,
+                    observed,
+                    self.clock.now(),
+                )
+            {
+                crate::models::record_health(&self.writer, self.clock.now(), &changed, last)
+                    .map_err(failed)?;
+            }
+            let error = match answered {
+                Ok(result) => {
+                    let text: String = result
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            InferenceOutputItem::AssistantText { text } => Some(text.clone()),
+                            InferenceOutputItem::StructuredOutput { value } => {
+                                Some(value.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.close(
+                        origin,
+                        invocation_id,
+                        InvocationStatus::Completed,
+                        priced(result.usage, pricing.as_ref()),
+                        result.finish_reason,
+                        None,
+                        last,
+                    )
+                    .map_err(failed)?;
+                    return Ok(Answer { text, version });
+                }
+                // A refusal returned as an error is the model's answer, closing
+                // its invocation as one, and never retried. It decides nothing,
+                // so the proposal stays as it was.
+                Err(error) if error.class.is_refusal() => {
+                    self.close(
+                        origin,
+                        invocation_id,
+                        InvocationStatus::Completed,
+                        priced(
+                            error.usage.as_deref().copied().unwrap_or_default(),
+                            pricing.as_ref(),
+                        ),
+                        if error.class == ErrorClass::ContentPolicy {
+                            FinishReason::ContentFilter
+                        } else {
+                            FinishReason::Refusal
+                        },
+                        None,
+                        last,
+                    )
+                    .map_err(failed)?;
+                    return Err("the curator's model refused".to_owned());
+                }
+                Err(error) => error,
+            };
+            last = Some(
+                self.close(
+                    origin,
+                    invocation_id,
+                    InvocationStatus::Failed,
+                    priced(
+                        error.usage.as_deref().copied().unwrap_or_default(),
+                        pricing.as_ref(),
+                    ),
+                    FinishReason::Error,
+                    Some(RetryReason::from(error.class)),
+                    last,
+                )
+                .map_err(failed)?,
+            );
+
+            // Everything else is the attempt chain's, as an agent's failure is.
+            let failed_route = FailedRoute {
+                deployment_id: route.selected_deployment_id,
+                model_id: route.selected_model_id,
+                provider: entry.deployment.provider,
+            };
+            let (chain, last_error) = attempting.get_or_insert_with(|| (Chain::new(), String::new()));
+            // Its class alone: what the curator says of a failure becomes a
+            // curation's reason, which never quotes a provider's words.
+            *last_error = format!("{:?}", error.class);
+            match chain.after(
+                failed_route,
+                error.class,
+                error.retry_after_ms,
+                self.retry_timing,
+            ) {
+                Next::Retry { wait } => {
+                    // Dropping the call, as a cancelled pass does, ends the
+                    // wait with it.
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+                Next::Fallback => {}
+                Next::Stop(Stopped::Terminal) => {
+                    return Err(format!("the curator's model call failed: {last_error}"));
+                }
+                Next::Stop(Stopped::Spent) => {
+                    return Err(format!(
+                        "the curator's model call failed: {last_error}; the attempt chain made \
+                         its {} invocations",
+                        oath_inference::chain::MAX_ATTEMPTS
+                    ));
+                }
+            }
+            retrying = Some((
+                invocation_id,
+                RetryReason::from(error.class),
+                attempt_index + 1,
+            ));
+        }
+    }
+
+    /// Close an invocation, its usage priced and, for a failure, its class.
+    #[allow(clippy::too_many_arguments)]
+    fn close(
+        &self,
+        origin: &Origin,
+        invocation_id: InvocationId,
+        status: InvocationStatus,
+        usage: Usage,
+        finish_reason: FinishReason,
+        error_class: Option<RetryReason>,
+        caused_by: Option<EventId>,
+    ) -> RuntimeResult<EventId> {
         self.record(
             origin,
             StreamRef::inference(invocation_id),
@@ -564,7 +729,7 @@ impl ModelCurator {
                     structured_output_mechanism: None,
                 },
             ),
-            last,
+            caused_by,
             vec![StateMutation::CompleteInferenceInvocation {
                 invocation_id,
                 status,
@@ -574,8 +739,6 @@ impl ModelCurator {
                 error_class,
             }],
         )
-        .map_err(failed)?;
-        text.ok_or_else(|| "the curator's model call failed".to_owned())
     }
 
     /// End the lease the curator held for `workload` in `origin`'s session,

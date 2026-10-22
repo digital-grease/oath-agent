@@ -24,7 +24,7 @@
 //! that minimum only where policy permits a degraded fallback and a minimum is
 //! configured.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use oath_core::ids::{DeploymentId, ModelId};
@@ -106,6 +106,8 @@ pub struct Chain {
     retries: BTreeMap<DeploymentId, u32>,
     given_up: Vec<DeploymentId>,
     failed: Option<FailedRoute>,
+    /// Whether the next attempt tries the failed route again.
+    retrying: bool,
 }
 
 impl Chain {
@@ -131,6 +133,31 @@ impl Chain {
     #[must_use]
     pub const fn failed(&self) -> Option<FailedRoute> {
         self.failed
+    }
+
+    /// The steps the next attempt routes through, in order: the failed
+    /// route again where the chain retries it, then fallback steps, the fifth
+    /// only where [`steps`] admits it. A step that finds no route gives way to
+    /// the next.
+    #[must_use]
+    pub fn next_steps(&self, degraded_permitted: bool, has_minimum: bool) -> VecDeque<FallbackStep> {
+        let mut next: VecDeque<_> = steps(degraded_permitted, has_minimum).into();
+        if self.retrying {
+            next.push_front(FallbackStep::SameRoute);
+        }
+        next
+    }
+
+    /// What a decision at `step` is restricted to: the step, and the route
+    /// that failed last. Nothing before a failure.
+    #[must_use]
+    pub fn fallback(&self, step: FallbackStep) -> Option<crate::routing::Fallback> {
+        self.failed.map(|failed| crate::routing::Fallback {
+            step,
+            deployment_id: failed.deployment_id,
+            model_id: failed.model_id,
+            provider: failed.provider,
+        })
     }
 
     /// Give `deployment` up without another attempt: its retry could not be
@@ -176,11 +203,13 @@ impl Chain {
         if next == Next::Fallback && !self.given_up.contains(&route.deployment_id) {
             self.given_up.push(route.deployment_id);
         }
-        match next {
+        let next = match next {
             Next::Stop(_) => next,
             _ if self.attempts >= MAX_ATTEMPTS => Next::Stop(Stopped::Spent),
             _ => next,
-        }
+        };
+        self.retrying = matches!(next, Next::Retry { .. });
+        next
     }
 }
 
@@ -302,6 +331,33 @@ mod tests {
         assert_eq!(
             chain.after(route(), ErrorClass::Overloaded, None, timing),
             Next::Stop(Stopped::Spent)
+        );
+    }
+
+    // A retry routes to the failed route first, and a route given up is never a
+    // step of its own chain again.
+    #[test]
+    fn the_next_attempt_retries_the_failed_route_before_falling_back() {
+        let timing = RetryTiming::default();
+        let mut chain = Chain::new();
+        let failed = route();
+        assert!(chain.fallback(FallbackStep::SameRoute).is_none());
+        chain.after(failed, ErrorClass::Overloaded, None, timing);
+        assert_eq!(
+            chain.next_steps(false, false).front(),
+            Some(&FallbackStep::SameRoute)
+        );
+        assert_eq!(
+            chain
+                .fallback(FallbackStep::SameModelDeployment)
+                .map(|f| f.deployment_id),
+            Some(failed.deployment_id)
+        );
+        chain.after(failed, ErrorClass::Authentication, None, timing);
+        assert_eq!(
+            chain.next_steps(true, true),
+            VecDeque::from(steps(true, true)),
+            "given up, it is not tried again"
         );
     }
 
