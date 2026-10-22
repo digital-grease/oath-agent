@@ -425,27 +425,15 @@ fn a_deployment_no_longer_declared_is_kept_unavailable_and_the_shorthands_is_lef
     assert_eq!(back.status, DeploymentStatus::Available);
 }
 
-// A file that is refused refuses the host, saying which and why, and so does a
-// provider this build has no adapter for yet.
+// A file that is refused refuses the host, saying which and why.
 #[test]
-fn a_refused_file_or_a_provider_without_an_adapter_refuses_the_host() {
+fn a_refused_file_refuses_the_host() {
     let lab = Lab::new();
     lab.models("schema_version = 1\n[models.x]\nfamily = 1\n");
     let error = lab
         .try_runtime(ModelSource::Configured, Arc::new(Resolver::default()))
         .unwrap_err();
     assert!(error.to_string().contains("models.toml"), "{error}");
-
-    lab.models(
-        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
-         context_limit = 32000\noutput_limit = 4096\n\
-         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
-         provider_model = \"qwen3\"\nendpoint = \"http://127.0.0.1:8080/v1/chat/completions\"\n",
-    );
-    let error = lab
-        .try_runtime(ModelSource::Configured, Arc::new(Resolver::default()))
-        .unwrap_err();
-    assert!(error.to_string().contains("no adapter"), "{error}");
 }
 
 /// A loopback server at `path`, answering each request with the next of
@@ -2028,4 +2016,59 @@ async fn a_session_whose_first_provider_fails_finishes_on_the_second_from_the_sa
         last.fallback_step,
         Some(oath_core::inference::FallbackStep::CompatibleModel)
     );
+}
+
+/// A Chat Completions answer of `text`, with no usage reported.
+fn chat_answer(text: &str) -> serde_json::Value {
+    json!({
+        "id": "chatcmpl-cfg",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": text },
+            "finish_reason": "stop"
+        }]
+    })
+}
+
+// A compatible deployment on this machine, confined to this host's network and
+// naming no credential, is reached over plain HTTP, sends no key, and is
+// recorded where its address is.
+#[tokio::test]
+async fn a_compatible_deployment_on_this_hosts_network_answers_with_no_key() {
+    let lab = Lab::new();
+    let (url, seen) = loopback_server(
+        "/v1/chat/completions",
+        vec![(200, chat_answer("from the box"))],
+    )
+    .await;
+    lab.models(&format!(
+        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+         context_limit = 32000\noutput_limit = 2048\ntools = true\n\
+         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3:8b\"\nendpoint = \"{url}\"\nlocal_network = true\n"
+    ));
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the box"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = seen.lock().unwrap()[0].to_lowercase();
+    assert!(!sent.contains("authorization:"), "no key is sent");
+    assert!(sent.contains("qwen3:8b"));
+    let reader = lab.db.reader().unwrap();
+    let deployment = catalog::find_deployment(&reader, "box").unwrap().unwrap();
+    assert_eq!(deployment.provider, ProviderKind::OpenaiCompatible);
+    assert!(deployment.local_network);
+    assert!(
+        deployment
+            .policy_tags
+            .contains(&oath_core::inference::PolicyTag::Local)
+    );
+    // None reported, none taken as the provider's.
+    let invocation = lab.invocations().pop().unwrap();
+    assert!(!invocation.usage.provider_reported);
 }

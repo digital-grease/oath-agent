@@ -1831,10 +1831,16 @@ impl TurnRunner<'_> {
             // slots is held for the call and no longer: a turn waiting on
             // anything else holds none. How long it took is timed from the
             // slot's grant, so a wait for one is not counted against the
-            // deployment.
+            // deployment. A deployment with slots of its own is waited for
+            // first, so a busy local server holds none of the host's.
             let mut began = None;
+            let entry = self.router.registry().get(route.selected_deployment_id);
             let answered = tokio::select! {
                 answered = async {
+                    let _deployment_slot = match entry {
+                        Some(entry) => entry.slot().await,
+                        None => None,
+                    };
                     let _slot = self.model_slots.acquire().await.ok();
                     began = Some(self.clock.now());
                     adapter.invoke(request).await

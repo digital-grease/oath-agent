@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use oath_core::ids::{DeploymentId, ModelId};
 use oath_core::inference::{
-    CapabilityClaim, CostSource, DeploymentDescriptor, ModelConstraints, ModelDescriptor, Pricing,
-    ReasoningIntensity, Usage, capability,
+    CapabilityClaim, CostSource, DeploymentDescriptor, ModelConstraints, ModelDescriptor,
+    PolicyTag, Pricing, ReasoningIntensity, Usage, capability,
 };
 
 use crate::contract::ProviderAdapter;
@@ -127,7 +127,18 @@ pub struct RegisteredDeployment {
     /// that selects it. `None` for a deployment that needs no credential, such
     /// as the scripted model.
     pub credential_binding_id: Option<oath_core::ids::CredentialBindingId>,
+    /// The deployment's own slots, where it has any: as many calls as it
+    /// serves at once, beside the host's. Its declared `slots`, or one for a
+    /// deployment on this host's network, which is commonly one server serving
+    /// one call at a time; none for any other.
+    pub slots: Option<Arc<tokio::sync::Semaphore>>,
 }
+
+/// How many calls a deployment on this host's network serves at once when it
+/// declares no `slots`. **Provisional**, "a local one defaulting to one": a
+/// single local server answers one call at a time, and a second sent meanwhile
+/// only waits there, holding a host slot.
+pub const LOCAL_SLOTS: u32 = 1;
 
 impl RegisteredDeployment {
     /// A deployment with the default quality score.
@@ -142,13 +153,29 @@ impl RegisteredDeployment {
         deployment: DeploymentDescriptor,
         adapter: Arc<dyn ProviderAdapter>,
     ) -> Self {
+        let local = deployment
+            .policy_tags
+            .iter()
+            .any(|t| matches!(t, PolicyTag::Local | PolicyTag::Lan));
+        let slots = deployment
+            .slots
+            .or_else(|| local.then_some(LOCAL_SLOTS))
+            .map(|n| Arc::new(tokio::sync::Semaphore::new(n as usize)));
         Self {
             model,
             deployment,
             adapter,
             quality: 100,
             credential_binding_id: None,
+            slots,
         }
+    }
+
+    /// One of the deployment's own slots, waited for, where it has any; held
+    /// for one call and no longer.
+    pub async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = Arc::clone(self.slots.as_ref()?);
+        slots.acquire_owned().await.ok()
     }
 
     /// Record the credential binding this deployment's calls use.
@@ -285,6 +312,7 @@ impl ModelRegistry {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::scripted::ScriptedModel;
 
@@ -328,6 +356,44 @@ mod tests {
             Arc::new(ScriptedModel::new(Vec::new())),
         )
         .with_quality(quality)
+    }
+
+    // A deployment's own slots are what it declares, or one for one on this
+    // host's network, and none for any other; a call holds one, and the next
+    // waits for it.
+    #[tokio::test]
+    async fn a_local_deployment_serves_one_call_at_a_time_unless_it_declares_more() {
+        use oath_core::inference::PolicyTag;
+        let placed = |tags: Vec<PolicyTag>, slots: Option<u32>| {
+            let mut entry = deployment(100);
+            entry.deployment.policy_tags = tags;
+            entry.deployment.slots = slots;
+            RegisteredDeployment::new(entry.model, entry.deployment, entry.adapter)
+        };
+        let local = placed(vec![PolicyTag::Lan], None);
+        let declared = placed(vec![PolicyTag::Local], Some(3));
+        let cloud = placed(vec![PolicyTag::Cloud], None);
+        assert_eq!(local.slots.as_ref().map(|s| s.available_permits()), Some(1));
+        assert_eq!(
+            declared.slots.as_ref().map(|s| s.available_permits()),
+            Some(3)
+        );
+        assert!(cloud.slots.is_none() && cloud.slot().await.is_none());
+
+        let held = local.slot().await.expect("a slot");
+        let waiting = local.slot();
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err(),
+            "the second call waits"
+        );
+        drop(held);
+        assert!(
+            waiting.await.is_some(),
+            "and is served once the first is done"
+        );
     }
 
     fn claim(

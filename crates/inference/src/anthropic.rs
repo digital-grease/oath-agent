@@ -49,7 +49,7 @@ use crate::contract::{
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
-use crate::http::{HttpResponse, HttpTransport};
+use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{Rendered, bounded, split, tool_names, transport_error};
 
 /// The Messages API endpoint.
@@ -243,6 +243,7 @@ impl AnthropicAdapter {
                 headers,
                 body,
                 self.deployment.timeout,
+                Reach::Anywhere,
             )
             .await
             .map_err(transport_error)?;

@@ -24,7 +24,7 @@ use std::time::Duration;
 use oath_core::memory::EmbeddingSource;
 
 use crate::credential::{CredentialBinding, CredentialResolver};
-use crate::http::{HttpTransport, HyperTransport, TransportError};
+use crate::http::{HttpTransport, HyperTransport, Reach, TransportError};
 
 /// The longest one embedding call may take. **Provisional:** a few seconds is
 /// ample for a local model or a nearby endpoint; a recall waiting longer is
@@ -559,7 +559,7 @@ impl Embedder for EndpointEmbedder {
                     .build()
                     .map_err(|e| EmbedError::Source(e.to_string()))?;
                 runtime
-                    .block_on(transport.post(&url, headers, body, EMBED_TIMEOUT))
+                    .block_on(transport.post(&url, headers, body, EMBED_TIMEOUT, Reach::Anywhere))
                     .map_err(|e| match e {
                         TransportError::Timeout(t) => EmbedError::Timeout(t),
                         other => EmbedError::Source(other.to_string()),
@@ -656,6 +656,7 @@ mod tests {
             headers: Vec<(http::HeaderName, http::HeaderValue)>,
             body: Vec<u8>,
             _timeout: Duration,
+            _reach: Reach,
         ) -> Result<crate::http::HttpResponse, TransportError> {
             self.sent.lock().unwrap().push((
                 headers

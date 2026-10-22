@@ -1970,6 +1970,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "toml",
+ "tower-service",
  "tracing",
 ]
 

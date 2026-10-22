@@ -38,6 +38,7 @@ use oath_core::inference::{
 use oath_core::time::{Clock, Timestamp};
 use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
 use oath_inference::catalog::{ModelRegistry, RegisteredDeployment, constraints_of};
+use oath_inference::compatible::{CompatibleAdapter, CompatibleDeployment};
 use oath_inference::configuration::{
     self, Capabilities, Declarations, DeploymentDeclaration, MAX_MODELS_BYTES, ModelDeclaration,
 };
@@ -660,10 +661,14 @@ fn record_deployment(
         pricing,
         // Where it is reached, as its address says, beside what the
         // operator declared.
-        policy_tags: configuration::location(declared.provider, &declared.endpoint)
-            .into_iter()
-            .chain(declared.policy_tags.iter().copied())
-            .collect(),
+        policy_tags: configuration::location(
+            declared.provider,
+            &declared.endpoint,
+            declared.local_network,
+        )
+        .into_iter()
+        .chain(declared.policy_tags.iter().copied())
+        .collect(),
         workloads: declared.workloads.clone(),
         status: DeploymentStatus::Available,
         config_digest: planned.from_file.then(|| declared.digest.clone()),
@@ -879,6 +884,34 @@ fn adapter(
                     https()?,
                 )))
             }
+            ProviderKind::OpenaiCompatible => Ok(Arc::new(CompatibleAdapter::new(
+                CompatibleDeployment {
+                    model: deployment.provider_model.clone(),
+                    endpoint: deployment.endpoint.clone(),
+                    constraints,
+                    // A server that asks for none names none.
+                    binding: binding.map(|binding| CredentialBinding {
+                        id: binding.id,
+                        name: binding.name,
+                        kind: CredentialKind::ApiKey,
+                        provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
+                        sources: binding.storage_ref,
+                    }),
+                    timeout: planned
+                        .deployment
+                        .timeout
+                        .unwrap_or(oath_inference::compatible::DEFAULT_TIMEOUT),
+                    // Confined to this host's network where its operator said
+                    // so, and then only may it use plain HTTP.
+                    reach: if planned.deployment.local_network {
+                        oath_inference::http::Reach::ThisNetwork { plain_http: true }
+                    } else {
+                        oath_inference::http::Reach::Anywhere
+                    },
+                },
+                Arc::clone(resolver),
+                https()?,
+            ))),
             other => Err(RuntimeError::Configuration(format!(
                 "deployment `{}` is of {}, which this build has no adapter for yet",
                 deployment.name,

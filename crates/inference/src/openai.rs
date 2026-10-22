@@ -53,7 +53,7 @@ use crate::contract::{
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
-use crate::http::{HttpResponse, HttpTransport};
+use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{Rendered, bounded, split, tool_names, transport_error};
 
 /// The Responses API endpoint.
@@ -264,6 +264,7 @@ impl OpenaiAdapter {
                 headers,
                 body,
                 self.deployment.timeout,
+                Reach::Anywhere,
             )
             .await
             .map_err(transport_error)?;
@@ -282,7 +283,7 @@ impl OpenaiAdapter {
 /// **Provisional**, as the list of keywords: it is the documented one, kept
 /// narrow, since a schema wrongly taken as constrainable fails at the
 /// provider while one wrongly refused is only parsed instead.
-fn constrainable(schema: &Value) -> bool {
+pub(crate) fn constrainable(schema: &Value) -> bool {
     let root_is_object = schema.get("type").is_some_and(|t| t == "object");
     root_is_object && strict(schema)
 }

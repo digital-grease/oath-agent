@@ -49,13 +49,15 @@
 //!
 //! Probing, health tracking, quota, stickiness, and the fallback chain
 //! likewise arrive, and with them [`openai`], the second live adapter, speaking
-//! OpenAI's Responses API.
+//! OpenAI's Responses API, and [`compatible`], the third, for any server
+//! speaking the Chat Completions wire format and assuming nothing from its name.
 
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
 pub mod catalog;
 pub mod chain;
+pub mod compatible;
 pub mod configuration;
 pub mod contract;
 pub mod credential;

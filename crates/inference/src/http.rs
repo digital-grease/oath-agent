@@ -11,6 +11,17 @@
 //! host: the adapter's tests run against a local server there. Any other
 //! plain-HTTP URL is refused before a connection is attempted.
 //!
+//! # Or to this host's network, by a deployment's flag
+//!
+//! A request may instead be confined to this host's network
+//! ([`Reach::ThisNetwork`]): a loopback, private or link-local address, and
+//! nothing else, whatever its host's name resolves to, since the transport
+//! resolves it through a resolver that keeps only such addresses and connects
+//! to nothing it did not keep. Only so confined may plain HTTP go beyond
+//! loopback, and only where the deployment's operator set `local_network`. A
+//! host named by its address is checked before connecting, since no resolver is
+//! asked.
+//!
 //! # Bounded
 //!
 //! The response body is read up to [`MAX_RESPONSE_BYTES`], and the whole
@@ -31,6 +42,20 @@ use hyper::body::Bytes;
 /// far beyond that and still small enough that a hostile endpoint cannot use
 /// the body to exhaust the host.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Where a request may connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Anywhere over HTTPS, and plain HTTP only to a loopback address.
+    Anywhere,
+    /// Only to an address on this host's network: loopback, private or
+    /// link-local.
+    ThisNetwork {
+        /// Whether plain HTTP is permitted to such an address, beyond
+        /// loopback: the deployment's `local_network` flag.
+        plain_http: bool,
+    },
+}
 
 /// What came back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,26 +100,127 @@ pub enum TransportError {
 /// local server without a certificate.
 #[async_trait]
 pub trait HttpTransport: Send + Sync + std::fmt::Debug {
-    /// POST `body` to `url` with `headers`, within `timeout`.
+    /// POST `body` to `url` with `headers`, within `timeout`, connecting
+    /// only where `reach` permits.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError`] when no complete response arrived.
+    /// Returns [`TransportError`] when no complete response arrived, and
+    /// [`TransportError::Refused`] when `reach` does not permit `url`.
     async fn post(
         &self,
         url: &str,
         headers: Vec<(HeaderName, HeaderValue)>,
         body: Vec<u8>,
         timeout: Duration,
+        reach: Reach,
     ) -> Result<HttpResponse, TransportError>;
 }
 
-type Connector = hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
+type Connector<R> =
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector<R>>;
+
+type Client<R> = hyper_util::client::legacy::Client<Connector<R>, Full<Bytes>>;
 
 /// The real transport.
 #[derive(Debug, Clone)]
 pub struct HyperTransport {
-    client: hyper_util::client::legacy::Client<Connector, Full<Bytes>>,
+    client: Client<GaiResolver>,
+    /// The same, its every name resolved only to addresses on this host's
+    /// network ([`Reach::ThisNetwork`]).
+    this_network: Client<ThisNetworkResolver>,
+}
+
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
+
+/// Why a name was not resolved for a request confined to this host's
+/// network: it has no address there.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} resolves to no address on this host's network")]
+struct OutsideThisNetwork(String);
+
+/// A resolver that keeps, of what the system resolver answers, only the
+/// addresses on this host's network, and refuses a name with none.
+#[derive(Debug, Clone)]
+struct ThisNetworkResolver(GaiResolver);
+
+impl tower_service::Service<Name> for ThisNetworkResolver {
+    type Response = std::vec::IntoIter<std::net::SocketAddr>;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let resolving = self.0.call(name.clone());
+        Box::pin(async move {
+            keep_this_network(name.as_str(), resolving.await?)
+                .map(Vec::into_iter)
+                .map_err(|outside| Box::new(outside) as Self::Error)
+        })
+    }
+}
+
+/// Of `addrs`, what `name` resolved to, those on this host's network; none
+/// is a refusal.
+fn keep_this_network(
+    name: &str,
+    addrs: impl Iterator<Item = std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, OutsideThisNetwork> {
+    let kept: Vec<_> = addrs.filter(|addr| on_this_network(addr.ip())).collect();
+    if kept.is_empty() {
+        return Err(OutsideThisNetwork(name.to_owned()));
+    }
+    Ok(kept)
+}
+
+/// Whether `ip` is on this host's network: loopback, private or link-local
+/// (`LOCAL` and `LAN`).
+#[must_use]
+pub fn on_this_network(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| on_this_network(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// A client over `resolver`, trusting the operating system's certificate
+/// store.
+fn client<R>(resolver: R) -> Result<Client<R>, TransportError>
+where
+    Connector<R>: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(resolver);
+    // The TLS layer above decides the scheme; this one only connects.
+    http.enforce_http(false);
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
+        .map_err(|e| TransportError::Refused(format!("no certificate store: {e}")))?
+        // Plain HTTP is admitted by the connector so that a loopback test
+        // server, or a flagged deployment on this host's network, works;
+        // `post` refuses it everywhere else.
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
+    Ok(
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build(connector),
+    )
 }
 
 impl HyperTransport {
@@ -106,19 +232,10 @@ impl HyperTransport {
     /// read, because a TLS client with no roots would trust nothing, or the
     /// wrong thing.
     pub fn new() -> Result<Self, TransportError> {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
-            .map_err(|e| TransportError::Refused(format!("no certificate store: {e}")))?
-            // Plain HTTP is admitted by the connector so that a loopback test
-            // server works; `post` refuses it for every other host.
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-        let client =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(connector);
-        Ok(Self { client })
+        Ok(Self {
+            client: client(GaiResolver::new())?,
+            this_network: client(ThisNetworkResolver(GaiResolver::new()))?,
+        })
     }
 }
 
@@ -144,6 +261,52 @@ pub fn check_url(url: &str) -> Result<hyper::Uri, TransportError> {
     }
 }
 
+/// Refuse a URL that `reach` does not permit: as [`check_url`] for
+/// [`Reach::Anywhere`]; for [`Reach::ThisNetwork`], HTTPS or, where the
+/// flag permits it, plain HTTP, to a host whose address, where the URL names
+/// one, is on this host's network. A name is resolved at connection, to such
+/// addresses only.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Refused`] for what `reach` does not permit.
+pub fn check_reach(url: &str, reach: Reach) -> Result<hyper::Uri, TransportError> {
+    let Reach::ThisNetwork { plain_http } = reach else {
+        return check_url(url);
+    };
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| TransportError::Refused(format!("not a URL: {e}")))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| TransportError::Refused("the URL names no host".to_owned()))?;
+    match uri.scheme_str() {
+        Some("https") => {}
+        Some("http") if plain_http || is_loopback(host) => {}
+        Some("http") => {
+            return Err(TransportError::Refused(
+                "plain HTTP is allowed only to a loopback address, or to this host's network \
+                 where the deployment's local_network flag permits it"
+                    .to_owned(),
+            ));
+        }
+        _ => {
+            return Err(TransportError::Refused(
+                "only HTTPS is supported".to_owned(),
+            ));
+        }
+    }
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>()
+        && !on_this_network(ip)
+    {
+        return Err(TransportError::Refused(format!(
+            "{ip} is not on this host's network"
+        )));
+    }
+    Ok(uri)
+}
+
 fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
@@ -160,8 +323,9 @@ impl HttpTransport for HyperTransport {
         headers: Vec<(HeaderName, HeaderValue)>,
         body: Vec<u8>,
         timeout: Duration,
+        reach: Reach,
     ) -> Result<HttpResponse, TransportError> {
-        let uri = check_url(url)?;
+        let uri = check_reach(url, reach)?;
         let mut request = hyper::Request::post(uri);
         for (name, value) in headers {
             request = request.header(name, value);
@@ -171,11 +335,11 @@ impl HttpTransport for HyperTransport {
             .map_err(|e| TransportError::Refused(e.to_string()))?;
 
         let exchange = async {
-            let response = self
-                .client
-                .request(request)
-                .await
-                .map_err(|e| TransportError::Connect(e.to_string()))?;
+            let sent = match reach {
+                Reach::Anywhere => self.client.request(request).await,
+                Reach::ThisNetwork { .. } => self.this_network.request(request).await,
+            };
+            let response = sent.map_err(|e| connect_error(&e))?;
             let status = response.status().as_u16();
             let headers = response
                 .headers()
@@ -202,6 +366,20 @@ impl HttpTransport for HyperTransport {
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
     }
+}
+
+/// A connection's failure, refused where the resolver found the name had no
+/// address on this host's network: a configuration that cannot be met, not
+/// an outage to retry.
+fn connect_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if let Some(outside) = current.downcast_ref::<OutsideThisNetwork>() {
+            return TransportError::Refused(outside.to_string());
+        }
+        source = current.source();
+    }
+    TransportError::Connect(error.to_string())
 }
 
 /// The most redirects a download follows. **Provisional:** a model host
@@ -373,6 +551,99 @@ mod tests {
                 "{remote}"
             );
         }
+    }
+
+    // Confined to this host's network, plain HTTP goes beyond loopback only by
+    // the deployment's flag, and an address off the network is refused before
+    // connecting.
+    #[test]
+    fn this_network_admits_its_own_addresses_and_plain_http_only_by_the_flag() {
+        let flagged = Reach::ThisNetwork { plain_http: true };
+        let unflagged = Reach::ThisNetwork { plain_http: false };
+        for url in [
+            "http://192.168.1.20:8000/v1/chat/completions",
+            "http://10.0.0.5/v1",
+            "http://[fd00::5]:8000/v1",
+            "http://gpu-box.lan:8000/v1",
+            "https://192.168.1.20/v1",
+            "http://127.0.0.1:8080/v1",
+        ] {
+            assert!(check_reach(url, flagged).is_ok(), "{url}");
+        }
+        assert!(check_reach("http://192.168.1.20:8000/v1", unflagged).is_err());
+        assert!(check_reach("https://192.168.1.20:8000/v1", unflagged).is_ok());
+        assert!(check_reach("http://127.0.0.1:8000/v1", unflagged).is_ok());
+        for off in [
+            "http://8.8.8.8/v1",
+            "https://8.8.8.8/v1",
+            "https://[2001:db8::1]/v1",
+        ] {
+            assert!(
+                matches!(check_reach(off, flagged), Err(TransportError::Refused(_))),
+                "{off}"
+            );
+        }
+        assert!(check_reach("http://10.0.0.5/v1", Reach::Anywhere).is_err());
+    }
+
+    #[test]
+    fn this_hosts_network_is_loopback_private_and_link_local() {
+        for on in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.9",
+            "169.254.1.1",
+            "::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(on_this_network(on.parse().unwrap()), "{on}");
+        }
+        for off in ["8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!on_this_network(off.parse().unwrap()), "{off}");
+        }
+    }
+
+    // A name is confined at connection, by the resolver: of what it resolves
+    // to, only addresses on this host's network are kept, and a name with none
+    // is refused, a configuration to fix rather than an outage to retry.
+    #[test]
+    fn a_name_resolved_off_this_network_is_refused_not_connected_to() {
+        let addr = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        assert_eq!(
+            keep_this_network(
+                "mixed.example",
+                [addr("8.8.8.8:80"), addr("192.168.1.5:80")].into_iter()
+            )
+            .unwrap(),
+            [addr("192.168.1.5:80")],
+            "only the address on this network is connected to"
+        );
+        let outside =
+            keep_this_network("public.example", [addr("8.8.8.8:80")].into_iter()).unwrap_err();
+        #[derive(Debug, thiserror::Error)]
+        #[error("connecting failed")]
+        struct Wrapping(#[source] OutsideThisNetwork);
+        assert!(matches!(
+            connect_error(&Wrapping(outside)),
+            TransportError::Refused(message) if message.contains("public.example")
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_network_resolver_keeps_localhosts_loopback_addresses() {
+        use tower_service::Service as _;
+        let local = ThisNetworkResolver(GaiResolver::new())
+            .call("localhost".parse::<Name>().unwrap())
+            .await
+            .expect("localhost resolves to loopback")
+            .collect::<Vec<_>>();
+        assert!(
+            !local.is_empty() && local.iter().all(|a| a.ip().is_loopback()),
+            "{local:?}"
+        );
     }
 
     #[test]

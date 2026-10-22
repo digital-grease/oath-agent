@@ -111,6 +111,10 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
+# hyper-util's resolver seam, through which the transport keeps a deployment
+# confined to this host's network to the addresses it resolves to there. Already
+# in the tree through hyper-util.
+tower-service = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # The local embedding source: a pinned sentence-embedding model run on the CPU

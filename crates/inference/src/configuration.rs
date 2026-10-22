@@ -642,10 +642,12 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
 /// Where a deployment at `endpoint` is reached, as far as its address says
 /// before any connection: `LOCAL` for a loopback address or `localhost`,
 /// `LAN` for a private or link-local address, and `CLOUD` for anything
-/// else, a name included, until a connection resolves it. The scripted model is
-/// reached nowhere.
+/// else, a name included, until a connection resolves it. A deployment its
+/// operator confined to this host's network with `local_network` is `LAN`
+/// wherever it is not `LOCAL`, since the transport connects it nowhere else.
+/// The scripted model is reached nowhere.
 #[must_use]
-pub fn location(provider: ProviderKind, endpoint: &str) -> Option<PolicyTag> {
+pub fn location(provider: ProviderKind, endpoint: &str, local_network: bool) -> Option<PolicyTag> {
     if provider == ProviderKind::Scripted {
         return None;
     }
@@ -659,6 +661,7 @@ pub fn location(provider: ProviderKind, endpoint: &str) -> Option<PolicyTag> {
     }
     Some(match host.parse::<std::net::IpAddr>() {
         Ok(ip) if ip.is_loopback() => PolicyTag::Local,
+        _ if local_network => PolicyTag::Lan,
         Ok(std::net::IpAddr::V4(v4)) if v4.is_private() || v4.is_link_local() => PolicyTag::Lan,
         Ok(std::net::IpAddr::V6(v6))
             if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 =>
@@ -759,7 +762,7 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
             (None, ProviderKind::Openai) => crate::openai::DEFAULT_ENDPOINT.to_owned(),
             (None, _) => return entry.fail("`endpoint` is required"),
         };
-        check_endpoint(&entry, &endpoint, local_network)?;
+        check_endpoint(&entry, &endpoint, provider, local_network)?;
         if credential.is_none() && provider != ProviderKind::OpenaiCompatible {
             return entry.fail(format!(
                 "a deployment of {} names its `credential`",
@@ -809,19 +812,35 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
 }
 
 /// HTTPS anywhere, or plain HTTP to a loopback address, as the transport
-/// has it. Plain HTTP to a private address is flag, which arrives with the
-/// compatible adapter.
-fn check_endpoint(entry: &Entry<'_>, endpoint: &str, local_network: bool) -> Result<()> {
-    if local_network {
+/// has it; or, `local_network`, which only a compatible deployment takes, HTTPS
+/// or plain HTTP to this host's network, an address named off it refused here
+/// and a name confined to it at connection.
+fn check_endpoint(
+    entry: &Entry<'_>,
+    endpoint: &str,
+    provider: ProviderKind,
+    local_network: bool,
+) -> Result<()> {
+    if local_network && provider != ProviderKind::OpenaiCompatible {
         return entry.fail(
-            "`local_network` arrives with the compatible adapter, and this build does not \
-             take it",
+            "only a deployment of openai_compatible, a server on this host's network, takes \
+             `local_network`",
         );
     }
-    match crate::http::check_url(endpoint) {
+    let reach = if local_network {
+        crate::http::Reach::ThisNetwork { plain_http: true }
+    } else {
+        crate::http::Reach::Anywhere
+    };
+    match crate::http::check_reach(endpoint, reach) {
         Ok(uri) if uri.host().is_some() => Ok(()),
         Ok(_) => entry.fail("`endpoint` names a host"),
-        Err(_) => entry.fail("`endpoint` is an HTTPS URL, or plain HTTP to a loopback address"),
+        Err(_) if local_network => entry
+            .fail("`endpoint` with `local_network` is an HTTP or HTTPS URL on this host's network"),
+        Err(_) => entry.fail(
+            "`endpoint` is an HTTPS URL, or plain HTTP to a loopback address, or to this \
+             host's network with `local_network`",
+        ),
     }
 }
 
@@ -1127,11 +1146,23 @@ script = "/tmp/turns.json"
             let text = with("", &format!("endpoint = \"{endpoint}\"\n"));
             assert_eq!(read(&text).is_ok(), ok, "{endpoint}");
         }
+        // The flag is a compatible deployment's, on this host's network.
         let lan = with(
             "",
             "endpoint = \"http://192.168.1.20:8000/v1\"\nlocal_network = true\n",
         );
-        assert!(read(&lan).is_err());
+        assert!(read(&lan).is_err(), "not on a deployment of anthropic");
+        let compatible = |endpoint: &str| {
+            format!(
+                "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+                 context_limit = 32000\noutput_limit = 4096\n[deployments.box]\nmodel = \"qwen\"\n\
+                 provider = \"openai_compatible\"\nprovider_model = \"qwen3\"\n\
+                 endpoint = \"{endpoint}\"\nlocal_network = true\n"
+            )
+        };
+        assert!(read(&compatible("http://192.168.1.20:8000/v1")).is_ok());
+        assert!(read(&compatible("http://gpu.home.arpa:8000/v1")).is_ok());
+        assert!(read(&compatible("http://8.8.8.8:8000/v1")).is_err());
     }
 
     // Where a deployment is reached is derived, never declared.
@@ -1276,7 +1307,7 @@ credential = "work"
     // taken as the cloud until one resolves it.
     #[test]
     fn a_deployments_place_is_read_from_its_address() {
-        let at = |endpoint: &str| location(ProviderKind::OpenaiCompatible, endpoint);
+        let at = |endpoint: &str| location(ProviderKind::OpenaiCompatible, endpoint, false);
         assert_eq!(at("http://127.0.0.1:8080/v1"), Some(PolicyTag::Local));
         assert_eq!(at("http://localhost:8080/v1"), Some(PolicyTag::Local));
         assert_eq!(at("http://[::1]:8080/v1"), Some(PolicyTag::Local));
@@ -1285,7 +1316,15 @@ credential = "work"
         assert_eq!(at("https://[fd00::5]/v1"), Some(PolicyTag::Lan));
         assert_eq!(at("https://gpu.home.arpa/v1"), Some(PolicyTag::Cloud));
         assert_eq!(at("https://8.8.8.8/v1"), Some(PolicyTag::Cloud));
-        assert_eq!(location(ProviderKind::Scripted, "in-process"), None);
+        assert_eq!(location(ProviderKind::Scripted, "in-process", false), None);
+        // Confined to this host's network, a name is `LAN`.
+        let flagged = |endpoint: &str| location(ProviderKind::OpenaiCompatible, endpoint, true);
+        assert_eq!(
+            flagged("http://gpu.home.arpa:8000/v1"),
+            Some(PolicyTag::Lan)
+        );
+        assert_eq!(flagged("http://192.168.1.20:8000/v1"), Some(PolicyTag::Lan));
+        assert_eq!(flagged("http://127.0.0.1:8000/v1"), Some(PolicyTag::Local));
     }
 
     #[test]

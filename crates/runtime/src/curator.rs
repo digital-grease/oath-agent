@@ -567,8 +567,9 @@ impl ModelCurator {
             let mut began = None;
             let answered = tokio::time::timeout(CURATOR_TIMEOUT, async {
                 // A host workload's call takes one of the host's model slots,
-                // as an agent's does; the wait for it counts against the
-                // timeout.
+                // and one of its deployment's where it has any, as an agent's
+                // does; the waits count against the timeout.
+                let _deployment_slot = entry.slot().await;
                 let _slot = self.slots.acquire().await.ok();
                 began = Some(self.clock.now());
                 adapter.invoke(request).await
