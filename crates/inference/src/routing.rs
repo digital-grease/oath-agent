@@ -12,10 +12,13 @@
 //!
 //! ```text
 //! hard filter          eliminate candidates that cannot satisfy the request:
-//!      ↓               what it serves, what it can do, its lifecycle, a
-//!      ↓               price a cost ceiling needs, policy, a person's pin
+//!      ↓               the fallback step's, what it serves, what it can do,
+//!      ↓               its lifecycle, a price a cost ceiling needs, policy,
+//!      ↓               a person's pin, and its health: a cooldown, an open
+//!      ↓               circuit, a rejected credential
 //! score                its model's configured quality for the workload,
-//!      ↓               discounted by its expected cost as configured
+//!      ↓               discounted by its expected cost as configured and
+//!      ↓               while it is degraded
 //! local first          a local candidate within the configured margin wins
 //!      ↓
 //! deterministic tie    configuration order
@@ -29,11 +32,10 @@
 //!
 //! # What is not here yet
 //!
-//! The design builds this in units. Health, the fallback chain and latency arrive
-//! with the units after the lease; quota has no milestone yet.
-//! [`Router::reconsider`] exists because needs it — a compilation that cannot fit
-//! must be able to send the loop back to routing — and it is a re-filter rather
-//! than a fallback chain.
+//! The design builds this in units. Latency arrives with the unit after health
+//! and the fallback chain; quota has no milestone yet. [`Router::reconsider`]
+//! exists because needs it — a compilation that cannot fit must be able to send
+//! the loop back to routing — and it is a re-filter rather than a fallback chain.
 
 use oath_core::context::ContextDemand;
 use oath_core::ids::{DeploymentId, RouteDecisionId};
@@ -44,7 +46,13 @@ use oath_core::inference::{
 use oath_core::session::{RoutePin, RoutePinKind};
 use oath_core::time::Timestamp;
 
+use std::sync::Arc;
+
+use oath_core::ids::ModelId;
+use oath_core::inference::{FallbackStep, HealthState};
+
 use crate::catalog::{ModelRegistry, RegisteredDeployment};
+use crate::health::{Admission, Health, severity};
 
 /// Why no route could be selected.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -99,6 +107,9 @@ pub struct RoutingPermissions {
     /// Whether a compatible server's may be
     /// (`inference.provider.openai_compatible`).
     pub openai_compatible: bool,
+    /// Whether a fallback may reach a model below the workload's minimum
+    /// quality (`inference.routing.degraded_fallback`).
+    pub degraded_fallback: bool,
 }
 
 impl RoutingPermissions {
@@ -110,16 +121,18 @@ impl RoutingPermissions {
         anthropic: false,
         openai: false,
         openai_compatible: false,
+        degraded_fallback: false,
     };
 
     /// What policy answers when no rule speaks: every provider and the
-    /// cloud, and no fallback parsing.
+    /// cloud, and neither fallback parsing nor a degraded fallback.
     pub const SILENCE: Self = Self {
         structured_output_fallback: false,
         cloud: true,
         anthropic: true,
         openai: true,
         openai_compatible: true,
+        degraded_fallback: false,
     };
 
     /// Whether `provider`'s deployments may be routed to. The scripted model
@@ -224,7 +237,30 @@ pub struct RouteRequest<'a> {
     /// The lease that holds this workload's route for its holder, if one
     /// does: its route is kept unless a reason ends it.
     pub lease: Option<&'a RouteLease>,
+    /// The fallback step a failed attempt asks for, if one failed.
+    pub fallback: Option<Fallback>,
 }
+
+/// What a decision after a failure is restricted: the step, and the route that
+/// failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fallback {
+    /// The step.
+    pub step: FallbackStep,
+    /// The deployment that failed.
+    pub deployment_id: DeploymentId,
+    /// Its model.
+    pub model_id: ModelId,
+    /// Its provider.
+    pub provider: ProviderKind,
+}
+
+/// How much of its score a degraded deployment keeps, in percent.
+///
+/// **Provisional** (deployment score): a deployment a quarter of whose recent
+/// calls failed loses a quarter of its score, so an equal healthy one is
+/// preferred and a much better degraded one still wins.
+pub const DEGRADED_KEEPS: u64 = 75;
 
 /// A route chosen, and what it means for the lease the request held.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,6 +305,7 @@ impl<'a> RouteRequest<'a> {
             cost_ceiling: false,
             already_tried: &[],
             lease: None,
+            fallback: None,
         }
     }
 }
@@ -290,6 +327,7 @@ pub fn output_mechanism(
 #[derive(Debug)]
 pub struct Router {
     registry: ModelRegistry,
+    health: Arc<Health>,
 }
 
 /// Why a candidate was excluded, and whether policy did it.
@@ -300,6 +338,8 @@ enum Excluded {
     Forbidden(String),
     /// The session's pin keeps routing elsewhere.
     Pinned(String),
+    /// Its health keeps it from being routed to now.
+    Unhealthy(String),
 }
 
 /// A candidate the hard filter admitted.
@@ -309,6 +349,7 @@ struct Viable<'r> {
     order: usize,
     quality: u32,
     cost: Option<u64>,
+    health: HealthState,
 }
 
 /// Scores are a model's quality in thousandths, so a discount of a whole
@@ -318,8 +359,25 @@ const SCORE_SCALE: u64 = 1_000;
 impl Router {
     /// A router over `registry`.
     #[must_use]
-    pub const fn new(registry: ModelRegistry) -> Self {
-        Self { registry }
+    pub fn new(registry: ModelRegistry) -> Self {
+        Self {
+            registry,
+            health: Arc::new(Health::new()),
+        }
+    }
+
+    /// The same router, reading `health`, which a host shares among every
+    /// router it runs.
+    #[must_use]
+    pub fn with_health(mut self, health: Arc<Health>) -> Self {
+        self.health = health;
+        self
+    }
+
+    /// What this host has observed of its deployments.
+    #[must_use]
+    pub fn health(&self) -> &Arc<Health> {
+        &self.health
     }
 
     /// The deployments it may choose from.
@@ -392,11 +450,29 @@ impl Router {
         // Why the held lease's route cannot be kept, once that is known.
         let held = request.lease.map(|lease| lease.deployment_id);
         let mut held_ends: Option<LeaseEndReason> = None;
+        // Open circuits whose one trial this decision claimed; all but the
+        // winner's are given back.
+        let mut trials: Vec<DeploymentId> = Vec::new();
+        let minimum = self.registry.minimum_quality(intent.workload_class);
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
-            match exclusion(entry, &constraints, request) {
-                Some(excluded) => {
+            // Health is asked last, so a trial is claimed only by a
+            // candidate everything else admits.
+            let judged = exclusion(entry, &constraints, request, minimum).map_or_else(
+                || match self.health.admit(entry.id(), now) {
+                    Admission::Admitted(state) => {
+                        if state == HealthState::OpenCircuit {
+                            trials.push(entry.id());
+                        }
+                        Ok(state)
+                    }
+                    Admission::Refused(reason) => Err(Excluded::Unhealthy(reason)),
+                },
+                Err,
+            );
+            match judged {
+                Err(excluded) => {
                     let (reason, ends) = match excluded {
                         Excluded::Unfit(reason) => (reason, LeaseEndReason::RequirementsChanged),
                         // A policy setting is among the hard requirements a
@@ -409,6 +485,16 @@ impl Router {
                         Excluded::Pinned(reason) => {
                             forbidden = true;
                             (reason, LeaseEndReason::Pin)
+                        }
+                        // A rejected credential failed its route; anything
+                        // else is its health.
+                        Excluded::Unhealthy(reason) => {
+                            let ends = if reason.starts_with("CREDENTIAL_FAILED") {
+                                LeaseEndReason::RouteFailed
+                            } else {
+                                LeaseEndReason::Health
+                            };
+                            (reason, ends)
                         }
                     };
                     if held == Some(entry.id()) {
@@ -426,13 +512,14 @@ impl Router {
                         reason,
                     });
                 }
-                None => viable.push(Viable {
+                Ok(health) => viable.push(Viable {
                     entry,
                     effort: effective_reasoning(&constraints, intent)
                         .expect("the hard filter admitted a supported level"),
                     order,
                     quality: quality(entry, intent),
                     cost: expected_cost(entry, request.demand),
+                    health,
                 }),
             }
         }
@@ -463,6 +550,9 @@ impl Router {
         }
 
         if viable.is_empty() {
+            for trial in trials {
+                self.health.release_trial(trial);
+            }
             return Err(if forbidden {
                 RoutingError::PolicyBlocked { exclusions }
             } else {
@@ -520,6 +610,12 @@ impl Router {
                     .position(|v| v.entry.id() == lease.deployment_id)
                 {
                     None => LeaseVerdict::Ended(LeaseEndReason::RequirementsChanged),
+                    // Its deployment now worse than it began.
+                    Some(at)
+                        if severity(viable[at].health) > severity(self.health.began(lease.id)) =>
+                    {
+                        LeaseVerdict::Ended(LeaseEndReason::Health)
+                    }
                     Some(at) if viable[at].entry.id() == winner.entry.id() => LeaseVerdict::Held,
                     Some(at) => {
                         let held_score = scores[at];
@@ -536,6 +632,12 @@ impl Router {
                 },
             },
         };
+
+        for trial in trials {
+            if trial != winner.entry.id() {
+                self.health.release_trial(trial);
+            }
+        }
 
         Ok(Routed {
             decision: RouteDecision {
@@ -554,7 +656,7 @@ impl Router {
                 },
                 policy_version: self.policy_version(request),
                 created_at: now,
-                fallback_step: None,
+                fallback_step: request.fallback.map(|fallback| fallback.step),
             },
             lease,
         })
@@ -562,7 +664,9 @@ impl Router {
 
     /// The digest of everything a decision read: the catalog and the
     /// preferences configuration declared, what policy permitted, the pin,
-    /// and whether a ceiling applied.
+    /// whether a ceiling applied, the lease and the fallback step. Health is an
+    /// observation, not policy, and its part in a decision is in its exclusions
+    /// and scores.
     fn policy_version(&self, request: &RouteRequest<'_>) -> String {
         let p = request.permissions;
         let preferences = self.registry.preferences();
@@ -572,10 +676,19 @@ impl Router {
         let lease = request
             .lease
             .map_or_else(String::new, |lease| lease.deployment_id.to_string());
+        let step = request.fallback.map_or_else(String::new, |f| {
+            format!("{:?}:{}:{}", f.step, f.deployment_id, f.model_id)
+        });
+        let minimum = self
+            .registry
+            .minimum_quality(request.intent.workload_class)
+            .map_or_else(String::new, |m| m.to_string());
         let read = format!(
             "catalog={}\ncost_weight={}\nlocal_first_margin={}\nfallback={}\ncloud={}\n\
              anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}\n\
-             lease={lease}\nbetter_route_margin={BETTER_ROUTE_MARGIN}",
+             lease={lease}\nbetter_route_margin={BETTER_ROUTE_MARGIN}\n\
+             degraded_fallback={}\nminimum_quality={minimum}\nstep={step}\n\
+             degraded_keeps={DEGRADED_KEEPS}",
             self.registry.digest(),
             preferences.cost_weight,
             preferences.local_first_margin,
@@ -585,6 +698,7 @@ impl Router {
             p.openai,
             p.openai_compatible,
             request.cost_ceiling,
+            p.degraded_fallback,
         );
         format!("blake3:{}", blake3::hash(read.as_bytes()).to_hex())
     }
@@ -597,12 +711,18 @@ fn exclusion(
     entry: &RegisteredDeployment,
     constraints: &ModelConstraints,
     request: &RouteRequest<'_>,
+    minimum: Option<u32>,
 ) -> Option<Excluded> {
     let intent = request.intent;
     if request.already_tried.contains(&entry.id()) {
         return Some(Excluded::Unfit(
-            "already attempted for this invocation".to_owned(),
+            "already attempted for this invocation, and given up".to_owned(),
         ));
+    }
+    if let Some(fallback) = request.fallback
+        && let Some(excluded) = outside_step(entry, intent, fallback, minimum, request.permissions)
+    {
+        return Some(excluded);
     }
     // A deployment serves only what its configuration names, and a memory
     // workload only where it is named, since naming it is consent to send
@@ -681,6 +801,53 @@ fn exclusion(
     None
 }
 
+/// Why `entry` is outside `fallback`'s step, if it is: the same route again,
+/// then its model on another deployment of its provider, then through another
+/// provider, then any model at or above the workload's minimum quality, and
+/// below it only where policy permits.
+fn outside_step(
+    entry: &RegisteredDeployment,
+    intent: &InferenceIntent,
+    fallback: Fallback,
+    minimum: Option<u32>,
+    permissions: RoutingPermissions,
+) -> Option<Excluded> {
+    let same_model = entry.model_id() == fallback.model_id;
+    let same_provider = entry.deployment.provider == fallback.provider;
+    if fallback.step != FallbackStep::SameRoute && entry.id() == fallback.deployment_id {
+        return Some(Excluded::Unfit(
+            "it is the route that failed, which the fallback has moved past".to_owned(),
+        ));
+    }
+    let outside = match fallback.step {
+        FallbackStep::SameRoute => (entry.id() != fallback.deployment_id)
+            .then_some("the fallback retries the route that failed"),
+        FallbackStep::SameModelDeployment => (!same_model || !same_provider).then_some(
+            "the fallback's step is the failed route's model on another deployment of its \
+             provider",
+        ),
+        FallbackStep::SameModelProvider => (!same_model || same_provider)
+            .then_some("the fallback's step is the failed route's model through another provider"),
+        FallbackStep::CompatibleModel => minimum
+            .is_some_and(|m| quality(entry, intent) < m)
+            .then_some(
+                "below the workload's minimum quality, which only a permitted degraded \
+                 fallback reaches",
+            ),
+        FallbackStep::DegradedModel => {
+            if !permissions.degraded_fallback {
+                return Some(Excluded::Forbidden(
+                    "the policy setting inference.routing.degraded_fallback does not permit \
+                     a model below the workload's minimum quality"
+                        .to_owned(),
+                ));
+            }
+            None
+        }
+    };
+    outside.map(|reason| Excluded::Unfit(reason.to_owned()))
+}
+
 /// Whether `entry` is reached at a loopback or a private address. A
 /// deployment whose place is not known is not local.
 fn is_local(entry: &RegisteredDeployment) -> bool {
@@ -741,7 +908,14 @@ fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
                 }
             };
             let kept = 100 * SCORE_SCALE - weight * relative;
-            u64::from(v.quality) * kept / 100
+            let score = u64::from(v.quality) * kept / 100;
+            // Deployment score: a degraded deployment loses part of its score,
+            // and an unknown one routes as healthy does.
+            if v.health == HealthState::Degraded {
+                score * DEGRADED_KEEPS / 100
+            } else {
+                score
+            }
         })
         .collect()
 }
@@ -1947,5 +2121,297 @@ mod tests {
         );
         assert_eq!(routed.lease, LeaseVerdict::Held);
         assert_eq!(routed.decision.selected_deployment_id, lease.deployment_id);
+    }
+
+    /// `of`'s model on a deployment of `provider`.
+    fn twin(
+        of: &RegisteredDeployment,
+        provider: oath_core::inference::ProviderKind,
+    ) -> RegisteredDeployment {
+        let mut twin = entry(constraints(128_000, true), of.quality);
+        twin.model = of.model.clone();
+        twin.deployment.model_id = of.model.id;
+        twin.deployment.provider = provider;
+        twin
+    }
+
+    fn failing(class: crate::error::ErrorClass) -> crate::health::Observed {
+        crate::health::Observed::Failed {
+            class,
+            retry_after_ms: None,
+        }
+    }
+
+    fn route_after(
+        router: &Router,
+        fallback: Fallback,
+        permissions: RoutingPermissions,
+        given_up: &[DeploymentId],
+    ) -> Result<RouteDecision, RoutingError> {
+        let intent = intent(InferenceRequirements::default());
+        let demand = demand(100, Vec::new());
+        router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest {
+                    permissions,
+                    already_tried: given_up,
+                    fallback: Some(fallback),
+                    ..RouteRequest::new(&intent, &demand)
+                },
+                Timestamp::UNIX_EPOCH,
+            )
+            .map(|routed| routed.decision)
+    }
+
+    fn fallback_from(failed: &RegisteredDeployment, step: FallbackStep) -> Fallback {
+        Fallback {
+            step,
+            deployment_id: failed.id(),
+            model_id: failed.model_id(),
+            provider: failed.deployment.provider,
+        }
+    }
+
+    // A cooling deployment, an open circuit and a rejected credential are
+    // excluded with their reasons; a degraded one is a candidate that scores
+    // less.
+    #[test]
+    fn health_excludes_what_cannot_be_called_and_discounts_what_is_degraded() {
+        use crate::error::ErrorClass;
+        let cooling = entry(constraints(128_000, true), 100);
+        let open = entry(constraints(128_000, true), 100);
+        let rejected = entry(constraints(128_000, true), 100);
+        let degraded = entry(constraints(128_000, true), 120);
+        let healthy = entry(constraints(128_000, true), 100);
+        let (cooling_id, open_id, rejected_id, degraded_id, healthy_id) = (
+            cooling.id(),
+            open.id(),
+            rejected.id(),
+            degraded.id(),
+            healthy.id(),
+        );
+        let health = Arc::new(Health::new());
+        let now = Timestamp::UNIX_EPOCH;
+        health.record(cooling_id, failing(ErrorClass::RateLimit), now);
+        for _ in 0..crate::health::OPEN_AFTER {
+            health.record(open_id, failing(ErrorClass::Overloaded), now);
+        }
+        health.record(rejected_id, failing(ErrorClass::Authentication), now);
+        for _ in 0..crate::health::DEGRADED_FAILURES {
+            health.record(degraded_id, failing(ErrorClass::Overloaded), now);
+            health.record(degraded_id, crate::health::Observed::Answered, now);
+        }
+        let router = Router::new(ModelRegistry::new(vec![
+            cooling, open, rejected, degraded, healthy,
+        ]))
+        .with_health(health);
+        let decision = route_with(&router, RoutingPermissions::NONE, None).unwrap();
+        // 120 degraded keeps 90, below a healthy 100.
+        assert_eq!(decision.selected_deployment_id, healthy_id);
+        let reason = |id| {
+            decision
+                .exclusions
+                .iter()
+                .find(|e| e.deployment_id == id)
+                .map(|e| e.reason.clone())
+                .unwrap_or_default()
+        };
+        assert!(reason(cooling_id).starts_with("COOLDOWN"));
+        assert!(reason(open_id).starts_with("OPEN_CIRCUIT"));
+        assert!(reason(rejected_id).starts_with("CREDENTIAL_FAILED"));
+        assert!(
+            decision
+                .candidate_scores
+                .iter()
+                .any(|c| c.deployment_id == degraded_id),
+            "degraded is a candidate, not an exclusion"
+        );
+    }
+
+    // After a failure the same model is sought on another deployment of its
+    // provider, then through another provider, then any model at or above the
+    // workload's minimum.
+    #[test]
+    fn fallback_keeps_to_inf_014s_order() {
+        use oath_core::inference::ProviderKind;
+        let failed = entry(constraints(128_000, true), 100);
+        let sibling = twin(&failed, ProviderKind::Scripted);
+        let elsewhere = twin(&failed, ProviderKind::OpenaiCompatible);
+        let other = entry(constraints(128_000, true), 500);
+        let (sibling_id, elsewhere_id, other_id) = (sibling.id(), elsewhere.id(), other.id());
+        let router = Router::new(ModelRegistry::new(vec![
+            failed.clone(),
+            sibling,
+            elsewhere,
+            other,
+        ]));
+        let all = RoutingPermissions::SILENCE;
+
+        let step = |step| fallback_from(&failed, step);
+        let same_route = route_after(&router, step(FallbackStep::SameRoute), all, &[]).unwrap();
+        assert_eq!(same_route.selected_deployment_id, failed.id());
+        assert_eq!(same_route.fallback_step, Some(FallbackStep::SameRoute));
+        let second =
+            route_after(&router, step(FallbackStep::SameModelDeployment), all, &[]).unwrap();
+        assert_eq!(
+            second.selected_deployment_id, sibling_id,
+            "despite the other's score"
+        );
+        let third = route_after(&router, step(FallbackStep::SameModelProvider), all, &[]).unwrap();
+        assert_eq!(third.selected_deployment_id, elsewhere_id);
+        let fourth = route_after(&router, step(FallbackStep::CompatibleModel), all, &[]).unwrap();
+        assert_eq!(fourth.selected_deployment_id, other_id);
+        assert!(
+            fourth
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == failed.id() && e.reason.contains("route that failed"))
+        );
+    }
+
+    // Fifth step: below the workload's minimum only where
+    // `inference.routing.degraded_fallback` permits.
+    #[test]
+    fn below_the_minimum_only_a_permitted_degraded_fallback_reaches() {
+        let failed = entry(constraints(128_000, true), 100);
+        let weak = entry(constraints(128_000, true), 40);
+        let weak_id = weak.id();
+        let router = Router::new(
+            ModelRegistry::new(vec![failed.clone(), weak]).with_minimum_quality(vec![
+                oath_core::inference::WorkloadScore {
+                    workload_class: WorkloadClass::AgentForeground,
+                    score: 80,
+                },
+            ]),
+        );
+        let given_up = [failed.id()];
+        let compatible = route_after(
+            &router,
+            fallback_from(&failed, FallbackStep::CompatibleModel),
+            RoutingPermissions::SILENCE,
+            &given_up,
+        );
+        assert!(
+            matches!(&compatible, Err(RoutingError::NoCandidate { exclusions })
+                if exclusions.iter().any(|e| e.deployment_id == weak_id
+                    && e.reason.contains("minimum quality"))),
+            "{compatible:?}"
+        );
+        let unpermitted = route_after(
+            &router,
+            fallback_from(&failed, FallbackStep::DegradedModel),
+            RoutingPermissions::SILENCE,
+            &given_up,
+        );
+        assert!(matches!(
+            unpermitted,
+            Err(RoutingError::PolicyBlocked { .. })
+        ));
+        let permitted = route_after(
+            &router,
+            fallback_from(&failed, FallbackStep::DegradedModel),
+            RoutingPermissions {
+                degraded_fallback: true,
+                ..RoutingPermissions::SILENCE
+            },
+            &given_up,
+        )
+        .unwrap();
+        assert_eq!(permitted.selected_deployment_id, weak_id);
+        assert_eq!(permitted.fallback_step, Some(FallbackStep::DegradedModel));
+    }
+
+    // A lease ends `HEALTH` when its deployment is worse than it began,
+    // `UNKNOWN` counting as `HEALTHY`; and one excluded by its health ends the
+    // same way.
+    #[test]
+    fn a_lease_ends_when_its_deployment_is_worse_than_it_began() {
+        use crate::error::ErrorClass;
+        let held = entry(constraints(128_000, true), 100);
+        let lease = lease_on(&held);
+        let held_id = held.id();
+        let health = Arc::new(Health::new());
+        let router = Router::new(ModelRegistry::new(vec![
+            held,
+            entry(constraints(128_000, true), 10),
+        ]))
+        .with_health(Arc::clone(&health));
+        health.lease_began(lease.id, held_id);
+        assert_eq!(
+            route_held(
+                &router,
+                Some(&lease),
+                100,
+                RoutingPermissions::NONE,
+                None,
+                &[]
+            )
+            .lease,
+            LeaseVerdict::Held
+        );
+        let now = Timestamp::UNIX_EPOCH;
+        for _ in 0..crate::health::DEGRADED_FAILURES {
+            health.record(held_id, failing(ErrorClass::Overloaded), now);
+            health.record(held_id, crate::health::Observed::Answered, now);
+        }
+        assert_eq!(
+            route_held(
+                &router,
+                Some(&lease),
+                100,
+                RoutingPermissions::NONE,
+                None,
+                &[]
+            )
+            .lease,
+            LeaseVerdict::Ended(LeaseEndReason::Health)
+        );
+        health.record(held_id, failing(ErrorClass::RateLimit), now);
+        assert_eq!(
+            route_held(
+                &router,
+                Some(&lease),
+                100,
+                RoutingPermissions::NONE,
+                None,
+                &[]
+            )
+            .lease,
+            LeaseVerdict::Ended(LeaseEndReason::Health),
+            "cooling, it is excluded"
+        );
+    }
+
+    // An open circuit past its hold admits one trial, which only the decision
+    // that chose it keeps.
+    #[test]
+    fn an_open_circuits_trial_is_kept_only_by_the_decision_that_chose_it() {
+        use crate::error::ErrorClass;
+        let open = entry(constraints(128_000, true), 10);
+        let best = entry(constraints(128_000, true), 100);
+        let open_id = open.id();
+        let health = Arc::new(Health::new());
+        let long_ago = Timestamp::UNIX_EPOCH;
+        for _ in 0..crate::health::OPEN_AFTER {
+            health.record(open_id, failing(ErrorClass::Overloaded), long_ago);
+        }
+        let later = long_ago.saturating_add(crate::health::OPEN_HOLD);
+        let router =
+            Router::new(ModelRegistry::new(vec![open, best])).with_health(Arc::clone(&health));
+        let intent = intent(InferenceRequirements::default());
+        let demand = demand(100, Vec::new());
+        let chosen = router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest::new(&intent, &demand),
+                later,
+            )
+            .unwrap();
+        assert_ne!(chosen.decision.selected_deployment_id, open_id);
+        assert!(
+            matches!(health.admit(open_id, later), Admission::Admitted(_)),
+            "given back, so the trial is still there to take"
+        );
     }
 }

@@ -186,6 +186,7 @@ impl RegisteredDeployment {
 pub struct ModelRegistry {
     deployments: Vec<RegisteredDeployment>,
     preferences: crate::routing::RoutingPreferences,
+    minimum_quality: Vec<oath_core::inference::WorkloadScore>,
     digest: String,
 }
 
@@ -199,6 +200,7 @@ impl ModelRegistry {
         Self {
             deployments,
             preferences: crate::routing::RoutingPreferences::default(),
+            minimum_quality: Vec::new(),
             digest: String::new(),
         }
     }
@@ -211,6 +213,25 @@ impl ModelRegistry {
     ) -> Self {
         self.preferences = preferences;
         self
+    }
+
+    /// Fall back below `minimums`' qualities only at fifth step.
+    #[must_use]
+    pub fn with_minimum_quality(
+        mut self,
+        minimums: Vec<oath_core::inference::WorkloadScore>,
+    ) -> Self {
+        self.minimum_quality = minimums;
+        self
+    }
+
+    /// The configured minimum quality for `workload`, if one is configured.
+    #[must_use]
+    pub fn minimum_quality(&self, workload: oath_core::inference::WorkloadClass) -> Option<u32> {
+        self.minimum_quality
+            .iter()
+            .find(|m| m.workload_class == workload)
+            .map(|m| m.score)
     }
 
     /// Name the configuration it was built from by `digest`, which every

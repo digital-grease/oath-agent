@@ -145,6 +145,7 @@ pub use config::{EmbeddingConfig, ModelSource, RuntimeConfig, tool_capabilities}
 /// application configures one without depending on the inference crate.
 pub mod live {
     pub use oath_inference::anthropic::{AnthropicDeployment, DEFAULT_ENDPOINT, DEFAULT_TIMEOUT};
+    pub use oath_inference::chain::RetryTiming;
     pub use oath_inference::credential::{CredentialBinding, CredentialSource};
 }
 /// What a host needs to provision the local embedding model, re-exported for

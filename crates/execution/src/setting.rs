@@ -12,6 +12,11 @@
 //! declares ([`PolicySetting::permitted_by_default`]): no for fallback parsing,
 //! whose permission is never assumed, and yes for automatic Python
 //! provisioning, which is on unless denied.
+//!
+//! A setting that widens which models may answer is one no project may
+//! permit for itself, trusted or not ([`PolicySetting::project_may_permit`]): a
+//! project's `ALLOW` of it is left out before the merge, and its `DENY` still
+//! decides.
 
 use oath_core::capability::{PolicySetting, PolicySubject, PolicyTarget};
 use oath_core::ids::{PrincipalId, SessionId, TaskId, WorkspaceId};
@@ -44,7 +49,13 @@ pub fn permits(
     setting: PolicySetting,
     context: SettingContext,
 ) -> StoreResult<bool> {
-    let rules = policy::list_for_setting(&db.reader()?, setting)?;
+    let mut rules = policy::list_for_setting(&db.reader()?, setting)?;
+    if !setting.project_may_permit() {
+        rules.retain(|rule| {
+            !(rule.source == oath_core::capability::PolicyLayer::Workspace
+                && rule.effect == oath_core::capability::PolicyEffect::Allow)
+        });
+    }
     let verdict = evaluate(
         &rules,
         &PolicySubject {

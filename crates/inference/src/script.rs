@@ -60,6 +60,9 @@ pub enum ScriptedTurnFile {
         class: ErrorClass,
         /// What to say about it.
         message: String,
+        /// The provider's retry hint, in milliseconds, if it gave one.
+        #[serde(default)]
+        retry_after_ms: Option<u64>,
     },
 }
 
@@ -96,8 +99,16 @@ impl ScriptFile {
                     provider_response_id: None,
                 }
                 .into_turn(),
-                ScriptedTurnFile::Fail { class, message } => {
-                    ScriptedTurn::Fail(ProviderError::new(class, message))
+                ScriptedTurnFile::Fail {
+                    class,
+                    message,
+                    retry_after_ms,
+                } => {
+                    let error = ProviderError::new(class, message);
+                    ScriptedTurn::Fail(match retry_after_ms {
+                        Some(ms) => error.with_retry_after_ms(ms),
+                        None => error,
+                    })
                 }
             })
             .collect()

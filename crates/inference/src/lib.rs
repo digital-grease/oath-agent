@@ -54,12 +54,14 @@
 
 pub mod anthropic;
 pub mod catalog;
+pub mod chain;
 pub mod configuration;
 pub mod contract;
 pub mod credential;
 pub mod embedding;
 pub mod error;
 pub mod fallback;
+pub mod health;
 pub mod http;
 pub mod routing;
 pub mod script;

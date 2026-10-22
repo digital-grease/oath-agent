@@ -161,6 +161,7 @@ pub(crate) fn permissions(
         anthropic: permits(PolicySetting::ProviderAnthropic),
         openai: permits(PolicySetting::ProviderOpenai),
         openai_compatible: permits(PolicySetting::ProviderOpenaiCompatible),
+        degraded_fallback: permits(PolicySetting::RoutingDegradedFallback),
     }
 }
 
@@ -212,16 +213,18 @@ pub(crate) fn load(
     config: &RuntimeConfig,
     resolver: &Arc<dyn CredentialResolver>,
 ) -> RuntimeResult<Registries> {
-    let (agent, from_files, preferences) = match &config.model {
+    let (agent, from_files, preferences, minimums) = match &config.model {
         ModelSource::Configured => {
             let declarations = read_declarations(&config.extension_directories)?;
             let preferences = declarations.preferences();
-            (plan_declarations(declarations), true, preferences)
+            let minimums = declarations.minimum_quality();
+            (plan_declarations(declarations), true, preferences, minimums)
         }
         shorthand => (
             vec![plan_shorthand(shorthand, Role::Agent)?],
             false,
             RoutingPreferences::default(),
+            Vec::new(),
         ),
     };
     let curator = match &config.curator {
@@ -284,7 +287,8 @@ pub(crate) fn load(
                 .collect(),
         )
         .with_preferences(preferences)
-        .with_digest(catalog_digest(built, preferences))
+        .with_minimum_quality(minimums.clone())
+        .with_digest(catalog_digest(built, preferences, &minimums))
     };
     let agent_refs: Vec<&Built> = built_agent.iter().collect();
     let curator = match &built_curator {
@@ -309,7 +313,11 @@ pub(crate) fn load(
 
 /// The digest of what a registry holds, as recorded, and the preferences it
 /// chooses by: what every route decision over it read of the configuration.
-fn catalog_digest(built: &[&Built], preferences: RoutingPreferences) -> String {
+fn catalog_digest(
+    built: &[&Built],
+    preferences: RoutingPreferences,
+    minimums: &[oath_core::inference::WorkloadScore],
+) -> String {
     let mut hasher = blake3::Hasher::new();
     for b in built {
         let records =
@@ -317,7 +325,7 @@ fn catalog_digest(built: &[&Built], preferences: RoutingPreferences) -> String {
         hasher.update(&records);
         hasher.update(b"\n");
     }
-    hasher.update(format!("{preferences:?}").as_bytes());
+    hasher.update(format!("{preferences:?}\n{minimums:?}").as_bytes());
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
@@ -859,4 +867,36 @@ fn adapter(
             ))),
         },
     }
+}
+
+/// Record a change of a deployment's health as
+/// `inference.deployment.health.changed`, on the system's stream: health is the
+/// host's, not any session's.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn record_health(
+    writer: &EventWriter,
+    now: oath_core::time::Timestamp,
+    changed: &oath_inference::health::Transition,
+    caused_by: Option<oath_core::ids::EventId>,
+) -> RuntimeResult<()> {
+    let mut builder = NewEvent::builder(
+        StreamRef::system(),
+        now,
+        DomainEvent::DeploymentHealthChanged(oath_core::event::DeploymentHealthChanged {
+            deployment_id: changed.deployment_id,
+            from: changed.from,
+            to: changed.to,
+            error_class: changed
+                .error_class
+                .map(oath_core::inference::RetryReason::from),
+        }),
+    );
+    if let Some(cause) = caused_by {
+        builder = builder.caused_by(cause);
+    }
+    writer.commit(builder.build(), Vec::new())?;
+    Ok(())
 }

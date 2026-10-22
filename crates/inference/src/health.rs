@@ -1,0 +1,525 @@
+//! What one host has observed of each deployment's health.
+//!
+//! Kept in memory, per host, over a window of its own calls; never a
+//! descriptor field and never a table. Only a change of state is worth a
+//! record, and [`Health::record`] returns it for the caller to commit as
+//! `inference.deployment.health.changed`. A host starts every deployment
+//! `UNKNOWN`, which routes as `HEALTHY` does, since a route must be tried
+//! once for anything to be learned of it.
+//!
+//! ```text
+//! UNKNOWN ─success─▶ HEALTHY ◀──────────── success, the window recovered
+//!    │                  │
+//!    │      a quarter of the window failed ─▶ DEGRADED
+//!    │      a rate limit ────────────────────▶ COOLDOWN, until its hint
+//!    └──── three availability failures ──────▶ OPEN_CIRCUIT, held, then
+//!                                              one trial call decides
+//! ```
+//!
+//! Only an availability failure counts against a deployment: a refusal, a
+//! cancellation or a request that was wrong anywhere says nothing about it.
+//! A rejected credential is not a state but a mark the deployment keeps for
+//! the host's life.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use oath_core::ids::{DeploymentId, RouteLeaseId};
+use oath_core::inference::HealthState;
+use oath_core::time::Timestamp;
+
+use crate::error::ErrorClass;
+
+/// How many of its latest calls a deployment is judged on.
+///
+/// **Provisional**: twenty is enough that one failure among a busy deployment's
+/// calls does not degrade it, and few enough that a run of failures shows
+/// within a task.
+pub const WINDOW: usize = 20;
+
+/// How many of the window's calls must have failed for `DEGRADED`: a
+/// quarter of it. **Provisional**, as [`WINDOW`].
+pub const DEGRADED_FAILURES: usize = WINDOW / 4;
+
+/// How many availability failures in a row open the circuit.
+/// **Provisional**: fewer than the attempt chain's same-route retries plus one
+/// would open it on an ordinary retry's way.
+pub const OPEN_AFTER: u32 = 3;
+
+/// How long an open circuit refuses calls before one trial is admitted.
+/// **Provisional**.
+pub const OPEN_HOLD: Duration = Duration::from_secs(60);
+
+/// How long a rate limit cools a deployment that gave no hint.
+/// **Provisional**.
+pub const COOLDOWN_DEFAULT: Duration = Duration::from_secs(60);
+
+/// The longest a hint may cool a deployment for, so that a provider's
+/// mistaken or hostile hint cannot remove a route for the host's life.
+/// **Provisional**.
+pub const COOLDOWN_MAX: Duration = Duration::from_secs(600);
+
+/// What one call told the host about its deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observed {
+    /// It answered.
+    Answered,
+    /// It failed with this class, and the provider's retry hint if it gave
+    /// one. Only an availability failure changes anything.
+    Failed {
+        /// The class.
+        class: ErrorClass,
+        /// The provider's hint, in milliseconds.
+        retry_after_ms: Option<u64>,
+    },
+}
+
+/// A change of a deployment's state, to be recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+    /// The state it left.
+    pub from: HealthState,
+    /// The state it entered.
+    pub to: HealthState,
+    /// The class of the failure that moved it, if one did.
+    pub error_class: Option<ErrorClass>,
+}
+
+/// Whether a deployment may be routed to now, and why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// It may, in this state.
+    Admitted(HealthState),
+    /// It may not, for this reason.
+    Refused(String),
+}
+
+/// The availability classes: what a deployment's own trouble looks like, as
+/// against a request's or a model's.
+#[must_use]
+pub const fn is_availability_failure(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::RateLimit
+            | ErrorClass::Overloaded
+            | ErrorClass::ProviderInternal
+            | ErrorClass::Network
+            | ErrorClass::Timeout
+    )
+}
+
+/// How bad a state is, for comparing a lease's deployment with how it began:
+/// `UNKNOWN` counts as `HEALTHY`.
+#[must_use]
+pub const fn severity(state: HealthState) -> u8 {
+    match state {
+        HealthState::Unknown | HealthState::Healthy => 0,
+        HealthState::Degraded => 1,
+        HealthState::Cooldown => 2,
+        HealthState::OpenCircuit => 3,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Track {
+    state: HealthState,
+    /// The latest calls, `true` for one that answered.
+    window: VecDeque<bool>,
+    consecutive_failures: u32,
+    /// When a `COOLDOWN` passes, or an `OPEN_CIRCUIT`'s hold ends.
+    until: Option<Timestamp>,
+    /// Whether an open circuit's one trial call has been admitted.
+    trial: bool,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            state: HealthState::Unknown,
+            window: VecDeque::with_capacity(WINDOW),
+            consecutive_failures: 0,
+            until: None,
+            trial: false,
+        }
+    }
+}
+
+impl Track {
+    fn push(&mut self, answered: bool) {
+        if self.window.len() == WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(answered);
+    }
+
+    /// `HEALTHY` or `DEGRADED`, by the window alone.
+    fn by_window(&self) -> HealthState {
+        if self.window.iter().filter(|answered| !**answered).count() >= DEGRADED_FAILURES {
+            HealthState::Degraded
+        } else {
+            HealthState::Healthy
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Book {
+    tracks: BTreeMap<DeploymentId, Track>,
+    /// Deployments whose credential its provider rejected.
+    credential_failed: BTreeSet<DeploymentId>,
+    /// The state each lease's deployment was in as the lease began.
+    lease_began: BTreeMap<RouteLeaseId, HealthState>,
+}
+
+/// One host's observations of its deployments. Shared by every router the
+/// host runs.
+#[derive(Debug, Default)]
+pub struct Health {
+    book: Mutex<Book>,
+}
+
+impl Health {
+    /// Nothing observed: every deployment `UNKNOWN`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, Book> {
+        // A panic while the book was held left it as it was; what it says is
+        // still the best this host knows.
+        self.book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A deployment's recorded state.
+    #[must_use]
+    pub fn state(&self, deployment: DeploymentId) -> HealthState {
+        self.book()
+            .tracks
+            .get(&deployment)
+            .map_or(HealthState::Unknown, |t| t.state)
+    }
+
+    /// Whether `deployment` may be routed to at `now` (hard filter): not while
+    /// it cools or its circuit is held open, and not once its credential was
+    /// rejected. An open circuit past its hold admits one trial call, claimed
+    /// here; [`Health::release_trial`] gives it back if the decision chose
+    /// elsewhere.
+    pub fn admit(&self, deployment: DeploymentId, now: Timestamp) -> Admission {
+        let mut book = self.book();
+        if book.credential_failed.contains(&deployment) {
+            return Admission::Refused(
+                "CREDENTIAL_FAILED: its provider rejected its credential, and it is not routed \
+                 to again until the host restarts"
+                    .to_owned(),
+            );
+        }
+        let Some(track) = book.tracks.get_mut(&deployment) else {
+            return Admission::Admitted(HealthState::Unknown);
+        };
+        let passed = track.until.is_none_or(|until| now >= until);
+        match track.state {
+            HealthState::Cooldown if !passed => Admission::Refused(
+                "COOLDOWN: its provider limited its rate, and the limit has not passed".to_owned(),
+            ),
+            HealthState::OpenCircuit if !passed => Admission::Refused(
+                "OPEN_CIRCUIT: it failed repeatedly, and its circuit is held open".to_owned(),
+            ),
+            HealthState::OpenCircuit if track.trial => Admission::Refused(
+                "OPEN_CIRCUIT: its one trial call is already in flight".to_owned(),
+            ),
+            HealthState::OpenCircuit => {
+                track.trial = true;
+                Admission::Admitted(HealthState::OpenCircuit)
+            }
+            // A cooldown past its time routes as its window says.
+            HealthState::Cooldown => Admission::Admitted(track.by_window()),
+            state => Admission::Admitted(state),
+        }
+    }
+
+    /// Give back an open circuit's trial claimed by a decision that chose
+    /// another route.
+    pub fn release_trial(&self, deployment: DeploymentId) {
+        if let Some(track) = self.book().tracks.get_mut(&deployment)
+            && track.state == HealthState::OpenCircuit
+        {
+            track.trial = false;
+        }
+    }
+
+    /// Record what one call observed, at `now`. Returns the change of state
+    /// it made, if it made one.
+    pub fn record(
+        &self,
+        deployment: DeploymentId,
+        observed: Observed,
+        now: Timestamp,
+    ) -> Option<Transition> {
+        let mut book = self.book();
+        match observed {
+            Observed::Failed {
+                class: ErrorClass::Authentication | ErrorClass::Authorization,
+                ..
+            } => {
+                book.credential_failed.insert(deployment);
+                return None;
+            }
+            Observed::Failed { class, .. } if !is_availability_failure(class) => return None,
+            _ => {}
+        }
+        let track = book.tracks.entry(deployment).or_default();
+        let from = track.state;
+        let (to, error_class) = match observed {
+            Observed::Answered => {
+                track.push(true);
+                track.consecutive_failures = 0;
+                track.until = None;
+                track.trial = false;
+                // An open circuit's trial succeeding closes it outright.
+                if from == HealthState::OpenCircuit {
+                    track.window.clear();
+                    track.window.push_back(true);
+                }
+                (track.by_window(), None)
+            }
+            Observed::Failed {
+                class,
+                retry_after_ms,
+            } => {
+                track.push(false);
+                track.consecutive_failures = track.consecutive_failures.saturating_add(1);
+                track.trial = false;
+                let to = if class == ErrorClass::RateLimit {
+                    let hint = retry_after_ms.map_or(COOLDOWN_DEFAULT, Duration::from_millis);
+                    track.until = Some(now.saturating_add(hint.min(COOLDOWN_MAX)));
+                    HealthState::Cooldown
+                } else if from == HealthState::OpenCircuit
+                    || track.consecutive_failures >= OPEN_AFTER
+                {
+                    // A failed trial opens it again, for another hold.
+                    track.until = Some(now.saturating_add(OPEN_HOLD));
+                    HealthState::OpenCircuit
+                } else {
+                    track.until = None;
+                    // Only a success makes a deployment `HEALTHY`: one never
+                    // seen to answer stays `UNKNOWN`.
+                    match track.by_window() {
+                        HealthState::Healthy if from == HealthState::Unknown => {
+                            HealthState::Unknown
+                        }
+                        windowed => windowed,
+                    }
+                };
+                (to, Some(class))
+            }
+        };
+        track.state = to;
+        (from != to).then_some(Transition {
+            deployment_id: deployment,
+            from,
+            to,
+            error_class,
+        })
+    }
+
+    /// Note the state `deployment` was in as `lease` began on it.
+    pub fn lease_began(&self, lease: RouteLeaseId, deployment: DeploymentId) {
+        let state = self.state(deployment);
+        self.book().lease_began.insert(lease, state);
+    }
+
+    /// The state a lease's deployment was in as it began, `UNKNOWN` for one
+    /// this host did not see begin.
+    #[must_use]
+    pub fn began(&self, lease: RouteLeaseId) -> HealthState {
+        self.book()
+            .lease_began
+            .get(&lease)
+            .copied()
+            .unwrap_or(HealthState::Unknown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> Timestamp {
+        Timestamp::UNIX_EPOCH.saturating_add(Duration::from_secs(seconds))
+    }
+
+    fn failed(class: ErrorClass) -> Observed {
+        Observed::Failed {
+            class,
+            retry_after_ms: None,
+        }
+    }
+
+    // Three availability failures in a row open the circuit, which is held,
+    // then admits one trial; its success closes it.
+    #[test]
+    fn three_failures_open_the_circuit_and_one_trial_closes_it() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        assert_eq!(
+            health.admit(d, at(0)),
+            Admission::Admitted(HealthState::Unknown)
+        );
+        assert_eq!(
+            health.record(d, failed(ErrorClass::Overloaded), at(0)),
+            None,
+            "a failure alone does not make it healthy"
+        );
+        health.record(d, failed(ErrorClass::Timeout), at(1));
+        let opened = health
+            .record(d, failed(ErrorClass::Network), at(2))
+            .expect("a change");
+        assert_eq!(opened.to, HealthState::OpenCircuit);
+        assert!(
+            matches!(health.admit(d, at(30)), Admission::Refused(r) if r.starts_with("OPEN_CIRCUIT"))
+        );
+        assert_eq!(
+            health.admit(d, at(62)),
+            Admission::Admitted(HealthState::OpenCircuit),
+            "the trial"
+        );
+        assert!(
+            matches!(health.admit(d, at(63)), Admission::Refused(_)),
+            "and only one"
+        );
+        let closed = health.record(d, Observed::Answered, at(64)).unwrap();
+        assert_eq!(closed.to, HealthState::Healthy);
+    }
+
+    // A failed trial opens the circuit again, for another hold.
+    #[test]
+    fn a_failed_trial_opens_the_circuit_again() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        for second in 0..3 {
+            health.record(d, failed(ErrorClass::ProviderInternal), at(second));
+        }
+        assert!(matches!(health.admit(d, at(70)), Admission::Admitted(_)));
+        assert_eq!(
+            health.record(d, failed(ErrorClass::ProviderInternal), at(70)),
+            None,
+            "still open, no change of state"
+        );
+        assert!(matches!(health.admit(d, at(100)), Admission::Refused(_)));
+        assert!(matches!(health.admit(d, at(131)), Admission::Admitted(_)));
+    }
+
+    // A rate limit cools a deployment for its hint, or a minute without one,
+    // and for no more than ten minutes.
+    #[test]
+    fn a_rate_limit_cools_for_its_hint_bounded() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let cooled = health
+            .record(
+                d,
+                Observed::Failed {
+                    class: ErrorClass::RateLimit,
+                    retry_after_ms: Some(5_000),
+                },
+                at(0),
+            )
+            .unwrap();
+        assert_eq!(cooled.to, HealthState::Cooldown);
+        assert!(
+            matches!(health.admit(d, at(4)), Admission::Refused(r) if r.starts_with("COOLDOWN"))
+        );
+        assert!(matches!(health.admit(d, at(5)), Admission::Admitted(_)));
+
+        let e = DeploymentId::generate();
+        health.record(
+            e,
+            Observed::Failed {
+                class: ErrorClass::RateLimit,
+                retry_after_ms: Some(86_400_000),
+            },
+            at(0),
+        );
+        assert!(matches!(health.admit(e, at(599)), Admission::Refused(_)));
+        assert!(matches!(health.admit(e, at(600)), Admission::Admitted(_)));
+
+        let f = DeploymentId::generate();
+        health.record(f, failed(ErrorClass::RateLimit), at(0));
+        assert!(matches!(health.admit(f, at(59)), Admission::Refused(_)));
+        assert!(matches!(health.admit(f, at(60)), Admission::Admitted(_)));
+    }
+
+    // A quarter of the window failed is `DEGRADED`, and the window recovering
+    // is `HEALTHY` again.
+    #[test]
+    fn a_quarter_of_the_window_failed_degrades_and_recovering_heals() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let mut second = 0;
+        let mut call = |observed| {
+            second += 1;
+            health.record(d, observed, at(second))
+        };
+        for _ in 0..DEGRADED_FAILURES - 1 {
+            call(failed(ErrorClass::Overloaded));
+            call(Observed::Answered);
+        }
+        assert_eq!(health.state(d), HealthState::Healthy);
+        call(failed(ErrorClass::Overloaded));
+        assert_eq!(health.state(d), HealthState::Degraded);
+        for _ in 0..WINDOW {
+            call(Observed::Answered);
+        }
+        assert_eq!(health.state(d), HealthState::Healthy);
+    }
+
+    // Only an availability failure counts; a refusal, an invalid request or a
+    // cancellation says nothing of the deployment, and a rejected credential
+    // marks it for the host's life.
+    #[test]
+    fn only_availability_failures_count_and_a_rejected_credential_marks_it() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        for class in [
+            ErrorClass::SafetyRefusal,
+            ErrorClass::ContentPolicy,
+            ErrorClass::InvalidRequest,
+            ErrorClass::Cancelled,
+            ErrorClass::UnsupportedParameter,
+            ErrorClass::Unknown,
+        ] {
+            for second in 0..4 {
+                assert_eq!(health.record(d, failed(class), at(second)), None);
+            }
+        }
+        assert_eq!(health.state(d), HealthState::Unknown);
+        assert_eq!(
+            health.record(d, failed(ErrorClass::Authentication), at(9)),
+            None
+        );
+        assert!(
+            matches!(health.admit(d, at(10_000)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"))
+        );
+    }
+
+    // A lease remembers how its deployment was as it began.
+    #[test]
+    fn a_lease_remembers_the_state_it_began_in() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let lease = RouteLeaseId::generate();
+        assert_eq!(health.began(lease), HealthState::Unknown);
+        for second in 0..DEGRADED_FAILURES as u64 {
+            health.record(d, failed(ErrorClass::Overloaded), at(second * 10));
+            health.record(d, Observed::Answered, at(second * 10 + 1));
+        }
+        health.lease_began(lease, d);
+        assert_eq!(health.began(lease), HealthState::Degraded);
+    }
+}

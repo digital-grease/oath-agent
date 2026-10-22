@@ -133,6 +133,11 @@ impl Lab {
                 system: None,
                 user: Some(self.config_dir()),
                 project: false,
+            })
+            // A retry waits nothing here, so a chain runs at once.
+            .with_retry_timing(oath_runtime::live::RetryTiming {
+                backoff: [std::time::Duration::ZERO; 2],
+                longest_wait: std::time::Duration::from_secs(30),
             });
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
@@ -188,6 +193,33 @@ impl Lab {
                 inference::get_route(&self.db.reader().unwrap(), id)
                     .unwrap()
                     .unwrap()
+            })
+            .collect()
+    }
+
+    /// Every invocation recorded, in order.
+    fn invocations(&self) -> Vec<oath_core::inference::InferenceInvocation> {
+        self.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::InferenceInvocationStarted(s) => Some(s.invocation_id),
+                _ => None,
+            })
+            .map(|id| {
+                inference::get_invocation(&self.db.reader().unwrap(), id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// Every change of health recorded, in order.
+    fn health(&self) -> Vec<oath_core::event::DeploymentHealthChanged> {
+        self.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::DeploymentHealthChanged(changed) => Some(changed.clone()),
+                _ => None,
             })
             .collect()
     }
@@ -645,16 +677,29 @@ async fn without_a_memory_deployment_the_rules_curate_alone() {
 
 /// Deny `setting` by a trusted global rule.
 fn deny(lab: &Lab, setting: oath_core::capability::PolicySetting) {
-    use oath_core::capability::{
-        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
-    };
+    rule(
+        lab,
+        setting,
+        oath_core::capability::PolicyEffect::Deny,
+        oath_core::capability::PolicyLayer::User,
+    );
+}
+
+/// A trusted global rule about `setting`, from `source`.
+fn rule(
+    lab: &Lab,
+    setting: oath_core::capability::PolicySetting,
+    effect: oath_core::capability::PolicyEffect,
+    source: oath_core::capability::PolicyLayer,
+) {
+    use oath_core::capability::{GrantConstraints, PolicyMatcher, PolicyRule, PolicyScope};
     let rule = PolicyRule {
         id: oath_core::ids::PolicyRuleId::generate(),
         scope: PolicyScope::Global,
-        effect: PolicyEffect::Deny,
+        effect,
         matcher: PolicyMatcher::Setting { setting },
         constraints: GrantConstraints::default(),
-        source: PolicyLayer::User,
+        source,
         priority: 0,
         trusted: true,
         approved_by: None,
@@ -1076,4 +1121,284 @@ async fn a_stopped_hosts_leases_end_at_the_next_start() {
     );
     assert_eq!(leases[1].ended_at, None);
     assert_eq!(lab.routes()[1].route_lease_id, Some(leases[1].id));
+}
+
+fn fail(class: &str) -> serde_json::Value {
+    json!({ "kind": "FAIL", "class": class, "message": format!("the provider said {class}") })
+}
+
+/// Two deployments of the one model, `first` and `second`, in that order.
+fn first_and_second(lab: &Lab, first: &[serde_json::Value], second: &[serde_json::Value]) {
+    let a = lab.script("first", first);
+    let b = lab.script("second", second);
+    lab.models(&scripted_file(&[("first", &a, ""), ("second", &b, "")]));
+}
+
+// An availability failure retries its route, as a new decision and invocation
+// that names the attempt it retries, and an answer ends the chain; the lease
+// holds through it.
+#[tokio::test]
+async fn an_overloaded_route_is_tried_again_and_its_answer_ends_the_chain() {
+    let lab = Lab::new();
+    first_and_second(&lab, &[fail("OVERLOADED"), respond("recovered")], &[]);
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("recovered"),
+        "{:?}",
+        outcome.failure
+    );
+
+    let invocations = lab.invocations();
+    assert_eq!(invocations.len(), 2);
+    assert_eq!(
+        invocations[0].error_class,
+        Some(oath_core::inference::RetryReason::Overloaded)
+    );
+    assert_eq!(
+        invocations[1].attempt_index,
+        invocations[0].attempt_index + 1
+    );
+    assert_eq!(
+        invocations[1].retry_of_invocation_id,
+        Some(invocations[0].id)
+    );
+    assert_eq!(invocations[1].error_class, None);
+    let routes = lab.routes();
+    assert_eq!(routes[0].fallback_step, None);
+    assert_eq!(
+        routes[1].fallback_step,
+        Some(oath_core::inference::FallbackStep::SameRoute)
+    );
+    assert_eq!(
+        routes[1].selected_deployment_id,
+        routes[0].selected_deployment_id
+    );
+    assert_eq!(lab.leases().len(), 1, "held through the retry");
+}
+
+// A route that keeps failing is given up after two retries, its circuit opens,
+// its lease ends, and the chain moves to the same model on another deployment.
+#[tokio::test]
+async fn a_route_that_keeps_failing_falls_back_to_its_model_elsewhere() {
+    let lab = Lab::new();
+    first_and_second(
+        &lab,
+        &[
+            fail("OVERLOADED"),
+            fail("PROVIDER_INTERNAL"),
+            fail("TIMEOUT"),
+        ],
+        &[respond("from the second")],
+    );
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the second"),
+        "{:?}",
+        outcome.failure
+    );
+    let reader = lab.db.reader().unwrap();
+    let first = catalog::find_deployment(&reader, "first").unwrap().unwrap();
+    let second = catalog::find_deployment(&reader, "second")
+        .unwrap()
+        .unwrap();
+    use oath_core::inference::FallbackStep;
+    let steps: Vec<_> = lab.routes().iter().map(|d| d.fallback_step).collect();
+    assert_eq!(
+        steps,
+        [
+            None,
+            Some(FallbackStep::SameRoute),
+            Some(FallbackStep::SameRoute),
+            Some(FallbackStep::SameModelDeployment)
+        ]
+    );
+    assert_eq!(lab.routes()[3].selected_deployment_id, second.id);
+    assert!(
+        lab.health().iter().any(|h| h.deployment_id == first.id
+            && h.to == oath_core::inference::HealthState::OpenCircuit),
+        "{:?}",
+        lab.health()
+    );
+    let leases = lab.leases();
+    assert_eq!(leases.len(), 2);
+    assert_eq!(
+        leases[0].end_reason,
+        Some(oath_core::inference::LeaseEndReason::RouteFailed)
+    );
+    assert_eq!(leases[1].deployment_id, second.id);
+}
+
+// A refusal returned as an error is the model's answer: the turn ends refused,
+// the invocation completed with a refusal, and no other route is asked.
+#[tokio::test]
+async fn a_refusal_returned_as_an_error_ends_the_turn_refused_and_asks_no_one_else() {
+    let lab = Lab::new();
+    first_and_second(&lab, &[fail("SAFETY_REFUSAL")], &[respond("shopped")]);
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::Refused,
+        "{:?}",
+        outcome.failure
+    );
+    let invocations = lab.invocations();
+    assert_eq!(invocations.len(), 1, "no second attempt");
+    assert_eq!(
+        invocations[0].status,
+        oath_core::inference::InvocationStatus::Completed
+    );
+    assert_eq!(
+        invocations[0].finish_reason,
+        Some(oath_core::inference::FinishReason::Refusal)
+    );
+    assert!(lab.health().is_empty(), "a refusal says nothing of health");
+}
+
+// A rejected credential is never tried again; the chain moves on at once, and
+// later decisions exclude it as `CREDENTIAL_FAILED`.
+#[tokio::test]
+async fn a_rejected_credential_moves_on_and_is_not_tried_again() {
+    let lab = Lab::new();
+    first_and_second(
+        &lab,
+        &[fail("AUTHENTICATION")],
+        &[respond("one"), respond("two")],
+    );
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    for message in ["hello", "again"] {
+        let outcome = rt
+            .prompt(session, message, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::TurnComplete,
+            "{:?}",
+            outcome.failure
+        );
+    }
+    let routes = lab.routes();
+    assert_eq!(
+        routes[1].fallback_step,
+        Some(oath_core::inference::FallbackStep::SameModelDeployment),
+        "no retry of the rejected route"
+    );
+    let first = catalog::find_deployment(&lab.db.reader().unwrap(), "first")
+        .unwrap()
+        .unwrap();
+    assert!(
+        routes[2]
+            .exclusions
+            .iter()
+            .any(|e| e.deployment_id == first.id && e.reason.starts_with("CREDENTIAL_FAILED")),
+        "{:?}",
+        routes[2].exclusions
+    );
+    assert_eq!(lab.invocations().len(), 3);
+}
+
+// A chain makes at most six invocations, then the turn fails and says so.
+#[tokio::test]
+async fn a_chain_is_spent_after_six_invocations() {
+    let lab = Lab::new();
+    let down = [fail("OVERLOADED"), fail("OVERLOADED"), fail("OVERLOADED")];
+    first_and_second(&lab, &down, &down);
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let failure = outcome.failure.unwrap_or_default();
+    assert!(failure.contains("6 invocations"), "{failure}");
+    assert_eq!(lab.invocations().len(), 6);
+}
+
+// With every route given up, the turn fails, naming the provider's failure and
+// each deployment and why it was excluded.
+#[tokio::test]
+async fn with_nowhere_left_to_go_the_turn_fails_naming_each_route() {
+    let lab = Lab::new();
+    let only = lab.script("only", &[fail("UNSUPPORTED_PARAMETER")]);
+    lab.models(&scripted_file(&[("only", &only, "")]));
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    let failure = outcome.failure.unwrap_or_default();
+    assert!(failure.contains("UNSUPPORTED_PARAMETER"), "{failure}");
+    assert!(failure.contains("only: "), "{failure}");
+    assert_eq!(
+        lab.invocations()[0].error_class,
+        Some(oath_core::inference::RetryReason::UnsupportedParameter)
+    );
+}
+
+// Fifth step: below the workload's minimum only where
+// `inference.routing.degraded_fallback` permits, which a project's own `ALLOW`
+// cannot do, trusted or not.
+#[tokio::test]
+async fn a_degraded_fallback_needs_the_setting_and_no_project_can_give_it() {
+    use oath_core::capability::{PolicyEffect, PolicyLayer, PolicySetting};
+    let file = |lab: &Lab| {
+        let strong = lab.script("strong", &[fail("AUTHENTICATION")]);
+        let weak = lab.script("weak", &[respond("weak")]);
+        lab.models(&format!(
+            "{}\n[models.small]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+             output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 40 }}\n\
+             [deployments.weak]\nmodel = \"small\"\nprovider = \"scripted\"\nscript = \"{}\"\n\
+             [routing]\nminimum_quality = {{ AGENT_FOREGROUND = 80 }}\n",
+            scripted_file(&[("strong", &strong, "")]),
+            weak.display()
+        ));
+    };
+
+    let lab = Lab::new();
+    file(&lab);
+    let (_, outcome) = turn(&lab.runtime(), "hello").await;
+    assert_eq!(outcome.outcome, LoopOutcome::Failed, "silence denies it");
+    assert!(
+        outcome
+            .failure
+            .unwrap_or_default()
+            .contains("minimum quality"),
+        "and the failure says why"
+    );
+
+    let lab = Lab::new();
+    file(&lab);
+    rule(
+        &lab,
+        PolicySetting::RoutingDegradedFallback,
+        PolicyEffect::Allow,
+        PolicyLayer::Workspace,
+    );
+    let (_, outcome) = turn(&lab.runtime(), "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::Failed,
+        "a project cannot permit it"
+    );
+
+    let lab = Lab::new();
+    file(&lab);
+    rule(
+        &lab,
+        PolicySetting::RoutingDegradedFallback,
+        PolicyEffect::Allow,
+        PolicyLayer::User,
+    );
+    let (_, outcome) = turn(&lab.runtime(), "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("weak"),
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(
+        lab.routes().last().unwrap().fallback_step,
+        Some(oath_core::inference::FallbackStep::DegradedModel)
+    );
 }

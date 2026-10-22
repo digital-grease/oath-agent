@@ -595,6 +595,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: false,
             model_slots: &self.model_slots,
+            retry_timing: self.config.retry_timing,
             pause: None,
         };
         let outcome = runner
@@ -1220,6 +1221,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: true,
             model_slots: &self.model_slots,
+            retry_timing: self.config.retry_timing,
             pause: Some(pause),
         };
         let outcome = within_grace(
@@ -1560,6 +1562,7 @@ impl InProcessSessionRuntime {
                 memory: Some(&self.memory),
                 starts_agent: false,
                 model_slots: &self.model_slots,
+                retry_timing: self.config.retry_timing,
                 pause: None,
             };
             return runner.resume(&handle, resumption).await;
@@ -1601,6 +1604,7 @@ impl InProcessSessionRuntime {
             memory: Some(&self.memory),
             starts_agent: false,
             model_slots: &self.model_slots,
+            retry_timing: self.config.retry_timing,
             pause,
         };
         let outcome = within_grace(
@@ -1943,8 +1947,11 @@ impl InProcessSessionRuntime {
         // until it is routed with every other workload.
         let registries = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
+        // One host's observations of its deployments, read by every router
+        // it runs.
+        let health = Arc::new(oath_inference::health::Health::new());
         let curator = registries.curator.map(|registry| {
-            let router = Router::new(registry);
+            let router = Router::new(registry).with_health(Arc::clone(&health));
             // The curator's demand is planned, as an agent's is, with the
             // most conservative estimator its router holds; its compilation
             // uses the selected route's.
@@ -1957,7 +1964,7 @@ impl InProcessSessionRuntime {
                 Arc::clone(&model_slots),
             ))
         });
-        let router = Router::new(registries.agent);
+        let router = Router::new(registries.agent).with_health(health);
         let events = SqliteEventStore::from_writer(&writer);
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused

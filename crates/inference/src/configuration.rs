@@ -26,6 +26,8 @@
 //! preset = "balanced"                           # or frontier, cheap, local-first
 //! cost_weight = 20                              # percent; overrides the preset's
 //! local_first_margin = 0                        # percent
+//! minimum_quality = { AGENT_FOREGROUND = 80 }   # below it, only a permitted
+//!                                               # degraded fallback reaches
 //! ```
 //!
 //! The file names where material is, never the material, and a project can
@@ -211,6 +213,9 @@ pub struct DeploymentDeclaration {
 pub struct RoutingDeclaration {
     /// Its preset with what it names explicitly over it.
     pub preferences: RoutingPreferences,
+    /// The least quality a workload's fallback reaches before fifth step, per
+    /// workload class that names one.
+    pub minimum_quality: Vec<WorkloadScore>,
     /// The digest of the section.
     pub digest: String,
 }
@@ -241,6 +246,14 @@ impl Declarations {
         self.routing
             .as_ref()
             .map_or_else(RoutingPreferences::default, |r| r.preferences)
+    }
+
+    /// Each workload's configured minimum quality, where one is named.
+    #[must_use]
+    pub fn minimum_quality(&self) -> Vec<WorkloadScore> {
+        self.routing
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.minimum_quality.clone())
     }
 
     /// The model named `name`.
@@ -535,15 +548,37 @@ impl<'t> Entry<'t> {
     }
 }
 
+/// A table of workload classes, each given a quality: `Err` for a class
+/// this build does not know or a number out of range.
+fn workload_scores(table: &toml::Table) -> std::result::Result<Vec<WorkloadScore>, ()> {
+    table
+        .iter()
+        .map(|(workload, score)| {
+            let workload_class = vocabulary::<WorkloadClass>(workload).ok_or(())?;
+            let score = score
+                .as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n <= MAX_QUALITY)
+                .ok_or(())?;
+            Ok(WorkloadScore {
+                workload_class,
+                score,
+            })
+        })
+        .collect()
+}
+
 /// The most a percentage in `[routing]` may be.
 const MAX_PERCENT: u64 = 100;
 
 fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     let what = |reason: &str| ConfigurationError::new(format!("`routing`: {reason}"));
-    if let Some(key) = table
-        .keys()
-        .find(|k| !matches!(k.as_str(), "preset" | "cost_weight" | "local_first_margin"))
-    {
+    if let Some(key) = table.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "preset" | "cost_weight" | "local_first_margin" | "minimum_quality"
+        )
+    }) {
         return Err(what(&format!(
             "holds {}, which this build does not read",
             quoted_key(key)
@@ -589,8 +624,18 @@ fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     if let Some(margin) = percent("local_first_margin")? {
         preferences.local_first_margin = margin;
     }
+    let minimum_quality = match table.get("minimum_quality") {
+        None => Vec::new(),
+        Some(toml::Value::Table(minimums)) => workload_scores(minimums).map_err(|()| {
+            what(&format!(
+                "`minimum_quality` gives workload classes a whole number from 0 to {MAX_QUALITY}"
+            ))
+        })?,
+        Some(_) => return Err(what("`minimum_quality` is a table of workload classes")),
+    };
     Ok(RoutingDeclaration {
         preferences,
+        minimum_quality,
         digest: digest(table),
     })
 }
@@ -641,28 +686,15 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
     };
     let quality = match table.get("quality") {
         None => Vec::new(),
-        Some(toml::Value::Table(scores)) => {
-            let mut out = Vec::new();
-            for (workload, score) in scores {
-                let Some(workload_class) = vocabulary::<WorkloadClass>(workload) else {
-                    return entry.fail("`quality` names a workload class this build does not know");
-                };
-                let Some(score) = score
-                    .as_integer()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| *n <= MAX_QUALITY)
-                else {
-                    return entry.fail(format!(
-                        "`quality` gives each workload a whole number from 0 to {MAX_QUALITY}"
-                    ));
-                };
-                out.push(WorkloadScore {
-                    workload_class,
-                    score,
-                });
+        Some(toml::Value::Table(scores)) => match workload_scores(scores) {
+            Ok(scores) => scores,
+            Err(()) => {
+                return entry.fail(format!(
+                    "`quality` gives workload classes it knows a whole number from 0 to \
+                     {MAX_QUALITY}"
+                ));
             }
-            out
-        }
+        },
         Some(_) => return entry.fail("`quality` is a table of workload classes"),
     };
     Ok(ModelDeclaration {
@@ -1184,6 +1216,30 @@ credential = "work"
 
     // A preset compiles into weights, and what the section names explicitly
     // stands over the preset's; a person's section replaces the system's whole.
+    // A workload's minimum quality is configured in `[routing]`, by workload
+    // class, and a class the build does not know or a number out of range
+    // refuses the file.
+    #[test]
+    fn routing_names_each_workloads_minimum_quality() {
+        let text = format!("{FILE}\n[routing]\nminimum_quality = {{ AGENT_FOREGROUND = 80 }}\n");
+        assert_eq!(
+            read(&text).unwrap().minimum_quality(),
+            vec![WorkloadScore {
+                workload_class: WorkloadClass::AgentForeground,
+                score: 80,
+            }]
+        );
+        assert!(read(FILE).unwrap().minimum_quality().is_empty());
+        for refused in [
+            "{ NOT_A_WORKLOAD = 1 }",
+            "{ AGENT_FOREGROUND = 10001 }",
+            "80",
+        ] {
+            let text = format!("{FILE}\n[routing]\nminimum_quality = {refused}\n");
+            assert!(read(&text).is_err(), "{refused}");
+        }
+    }
+
     #[test]
     fn routing_compiles_its_preset_and_takes_what_it_names_over_it() {
         let text = format!("{FILE}\n[routing]\npreset = \"local-first\"\ncost_weight = 5\n");

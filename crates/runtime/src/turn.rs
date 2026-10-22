@@ -37,7 +37,7 @@ use oath_core::ids::{
     RouteDecisionId, TurnId,
 };
 use oath_core::inference::{
-    InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
+    FallbackStep, InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
     OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage, WorkloadClass,
     first_attempt,
 };
@@ -50,6 +50,7 @@ use oath_execution::python::protocol::HostCallError;
 use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
 use oath_inference::catalog::priced;
 use oath_inference::contract::InferenceRequest;
+use oath_inference::health::Observed;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
 use oath_store::repository::constraint as constraint_repo;
@@ -227,6 +228,8 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) starts_agent: bool,
     /// The host's model slots, one held for each invocation in flight.
     pub(crate) model_slots: &'a tokio::sync::Semaphore,
+    /// How long a failed route's retry waits.
+    pub(crate) retry_timing: oath_inference::chain::RetryTiming,
     /// The gate a child passes at each step boundary, closed while its
     /// parent works after an early wake. A root's turn has none.
     pub(crate) pause: Option<&'a crate::pause::PauseGate>,
@@ -1346,6 +1349,11 @@ impl TurnRunner<'_> {
         let mut retrying: Option<(InvocationId, RetryReason, u32)> = None;
         // The attempt index of the invocation in flight.
         let mut attempt_index;
+        // A failed invocation's chain, carried to its next attempt and ended
+        // by an answer: whether that attempt retries the route that failed or
+        // falls back from it, and the failure it last met, which a chain left
+        // with nowhere to go reports.
+        let mut attempting: Option<(oath_inference::chain::Chain, bool, String)> = None;
 
         loop {
             self.pass_gate().await;
@@ -1417,6 +1425,31 @@ impl TurnRunner<'_> {
                 handle.session_id,
             )?
             .and_then(|session| session.route_pin);
+            // Policy, evaluated once for this attempt.
+            let permissions = self.routing_permissions(handle, &task, &demand);
+            // The steps this attempt routes through: one decision for a first
+            // attempt; after a failure, the failed route again or each fallback
+            // step in turn until one finds a route.
+            let mut steps: std::collections::VecDeque<Option<FallbackStep>> = match &attempting {
+                None => std::collections::VecDeque::from([None]),
+                Some((_, retry_same, _)) => {
+                    let minimum = self
+                        .router
+                        .registry()
+                        .minimum_quality(WorkloadClass::AgentForeground);
+                    let mut steps: std::collections::VecDeque<_> = oath_inference::chain::steps(
+                        permissions.degraded_fallback,
+                        minimum.is_some(),
+                    )
+                    .into_iter()
+                    .map(Some)
+                    .collect();
+                    if *retry_same {
+                        steps.push_front(Some(FallbackStep::SameRoute));
+                    }
+                    steps
+                }
+            };
             let (route, compiled, adapter) = loop {
                 let intent = self.intent(handle, &task, &demand);
                 let route_id: RouteDecisionId = self.writer.ids().next();
@@ -1430,18 +1463,55 @@ impl TurnRunner<'_> {
                     workload: intent.workload_class,
                 };
                 let lease = crate::leases::held(self.writer.database(), &holder)?;
+                let failed = attempting.as_ref().and_then(|(chain, ..)| chain.failed());
+                let step = steps.front().copied().flatten();
+                // What no step of this chain routes to: the routes it gave
+                // up, and any that could not hold this compilation.
+                let mut excluded = tried.clone();
+                if let Some((chain, ..)) = &attempting {
+                    excluded.extend_from_slice(chain.given_up());
+                }
                 let request = oath_inference::routing::RouteRequest {
                     schema: progress.output_contract.as_ref().map(|c| &c.schema),
-                    permissions: self.routing_permissions(handle, &task, &demand),
+                    permissions,
                     pin: pin.as_ref(),
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
-                    already_tried: &tried,
+                    already_tried: &excluded,
                     lease: lease.as_ref(),
+                    fallback: step.zip(failed).map(|(step, failed)| {
+                        oath_inference::routing::Fallback {
+                            step,
+                            deployment_id: failed.deployment_id,
+                            model_id: failed.model_id,
+                            provider: failed.provider,
+                        }
+                    }),
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
                 let selected = self.router.route(route_id, &request, self.clock.now());
                 let (mut route, verdict) = match selected {
                     Ok(routed) => (routed.decision, routed.lease),
+                    // A step that finds nothing gives way to the next; a
+                    // retry that cannot be routed, its route cooling or its
+                    // circuit open, gives the route up.
+                    Err(_) if steps.len() > 1 => {
+                        if let (Some(FallbackStep::SameRoute), Some(failed), Some((chain, ..))) =
+                            (step, failed, attempting.as_mut())
+                        {
+                            chain.give_up(failed.deployment_id);
+                        }
+                        steps.pop_front();
+                        continue;
+                    }
+                    // After a failure, a turn with nowhere left to go failed,
+                    // naming what was excluded and why, whatever excluded it.
+                    Err(routing) if attempting.is_some() => {
+                        let last = attempting.as_ref().map_or("", |(_, _, last)| last.as_str());
+                        return Err(StopReason::Failed(format!(
+                            "the provider failed: {last}; and the fallback found no route: {}",
+                            self.routing_detail(&routing)
+                        )));
+                    }
                     // A pin, or policy, that leaves no route blocks the turn
                     // rather than failing it.
                     Err(blocked @ oath_inference::RoutingError::PolicyBlocked { .. }) => {
@@ -1499,6 +1569,15 @@ impl TurnRunner<'_> {
                     .pop()
                     .expect("the decision's event was committed")
                     .id;
+                // A lease begun now remembers how its deployment was, for the
+                // decision that later judges it.
+                if verdict != oath_inference::routing::LeaseVerdict::Held
+                    && let Some(lease_id) = route.route_lease_id
+                {
+                    self.router
+                        .health()
+                        .lease_began(lease_id, route.selected_deployment_id);
+                }
 
                 let entry = self
                     .router
@@ -1778,8 +1857,24 @@ impl TurnRunner<'_> {
                 return Ok(LoopOutcome::Cancelled);
             }
             let result = match answered {
-                Ok(result) => result,
+                Ok(result) => {
+                    self.observe(route.selected_deployment_id, Observed::Answered, progress)?;
+                    attempting = None;
+                    result
+                }
+                // A refusal returned as an error is the model's answer,
+                // recorded as a refusal item, and ends the turn `REFUSED` as
+                // one would. Never a failure, never retried.
+                Err(error) if error.class.is_refusal() => refusal_result(invocation_id, error),
                 Err(error) => {
+                    self.observe(
+                        route.selected_deployment_id,
+                        Observed::Failed {
+                            class: error.class,
+                            retry_after_ms: error.retry_after_ms,
+                        },
+                        progress,
+                    )?;
                     // A refused answer the provider billed is still accounted
                     // for, on the record and against the budget.
                     let spent = error.usage.as_deref().cloned();
@@ -1788,7 +1883,7 @@ impl TurnRunner<'_> {
                         turn_id,
                         progress,
                         invocation_id,
-                        InvocationCompletion::failed_after(spent),
+                        InvocationCompletion::failed_after(spent, RetryReason::from(error.class)),
                     )?;
                     if let Some(spent) = &spent {
                         budget.record_usage(spent).map_err(StopReason::Budget)?;
@@ -1825,15 +1920,56 @@ impl TurnRunner<'_> {
                         continue;
                     }
 
-                    // Everything else is normalized and handed to routing for a
-                    // recovery plan. The design owns the fallback chain; until
-                    // then the honest response is to stop and say so rather
-                    // than to invent a retry policy.
-                    return Err(StopReason::Failed(format!(
-                        "the provider failed: {error} ({:?}, {:?})",
-                        error.class,
-                        error.retryability()
-                    )));
+                    // Everything else is the attempt chain's. Each attempt is a
+                    // new invocation under a new decision, so it is planned and
+                    // routed again.
+                    let entry = self.router.registry().get(route.selected_deployment_id);
+                    let failed = oath_inference::chain::FailedRoute {
+                        deployment_id: route.selected_deployment_id,
+                        model_id: route.selected_model_id,
+                        provider: entry.map_or(oath_core::inference::ProviderKind::Scripted, |e| {
+                            e.deployment.provider
+                        }),
+                    };
+                    let (chain, retry_same, last) = attempting.get_or_insert_with(|| {
+                        (oath_inference::chain::Chain::new(), false, String::new())
+                    });
+                    *last = format!("{error} ({:?})", error.class);
+                    match chain.after(failed, error.class, error.retry_after_ms, self.retry_timing)
+                    {
+                        oath_inference::chain::Next::Retry { wait } => {
+                            *retry_same = true;
+                            if !wait.is_zero() {
+                                tokio::select! {
+                                    () = tokio::time::sleep(wait) => {}
+                                    () = self.cancellation.cancelled() => {
+                                        return Ok(LoopOutcome::Cancelled);
+                                    }
+                                }
+                            }
+                        }
+                        oath_inference::chain::Next::Fallback => *retry_same = false,
+                        oath_inference::chain::Next::Stop(stopped) => {
+                            return Err(StopReason::Failed(match stopped {
+                                oath_inference::chain::Stopped::Terminal => format!(
+                                    "the provider failed: {error} ({:?}, {:?})",
+                                    error.class,
+                                    error.retryability()
+                                ),
+                                oath_inference::chain::Stopped::Spent => format!(
+                                    "the provider failed: {error}; the attempt chain made its \
+                                     {} invocations",
+                                    oath_inference::chain::MAX_ATTEMPTS
+                                ),
+                            }));
+                        }
+                    }
+                    retrying = Some((
+                        invocation_id,
+                        RetryReason::from(error.class),
+                        attempt_index + 1,
+                    ));
+                    continue;
                 }
             };
 
@@ -3162,6 +3298,7 @@ impl TurnRunner<'_> {
             usage,
             finish_reason,
             structured_output_mechanism,
+            error_class,
         } = completion;
         progress.last_event = self
             .commit(
@@ -3195,11 +3332,56 @@ impl TurnRunner<'_> {
                     usage,
                     finish_reason,
                     structured_output_mechanism,
-                    error_class: None,
+                    error_class,
                 }],
             )?
             .id;
         Ok(())
+    }
+
+    /// Record what a call observed of `deployment`'s health, and a change of
+    /// its state as `inference.deployment.health.changed` on the system's
+    /// stream.
+    fn observe(
+        &self,
+        deployment: DeploymentId,
+        observed: Observed,
+        progress: &mut TurnProgress,
+    ) -> RuntimeResult<()> {
+        if let Some(changed) = self
+            .router
+            .health()
+            .record(deployment, observed, self.clock.now())
+        {
+            crate::models::record_health(
+                self.writer,
+                self.clock.now(),
+                &changed,
+                Some(progress.last_event),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What routing could not find, naming each deployment by its configured
+    /// name and why it was excluded.
+    fn routing_detail(&self, error: &oath_inference::RoutingError) -> String {
+        let exclusions = match error {
+            oath_inference::RoutingError::NoCandidate { exclusions }
+            | oath_inference::RoutingError::PolicyBlocked { exclusions } => exclusions,
+            other => return other.to_string(),
+        };
+        let named: Vec<String> = exclusions
+            .iter()
+            .map(|e| {
+                let name = self.router.registry().get(e.deployment_id).map_or_else(
+                    || e.deployment_id.to_string(),
+                    |d| d.deployment.name.clone(),
+                );
+                format!("{name}: {}", e.reason)
+            })
+            .collect();
+        format!("{error}; {}", named.join("; "))
     }
 
     /// What memory shows this model call: ambient recall once per turn, and
@@ -4201,6 +4383,8 @@ struct InvocationCompletion {
     usage: Usage,
     finish_reason: Option<oath_core::inference::FinishReason>,
     structured_output_mechanism: Option<StructuredOutputMechanism>,
+    /// The class a failed attempt ended.
+    error_class: Option<RetryReason>,
 }
 
 impl InvocationCompletion {
@@ -4210,6 +4394,7 @@ impl InvocationCompletion {
             usage,
             finish_reason: Some(finish_reason),
             structured_output_mechanism: None,
+            error_class: None,
         }
     }
 
@@ -4251,6 +4436,7 @@ impl InvocationCompletion {
             },
             finish_reason: None,
             structured_output_mechanism: None,
+            error_class: None,
         }
     }
 
@@ -4262,17 +4448,20 @@ impl InvocationCompletion {
             usage,
             finish_reason: None,
             structured_output_mechanism: None,
+            error_class: None,
         }
     }
 
-    /// The provider failed, having billed `usage` if it reported any.
-    fn failed_after(usage: Option<Usage>) -> Self {
+    /// The provider failed with `class`, having billed `usage` if it
+    /// reported any.
+    fn failed_after(usage: Option<Usage>, class: RetryReason) -> Self {
+        let failed = Self {
+            error_class: Some(class),
+            ..Self::failed()
+        };
         match usage {
-            Some(usage) => Self {
-                usage,
-                ..Self::failed()
-            },
-            None => Self::failed(),
+            Some(usage) => Self { usage, ..failed },
+            None => failed,
         }
     }
 
@@ -4292,6 +4481,7 @@ impl InvocationCompletion {
             },
             finish_reason: None,
             structured_output_mechanism: None,
+            error_class: None,
         }
     }
 }
@@ -4391,6 +4581,29 @@ impl From<RuntimeError> for StopReason {
 impl From<oath_store::StoreError> for StopReason {
     fn from(error: oath_store::StoreError) -> Self {
         Self::Host(RuntimeError::Store(error))
+    }
+}
+
+/// A refusal the provider returned as an error, as the answer it is: a
+/// refusal item, finishing as a refusal or a content filter.
+fn refusal_result(
+    invocation_id: InvocationId,
+    error: oath_inference::ProviderError,
+) -> oath_inference::contract::InferenceResult {
+    oath_inference::contract::InferenceResult {
+        invocation_id,
+        finish_reason: if error.class == oath_inference::ErrorClass::ContentPolicy {
+            oath_core::inference::FinishReason::ContentFilter
+        } else {
+            oath_core::inference::FinishReason::Refusal
+        },
+        usage: error.usage.as_deref().copied().unwrap_or_default(),
+        items: vec![oath_inference::contract::InferenceOutputItem::Refusal {
+            message: error.message,
+        }],
+        provider_request_id: None,
+        provider_response_id: None,
+        provider_state: None,
     }
 }
 

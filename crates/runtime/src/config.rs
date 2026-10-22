@@ -118,6 +118,9 @@ pub struct RuntimeConfig {
     /// declares for a memory workload curate, and with none, the rules curate
     /// alone and an inference stays shadow.
     pub curator: Option<ModelSource>,
+    /// How long a failed invocation's chain waits before trying its route
+    /// again. A host keeps the default; a test shortens it.
+    pub retry_timing: oath_inference::chain::RetryTiming,
 }
 
 /// An embedding source, as the person configures it: at most one.
@@ -162,6 +165,7 @@ impl RuntimeConfig {
             state_dir: None,
             embedding: None,
             curator: None,
+            retry_timing: oath_inference::chain::RetryTiming::default(),
         }
     }
 
@@ -169,6 +173,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_curator(mut self, model: ModelSource) -> Self {
         self.curator = Some(model);
+        self
+    }
+
+    /// Wait as `timing` says before retrying a failed route.
+    #[must_use]
+    pub const fn with_retry_timing(mut self, timing: oath_inference::chain::RetryTiming) -> Self {
+        self.retry_timing = timing;
         self
     }
 

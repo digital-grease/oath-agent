@@ -1,0 +1,316 @@
+//! The attempt chain an invocation's failures form, and what each failure
+//! leads.
+//!
+//! Pure: [`Chain::after`] says what to do next, and the caller waits, routes
+//! and records. Every attempt is its own invocation under its own route
+//! decision, so the chain has no retry hidden inside a call: an adapter
+//! classifies, and this decides.
+//!
+//! ```text
+//! a failure's class      what follows
+//! availability           the same route again, after a backoff or the
+//!                        provider's hint; twice, then the next step
+//! credential rejected    never the same route; the next step
+//! a parameter or a tool  never the same route, which would repeat it; the
+//!   schema rejected      deployment is out of the chain; the next step
+//! anything else          the chain stops: a refusal is an answer, a wrong
+//!                        request is wrong anywhere, and an unknown failure
+//!                        is not guessed at
+//! ```
+//!
+//! The steps after a route is given up are: the failed route's model on another
+//! deployment of its provider, then through another provider, then any model
+//! meeting the same requirements and the workload's minimum quality, and below
+//! that minimum only where policy permits a degraded fallback and a minimum is
+//! configured.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use oath_core::ids::{DeploymentId, ModelId};
+use oath_core::inference::{FallbackStep, ProviderKind};
+
+use crate::error::{ErrorClass, Retryability};
+
+/// The most invocations one chain makes, its first included.
+///
+/// **Provisional**: enough for a route's own two retries and a step to each of
+/// three others, and few enough that a turn whose every route fails says so
+/// within a minute or two rather than burning its budget on attempts.
+pub const MAX_ATTEMPTS: u32 = 6;
+
+/// How many times a failed route is tried again before the chain moves on.
+/// **Provisional**.
+pub const SAME_ROUTE_RETRIES: u32 = 2;
+
+/// How long a chain waits before trying a route again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryTiming {
+    /// The wait before each retry of the same route, in order.
+    pub backoff: [Duration; SAME_ROUTE_RETRIES as usize],
+    /// The longest a provider's hint is waited for. A longer hint sends the
+    /// chain to its next step instead.
+    pub longest_wait: Duration,
+}
+
+impl Default for RetryTiming {
+    /// **Provisional**: one second, then four, and a hint honoured up to thirty
+    /// seconds. Short enough that a person watching a turn sees it continue,
+    /// and long enough to outlast a moment's overload.
+    fn default() -> Self {
+        Self {
+            backoff: [Duration::from_secs(1), Duration::from_secs(4)],
+            longest_wait: Duration::from_secs(30),
+        }
+    }
+}
+
+/// A route that failed an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedRoute {
+    /// Its deployment.
+    pub deployment_id: DeploymentId,
+    /// Its model.
+    pub model_id: ModelId,
+    /// Its provider.
+    pub provider: ProviderKind,
+}
+
+/// What a chain does after a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Try the same route again after waiting this long.
+    Retry {
+        /// How long.
+        wait: Duration,
+    },
+    /// Give the route up, and route again from the first fallback step.
+    Fallback,
+    /// Stop: no attempt would help, or the chain is spent.
+    Stop(Stopped),
+}
+
+/// Why a chain stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// The class is terminal.
+    Terminal,
+    /// [`MAX_ATTEMPTS`] invocations were made.
+    Spent,
+}
+
+/// One invocation's attempts.
+#[derive(Debug, Clone, Default)]
+pub struct Chain {
+    attempts: u32,
+    retries: BTreeMap<DeploymentId, u32>,
+    given_up: Vec<DeploymentId>,
+    failed: Option<FailedRoute>,
+}
+
+impl Chain {
+    /// A chain with nothing attempted.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many attempts failed.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// The routes given up, which no later step of the chain routes to.
+    #[must_use]
+    pub fn given_up(&self) -> &[DeploymentId] {
+        &self.given_up
+    }
+
+    /// The route that failed last, if one did.
+    #[must_use]
+    pub const fn failed(&self) -> Option<FailedRoute> {
+        self.failed
+    }
+
+    /// Give `deployment` up without another attempt: its retry could not be
+    /// routed, its health having closed it.
+    pub fn give_up(&mut self, deployment: DeploymentId) {
+        if !self.given_up.contains(&deployment) {
+            self.given_up.push(deployment);
+        }
+    }
+
+    /// Record that `route` failed with `class`, with the provider's hint,
+    /// and say what follows.
+    pub fn after(
+        &mut self,
+        route: FailedRoute,
+        class: ErrorClass,
+        retry_after_ms: Option<u64>,
+        timing: RetryTiming,
+    ) -> Next {
+        self.attempts = self.attempts.saturating_add(1);
+        self.failed = Some(route);
+        let next = match (class, class.retryability()) {
+            (_, Retryability::RetrySameRoute) => {
+                let retries = self.retries.entry(route.deployment_id).or_default();
+                let hint = retry_after_ms.map(Duration::from_millis);
+                match timing.backoff.get(*retries as usize) {
+                    Some(backoff) if hint.is_none_or(|h| h <= timing.longest_wait) => {
+                        *retries += 1;
+                        Next::Retry {
+                            wait: hint.map_or(*backoff, |h| h.max(*backoff)),
+                        }
+                    }
+                    _ => Next::Fallback,
+                }
+            }
+            (_, Retryability::TryAnotherDeployment)
+            | (
+                ErrorClass::UnsupportedParameter | ErrorClass::InvalidToolSchema,
+                Retryability::ChangeTheRequest,
+            ) => Next::Fallback,
+            _ => Next::Stop(Stopped::Terminal),
+        };
+        if next == Next::Fallback && !self.given_up.contains(&route.deployment_id) {
+            self.given_up.push(route.deployment_id);
+        }
+        match next {
+            Next::Stop(_) => next,
+            _ if self.attempts >= MAX_ATTEMPTS => Next::Stop(Stopped::Spent),
+            _ => next,
+        }
+    }
+}
+
+/// The fallback steps a chain routes through after giving a route up, order:
+/// the fifth only where it is permitted and the workload has a minimum to fall
+/// below.
+#[must_use]
+pub fn steps(degraded_permitted: bool, has_minimum: bool) -> Vec<FallbackStep> {
+    let mut steps = vec![
+        FallbackStep::SameModelDeployment,
+        FallbackStep::SameModelProvider,
+        FallbackStep::CompatibleModel,
+    ];
+    if degraded_permitted && has_minimum {
+        steps.push(FallbackStep::DegradedModel);
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route() -> FailedRoute {
+        FailedRoute {
+            deployment_id: DeploymentId::generate(),
+            model_id: ModelId::generate(),
+            provider: ProviderKind::Anthropic,
+        }
+    }
+
+    // An availability failure retries the same route twice, one second then
+    // four, honouring a longer hint, then gives it up.
+    #[test]
+    fn an_availability_failure_retries_its_route_twice_then_falls_back() {
+        let timing = RetryTiming::default();
+        let mut chain = Chain::new();
+        let failed = route();
+        assert_eq!(
+            chain.after(failed, ErrorClass::Overloaded, None, timing),
+            Next::Retry {
+                wait: Duration::from_secs(1)
+            }
+        );
+        assert_eq!(
+            chain.after(failed, ErrorClass::Timeout, Some(10_000), timing),
+            Next::Retry {
+                wait: Duration::from_secs(10)
+            },
+            "the longer hint"
+        );
+        assert_eq!(
+            chain.after(failed, ErrorClass::Network, None, timing),
+            Next::Fallback
+        );
+        assert_eq!(chain.given_up(), [failed.deployment_id]);
+    }
+
+    // A hint longer than the chain waits sends it to the next step rather than
+    // holding the turn.
+    #[test]
+    fn a_hint_longer_than_the_chain_waits_falls_back_at_once() {
+        let mut chain = Chain::new();
+        assert_eq!(
+            chain.after(
+                route(),
+                ErrorClass::RateLimit,
+                Some(31_000),
+                RetryTiming::default()
+            ),
+            Next::Fallback
+        );
+    }
+
+    // A refusal, a wrong request and an unknown failure stop the chain; a
+    // rejected credential, parameter or tool schema never retries its route.
+    #[test]
+    fn each_class_leads_where_the_table_says() {
+        let timing = RetryTiming::default();
+        for class in [
+            ErrorClass::SafetyRefusal,
+            ErrorClass::ContentPolicy,
+            ErrorClass::InvalidRequest,
+            ErrorClass::Cancelled,
+            ErrorClass::Unknown,
+        ] {
+            assert_eq!(
+                Chain::new().after(route(), class, None, timing),
+                Next::Stop(Stopped::Terminal),
+                "{class:?}"
+            );
+        }
+        for class in [
+            ErrorClass::Authentication,
+            ErrorClass::Authorization,
+            ErrorClass::UnsupportedParameter,
+            ErrorClass::InvalidToolSchema,
+        ] {
+            assert_eq!(
+                Chain::new().after(route(), class, None, timing),
+                Next::Fallback,
+                "{class:?}"
+            );
+        }
+    }
+
+    // A chain makes at most six invocations.
+    #[test]
+    fn a_chain_is_spent_after_six_attempts() {
+        let timing = RetryTiming::default();
+        let mut chain = Chain::new();
+        for attempt in 1..MAX_ATTEMPTS {
+            assert_ne!(
+                chain.after(route(), ErrorClass::Overloaded, None, timing),
+                Next::Stop(Stopped::Spent),
+                "attempt {attempt}"
+            );
+        }
+        assert_eq!(
+            chain.after(route(), ErrorClass::Overloaded, None, timing),
+            Next::Stop(Stopped::Spent)
+        );
+    }
+
+    // The fifth step only where permitted, and only where a minimum gives it
+    // something to fall below.
+    #[test]
+    fn the_degraded_step_needs_permission_and_a_minimum() {
+        assert_eq!(steps(false, true).len(), 3);
+        assert_eq!(steps(true, false).len(), 3);
+        assert_eq!(steps(true, true).last(), Some(&FallbackStep::DegradedModel));
+    }
+}

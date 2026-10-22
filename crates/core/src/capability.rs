@@ -835,6 +835,11 @@ pub enum PolicySetting {
     /// Whether a compatible server's deployments may be routed to.
     #[serde(rename = "inference.provider.openai_compatible")]
     ProviderOpenaiCompatible,
+    /// Whether a fallback may reach a model below the workload's configured
+    /// minimum quality, fifth step. The fallback chain consults it, per
+    /// decision.
+    #[serde(rename = "inference.routing.degraded_fallback")]
+    RoutingDegradedFallback,
 }
 
 impl PolicySetting {
@@ -848,6 +853,7 @@ impl PolicySetting {
             Self::ProviderAnthropic => "inference.provider.anthropic",
             Self::ProviderOpenai => "inference.provider.openai",
             Self::ProviderOpenaiCompatible => "inference.provider.openai_compatible",
+            Self::RoutingDegradedFallback => "inference.routing.degraded_fallback",
         }
     }
 
@@ -856,12 +862,12 @@ impl PolicySetting {
     ///
     /// Fallback parsing is never assumed. Automatic provisioning is on unless
     /// denied. The cloud and each provider are permitted unless denied, so that
-    /// a `DENY` is the narrowing answer a project may give. Either way a `DENY`
-    /// decides.
+    /// a `DENY` is the narrowing answer a project may give; a degraded fallback
+    /// is never assumed. Either way a `DENY` decides.
     #[must_use]
     pub const fn permitted_by_default(self) -> bool {
         match self {
-            Self::StructuredOutputFallbackParsing => false,
+            Self::StructuredOutputFallbackParsing | Self::RoutingDegradedFallback => false,
             Self::PythonAutoInstall
             | Self::RoutingCloud
             | Self::ProviderAnthropic
@@ -880,9 +886,22 @@ impl PolicySetting {
             Self::ProviderAnthropic,
             Self::ProviderOpenai,
             Self::ProviderOpenaiCompatible,
+            Self::RoutingDegradedFallback,
         ]
         .into_iter()
         .find(|s| s.name() == name)
+    }
+
+    /// Whether a project's own policy may permit it. Fallback parsing and a
+    /// degraded fallback each widen which models may answer, so a project's
+    /// `ALLOW` of either is ignored, trusted or not, and only its `DENY` is
+    /// heard; every other setting's narrowing answer is its `DENY` already.
+    #[must_use]
+    pub const fn project_may_permit(self) -> bool {
+        !matches!(
+            self,
+            Self::StructuredOutputFallbackParsing | Self::RoutingDegradedFallback
+        )
     }
 }
 

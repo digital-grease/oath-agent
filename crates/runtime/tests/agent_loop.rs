@@ -96,7 +96,12 @@ impl Harness {
         )
         .granting(capabilities)
         .expect("valid capabilities")
-        .with_limits(limits);
+        .with_limits(limits)
+        // A retry waits nothing here; the chain's timing is its own test's.
+        .with_retry_timing(oath_runtime::live::RetryTiming {
+            backoff: [std::time::Duration::ZERO; 2],
+            longest_wait: std::time::Duration::from_secs(30),
+        });
 
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
@@ -136,7 +141,12 @@ impl Harness {
             },
         )
         .granting(tool_capabilities())
-        .expect("valid capabilities");
+        .expect("valid capabilities")
+        // A retry waits nothing here; the chain's timing is its own test's.
+        .with_retry_timing(oath_runtime::live::RetryTiming {
+            backoff: [std::time::Duration::ZERO; 2],
+            longest_wait: std::time::Duration::from_secs(30),
+        });
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -372,9 +382,11 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         // it is built, so a decision names a record.
         "inference.model.recorded",
         "inference.deployment.recorded",
-        // And the lease that holds an agent's route for its task.
+        // And the lease that holds an agent's route for its task, and a change
+        // of its deployment's health.
         "inference.route.lease.started",
         "inference.route.lease.ended",
+        "inference.deployment.health.changed",
     ];
     for envelope in h.all_events() {
         assert!(
@@ -1108,12 +1120,10 @@ fn a_stale_proposal_is_refused_and_told_why() {
 
 #[test]
 fn a_model_failure_ends_the_turn_as_failed_and_says_so() {
-    // 20: provider failures are normalized, owns the fallback chain. Until then
-    // the honest answer is to stop and report.
-    let failing = serde_json::json!({
-        "turns": [{ "kind": "FAIL", "class": "PROVIDER_INTERNAL", "message": "upstream is down" }]
-    })
-    .to_string();
+    // 20: a provider failure is retried on its route twice; with no other route
+    // to fall back to, the turn fails and says what the provider said.
+    let down = serde_json::json!({ "kind": "FAIL", "class": "PROVIDER_INTERNAL", "message": "upstream is down" });
+    let failing = serde_json::json!({ "turns": [down.clone(), down.clone(), down] }).to_string();
     let h = Harness::with(&failing);
     let session = open(&h, "anything");
     let outcome = run(&h, session, "go");

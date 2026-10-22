@@ -483,6 +483,18 @@ fn an_untrusted_workspace_cannot_permit_fallback_parsing_for_itself() {
 }
 
 #[test]
+fn even_a_trusted_project_cannot_permit_fallback_parsing_for_itself() {
+    // Project configuration cannot enable fallback parsing for itself, trusted
+    // or not; a person's policy can.
+    let h = Harness::new(&[text("{\"count\": 3}")], false);
+    h.permit_fallback(PolicyLayer::Workspace, true);
+    let session = h.open();
+    let outcome = h.run(session);
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert!(h.invocations().is_empty(), "the route stayed excluded");
+}
+
+#[test]
 fn a_schema_that_is_not_draft_2020_12_is_refused_when_the_task_is_made() {
     // A malformed contract is the caller's problem, reported as a schema
     // problem rather than discovered at the model's first answer.

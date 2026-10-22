@@ -349,6 +349,7 @@ impl ModelCurator {
             )
             .map_err(|e| e.to_string())?;
         let mut route = routed.decision;
+        let begins = routed.lease != oath_inference::routing::LeaseVerdict::Held;
         let (mut batch, cause) = crate::leases::follow(
             &self.writer,
             now,
@@ -380,6 +381,11 @@ impl ModelCurator {
             .map_err(|e| failed(e.into()))?
             .pop()
             .map(|committed| committed.id);
+        if begins && let Some(lease_id) = route.route_lease_id {
+            self.router
+                .health()
+                .lease_began(lease_id, route.selected_deployment_id);
+        }
         let entry = self
             .router
             .registry()
@@ -486,6 +492,32 @@ impl ModelCurator {
         })
         .await;
         let pricing = entry.deployment.pricing.clone();
+        // Its calls are the deployment's as an agent's are, and teach the
+        // host the same of its health.
+        let observed = match &answered {
+            Ok(Ok(_)) => oath_inference::health::Observed::Answered,
+            Ok(Err(error)) => oath_inference::health::Observed::Failed {
+                class: error.class,
+                retry_after_ms: error.retry_after_ms,
+            },
+            Err(_) => oath_inference::health::Observed::Failed {
+                class: oath_inference::ErrorClass::Timeout,
+                retry_after_ms: None,
+            },
+        };
+        let error_class = match &answered {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(oath_core::inference::RetryReason::from(error.class)),
+            Err(_) => Some(oath_core::inference::RetryReason::Timeout),
+        };
+        if let Some(changed) =
+            self.router
+                .health()
+                .record(route.selected_deployment_id, observed, self.clock.now())
+        {
+            crate::models::record_health(&self.writer, self.clock.now(), &changed, last)
+                .map_err(failed)?;
+        }
         let (status, usage, finish_reason, text) = match answered {
             Ok(Ok(result)) => {
                 let text: String = result
@@ -539,7 +571,7 @@ impl ModelCurator {
                 usage,
                 finish_reason: Some(finish_reason),
                 structured_output_mechanism: None,
-                error_class: None,
+                error_class,
             }],
         )
         .map_err(failed)?;
