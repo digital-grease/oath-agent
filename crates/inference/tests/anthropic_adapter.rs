@@ -580,6 +580,13 @@ async fn provider_errors_are_normalized_to_their_classes() {
             error.message.contains("req_err"),
             "the request id is kept for support"
         );
+        // An overflow says what the provider counted, which corrects the host's
+        // estimate.
+        assert_eq!(
+            error.reported_input_tokens,
+            (class == ErrorClass::ContextOverflow).then_some(250_000),
+            "{class:?}"
+        );
     }
 }
 
@@ -599,7 +606,7 @@ async fn a_rate_limit_carries_the_providers_retry_hint() {
 
 #[tokio::test]
 async fn stopping_at_the_context_window_is_an_overflow_not_an_answer() {
-    // The loop narrows and retries rather than accept a cut-off answer.
+    // The loop compacts and tries again rather than accept a cut-off answer.
     let server = Server::start(Reply::ok(answer(
         json!([{ "type": "text", "text": "partial" }]),
         "model_context_window_exceeded",
@@ -610,6 +617,10 @@ async fn stopping_at_the_context_window_is_an_overflow_not_an_answer() {
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::ContextOverflow);
+    // What it spent is billed: what it counted of the prompt, cached or not,
+    // corrects the estimate.
+    assert_eq!(error.usage.as_deref().map(|u| u.output_tokens), Some(7));
+    assert_eq!(error.reported_input_tokens, Some(120 + 100 + 20));
 }
 
 #[tokio::test]

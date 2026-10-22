@@ -1670,3 +1670,193 @@ async fn a_rate_limit_the_curator_meets_cools_the_route_for_the_agent_too() {
         outcome.failure
     );
 }
+
+fn overflow(input_tokens: Option<u64>) -> serde_json::Value {
+    let mut turn = fail("CONTEXT_OVERFLOW");
+    if let Some(tokens) = input_tokens {
+        turn["input_tokens"] = json!(tokens);
+    }
+    turn
+}
+
+/// Every manifest compiled, in order.
+fn manifests(lab: &Lab) -> Vec<oath_core::context::ContextManifest> {
+    lab.events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ContextCompiled(c) => Some(c.context_manifest_id),
+            _ => None,
+        })
+        .map(|id| {
+            inference::get_manifest(&lab.db.reader().unwrap(), id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+// The multi-provider routing acceptance: context overflow compacts before a
+// model switch. An overflow on the first route is met by a checkpoint forced on
+// that route, covering everything before a quarter-length tail, and the first
+// route answers; the second is never asked.
+#[tokio::test]
+async fn an_overflow_is_met_by_a_forced_checkpoint_on_its_route_not_by_another() {
+    let lab = Lab::new();
+    let mut first: Vec<_> = (1..=4).map(|n| respond(&format!("noted {n}"))).collect();
+    first.push(overflow(None));
+    first.push(respond("after compaction"));
+    let a = lab.script("first", &first);
+    let b = lab.script("second", &[respond("from the second")]);
+    lab.models(&scripted_file(&[("first", &a, ""), ("second", &b, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    for n in 1..=4 {
+        rt.prompt(session, &format!("point {n}"), Cancellation::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        lab.count("context.checkpoint.created"),
+        0,
+        "eight messages, none due yet"
+    );
+
+    let outcome = rt
+        .prompt(session, "and now?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("after compaction"),
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(lab.count("context.checkpoint.created"), 1, "forced");
+    let reader = lab.db.reader().unwrap();
+    let first_id = catalog::find_deployment(&reader, "first")
+        .unwrap()
+        .unwrap()
+        .id;
+    let routes = lab.routes();
+    assert!(
+        routes.iter().all(|d| d.selected_deployment_id == first_id),
+        "the second is never routed to"
+    );
+    assert_eq!(
+        routes.last().unwrap().fallback_step,
+        Some(oath_core::inference::FallbackStep::SameRoute)
+    );
+    // Everything before the tail is the checkpoint's, so the compacted
+    // compilation shows fewer messages than the one that overflowed.
+    let compiled = manifests(&lab);
+    let transcript = |m: &oath_core::context::ContextManifest| {
+        m.selected_fragments
+            .iter()
+            .find(|f| f.source_ref == "session:transcript")
+            .map(|f| f.token_cost)
+    };
+    let (overflowed, compacted) = (&compiled[compiled.len() - 2], &compiled[compiled.len() - 1]);
+    assert!(
+        transcript(compacted) < transcript(overflowed),
+        "{:?} then {:?}",
+        transcript(overflowed),
+        transcript(compacted)
+    );
+}
+
+// What the provider counted of an overflow corrects the route's estimate, so
+// the same material is estimated larger when compiled again.
+#[tokio::test]
+async fn an_overflows_count_corrects_its_routes_estimate() {
+    let lab = Lab::new();
+    let only = lab.script("only", &[overflow(Some(20_000)), respond("fitted")]);
+    lab.models(&scripted_file(&[("only", &only, "")]));
+    let (_, outcome) = turn(&lab.runtime(), "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("fitted"),
+        "{:?}",
+        outcome.failure
+    );
+    let compiled = manifests(&lab);
+    assert_eq!(compiled.len(), 2);
+    let cost = |m: &oath_core::context::ContextManifest, source: &str| {
+        m.selected_fragments
+            .iter()
+            .find(|f| f.source_ref == source)
+            .map(|f| f.token_cost)
+            .unwrap()
+    };
+    let policy = compiled[0]
+        .selected_fragments
+        .iter()
+        .find(|f| f.kind == oath_core::context::FragmentKind::Policy)
+        .map(|f| f.source_ref.clone())
+        .expect("a policy fragment");
+    assert!(
+        cost(&compiled[1], &policy) > cost(&compiled[0], &policy),
+        "{} then {}",
+        cost(&compiled[0], &policy),
+        cost(&compiled[1], &policy)
+    );
+}
+
+// An overflow its compaction did not cure asks for a larger route. Another
+// deployment of the same window is no remedy, and each decision says why it was
+// passed over.
+#[tokio::test]
+async fn an_overflow_compaction_did_not_cure_moves_to_a_larger_window() {
+    let lab = Lab::new();
+    let small_a = lab.script("small-a", &[overflow(None), overflow(None)]);
+    let small_b = lab.script("small-b", &[respond("from the same window")]);
+    let large = lab.script("large", &[respond("from the larger")]);
+    let model = |name: &str, window: u64, quality: u32| {
+        format!(
+            "\n[models.{name}]\nfamily = \"scripted\"\nversion = \"{name}\"\n\
+             context_limit = {window}\noutput_limit = 8192\ntools = true\n\
+             quality = {{ AGENT_FOREGROUND = {quality} }}\n"
+        )
+    };
+    let deployment = |name: &str, model: &str, script: &Path| {
+        format!(
+            "\n[deployments.{name}]\nmodel = \"{model}\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+            script.display()
+        )
+    };
+    lab.models(&format!(
+        "schema_version = 1\n{}{}{}{}{}",
+        model("small", 128_000, 90),
+        model("large", 200_000, 80),
+        deployment("small-a", "small", &small_a),
+        deployment("small-b", "small", &small_b),
+        deployment("large", "large", &large),
+    ));
+    let (_, outcome) = turn(&lab.runtime(), "hello").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the larger"),
+        "{:?}",
+        outcome.failure
+    );
+    let reader = lab.db.reader().unwrap();
+    let small_b_id = catalog::find_deployment(&reader, "small-b")
+        .unwrap()
+        .unwrap()
+        .id;
+    let last = lab.routes().pop().unwrap();
+    let passed_over = last
+        .exclusions
+        .iter()
+        .find(|e| e.deployment_id == small_b_id)
+        .expect("small-b was a candidate");
+    assert!(
+        passed_over.reason.contains("is below the required 128001"),
+        "{}",
+        passed_over.reason
+    );
+    assert_eq!(
+        lab.invocations().len(),
+        3,
+        "two on small-a, then the larger"
+    );
+}

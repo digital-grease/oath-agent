@@ -63,6 +63,9 @@ pub enum ScriptedTurnFile {
         /// The provider's retry hint, in milliseconds, if it gave one.
         #[serde(default)]
         retry_after_ms: Option<u64>,
+        /// For an overflow, the input tokens the provider counted, if it said.
+        #[serde(default)]
+        input_tokens: Option<u64>,
     },
 }
 
@@ -103,12 +106,16 @@ impl ScriptFile {
                     class,
                     message,
                     retry_after_ms,
+                    input_tokens,
                 } => {
-                    let error = ProviderError::new(class, message);
-                    ScriptedTurn::Fail(match retry_after_ms {
-                        Some(ms) => error.with_retry_after_ms(ms),
-                        None => error,
-                    })
+                    let mut error = ProviderError::new(class, message);
+                    if let Some(ms) = retry_after_ms {
+                        error = error.with_retry_after_ms(ms);
+                    }
+                    if let Some(tokens) = input_tokens {
+                        error = error.with_reported_input_tokens(tokens);
+                    }
+                    ScriptedTurn::Fail(error)
                 }
             })
             .collect()

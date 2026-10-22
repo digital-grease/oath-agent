@@ -486,12 +486,19 @@ fn normalize_answer(
         "tool_use" => FinishReason::ToolCall,
         "refusal" => FinishReason::Refusal,
         // The provider ran out of window before it ran out of tokens: the loop
-        // narrows and retries, rather than accepting a cut-off answer.
+        // compacts and tries again, rather than accepting a cut-off answer. The
+        // tokens it spent are still billed, and what it counted of the prompt
+        // corrects the host's estimate.
         "model_context_window_exceeded" => {
+            let prompt = usage.input_tokens
+                + usage.cached_input_tokens.unwrap_or(0)
+                + usage.cache_write_tokens.unwrap_or(0);
             return Err(ProviderError::new(
                 ErrorClass::ContextOverflow,
                 "the provider stopped at the model's context window",
-            ));
+            )
+            .with_reported_input_tokens(prompt)
+            .with_usage(usage));
         }
         // A server-tool loop paused. No server tool is ever offered, so this
         // is a response the request could not have asked for.
@@ -571,6 +578,19 @@ fn normalize_answer(
     })
 }
 
+/// The prompt's tokens as an overflow's message counts them, `prompt is too
+/// long: 250000 tokens > 200000 maximum`: the first number after the colon.
+/// Nothing for a message that does not say.
+fn counted_prompt(message: &str) -> Option<u64> {
+    let (_, after) = message.split_once("prompt is too long:")?;
+    let digits: String = after
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 /// A non-200 response, normalized.
 fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
@@ -616,6 +636,11 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     );
     if !kind.is_empty() {
         error = error.with_provider_code(kind);
+    }
+    if class == ErrorClass::ContextOverflow
+        && let Some(counted) = counted_prompt(&message)
+    {
+        error = error.with_reported_input_tokens(counted);
     }
     if let Some(seconds) = response
         .header("retry-after")

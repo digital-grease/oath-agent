@@ -282,6 +282,10 @@ struct TurnProgress {
     /// does not record the same recall.
     recalled: Vec<FragmentSource>,
     recall_query: Option<String>,
+    /// Whether this turn's context was compacted because it did not fit: a
+    /// checkpoint covering all before a quarter-length tail, kept for the rest
+    /// of the turn, since what did not fit once would not fit again.
+    compacted: bool,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -451,6 +455,7 @@ impl TurnRunner<'_> {
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
+            compacted: false,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
 
@@ -1145,6 +1150,7 @@ impl TurnRunner<'_> {
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
+            compacted: false,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for result in &history.observations {
@@ -1334,11 +1340,13 @@ impl TurnRunner<'_> {
         instruction: &str,
         budget: &mut TurnBudget,
     ) -> Result<LoopOutcome, StopReason> {
-        // How many times a provider-reported overflow has narrowed this turn's
-        // budget. Carried across iterations because a model that overflowed once
-        // is likely to again, and re-widening between iterations would make the
-        // loop oscillate.
-        let mut overflow_retries = 0u32;
+        // The route a context that did not fit is compiled for again, once
+        // compacted: the next decision is that route's, if it can still be
+        // routed to.
+        let mut compact_on: Option<oath_inference::routing::Fallback> = None;
+        // The window a route must exceed once a compacted context still did
+        // not fit one: a larger route, for the rest of the turn.
+        let mut larger_than: Option<u64> = None;
         // The files its contract offers a child, read once as this stretch
         // of its loop begins.
         let offered = self.offered_files(handle, &progress.task).await;
@@ -1354,7 +1362,7 @@ impl TurnRunner<'_> {
         // nowhere to go reports.
         let mut attempting: Option<(oath_inference::chain::Chain, String)> = None;
 
-        loop {
+        'attempt: loop {
             self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
@@ -1415,8 +1423,9 @@ impl TurnRunner<'_> {
                 .id;
 
             // Route, compile, and — if the chosen route cannot hold the
-            // mandatory material — reconsider once with that route excluded.
-            let mut tried: Vec<DeploymentId> = Vec::new();
+            // mandatory material even compacted — reconsider once for a larger
+            // route.
+            let mut reconsidered = false;
             let mut unsatisfied: Option<ContextUnsatisfied> = None;
             // A person's pin, read as the session holds it now.
             let pin = oath_store::repository::session::get(
@@ -1428,8 +1437,14 @@ impl TurnRunner<'_> {
             let permissions = self.routing_permissions(handle, &task, &demand);
             // The steps this attempt routes through: one decision for a first
             // attempt; after a failure, the failed route again or each fallback
-            // step in turn until one finds a route.
+            // step in turn until one finds a route. A compacted context is
+            // compiled for the route it did not fit first, and for any other
+            // only if that cannot be routed to.
+            let compacting = compact_on.take();
             let mut steps: std::collections::VecDeque<Option<FallbackStep>> = match &attempting {
+                _ if compacting.is_some() => {
+                    std::collections::VecDeque::from([Some(FallbackStep::SameRoute), None])
+                }
                 None => std::collections::VecDeque::from([None]),
                 Some((chain, _)) => {
                     let minimum = self
@@ -1444,7 +1459,13 @@ impl TurnRunner<'_> {
                 }
             };
             let (route, compiled, adapter) = loop {
-                let intent = self.intent(handle, &task, &demand);
+                let mut intent = self.intent(handle, &task, &demand);
+                // Past a window a compacted context did not fit, only a larger
+                // one is a candidate, and a decision says so of each it
+                // excludes.
+                if let Some(window) = larger_than {
+                    intent.requirements.min_context_tokens = Some(window.saturating_add(1));
+                }
                 let route_id: RouteDecisionId = self.writer.ids().next();
                 // The agent holds a lease for its task, read as it stands now:
                 // an earlier decision of this turn may have begun it.
@@ -1457,12 +1478,11 @@ impl TurnRunner<'_> {
                 };
                 let lease = crate::leases::held(self.writer.database(), &holder)?;
                 let step = steps.front().copied().flatten();
-                // What no step of this chain routes to: the routes it gave
-                // up, and any that could not hold this compilation.
-                let mut excluded = tried.clone();
-                if let Some((chain, ..)) = &attempting {
-                    excluded.extend_from_slice(chain.given_up());
-                }
+                // What no step of this chain routes to: the routes it gave up.
+                let excluded: Vec<DeploymentId> = attempting
+                    .as_ref()
+                    .map(|(chain, _)| chain.given_up().to_vec())
+                    .unwrap_or_default();
                 let request = oath_inference::routing::RouteRequest {
                     schema: progress.output_contract.as_ref().map(|c| &c.schema),
                     permissions,
@@ -1470,10 +1490,11 @@ impl TurnRunner<'_> {
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &excluded,
                     lease: lease.as_ref(),
-                    fallback: step.and_then(|step| {
-                        attempting
+                    fallback: step.and_then(|step| match compacting {
+                        Some(route) if step == FallbackStep::SameRoute => Some(route),
+                        _ => attempting
                             .as_ref()
-                            .and_then(|(chain, _)| chain.fallback(step))
+                            .and_then(|(chain, _)| chain.fallback(step)),
                     }),
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
@@ -1484,8 +1505,8 @@ impl TurnRunner<'_> {
                     // retry that cannot be routed, its route cooling or its
                     // circuit open, gives the route up.
                     Err(_) if steps.len() > 1 => {
-                        if let (Some(FallbackStep::SameRoute), Some((chain, _))) =
-                            (step, attempting.as_mut())
+                        if let (Some(FallbackStep::SameRoute), None, Some((chain, _))) =
+                            (step, compacting, attempting.as_mut())
                             && let Some(failed) = chain.failed()
                         {
                             chain.give_up(failed.deployment_id);
@@ -1600,29 +1621,46 @@ impl TurnRunner<'_> {
                     .id;
 
                 let manifest_id: ContextManifestId = self.writer.ids().next();
-                // The selected route's own estimator.
+                // The selected route's own estimator, corrected by what any
+                // overflow on it showed.
                 let route_estimator =
-                    crate::session::AdapterEstimator::new(Arc::clone(&entry.adapter));
+                    crate::session::AdapterEstimator::new(Arc::clone(&entry.adapter)).scaled(
+                        self.router
+                            .health()
+                            .estimate_scale(route.selected_deployment_id),
+                    );
+                let constraints = entry.adapter.constraints();
                 match Compiler::new(&route_estimator)
                     .with_ids(self.writer.ids().as_ref())
                     .compile(
                         manifest_id,
                         route.id,
-                        &narrowed(&entry.adapter.constraints(), overflow_retries),
+                        &constraints,
                         &demand,
                         &situation,
                         self.clock.now(),
                     ) {
                     Ok(compiled) => break (route, compiled, Arc::clone(&entry.adapter)),
+                    // The first remedy is compaction from the records, for this
+                    // same route, with no model call.
+                    Err(_) if self.compacts(handle, progress) => {
+                        compact_on = Some(oath_inference::routing::Fallback {
+                            step: FallbackStep::SameRoute,
+                            deployment_id: route.selected_deployment_id,
+                            model_id: route.selected_model_id,
+                            provider: entry.deployment.provider,
+                        });
+                        continue 'attempt;
+                    }
                     Err(condition) => {
-                        tried.push(route.selected_deployment_id);
-                        // Return the condition to routing so another compatible
-                        // route can be considered. One reconsideration, because a
-                        // second would be trying the same filter with the same
-                        // inputs.
-                        if tried.len() > 1 {
+                        // Return the condition to routing, which considers only
+                        // a larger route. One reconsideration, because a second
+                        // would be trying the same filter with the same inputs.
+                        if reconsidered {
                             return Err(StopReason::Failed(unsatisfied_detail(&condition)));
                         }
+                        reconsidered = true;
+                        larger_than = larger_than.max(Some(constraints.context_limit));
                         unsatisfied = Some(condition);
                     }
                 }
@@ -1784,6 +1822,9 @@ impl TurnRunner<'_> {
                 request = request.with_output_schema(contract.schema.clone());
             }
 
+            // What the host estimates it sends, against which a provider's
+            // count of an overflow corrects the route.
+            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // A cancellation that arrives while the call is in flight abandons
             // it, asks the provider to stop, and records the invocation as
             // cancelled. Partial output is never final. One of the host's model
@@ -1890,35 +1931,47 @@ impl TurnRunner<'_> {
                         budget.record_usage(spent).map_err(StopReason::Budget)?;
                     }
                     // A provider that reports an overflow the estimate did not
-                    // predict is not a dead end. Record the mismatch, recompile
-                    // against a smaller budget, and retry if budget permits —
-                    // only then consider a larger route.
-                    //
-                    // "invalidate/update capability estimate" half needs the
-                    // model catalog builds: there is nowhere to record a
-                    // corrected estimate yet, so this narrows for the rest of
-                    // this turn and does not claim to have learned anything
-                    // durable.
-                    if error.class.prefers_compaction_over_rerouting()
-                        && overflow_retries < MAX_CONTEXT_OVERFLOW_RETRIES
-                    {
-                        overflow_retries += 1;
-                        // The next invocation is this one again, recompiled:
-                        // a new attempt in the same chain, never a change to
-                        // this one.
-                        retrying = Some((
-                            invocation_id,
-                            RetryReason::from(error.class),
-                            attempt_index + 1,
-                        ));
-                        progress.observations.push(situation::observation_fragment(
-                            "context.overflow",
-                            &format!(
-                                "the provider reported a context overflow the estimate did not \
-                                 predict ({error}); recompiling against a smaller input budget"
-                            ),
-                        ));
-                        continue;
+                    // predict corrects the route's estimate by what it counted,
+                    // and the context is compacted and compiled for the same
+                    // route again, a new attempt in the same chain. Only an
+                    // overflow after that is the chain's, for a larger route.
+                    if error.class.prefers_compaction_over_rerouting() {
+                        if let Some(counted) = error.reported_input_tokens {
+                            self.router.health().correct_estimate(
+                                route.selected_deployment_id,
+                                counted,
+                                estimated_input,
+                            );
+                        }
+                        if self.compacts(handle, progress) {
+                            compact_on = Some(oath_inference::routing::Fallback {
+                                step: FallbackStep::SameRoute,
+                                deployment_id: route.selected_deployment_id,
+                                model_id: route.selected_model_id,
+                                provider: self
+                                    .router
+                                    .registry()
+                                    .get(route.selected_deployment_id)
+                                    .map_or(oath_core::inference::ProviderKind::Scripted, |e| {
+                                        e.deployment.provider
+                                    }),
+                            });
+                            retrying = Some((
+                                invocation_id,
+                                RetryReason::from(error.class),
+                                attempt_index + 1,
+                            ));
+                            progress.observations.push(situation::observation_fragment(
+                                "context.overflow",
+                                &format!(
+                                    "the provider reported a context overflow the estimate did \
+                                     not predict ({error}); the context is compacted from the \
+                                     records and compiled again"
+                                ),
+                            ));
+                            continue;
+                        }
+                        larger_than = larger_than.max(Some(adapter.constraints().context_limit));
                     }
 
                     // Everything else is the attempt chain's. Each attempt is a
@@ -3488,9 +3541,21 @@ impl TurnRunner<'_> {
             .collect()
     }
 
+    /// Whether a context that did not fit is to be compacted now, marking the
+    /// turn compacted if it is: once a turn, and only for the root agent, since
+    /// a child's context is never compacted and a shorter tail with no
+    /// checkpoint behind it would lose what left it.
+    fn compacts(&self, handle: &SessionHandle, progress: &mut TurnProgress) -> bool {
+        let compacts = !progress.compacted && handle.agent_id == handle.root_agent_id;
+        progress.compacted |= compacts;
+        compacts
+    }
+
     /// The recent past: the transcript tail, the earlier turns' results
     /// within it, and the checkpoint covering what came before, made first if
-    /// one is due.
+    /// one is due. A compacted turn's tail is a quarter of the usual, and a
+    /// checkpoint covers everything before it, made now whether or not one was
+    /// due.
     ///
     /// A ledger that cannot be read is not a reason to fail a turn: all of it
     /// is P4 and P5 material the compiler drops first under pressure. Nor is a
@@ -3509,7 +3574,12 @@ impl TurnRunner<'_> {
             return Vec::new();
         };
         let all = situation::own_events(&all, handle.agent_id);
-        let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id));
+        let tail = if progress.compacted {
+            situation::COMPACTED_TAIL_MESSAGES
+        } else {
+            situation::TRANSCRIPT_TAIL_MESSAGES
+        };
+        let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id), tail);
         let mut fragments = Vec::new();
         if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
             fragments.push(fragment);
@@ -3570,8 +3640,13 @@ impl TurnRunner<'_> {
         } else {
             latest.as_ref().map(|c| c.covered_through.global_seq)
         };
+        // A compacted turn's checkpoint covers everything before its tail,
+        // due or not, where anything there is not yet covered.
+        let forced = progress.compacted
+            && tail_start > 0
+            && covered.is_none_or(|seq| all[tail_start - 1].global_seq > seq);
         let due = crate::checkpoint::due(all, tail_start, covered)
-            .or_else(|| (rebuild && tail_start > 0).then(|| tail_start - 1));
+            .or_else(|| ((rebuild || forced) && tail_start > 0).then(|| tail_start - 1));
         let Some(last) = due else {
             return Ok(latest.zip(parent));
         };
@@ -4612,29 +4687,6 @@ fn unsatisfied_detail(unsatisfied: &ContextUnsatisfied) -> String {
         "no route can hold the mandatory context: {unsatisfied}; unmet: {}",
         unsatisfied.unmet_requirements.join("; ")
     )
-}
-
-/// How many times a turn recompiles after a provider-reported overflow.
-///
-/// **Provisional.** "retry if budget permits" and fixes no count. Two halvings
-/// take a window to a quarter, which is past any plausible estimation error; a
-/// third would mean the estimate is not merely wrong but unrelated, and
-/// continuing would burn model calls to learn nothing.
-pub const MAX_CONTEXT_OVERFLOW_RETRIES: u32 = 2;
-
-/// The route's constraints, narrowed after a provider-reported overflow.
-///
-/// Halves the usable window per retry. The estimator said the context fit and
-/// the provider disagreed, so the correction has to cover an unknown error
-/// rather than a measured one: "if token estimation is uncertain, reserve more
-/// headroom", applied once uncertainty has been demonstrated.
-fn narrowed(
-    constraints: &oath_core::inference::ModelConstraints,
-    halvings: u32,
-) -> oath_core::inference::ModelConstraints {
-    let mut narrowed = constraints.clone();
-    narrowed.context_limit = constraints.context_limit >> halvings.min(16);
-    narrowed
 }
 
 /// How a `memory.note` call's arguments are recorded: screened by the secret

@@ -1233,9 +1233,8 @@ fn a_budget_stop_and_an_authority_stop_survive_a_restart_distinguishably() {
 #[test]
 fn a_provider_reported_overflow_recompiles_and_retries() {
     // When a provider reports an overflow the estimate did not predict, the
-    // loop records the mismatch, recompiles against a smaller budget and
-    // retries — it does not treat it as a dead end. Previously every provider
-    // error, this one included, collapsed straight into FAILED.
+    // loop compacts and recompiles for the same route and retries — it does not
+    // treat it as a dead end, nor move to another model for it.
     let overflowing = serde_json::json!({
         "turns": [
             { "kind": "FAIL", "class": "CONTEXT_OVERFLOW", "message": "too many tokens" },
@@ -1258,22 +1257,37 @@ fn a_provider_reported_overflow_recompiles_and_retries() {
         "the first overflowed, the second fitted"
     );
 
-    // The retry is a real recompilation against a narrower window, not a bare
-    // re-send: two manifests, and the second reserves less input budget.
-    let compiled: Vec<_> = h
+    // The retry is a real recompilation, not a bare re-send: two manifests,
+    // each under its own decision, the second restricted to the route the
+    // first overflowed.
+    let compiled = h
+        .all_events()
+        .into_iter()
+        .filter(|envelope| matches!(envelope.payload, DomainEvent::ContextCompiled(_)))
+        .count();
+    assert_eq!(compiled, 2);
+    let routes: Vec<_> = h
         .all_events()
         .into_iter()
         .filter_map(|envelope| match envelope.payload {
-            DomainEvent::ContextCompiled(compiled) => Some(compiled),
+            DomainEvent::RouteSelected(selected) => Some(selected),
             _ => None,
         })
         .collect();
-    assert_eq!(compiled.len(), 2);
-    assert!(
-        compiled[1].input_budget < compiled[0].input_budget,
-        "the second compilation was narrower: {} then {}",
-        compiled[0].input_budget,
-        compiled[1].input_budget
+    assert_eq!(routes.len(), 2);
+    assert_eq!(
+        routes[0].selected_deployment_id,
+        routes[1].selected_deployment_id
+    );
+    let second = oath_store::repository::inference::get_route(
+        &h.db.reader().unwrap(),
+        routes[1].route_decision_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        second.fallback_step,
+        Some(oath_core::inference::FallbackStep::SameRoute)
     );
 
     // And the failed invocation is still closed, so a reader can tell a failed
@@ -1369,7 +1383,9 @@ fn an_iteration_that_is_not_a_retry_starts_a_new_chain() {
 
 #[test]
 fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
-    // The design says "retry if budget permits", not "retry forever".
+    // The design says "retry if budget permits", not "retry forever". Compacted
+    // once on its route; an overflow after that gives the route up for a larger
+    // one, and with none the turn fails.
     let always = serde_json::json!({
         "turns": (0..8).map(|_| serde_json::json!({
             "kind": "FAIL", "class": "CONTEXT_OVERFLOW", "message": "still too many"
@@ -1387,9 +1403,8 @@ fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
         "the failure names the provider's own reason: {failure}"
     );
     assert_eq!(
-        outcome.model_calls,
-        u64::from(oath_runtime::turn::MAX_CONTEXT_OVERFLOW_RETRIES) + 1,
-        "the original attempt plus its bounded retries"
+        outcome.model_calls, 2,
+        "the original attempt, and one compacted"
     );
 }
 

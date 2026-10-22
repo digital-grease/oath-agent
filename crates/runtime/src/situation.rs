@@ -27,6 +27,14 @@ use oath_store::{EventQuery, EventStore, StoreResult};
 /// rather than deciding what survives.
 pub const TRANSCRIPT_TAIL_MESSAGES: usize = 20;
 
+/// How many prior messages a compacted context's tail carries, when a
+/// context did not fit: a quarter of the usual, everything before it covered
+/// by a checkpoint made then.
+///
+/// **Provisional**: short enough to free most of what the tail held, long
+/// enough to keep the last exchange or two whole.
+pub const COMPACTED_TAIL_MESSAGES: usize = TRANSCRIPT_TAIL_MESSAGES / 4;
+
 /// One prior message, as the transcript projects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
@@ -106,15 +114,22 @@ pub fn recent(
     current: Option<oath_core::ids::TurnId>,
 ) -> StoreResult<Recent> {
     let all = events.read(&EventQuery::for_session(session_id))?;
-    Ok(recent_from(&all, exclude, current))
+    Ok(recent_from(
+        &all,
+        exclude,
+        current,
+        TRANSCRIPT_TAIL_MESSAGES,
+    ))
 }
 
-/// As [`recent`], over a session's events already read, oldest first.
+/// As [`recent`], over a session's events already read, oldest first, with a
+/// tail of at most `tail_messages`.
 #[must_use]
 pub fn recent_from(
     all: &[oath_core::event::EventEnvelope],
     exclude: Option<EventId>,
     current: Option<oath_core::ids::TurnId>,
+    tail_messages: usize,
 ) -> Recent {
     let mut messages: Vec<(usize, TranscriptEntry)> = Vec::new();
     for (index, envelope) in all.iter().enumerate() {
@@ -134,8 +149,8 @@ pub fn recent_from(
         };
         messages.push((index, entry));
     }
-    if messages.len() > TRANSCRIPT_TAIL_MESSAGES {
-        messages.drain(..messages.len() - TRANSCRIPT_TAIL_MESSAGES);
+    if messages.len() > tail_messages {
+        messages.drain(..messages.len() - tail_messages);
     }
     let from = messages.first().map_or(all.len(), |(index, _)| *index);
 

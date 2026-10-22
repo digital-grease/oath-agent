@@ -13,6 +13,8 @@
 //! credential rejected    never the same route; the next step
 //! a parameter or a tool  never the same route, which would repeat it; the
 //!   schema rejected      deployment is out of the chain; the next step
+//! a context overflow     the caller compacts first; one that
+//!                        reaches the chain gives the route up for a larger
 //! anything else          the chain stops: a refusal is an answer, a wrong
 //!                        request is wrong anywhere, and an unknown failure
 //!                        is not guessed at
@@ -199,7 +201,9 @@ impl Chain {
             }
             (_, Retryability::TryAnotherDeployment)
             | (
-                ErrorClass::UnsupportedParameter | ErrorClass::InvalidToolSchema,
+                ErrorClass::UnsupportedParameter
+                | ErrorClass::InvalidToolSchema
+                | ErrorClass::ContextOverflow,
                 Retryability::ChangeTheRequest,
             ) => Next::Fallback,
             _ => Next::Stop(Stopped::Terminal),
@@ -289,7 +293,8 @@ mod tests {
     }
 
     // A refusal, a wrong request and an unknown failure stop the chain; a
-    // rejected credential, parameter or tool schema never retries its route.
+    // rejected credential, parameter or tool schema never retries its route,
+    // nor does an overflow its caller could not compact away.
     #[test]
     fn each_class_leads_where_the_table_says() {
         let timing = RetryTiming::default();
@@ -311,6 +316,7 @@ mod tests {
             ErrorClass::Authorization,
             ErrorClass::UnsupportedParameter,
             ErrorClass::InvalidToolSchema,
+            ErrorClass::ContextOverflow,
         ] {
             assert_eq!(
                 Chain::new().after(route(), class, None, timing),

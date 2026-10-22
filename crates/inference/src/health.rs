@@ -24,6 +24,11 @@
 //! The window also holds how long each answered call took, and
 //! [`Health::latency`] is their median: what a latency weight weighs
 //! (`p50_latency`). A failure's duration is not an answer's and is not counted.
+//!
+//! An overflow the provider counted corrects the host's estimate of that
+//! deployment for the host's life, by the ratio of its count to the host's
+//! estimate: an observation, as health is, never a claim recorded of the
+//! deployment.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
@@ -188,6 +193,9 @@ struct Book {
     credential_failed: BTreeSet<DeploymentId>,
     /// The state each lease's deployment was in as the lease began.
     lease_began: BTreeMap<RouteLeaseId, HealthState>,
+    /// The largest ratio of a provider's count to the host's estimate an
+    /// overflow showed, per deployment, as the count over the estimate.
+    estimate_scale: BTreeMap<DeploymentId, (u64, u64)>,
 }
 
 /// One host's observations of its deployments. Shared by every router the
@@ -369,6 +377,36 @@ impl Health {
             to,
             error_class,
         })
+    }
+
+    /// Note that `deployment`'s provider counted `reported` input tokens for
+    /// a request the host estimated at `estimated`, as it overflowed. Only a
+    /// count above the estimate corrects it, and only upward: an estimate is
+    /// a ceiling, and a later, smaller ratio does not undo what an earlier
+    /// overflow showed.
+    pub fn correct_estimate(&self, deployment: DeploymentId, reported: u64, estimated: u64) {
+        if estimated == 0 || reported <= estimated {
+            return;
+        }
+        let mut book = self.book();
+        let larger = book
+            .estimate_scale
+            .get(&deployment)
+            .is_none_or(|&(count, estimate)| {
+                u128::from(reported) * u128::from(estimate)
+                    > u128::from(count) * u128::from(estimated)
+            });
+        if larger {
+            book.estimate_scale
+                .insert(deployment, (reported, estimated));
+        }
+    }
+
+    /// What `deployment`'s estimates are to be scaled by, as a count over an
+    /// estimate; nothing where no overflow corrected it.
+    #[must_use]
+    pub fn estimate_scale(&self, deployment: DeploymentId) -> Option<(u64, u64)> {
+        self.book().estimate_scale.get(&deployment).copied()
     }
 
     /// Note the state `deployment` was in as `lease` began on it.
@@ -614,6 +652,37 @@ mod tests {
             health.latency(d),
             Some(Duration::from_secs(2)),
             "only the window counts"
+        );
+    }
+
+    // An overflow's count corrects the estimate upward, by the largest ratio
+    // any overflow showed, and never downward.
+    #[test]
+    fn an_overflows_count_corrects_the_estimate_upward_only() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        assert_eq!(health.estimate_scale(d), None);
+        health.correct_estimate(d, 900, 1_000);
+        assert_eq!(
+            health.estimate_scale(d),
+            None,
+            "a smaller count corrects nothing"
+        );
+        health.correct_estimate(d, 1_500, 1_000);
+        assert_eq!(health.estimate_scale(d), Some((1_500, 1_000)));
+        health.correct_estimate(d, 1_200, 1_000);
+        assert_eq!(
+            health.estimate_scale(d),
+            Some((1_500, 1_000)),
+            "a smaller ratio does not undo a larger"
+        );
+        health.correct_estimate(d, 400, 200);
+        assert_eq!(health.estimate_scale(d), Some((400, 200)));
+        health.correct_estimate(d, 5, 0);
+        assert_eq!(
+            health.estimate_scale(d),
+            Some((400, 200)),
+            "no estimate, no ratio"
         );
     }
 }

@@ -471,7 +471,14 @@ impl ModelCurator {
                 .map_err(failed)?,
             );
             let manifest_id: ContextManifestId = self.writer.ids().next();
-            let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter));
+            // The route's own estimator, corrected by what any overflow on it
+            // showed.
+            let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter))
+                .scaled(
+                    self.router
+                        .health()
+                        .estimate_scale(route.selected_deployment_id),
+                );
             let compiled = Compiler::new(&route_estimator)
                 .with_ids(self.writer.ids().as_ref())
                 .compile(
@@ -554,6 +561,7 @@ impl ModelCurator {
 
             let request =
                 InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort);
+            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // How long it took is timed from the slot's grant, as an agent's
             // call is.
             let mut began = None;
@@ -647,6 +655,17 @@ impl ModelCurator {
                 }
                 Err(error) => error,
             };
+            // An overflow the provider counted corrects the route's estimate
+            // as an agent's does. The curator's context is a proposal and its
+            // evidence, nothing a checkpoint compacts, so the chain moves to a
+            // larger route.
+            if let Some(counted) = error.reported_input_tokens {
+                self.router.health().correct_estimate(
+                    route.selected_deployment_id,
+                    counted,
+                    estimated_input,
+                );
+            }
             last = Some(
                 self.close(
                     origin,

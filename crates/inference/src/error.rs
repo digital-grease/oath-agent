@@ -169,6 +169,11 @@ pub struct ProviderError {
     /// Boxed because it is rare and every fallible inference call returns
     /// this error by value.
     pub usage: Option<Box<oath_core::inference::Usage>>,
+    /// For a context overflow, how many input tokens the provider counted,
+    /// where it said: what corrects the host's estimate of the route. Read by
+    /// the adapter as it classifies the failure, so nothing parses
+    /// [`Self::message`].
+    pub reported_input_tokens: Option<u64>,
 }
 
 impl ProviderError {
@@ -181,6 +186,7 @@ impl ProviderError {
             provider_code: None,
             retry_after_ms: None,
             usage: None,
+            reported_input_tokens: None,
         }
     }
 
@@ -195,6 +201,13 @@ impl ProviderError {
     #[must_use]
     pub fn with_provider_code(mut self, code: impl Into<String>) -> Self {
         self.provider_code = Some(code.into());
+        self
+    }
+
+    /// Attach the input tokens the provider counted for an overflow.
+    #[must_use]
+    pub const fn with_reported_input_tokens(mut self, tokens: u64) -> Self {
+        self.reported_input_tokens = Some(tokens);
         self
     }
 

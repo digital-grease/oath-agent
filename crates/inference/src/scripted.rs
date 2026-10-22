@@ -341,7 +341,8 @@ impl ScriptedModel {
                     "{estimated} estimated input tokens exceed the {} token limit",
                     self.constraints.context_limit
                 ),
-            ));
+            )
+            .with_reported_input_tokens(estimated));
         }
         for message in &request.context.messages {
             for attachment in &message.attachments {

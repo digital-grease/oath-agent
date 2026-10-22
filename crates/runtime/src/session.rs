@@ -3714,12 +3714,25 @@ struct SessionIdentity {
 #[derive(Debug)]
 pub(crate) struct AdapterEstimator {
     adapter: Arc<dyn ProviderAdapter>,
+    /// What an overflow showed the adapter undercounts by, as a count over
+    /// an estimate.
+    scale: Option<(u64, u64)>,
 }
 
 impl AdapterEstimator {
     /// The estimator of one deployment's adapter, the selected route's.
     pub(crate) fn new(adapter: Arc<dyn ProviderAdapter>) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            scale: None,
+        }
+    }
+
+    /// The same, its every estimate scaled up by what an overflow showed: a
+    /// count over an estimate, nothing where none corrected it.
+    pub(crate) const fn scaled(mut self, scale: Option<(u64, u64)>) -> Self {
+        self.scale = scale;
+        self
     }
 }
 
@@ -3760,7 +3773,14 @@ impl oath_cognition::context::TokenEstimator for ConservativeEstimator {
 
 impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     fn estimate(&self, text: &str) -> u64 {
-        self.adapter.estimate_text_tokens(text)
+        let estimate = self.adapter.estimate_text_tokens(text);
+        match self.scale {
+            Some((count, of)) if of > 0 => {
+                u64::try_from((u128::from(estimate) * u128::from(count)).div_ceil(u128::from(of)))
+                    .unwrap_or(u64::MAX)
+            }
+            _ => estimate,
+        }
     }
 }
 
@@ -3869,5 +3889,31 @@ mod tests {
         assert_eq!(conservative.estimate(&text), 40);
         assert_eq!(AdapterEstimator::new(coarse).estimate(&text), 10);
         assert_eq!(AdapterEstimator::new(fine).estimate(&text), 40);
+    }
+
+    // A route whose provider counted more than the host estimated is estimated
+    // by that ratio after, rounded up, since an estimate is a ceiling.
+    #[test]
+    fn a_corrected_route_estimates_by_what_its_overflow_showed() {
+        let adapter: Arc<dyn ProviderAdapter> =
+            Arc::new(ScriptedModel::new(Vec::new()).with_chars_per_token(4));
+        let text = "x".repeat(40);
+        assert_eq!(
+            AdapterEstimator::new(Arc::clone(&adapter)).estimate(&text),
+            10
+        );
+        assert_eq!(
+            AdapterEstimator::new(Arc::clone(&adapter))
+                .scaled(Some((3, 2)))
+                .estimate(&text),
+            15
+        );
+        assert_eq!(
+            AdapterEstimator::new(adapter)
+                .scaled(Some((4, 3)))
+                .estimate(&text),
+            14,
+            "thirteen and a third, rounded up"
+        );
     }
 }
