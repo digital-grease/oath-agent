@@ -3190,9 +3190,9 @@ mod tests {
         // rule-withdrawal, turn-waiting and turn-resumption rows, the four
         // kernel rows, the twenty-one memory and session-close rows context
         // checkpoint, nine child-agent rows, verdict and two message rows, six
-        // extension rows and two credential-binding rows, seven routing rows
-        // and two pin rows.
-        assert_eq!(all_variants().len(), 100);
+        // extension rows and two credential-binding rows, seven routing rows,
+        // two pin rows and a verification's withdrawal.
+        assert_eq!(all_variants().len(), 101);
     }
 
     #[test]
