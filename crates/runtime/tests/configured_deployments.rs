@@ -2259,3 +2259,253 @@ async fn the_current_route_is_the_roots_open_lease_by_model_and_provider() {
         None
     );
 }
+
+/// A scripted answer calling `tool` with `arguments`.
+fn call(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [{
+            "kind": "TOOL_CALL",
+            "call_id": "1",
+            "name": tool,
+            "arguments": arguments.to_string()
+        }]
+    })
+}
+
+/// A scripted answer meeting the suite's schema.
+fn met() -> serde_json::Value {
+    json!({
+        "kind": "RESPOND",
+        "items": [{ "kind": "STRUCTURED_OUTPUT", "value": { "word": "oath", "count": 3 } }]
+    })
+}
+
+/// A scripted deployment of a model that declares text alone.
+fn plain_scripted(script: &Path) -> String {
+    format!(
+        "schema_version = 1\n\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
+         context_limit = 128000\noutput_limit = 8192\n\
+         \n[deployments.probed]\nmodel = \"plain\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+        script.display()
+    )
+}
+
+/// The probed deployment's claims, by capability and source.
+fn probed_claims(lab: &Lab) -> Vec<(String, String, serde_json::Value, Option<String>)> {
+    let reader = lab.db.reader().unwrap();
+    let deployment = catalog::find_deployment(&reader, "probed")
+        .unwrap()
+        .unwrap();
+    catalog::claims(
+        &reader,
+        oath_core::inference::ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|c| {
+        (
+            c.capability,
+            serde_json::to_value(c.source)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            c.value,
+            c.test_version,
+        )
+    })
+    .collect()
+}
+
+// A probe records what it found on the deployment, discovered either way and
+// verified where every check passed, in one commit; a later probe that fails a
+// verified capability withdraws it, and what it found absent narrows the
+// declaration. A host that starts again routes by what was recorded.
+#[tokio::test]
+async fn a_probe_records_what_it_found_and_a_failed_verification_is_withdrawn() {
+    let lab = Lab::new();
+    let capable = lab.script(
+        "capable",
+        &[
+            respond("READY"),
+            call("contract_echo", json!({ "text": "oath" })),
+            call("contract_sum", json!({ "a": 2, "b": 3 })),
+            respond("lantern"),
+            met(),
+            met(),
+            met(),
+            respond("READY"),
+            respond("READY"),
+        ],
+    );
+    lab.models(&plain_scripted(&capable));
+    let rt = lab.runtime();
+    let before = lab.count("inference.capability.recorded");
+    let probed = rt
+        .probe(oath_core::principal::LOCAL_USER, "probed")
+        .await
+        .unwrap();
+    assert!(
+        !probed.confined,
+        "the scripted model sends nothing anywhere"
+    );
+    assert!(
+        probed.report.checks.iter().all(|c| c.passed),
+        "{:#?}",
+        probed.report.checks
+    );
+    assert_eq!(
+        probed.recorded.len(),
+        6,
+        "each capability discovered and verified"
+    );
+    assert_eq!(lab.count("inference.capability.recorded") - before, 6);
+    let claims = probed_claims(&lab);
+    for capability in ["tools", "structured_output"] {
+        assert!(
+            claims.contains(&(capability.into(), "DISCOVERED".into(), json!(true), None)),
+            "{claims:?}"
+        );
+        assert!(
+            claims.contains(&(
+                capability.into(),
+                "VERIFIED".into(),
+                json!(true),
+                Some(oath_inference::probe::SUITE_VERSION.into())
+            )),
+            "{claims:?}"
+        );
+    }
+    let recorded = lab
+        .events()
+        .into_iter()
+        .rev()
+        .find(|e| e.payload.type_name() == "inference.capability.recorded")
+        .unwrap();
+    assert_eq!(
+        recorded.principal_id,
+        Some(oath_core::principal::LOCAL_USER)
+    );
+    drop(rt);
+
+    // The next host reads it: the deployment now does what it declared not.
+    let reader = lab.db.reader().unwrap();
+    let model = catalog::find_model(&reader, "plain").unwrap().unwrap();
+    let deployment = catalog::find_deployment(&reader, "probed")
+        .unwrap()
+        .unwrap();
+    let held = catalog::claims(
+        &reader,
+        oath_core::inference::ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )
+    .unwrap();
+    drop(reader);
+    let constraints = oath_inference::catalog::constraints_of(&model, &deployment, &held);
+    assert!(constraints.supports_tools && constraints.supports_structured_output);
+
+    // A second probe, against a deployment that no longer calls tools.
+    let failing = lab.script(
+        "failing",
+        &[
+            respond("READY"),
+            fail("UNSUPPORTED_PARAMETER"),
+            fail("UNSUPPORTED_PARAMETER"),
+            fail("UNSUPPORTED_PARAMETER"),
+            met(),
+            met(),
+            met(),
+            respond("READY"),
+            respond("READY"),
+        ],
+    );
+    lab.models(&plain_scripted(&failing));
+    let rt = lab.runtime();
+    let probed = rt
+        .probe(oath_core::principal::LOCAL_USER, "probed")
+        .await
+        .unwrap();
+    assert_eq!(probed.withdrawn, vec!["tools".to_owned()]);
+    assert_eq!(lab.count("inference.capability.withdrawn"), 1);
+    let claims = probed_claims(&lab);
+    assert!(claims.contains(&("tools".into(), "DISCOVERED".into(), json!(false), None)));
+    assert!(
+        !claims
+            .iter()
+            .any(|(c, source, _, _)| c == "tools" && source == "VERIFIED"),
+        "{claims:?}"
+    );
+    let reader = lab.db.reader().unwrap();
+    let held = catalog::claims(
+        &reader,
+        oath_core::inference::ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )
+    .unwrap();
+    assert!(!oath_inference::catalog::constraints_of(&model, &deployment, &held).supports_tools);
+}
+
+// A run that concludes nothing records nothing; a name no file declares is not
+// found; and a host routing the flags' shorthand has no configured deployment
+// to probe.
+#[tokio::test]
+async fn a_probe_that_concludes_nothing_records_nothing() {
+    let lab = Lab::new();
+    let down = lab.script("down", &[fail("OVERLOADED")]);
+    lab.models(&plain_scripted(&down));
+    let rt = lab.runtime();
+    let before = lab.count("inference.capability.recorded");
+    assert!(matches!(
+        rt.probe(oath_core::principal::LOCAL_USER, "probed").await,
+        Err(RuntimeError::Probe(_))
+    ));
+    assert_eq!(lab.count("inference.capability.recorded"), before);
+    assert!(
+        probed_claims(&lab)
+            .iter()
+            .all(|(_, source, _, _)| source == "DECLARED")
+    );
+    assert!(matches!(
+        rt.probe(oath_core::principal::LOCAL_USER, "elsewhere")
+            .await,
+        Err(RuntimeError::NotFound(_))
+    ));
+}
+
+// A probe obeys the routing policy the host's own layers set: a provider denied
+// is not probed, nor, with the cloud denied, a deployment placed outside this
+// host's network; and nothing is sent.
+#[tokio::test]
+async fn a_probe_obeys_the_hosts_routing_policy() {
+    use oath_core::capability::PolicySetting;
+    let lab = Lab::new();
+    let (url, seen) =
+        loopback_server("/v1/chat/completions", vec![(200, chat_answer("READY"))]).await;
+    lab.models(&format!(
+        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+         context_limit = 32000\noutput_limit = 2048\n\
+         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3:8b\"\nendpoint = \"{url}\"\n\
+         [deployments.far]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3:8b\"\nendpoint = \"https://models.example/v1/chat/completions\"\n"
+    ));
+    let rt = lab.runtime();
+    deny(&lab, PolicySetting::RoutingCloud);
+    assert!(matches!(
+        rt.probe(oath_core::principal::LOCAL_USER, "far").await,
+        Err(RuntimeError::Refused(_))
+    ));
+    deny(&lab, PolicySetting::ProviderOpenaiCompatible);
+    assert!(matches!(
+        rt.probe(oath_core::principal::LOCAL_USER, "box").await,
+        Err(RuntimeError::Refused(_))
+    ));
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    assert_eq!(lab.count("inference.capability.recorded"), 0);
+}

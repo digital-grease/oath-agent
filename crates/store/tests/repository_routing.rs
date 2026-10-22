@@ -8,9 +8,9 @@ mod common;
 use common::{Bootstrap, Harness};
 
 use oath_core::event::{
-    DomainEvent, InferenceCapabilityRecorded, InferenceDeploymentRecorded,
-    InferenceDeploymentUnavailable, InferenceModelRecorded, NewEvent, RouteLeaseEnded,
-    RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, StreamRef,
+    DomainEvent, InferenceCapabilityRecorded, InferenceCapabilityWithdrawn,
+    InferenceDeploymentRecorded, InferenceDeploymentUnavailable, InferenceModelRecorded, NewEvent,
+    RouteLeaseEnded, RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, StreamRef,
 };
 use oath_core::ids::{DeploymentId, ModelId, RouteLeaseId};
 use oath_core::inference::{
@@ -635,4 +635,50 @@ fn a_sessions_pin_is_set_and_cleared() {
         .unwrap();
     assert_eq!(unpinned.route_pin, None);
     assert_eq!(unpinned.version, pinned.version, "a pin is not versioned");
+}
+
+// A verification is withdrawn alone, with its event, leaving the subject's
+// declaration and finding as they were; withdrawing one not held is refused,
+// and records nothing.
+#[test]
+fn a_verified_claim_is_withdrawn_alone_and_only_where_held() {
+    let h = Harness::new();
+    let (_, d) = catalogued(&h);
+    let subject = ClaimSubject::Deployment {
+        deployment_id: d.id,
+    };
+    for source in [
+        CapabilityClaimSource::Discovered,
+        CapabilityClaimSource::Verified,
+    ] {
+        record_claim(&h, &claim(subject, "tools", source, &h)).unwrap();
+    }
+    let withdraw = |h: &Harness| {
+        commit(
+            h,
+            StreamRef::system(),
+            DomainEvent::InferenceCapabilityWithdrawn(InferenceCapabilityWithdrawn {
+                subject,
+                capability: "tools".into(),
+                test_version: "contracts-2".into(),
+            }),
+            vec![StateMutation::WithdrawVerifiedClaim {
+                subject,
+                capability: "tools".into(),
+            }],
+        )
+    };
+    withdraw(&h).unwrap();
+    let held = catalog::claims(&h.db.reader().unwrap(), subject).unwrap();
+    assert_eq!(
+        held.iter().map(|c| c.source).collect::<Vec<_>>(),
+        vec![CapabilityClaimSource::Discovered]
+    );
+    assert!(matches!(withdraw(&h), Err(StoreError::NotFound { .. })));
+    assert_eq!(
+        catalog::claims(&h.db.reader().unwrap(), subject)
+            .unwrap()
+            .len(),
+        1
+    );
 }

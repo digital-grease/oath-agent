@@ -9,9 +9,20 @@ The design asks for first-class, reusable fixtures.
 | `adversarial/` | malicious-repository, MCP, and sandbox-escape fixtures |
 | `evals/`       | memory and context evaluation cases |
 
-Still empty. `contracts/` waits on a live provider adapter and `adversarial/`
-on the sandbox; `evals/` waits on memory and on the evaluation framework
-itself. A fixture with nothing to test against is a fixture that rots.
+`contracts/` is the provider contract suite, filled: a workspace crate,
+`oath-contracts`, that runs `oath-inference`'s `probe` checks against the
+scripted model and against a loopback server for each live wire format, and
+checks across them that errors normalize alike, that a context is handed from
+one to another whole, and that a refusal stays a refusal. Its live subset runs
+only by hand, with a credential: `cargo test -p oath-contracts --test live --
+--ignored`, the deployment named in the environment as
+`tests/contracts/tests/live.rs` says. `oath model probe` runs the same checks
+against a configured deployment and records what they found.
+
+The other two are still empty. The sandbox's adversarial tests live beside it,
+in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
+suites share appear; `evals/` waits on the evaluation framework itself. A
+fixture with nothing to test against is a fixture that rots.
 
 The context compiler *did* arrive, and its constraint-preservation coverage
 lives beside it as a crate test rather than here:

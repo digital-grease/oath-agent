@@ -525,7 +525,84 @@ fn record_and_build(
 }
 
 /// The stored binding a deployment's `credential` names, which must be one
-/// `credentials.toml` declares for that deployment.
+/// `credentials.toml` declares for that deployment. A deployment `models.toml`
+/// declares, ready to be probed: its records, as a host start records them, and
+/// an adapter over
+/// [`probing_constraints`](oath_inference::probe::probing_constraints), so that
+/// every capability is sent for whatever is declared.
+pub(crate) struct ProbeTarget {
+    /// Its model's record.
+    pub model: ModelDescriptor,
+    /// Its record.
+    pub deployment: DeploymentDescriptor,
+    /// Its adapter, opened to everything a probe asks.
+    pub adapter: Arc<dyn ProviderAdapter>,
+}
+
+/// The deployment `name`, as `config`'s `models.toml` files declare it.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::NotFound`] for a name no file declares, and
+/// [`RuntimeError::Configuration`] for a host routing a shorthand's flags,
+/// whose deployment is not a configured one, and for a declaration that
+/// cannot be honoured, as a host start does.
+pub(crate) fn probe_target(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    config: &RuntimeConfig,
+    resolver: &Arc<dyn CredentialResolver>,
+    name: &str,
+) -> RuntimeResult<ProbeTarget> {
+    if !matches!(config.model, ModelSource::Configured) {
+        return Err(RuntimeError::Configuration(
+            "a probe reaches a deployment models.toml declares, not the flags' shorthand"
+                .to_owned(),
+        ));
+    }
+    let planned = plan_declarations(read_declarations(&config.extension_directories)?)
+        .into_iter()
+        .find(|planned| planned.deployment.name == name)
+        .ok_or_else(|| RuntimeError::NotFound(format!("deployment `{name}` in models.toml")))?;
+    let binding = match &planned.deployment.credential {
+        Some(credential) => Some(stored_binding(db, &planned.deployment.name, credential)?),
+        None => None,
+    };
+    let model = record_model(db, writer, clock, &planned)?;
+    let deployment = record_deployment(
+        db,
+        writer,
+        clock,
+        &planned,
+        model.id,
+        binding.as_ref().map(|b| b.id),
+    )?;
+    let claims = catalog::claims(
+        &db.reader()?,
+        ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )?;
+    let constraints = oath_inference::probe::probing_constraints(
+        &constraints_of(&model, &deployment, &claims),
+        deployment.provider,
+    );
+    let adapter = adapter(
+        &planned,
+        &deployment,
+        constraints,
+        binding,
+        resolver,
+        &mut None,
+    )?;
+    Ok(ProbeTarget {
+        model,
+        deployment,
+        adapter,
+    })
+}
+
 fn stored_binding(
     db: &Database,
     deployment: &str,

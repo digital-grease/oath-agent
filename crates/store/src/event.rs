@@ -304,6 +304,14 @@ pub enum StateMutation {
     /// Record a capability claim. Commits with
     /// `inference.capability.recorded`.
     RecordCapabilityClaim(Box<oath_core::inference::CapabilityClaim>),
+    /// Withdraw a subject's verified claim of a capability, if it has one.
+    /// Commits with `inference.capability.withdrawn`.
+    WithdrawVerifiedClaim {
+        /// Whose.
+        subject: oath_core::inference::ClaimSubject,
+        /// Which capability.
+        capability: String,
+    },
     /// Record a lease as it begins. Commits with
     /// `inference.route.lease.started`.
     StartRouteLease(Box<oath_core::inference::RouteLease>),
@@ -1270,6 +1278,10 @@ fn apply_mutation(
         } => catalog::record_deployment(tx, deployment, declared_claims)?,
         StateMutation::MarkDeploymentUnavailable(id) => catalog::mark_unavailable(tx, *id)?,
         StateMutation::RecordCapabilityClaim(c) => catalog::record_claim(tx, c)?,
+        StateMutation::WithdrawVerifiedClaim {
+            subject,
+            capability,
+        } => catalog::withdraw_verified_claim(tx, *subject, capability)?,
         StateMutation::StartRouteLease(l) => catalog::start_lease(tx, l)?,
         StateMutation::EndRouteLease { lease_id, reason } => {
             catalog::end_lease(tx, *lease_id, now, *reason)?;

@@ -279,7 +279,7 @@ fn render_tools(
 /// string-length bounds, and every object closed with `additionalProperties:
 /// false`. A schema outside that is not refused; it is routed as one this
 /// deployment cannot natively represent.
-fn constrainable(schema: &Value) -> bool {
+pub(crate) fn constrainable(schema: &Value) -> bool {
     const UNSUPPORTED: &[&str] = &[
         "$ref",
         "$dynamicRef",

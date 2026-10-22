@@ -443,6 +443,7 @@ pub const WITHHELD: &[&str] = &[
     "inference.deployment.recorded",
     "inference.deployment.unavailable",
     "inference.capability.recorded",
+    "inference.capability.withdrawn",
     "inference.deployment.health.changed",
     "inference.route.lease.started",
     "inference.route.lease.ended",

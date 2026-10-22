@@ -41,9 +41,10 @@ pub use payload::{
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,
     ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, InferenceCapabilityRecorded,
-    InferenceDeploymentRecorded, InferenceDeploymentUnavailable, InferenceModelRecorded,
-    InstallCause, IntegrationCatalogUpdated, RouteLeaseEnded, RouteLeaseStarted,
-    SessionRoutePinned, SessionRouteUnpinned, SkillActivated, SkillReferenceLoaded,
+    InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
+    InferenceModelRecorded, InstallCause, IntegrationCatalogUpdated, RouteLeaseEnded,
+    RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, SkillActivated,
+    SkillReferenceLoaded,
 };
 pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,

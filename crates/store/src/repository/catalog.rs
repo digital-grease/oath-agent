@@ -445,6 +445,38 @@ pub(crate) fn record_claim(tx: &Transaction<'_>, claim: &CapabilityClaim) -> Sto
     Ok(())
 }
 
+/// Delete `subject`'s verified claim of `capability`. Commits with
+/// `inference.capability.withdrawn`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] when it has none: only a verification
+/// held is withdrawn.
+pub(crate) fn withdraw_verified_claim(
+    tx: &Transaction<'_>,
+    subject: ClaimSubject,
+    capability: &str,
+) -> StoreResult<()> {
+    let (kind, id) = subject_to_sql(subject);
+    let deleted = tx.execute(
+        "DELETE FROM capability_claims
+         WHERE subject_kind = ?1 AND subject_id = ?2 AND capability = ?3 AND source = ?4",
+        params![
+            kind,
+            id,
+            capability,
+            enum_to_sql(&CapabilityClaimSource::Verified)?,
+        ],
+    )?;
+    if deleted == 0 {
+        return Err(StoreError::NotFound {
+            entity: "verified capability claim",
+            id: format!("{id} {capability}"),
+        });
+    }
+    Ok(())
+}
+
 /// A subject's claims, by capability and then source, strongest last.
 ///
 /// # Errors

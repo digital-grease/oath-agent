@@ -71,6 +71,9 @@ ALLOWED: dict[str, set[str]] = {
         "oath-tui",
     },
     "oath-tui": {"oath-core", "oath-protocol", "oath-telemetry"},
+    # The provider contract suite: the adapters and the domain they speak, and
+    # nothing of the host's.
+    "oath-contracts": {"oath-core", "oath-inference"},
 }
 
 # External crates `core` must never pull in, by category, with the decision that
@@ -130,7 +133,11 @@ def check_no_default_features(problems: list[str]) -> None:
 
 def crate_manifests() -> list[Path]:
     return sorted(
-        [*(REPO / "crates").glob("*/Cargo.toml"), *(REPO / "apps").glob("*/Cargo.toml")]
+        [
+            *(REPO / "crates").glob("*/Cargo.toml"),
+            *(REPO / "apps").glob("*/Cargo.toml"),
+            *(REPO / "tests").glob("*/Cargo.toml"),
+        ]
     )
 
 

@@ -192,6 +192,10 @@ enum Command {
     /// Inspect, publish or reject the change sets a session's children made.
     #[command(subcommand)]
     Changeset(ChangesetCommand),
+
+    /// Probe the deployments `models.toml` declares.
+    #[command(subcommand)]
+    Model(ModelCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -917,6 +921,26 @@ enum SessionCommand {
         /// Attach from the beginning of the session's history.
         #[arg(long)]
         from_start: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Run the provider contract suite against a deployment, and record
+    /// what it found on it.
+    ///
+    /// Each capability found is recorded as discovered, either way; one that
+    /// passes every check of the suite is also recorded as verified, and a
+    /// verification it no longer earns is withdrawn. A probe sends short
+    /// test instructions, nothing of any session's, and obeys the routing
+    /// policy the system and you set. What it records is read when a host
+    /// next starts. Refused while a daemon serves this data directory.
+    Probe {
+        /// The deployment, by the name `models.toml` gives it.
+        deployment: String,
+
+        #[command(flatten)]
+        run: RunArgs,
     },
 }
 
@@ -1724,6 +1748,17 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Model(ModelCommand::Probe { deployment, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let probed = run_then_shut_down(
+                &runtime,
+                runtime.probe(oath_core::principal::LOCAL_USER, deployment),
+            )?;
+            print_probe(&probed);
+            Ok(())
+        }
+
         Command::Session(SessionCommand::Resume { session, run }) => {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
@@ -2501,6 +2536,41 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
 /// One async runtime for both: what the turn started (a kernel, a
 /// long-running process) is supervised by tasks on the runtime it started on,
 /// and a shutdown on another would find them gone rather than ask them to end.
+/// What a probe found and recorded, a line each.
+fn print_probe(probed: &oath_runtime::probe::Probed) {
+    println!(
+        "deployment {} (model {}, {}){}",
+        probed.deployment.name,
+        probed.model,
+        probed.deployment.provider.config_name(),
+        if probed.confined {
+            ", confined to this host's network"
+        } else {
+            ""
+        }
+    );
+    println!("suite      {}", probed.suite_version);
+    for check in &probed.report.checks {
+        println!(
+            "check      {} {} {}",
+            if check.passed { "pass" } else { "FAIL" },
+            check.name,
+            check.detail
+        );
+    }
+    for claim in &probed.recorded {
+        println!(
+            "recorded   {} {} {}",
+            claim.capability,
+            erased_serialize::Word::word(&claim.source),
+            claim.value
+        );
+    }
+    for capability in &probed.withdrawn {
+        println!("withdrawn  {capability} verified");
+    }
+}
+
 fn run_then_shut_down<T>(
     runtime: &InProcessSessionRuntime,
     turn: impl std::future::Future<Output = oath_runtime::RuntimeResult<T>>,

@@ -458,6 +458,9 @@ pub struct InProcessSessionRuntime {
     /// Told of every message an agent sends, so a continuation running
     /// children hears of one that may wake their parent.
     messages_sent: Arc<tokio::sync::watch::Sender<u64>>,
+    /// What resolves a live deployment's credential, kept for a probe, which
+    /// builds an adapter of its own.
+    resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
 }
 
 /// The children a host is running now, by agent.
@@ -2028,10 +2031,35 @@ impl InProcessSessionRuntime {
             running_children: RunningChildren::default(),
             model_slots,
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
+            resolver,
         };
         built.python = built.python_host();
         built.launch_local_servers();
         Ok(built)
+    }
+
+    /// Run the provider contract suite against the deployment `models.toml`
+    /// names `name`, as `by`, and record on it what the run found. What it
+    /// records is read when a host next starts.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::probe::probe`].
+    pub async fn probe(
+        &self,
+        by: oath_core::ids::PrincipalId,
+        name: &str,
+    ) -> RuntimeResult<crate::probe::Probed> {
+        crate::probe::probe(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &self.config,
+            &self.resolver,
+            by,
+            name,
+        )
+        .await
     }
 
     /// After a turn, let the model curator decide what the turn proposed,

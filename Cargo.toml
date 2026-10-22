@@ -20,6 +20,7 @@ members = [
     "apps/daemon",
     "apps/cli",
     "apps/tui",
+    "tests/contracts",
 ]
 
 [workspace.package]

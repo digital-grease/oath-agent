@@ -1871,6 +1871,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oath-contracts"
+version = "0.0.0"
+dependencies = [
+ "oath-core",
+ "oath-inference",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "oath-core"
 version = "0.0.0"
 dependencies = [

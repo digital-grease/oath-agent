@@ -1,0 +1,607 @@
+//! The provider contract suite's checks, run against any adapter.
+//!
+//! One suite, two callers. `tests/contracts/` runs it deterministically
+//! against every adapter, each new one against a loopback server speaking
+//! its wire format, and live where a credential is given; `oath model probe`
+//! runs it against a configured deployment and records what it found. So
+//! that both run the same checks, they are written here, against
+//! [`ProviderAdapter`], and know nothing of where the adapter goes.
+//!
+//! # What a run concludes
+//!
+//! A run begins with a basic call. Whatever else it finds says nothing if
+//! that cannot be answered, so a run whose basic call fails, or any of whose
+//! calls fails for availability, its credential or a cause it cannot read,
+//! concludes nothing: [`ProbeError`], and the caller records nothing. A
+//! server that is down is not evidence that it cannot call tools.
+//!
+//! Otherwise each capability is concluded from its checks, every one of them
+//! mandatory:
+//!
+//! - **discovered**, what the deployment was seen to do, recorded both ways:
+//!   a capability found absent narrows what an operator declared, since a
+//!   claim is not a verification;
+//! - **verified**, only where every check of the capability passed, and with
+//!   the structured output's schema met on every one of several identical
+//!   requests rather than once.
+//!
+//! A call the provider refuses as a request it cannot serve, an unsupported
+//! parameter, a tool schema or a request it calls invalid, fails its check:
+//! that is the provider saying it lacks the capability. So does a refusal on
+//! safety grounds, which a check's plain instruction should never meet.
+//!
+//! # What it asks
+//!
+//! Short, plain instructions a model of any size can follow, and nothing of
+//! anyone's work: a probe carries no session's content. Tool results reach a
+//! model as text, as the renderers put every fragment that is not policy or
+//! contract, so continuing after a tool's result is checked as the harness
+//! continues one. Hidden reasoning is never inspected: a level is checked by
+//! being accepted and answered.
+
+use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
+use oath_core::ids::{ContextManifestId, InvocationId};
+use oath_core::inference::{
+    FinishReason, ModelConstraints, ProviderKind, ReasoningIntensity, capability,
+};
+use serde_json::{Value, json};
+
+use crate::contract::{InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor};
+use crate::error::{ErrorClass, ProviderError};
+use crate::validation::{JsonSchemaValidator, SchemaValidator};
+
+/// The suite's version, which a verified claim names.
+///
+/// **Provisional** in form: a name and a number, raised whenever a check is
+/// added, removed or made stricter, so that a verification can be told from
+/// one made by a weaker suite.
+pub const SUITE_VERSION: &str = "oath-contract-1";
+
+/// How many identical structured-output requests must each meet the schema
+/// before it is verified (not one lucky sample). **Provisional**: three is the
+/// fewest that is not a coincidence of two.
+pub const STRUCTURED_REPEATS: usize = 3;
+
+/// How many times each reasoning level is asked: once to be discovered,
+/// every time to be verified. **Provisional**, as [`STRUCTURED_REPEATS`].
+pub const REASONING_REPEATS: usize = 2;
+
+/// The most output a check asks for. **Provisional**: enough for a word or
+/// a tool call, and for a reasoning model's reasoning before either, without
+/// spending much on a deployment that charges.
+pub const CHECK_OUTPUT_TOKENS: u64 = 1024;
+
+/// The reasoning levels each adapter can carry: what a probe asks of a
+/// deployment, whatever it declares, since a probe is how a level not declared
+/// is found.
+#[must_use]
+pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIntensity] {
+    use ReasoningIntensity as R;
+    match provider {
+        ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High],
+        ProviderKind::Openai | ProviderKind::OpenaiCompatible => {
+            &[R::Off, R::Minimal, R::Low, R::Medium, R::High]
+        }
+        // The scripted model sends nothing, so nothing is mapped.
+        ProviderKind::Scripted => &[R::Off],
+    }
+}
+
+/// `declared`, opened to everything a probe asks of `provider`: tools,
+/// structured output and every reasoning level its adapter can carry, so
+/// that an adapter built over it sends each check's request rather than
+/// refusing what its deployment does not declare. Its limits stay as
+/// declared.
+#[must_use]
+pub fn probing_constraints(
+    declared: &ModelConstraints,
+    provider: ProviderKind,
+) -> ModelConstraints {
+    ModelConstraints {
+        supports_tools: true,
+        supports_structured_output: true,
+        supported_reasoning: mappable_reasoning(provider).to_vec(),
+        ..declared.clone()
+    }
+}
+
+/// One check, and how it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOutcome {
+    /// The check, such as `tools.call`.
+    pub name: String,
+    /// The capability it bears on, none for the basic call.
+    pub capability: Option<&'static str>,
+    /// Whether it passed.
+    pub passed: bool,
+    /// What was seen, in a line.
+    pub detail: String,
+}
+
+/// What a run concluded of one capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The capability, one of [`capability`]'s.
+    pub capability: &'static str,
+    /// What the deployment was seen to do, in the capability's shape: a
+    /// flag, or a list of levels.
+    pub discovered: Value,
+    /// The same, where every check of the capability passed; none where one
+    /// did not, which withdraws a verification held.
+    pub verified: Option<Value>,
+}
+
+/// What a run found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// Every check, in the order run.
+    pub checks: Vec<CheckOutcome>,
+    /// One finding per capability probed.
+    pub findings: Vec<Finding>,
+}
+
+/// Why a run concluded nothing.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ProbeError {
+    /// The basic call was answered, but not as a model answers.
+    #[error("the basic check failed: {0}")]
+    Basic(String),
+    /// A call failed in a way that says nothing of the capability: the
+    /// deployment's availability, its credential, a cancellation, or a
+    /// cause that cannot be read.
+    #[error("check {check} could not be concluded: {error}")]
+    Inconclusive {
+        /// The check whose call failed.
+        check: String,
+        /// How.
+        error: ProviderError,
+    },
+}
+
+/// Whether a failed call's class says the deployment lacks what the check
+/// asked for, rather than nothing about it.
+const fn answers_the_check(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::UnsupportedParameter
+            | ErrorClass::InvalidToolSchema
+            | ErrorClass::InvalidRequest
+            | ErrorClass::ContextOverflow
+            | ErrorClass::SafetyRefusal
+            | ErrorClass::ContentPolicy
+    )
+}
+
+/// The tool every tool check offers.
+fn echo_tool() -> ToolDescriptor {
+    ToolDescriptor {
+        name: "contract_echo".into(),
+        description: "Echo a piece of text back.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// The tool the choice check asks for among others.
+fn sum_tool() -> ToolDescriptor {
+    ToolDescriptor {
+        name: "contract_sum".into(),
+        description: "Add two integers.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "integer" },
+                "b": { "type": "integer" },
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// The schema the structured-output checks ask to be met: within what every
+/// adapter's provider can constrain to, an object closed to other properties
+/// and no numeric or length bounds, so that a check fails for the
+/// deployment and never for the schema.
+#[must_use]
+pub fn structured_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "word": { "type": "string", "enum": ["oath"] },
+            "count": { "type": "integer", "enum": [3] },
+        },
+        "required": ["word", "count"],
+        "additionalProperties": false,
+    })
+}
+
+/// The run's calls, through one adapter.
+struct Run<'a> {
+    adapter: &'a dyn ProviderAdapter,
+    confined: bool,
+    output_tokens: u64,
+    checks: Vec<CheckOutcome>,
+}
+
+/// What a check's call came to.
+enum Called {
+    Answered(crate::contract::InferenceResult),
+    Refused(ProviderError),
+}
+
+impl Run<'_> {
+    fn request(
+        &self,
+        messages: Vec<SemanticMessage>,
+        reasoning: ReasoningIntensity,
+    ) -> InferenceRequest {
+        let mut request = InferenceRequest::new(
+            InvocationId::generate(),
+            SemanticContext::new(ContextManifestId::generate(), messages),
+            reasoning,
+        )
+        .within_this_network(self.confined);
+        request.max_output_tokens = Some(self.output_tokens);
+        request
+    }
+
+    async fn call(&self, check: &str, request: InferenceRequest) -> Result<Called, ProbeError> {
+        match self.adapter.invoke(request).await {
+            Ok(result) => Ok(Called::Answered(result)),
+            Err(error) if answers_the_check(error.class) => Ok(Called::Refused(error)),
+            Err(error) => Err(ProbeError::Inconclusive {
+                check: check.to_owned(),
+                error,
+            }),
+        }
+    }
+
+    fn record(
+        &mut self,
+        name: &str,
+        capability: Option<&'static str>,
+        passed: bool,
+        detail: String,
+    ) -> bool {
+        self.checks.push(CheckOutcome {
+            name: name.to_owned(),
+            capability,
+            passed,
+            detail,
+        });
+        passed
+    }
+
+    async fn basic(&mut self) -> Result<(), ProbeError> {
+        let request = self.request(
+            instruction("Reply with the single word READY."),
+            ReasoningIntensity::Off,
+        );
+        let result = match self.call("basic", request).await? {
+            Called::Answered(result) => result,
+            Called::Refused(error) => return Err(ProbeError::Basic(refused(&error))),
+        };
+        let text = result.text();
+        if result.finish_reason != FinishReason::Stop || text.trim().is_empty() {
+            return Err(ProbeError::Basic(format!(
+                "finished {:?} with {} characters of text",
+                result.finish_reason,
+                text.len()
+            )));
+        }
+        self.record("basic", None, true, format!("answered {}", excerpt(&text)));
+        Ok(())
+    }
+
+    async fn tools(&mut self) -> Result<Finding, ProbeError> {
+        // One tool, called as asked.
+        let request = self
+            .request(
+                instruction(
+                    "Call the tool contract_echo with text set to oath. Do not answer in prose.",
+                ),
+                ReasoningIntensity::Off,
+            )
+            .with_tools(vec![echo_tool()]);
+        let called = match self.call("tools.call", request).await? {
+            Called::Answered(result) => match tool_arguments(&result, "contract_echo") {
+                Some(args) if args.get("text").and_then(Value::as_str).is_some() => {
+                    (true, format!("called contract_echo with {args}"))
+                }
+                Some(args) => (false, format!("called contract_echo with {args}, no text")),
+                None => (false, described(&result)),
+            },
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        let called = self.record("tools.call", Some(capability::TOOLS), called.0, called.1);
+
+        // The one asked for, among several.
+        let request = self
+            .request(
+                instruction("Call the tool contract_sum with a set to 2 and b set to 3."),
+                ReasoningIntensity::Off,
+            )
+            .with_tools(vec![echo_tool(), sum_tool()]);
+        let chose = match self.call("tools.choice", request).await? {
+            Called::Answered(result) => match tool_arguments(&result, "contract_sum") {
+                Some(args)
+                    if args.get("a") == Some(&json!(2)) && args.get("b") == Some(&json!(3)) =>
+                {
+                    (true, "called contract_sum with 2 and 3".to_owned())
+                }
+                Some(args) => (false, format!("called contract_sum with {args}")),
+                None => (false, described(&result)),
+            },
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        let chose = self.record("tools.choice", Some(capability::TOOLS), chose.0, chose.1);
+
+        // A tool's result read and answered from, as the harness continues.
+        let mut messages = instruction(
+            "What code word did the tool return? Answer with the word alone and call no tool.",
+        );
+        messages.insert(
+            1,
+            SemanticMessage::text(
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                "contract_echo returned: the code word is lantern",
+            ),
+        );
+        let request = self
+            .request(messages, ReasoningIntensity::Off)
+            .with_tools(vec![echo_tool()]);
+        let continued = match self.call("tools.result", request).await? {
+            Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
+                (true, "answered from the result".to_owned())
+            }
+            Called::Answered(result) => (false, described(&result)),
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        let continued = self.record(
+            "tools.result",
+            Some(capability::TOOLS),
+            continued.0,
+            continued.1,
+        );
+
+        Ok(Finding {
+            capability: capability::TOOLS,
+            discovered: Value::Bool(called),
+            verified: (called && chose && continued).then_some(Value::Bool(true)),
+        })
+    }
+
+    async fn structured_output(&mut self) -> Result<Finding, ProbeError> {
+        let schema = structured_schema();
+        let mut met = 0;
+        let mut first = false;
+        for attempt in 1..=STRUCTURED_REPEATS {
+            let name = format!("structured_output.{attempt}");
+            let request = self
+                .request(
+                    instruction("Answer with word set to oath and count set to 3."),
+                    ReasoningIntensity::Off,
+                )
+                .with_output_schema(schema.clone());
+            let (passed, detail) = match self.call(&name, request).await? {
+                Called::Answered(result) => {
+                    match result.items.iter().find_map(|item| match item {
+                        InferenceOutputItem::StructuredOutput { value } => Some(value),
+                        _ => None,
+                    }) {
+                        Some(value) => match JsonSchemaValidator::new().validate(&schema, value) {
+                            Ok(()) => (true, format!("met the schema with {value}")),
+                            Err(error) => (false, error.to_string()),
+                        },
+                        None => (false, described(&result)),
+                    }
+                }
+                Called::Refused(error) => (false, refused(&error)),
+            };
+            if self.record(&name, Some(capability::STRUCTURED_OUTPUT), passed, detail) {
+                met += 1;
+                first |= attempt == 1;
+            }
+        }
+        Ok(Finding {
+            capability: capability::STRUCTURED_OUTPUT,
+            discovered: Value::Bool(first),
+            verified: (met == STRUCTURED_REPEATS).then_some(Value::Bool(true)),
+        })
+    }
+
+    async fn reasoning(&mut self, levels: &[ReasoningIntensity]) -> Result<Finding, ProbeError> {
+        let mut once = Vec::new();
+        let mut always = Vec::new();
+        for &level in levels {
+            let mut answered = 0;
+            for attempt in 1..=REASONING_REPEATS {
+                let name = format!("reasoning.{}.{attempt}", level_name(level));
+                let request = self.request(instruction("Reply with the single word READY."), level);
+                let (passed, detail) = match self.call(&name, request).await? {
+                    Called::Answered(result)
+                        if result.finish_reason == FinishReason::Stop
+                            && !result.text().trim().is_empty() =>
+                    {
+                        (true, "answered".to_owned())
+                    }
+                    Called::Answered(result) => (false, described(&result)),
+                    Called::Refused(error) => (false, refused(&error)),
+                };
+                if self.record(&name, Some(capability::REASONING), passed, detail) {
+                    answered += 1;
+                }
+            }
+            if answered > 0 {
+                once.push(level);
+            }
+            if answered == REASONING_REPEATS {
+                always.push(level);
+            }
+        }
+        let list = |levels: &[ReasoningIntensity]| {
+            serde_json::to_value(levels).expect("reasoning levels serialize")
+        };
+        Ok(Finding {
+            capability: capability::REASONING,
+            discovered: list(&once),
+            verified: (!always.is_empty() && always == once).then(|| list(&always)),
+        })
+    }
+}
+
+/// Run the suite against `adapter`, its calls confined to this host's
+/// network where `confined`, each check asking for at most
+/// `CHECK_OUTPUT_TOKENS` of output or the adapter's limit if lower.
+///
+/// The adapter is asked as it is built: for a probe, over
+/// [`probing_constraints`], so that every capability is sent for.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for a run that concluded nothing, as the module
+/// says.
+pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeReport, ProbeError> {
+    let constraints = adapter.constraints();
+    let mut run = Run {
+        adapter,
+        confined,
+        output_tokens: CHECK_OUTPUT_TOKENS.min(constraints.output_limit.max(1)),
+        checks: Vec::new(),
+    };
+    run.basic().await?;
+    let findings = vec![
+        run.tools().await?,
+        run.structured_output().await?,
+        run.reasoning(&constraints.supported_reasoning).await?,
+    ];
+    Ok(ProbeReport {
+        checks: run.checks,
+        findings,
+    })
+}
+
+/// A check's context: the suite's standing instruction, then `ask`.
+fn instruction(ask: &str) -> Vec<SemanticMessage> {
+    vec![
+        SemanticMessage::text(
+            SemanticRole::SystemPolicy,
+            ContextAuthority::AdminSystemPolicy,
+            "You are being checked by a contract test suite. Follow each instruction exactly \
+             and briefly.",
+        ),
+        SemanticMessage::text(
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            ask,
+        ),
+    ]
+}
+
+/// The arguments of the first call of `tool`, if the model called it with
+/// an object.
+fn tool_arguments(result: &crate::contract::InferenceResult, tool: &str) -> Option<Value> {
+    result
+        .tool_calls()
+        .into_iter()
+        .find(|call| call.name == tool)
+        .map(|call| serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null))
+        .filter(Value::is_object)
+}
+
+fn described(result: &crate::contract::InferenceResult) -> String {
+    let calls: Vec<&str> = result
+        .tool_calls()
+        .iter()
+        .map(|call| call.name.as_str())
+        .collect();
+    format!(
+        "finished {:?}{}{}",
+        result.finish_reason,
+        if calls.is_empty() {
+            String::new()
+        } else {
+            format!(", calling {}", calls.join(", "))
+        },
+        match result.text() {
+            text if text.trim().is_empty() => String::new(),
+            text => format!(", saying {}", excerpt(&text)),
+        }
+    )
+}
+
+fn refused(error: &ProviderError) -> String {
+    format!("refused {:?}: {}", error.class, excerpt(&error.message))
+}
+
+/// At most sixty characters of `text`, on one line.
+fn excerpt(text: &str) -> String {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(60) {
+        Some((cut, _)) => format!("{:?}…", &line[..cut]),
+        None => format!("{line:?}"),
+    }
+}
+
+/// A level as the checks are named.
+fn level_name(level: ReasoningIntensity) -> String {
+    serde_json::to_value(level)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_lowercase))
+        .unwrap_or_else(|| format!("{level:?}").to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A structured-output check fails for the deployment, never for its schema,
+    // so the schema is one every adapter's provider can constrain to, and the
+    // validator accepts what it asks for.
+    #[test]
+    fn the_suites_schema_is_one_every_provider_constrains_to() {
+        let schema = structured_schema();
+        assert!(crate::anthropic::constrainable(&schema));
+        assert!(crate::openai::constrainable(&schema));
+        JsonSchemaValidator::new()
+            .validate(&schema, &json!({ "word": "oath", "count": 3 }))
+            .unwrap();
+        assert!(
+            JsonSchemaValidator::new()
+                .validate(&schema, &json!({ "word": "oath", "count": 4 }))
+                .is_err()
+        );
+    }
+
+    // A probe asks each adapter for every level it can carry and every
+    // capability, and keeps the deployment's declared limits.
+    #[test]
+    fn a_probe_opens_every_capability_and_keeps_the_limits() {
+        let declared = ModelConstraints {
+            context_limit: 32_000,
+            output_limit: 512,
+            supported_modalities: vec![oath_core::inference::Modality::Text],
+            supported_reasoning: vec![ReasoningIntensity::Off],
+            supports_tools: false,
+            supports_structured_output: false,
+        };
+        let opened = probing_constraints(&declared, ProviderKind::Anthropic);
+        assert!(opened.supports_tools && opened.supports_structured_output);
+        assert_eq!(opened.context_limit, 32_000);
+        assert_eq!(opened.output_limit, 512);
+        assert_eq!(
+            opened.supported_reasoning,
+            mappable_reasoning(ProviderKind::Anthropic)
+        );
+        assert!(
+            !mappable_reasoning(ProviderKind::Anthropic).contains(&ReasoningIntensity::Minimal),
+            "the Messages API maps no minimal level"
+        );
+    }
+}

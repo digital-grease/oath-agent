@@ -172,3 +172,89 @@ fn a_session_is_pinned_and_unpinned_from_the_command_line() {
     let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
     assert!(!shown.contains("pin "), "{shown}");
 }
+
+// `oath model probe` runs the contract suite against a deployment `models.toml`
+// declares, in process, and says what it checked and recorded.
+#[test]
+fn a_deployment_is_probed_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let config = dir.path().join("config").join("oath");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    let respond = |text: &str| {
+        serde_json::json!({
+            "kind": "RESPOND",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": text }]
+        })
+    };
+    let refuse = serde_json::json!({
+        "kind": "FAIL", "class": "UNSUPPORTED_PARAMETER", "message": "no tools here"
+    });
+    let met = serde_json::json!({
+        "kind": "RESPOND",
+        "items": [{ "kind": "STRUCTURED_OUTPUT", "value": { "word": "oath", "count": 3 } }]
+    });
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        serde_json::json!({ "turns": [
+            respond("READY"), refuse.clone(), refuse.clone(), refuse,
+            met.clone(), met.clone(), met, respond("READY"), respond("READY"),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
+             context_limit = 128000\noutput_limit = 8192\n\
+             [deployments.probed]\nmodel = \"plain\"\nprovider = \"scripted\"\n\
+             script = \"{}\"\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+
+    let probed = succeed(
+        oath(
+            dir.path(),
+            &[
+                "model",
+                "probe",
+                "probed",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        ),
+        "probe",
+    );
+    assert!(
+        probed.starts_with("deployment probed (model plain, scripted)\n"),
+        "{probed}"
+    );
+    assert!(probed.contains("check      pass basic"), "{probed}");
+    assert!(probed.contains("check      FAIL tools.call"), "{probed}");
+    assert!(
+        probed.contains("recorded   tools DISCOVERED false"),
+        "{probed}"
+    );
+    assert!(
+        probed.contains("recorded   structured_output VERIFIED true"),
+        "{probed}"
+    );
+
+    let unknown = oath(
+        dir.path(),
+        &[
+            "model",
+            "probe",
+            "nowhere",
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ],
+    );
+    assert!(!unknown.status.success());
+}

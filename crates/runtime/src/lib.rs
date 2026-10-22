@@ -129,6 +129,7 @@ pub mod models;
 pub mod observation;
 mod pause;
 pub mod policy_files;
+pub mod probe;
 pub mod python;
 pub mod recall;
 pub mod session;

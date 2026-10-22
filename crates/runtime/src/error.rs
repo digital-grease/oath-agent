@@ -75,6 +75,10 @@ pub enum RuntimeError {
     /// An executable skill could not be installed.
     #[error(transparent)]
     Install(#[from] oath_extensions::install::InstallError),
+
+    /// A probe's run concluded nothing.
+    #[error(transparent)]
+    Probe(#[from] oath_inference::probe::ProbeError),
 }
 
 /// The result of a runtime call.

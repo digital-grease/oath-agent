@@ -51,6 +51,12 @@
 //! likewise arrive, and with them [`openai`], the second live adapter, speaking
 //! OpenAI's Responses API, and [`compatible`], the third, for any server
 //! speaking the Chat Completions wire format and assuming nothing from its name.
+//!
+//! # The contract suite
+//!
+//! [`probe`] holds the provider contract suite's checks, written against
+//! [`contract::ProviderAdapter`] so that `tests/contracts/` and `oath model
+//! probe` run the same ones; recording what a probe found is the runtime's.
 
 #![forbid(unsafe_code)]
 
@@ -67,6 +73,7 @@ pub mod fallback;
 pub mod health;
 pub mod http;
 pub mod openai;
+pub mod probe;
 pub mod routing;
 pub mod script;
 pub mod scripted;

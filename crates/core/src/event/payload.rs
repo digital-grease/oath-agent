@@ -640,6 +640,21 @@ pub struct InferenceCapabilityRecorded {
     pub claim: crate::inference::CapabilityClaim,
 }
 
+/// A verified claim was withdrawn: a run of the contract suite no longer
+/// passed the capability's mandatory checks. On the system stream. Only a
+/// verification is withdrawn; what the run found is recorded beside it,
+/// discovered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceCapabilityWithdrawn {
+    /// Whose capability it was.
+    pub subject: crate::inference::ClaimSubject,
+    /// Which capability.
+    pub capability: String,
+    /// The suite version whose run did not pass it.
+    pub test_version: String,
+}
+
 /// A deployment's health, as this host observes it, changed state. On the
 /// system stream. Only changes are recorded; the observations behind them stay
 /// in memory.
@@ -2077,6 +2092,9 @@ pub enum DomainEvent {
     /// See [`InferenceCapabilityRecorded`].
     #[serde(rename = "inference.capability.recorded")]
     InferenceCapabilityRecorded(InferenceCapabilityRecorded),
+    /// See [`InferenceCapabilityWithdrawn`].
+    #[serde(rename = "inference.capability.withdrawn")]
+    InferenceCapabilityWithdrawn(InferenceCapabilityWithdrawn),
     /// See [`DeploymentHealthChanged`].
     #[serde(rename = "inference.deployment.health.changed")]
     DeploymentHealthChanged(DeploymentHealthChanged),
@@ -2206,6 +2224,7 @@ impl DomainEvent {
             Self::InferenceDeploymentRecorded(_) => "inference.deployment.recorded",
             Self::InferenceDeploymentUnavailable(_) => "inference.deployment.unavailable",
             Self::InferenceCapabilityRecorded(_) => "inference.capability.recorded",
+            Self::InferenceCapabilityWithdrawn(_) => "inference.capability.withdrawn",
             Self::DeploymentHealthChanged(_) => "inference.deployment.health.changed",
             Self::RouteLeaseStarted(_) => "inference.route.lease.started",
             Self::RouteLeaseEnded(_) => "inference.route.lease.ended",
@@ -2890,6 +2909,13 @@ mod tests {
                     test_version: None,
                 },
             }),
+            DomainEvent::InferenceCapabilityWithdrawn(InferenceCapabilityWithdrawn {
+                subject: crate::inference::ClaimSubject::Deployment {
+                    deployment_id: crate::ids::DeploymentId::generate(),
+                },
+                capability: "tools".into(),
+                test_version: "oath-contract-1".into(),
+            }),
             DomainEvent::DeploymentHealthChanged(DeploymentHealthChanged {
                 deployment_id: crate::ids::DeploymentId::generate(),
                 from: crate::inference::HealthState::Healthy,
@@ -3110,11 +3136,12 @@ mod tests {
                 DomainEvent::RouteLeaseEnded(_) => 97,
                 DomainEvent::SessionRoutePinned(_) => 98,
                 DomainEvent::SessionRouteUnpinned(_) => 99,
+                DomainEvent::InferenceCapabilityWithdrawn(_) => 100,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 100);
+        assert_eq!(listed.len(), 101);
     }
 
     #[test]
@@ -3231,6 +3258,7 @@ mod tests {
                 "extension.enabled",
                 "extension.installed",
                 "inference.capability.recorded",
+                "inference.capability.withdrawn",
                 "inference.deployment.health.changed",
                 "inference.deployment.recorded",
                 "inference.deployment.unavailable",
