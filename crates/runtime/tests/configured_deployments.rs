@@ -437,14 +437,10 @@ fn a_refused_file_or_a_provider_without_an_adapter_refuses_the_host() {
     assert!(error.to_string().contains("models.toml"), "{error}");
 
     lab.models(
-        "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"5\"\n\
-         context_limit = 400000\noutput_limit = 128000\n\
-         [deployments.direct]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
-         provider_model = \"gpt-5\"\ncredential = \"openai\"\n",
-    );
-    lab.credentials(
-        "schema_version = 1\n[credentials.openai]\ndeployment = \"direct\"\n\
-         environment = \"OPENAI_API_KEY\"\n",
+        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+         context_limit = 32000\noutput_limit = 4096\n\
+         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3\"\nendpoint = \"http://127.0.0.1:8080/v1/chat/completions\"\n",
     );
     let error = lab
         .try_runtime(ModelSource::Configured, Arc::new(Resolver::default()))
@@ -452,26 +448,30 @@ fn a_refused_file_or_a_provider_without_an_adapter_refuses_the_host() {
     assert!(error.to_string().contains("no adapter"), "{error}");
 }
 
-/// A loopback server speaking the Messages API, answering `text` and keeping
-/// what it was sent.
-async fn messages_server(text: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+/// A loopback server at `path`, answering each request with the next of
+/// `replies`, as a status and a body, the last again once they run out, and
+/// keeping what it was sent.
+async fn loopback_server(
+    path: &str,
+    replies: Vec<(u16, serde_json::Value)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
-    let body = json!({
-        "id": "msg_cfg",
-        "type": "message",
-        "role": "assistant",
-        "content": [{ "type": "text", "text": text }],
-        "stop_reason": "end_turn",
-        "usage": { "input_tokens": 10, "output_tokens": 1 }
-    })
-    .to_string();
+    let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let log = Arc::clone(&log);
-            let body = body.clone();
+            let (status, body) = {
+                let mut replies = replies.lock().unwrap();
+                if replies.len() > 1 {
+                    replies.pop_front().unwrap()
+                } else {
+                    replies.front().cloned().unwrap()
+                }
+            };
+            let body = body.to_string();
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -501,7 +501,7 @@ async fn messages_server(text: &str) -> (String, Arc<Mutex<Vec<String>>>) {
                     .unwrap()
                     .push(String::from_utf8_lossy(&raw).into_owned());
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -510,6 +510,42 @@ async fn messages_server(text: &str) -> (String, Arc<Mutex<Vec<String>>>) {
         }
     });
     (url, seen)
+}
+
+/// A Messages API answer of `text`.
+fn messages_answer(text: &str) -> serde_json::Value {
+    json!({
+        "id": "msg_cfg",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": text }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 10, "output_tokens": 1 }
+    })
+}
+
+/// A Responses API answer of `text`.
+fn responses_answer(text: &str) -> serde_json::Value {
+    json!({
+        "id": "resp_cfg",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": text }]
+        }],
+        "usage": {
+            "input_tokens": 10,
+            "input_tokens_details": { "cached_tokens": 0 },
+            "output_tokens": 1
+        }
+    })
+}
+
+/// A loopback server speaking the Messages API, answering `text`.
+async fn messages_server(text: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+    loopback_server("/v1/messages", vec![(200, messages_answer(text))]).await
 }
 
 fn anthropic_file(endpoint: &str) -> String {
@@ -1858,5 +1894,138 @@ async fn an_overflow_compaction_did_not_cure_moves_to_a_larger_window() {
         lab.invocations().len(),
         3,
         "two on small-a, then the larger"
+    );
+}
+
+/// A Messages deployment `claude` at `messages` and a Responses deployment
+/// `gpt` at `responses`, of two models, the first scoring higher, each with
+/// a key bound to it.
+fn two_providers(lab: &Lab, messages: &str, responses: &str) {
+    lab.models(&format!(
+        "schema_version = 1\n\
+         [models.sonnet]\nfamily = \"claude\"\nversion = \"4.5\"\ncontext_limit = 200000\n\
+         output_limit = 4096\ntools = true\nquality = {{ AGENT_FOREGROUND = 90 }}\n\
+         [models.gpt]\nfamily = \"gpt\"\nversion = \"5\"\ncontext_limit = 400000\n\
+         output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 80 }}\n\
+         [deployments.claude]\nmodel = \"sonnet\"\nprovider = \"anthropic\"\n\
+         provider_model = \"claude-test\"\nendpoint = \"{messages}\"\ncredential = \"claude-key\"\n\
+         [deployments.gpt]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+         provider_model = \"gpt-test\"\nendpoint = \"{responses}\"\ncredential = \"gpt-key\"\n"
+    ));
+    lab.credentials(
+        "schema_version = 1\n\
+         [credentials.claude-key]\ndeployment = \"claude\"\n\
+         keyring = { service = \"oath\", account = \"claude\" }\n\
+         [credentials.gpt-key]\ndeployment = \"gpt\"\n\
+         keyring = { service = \"oath\", account = \"gpt\" }\n",
+    );
+}
+
+// A deployment of `openai` is reached through the Responses API, its key bound
+// to it and sent as a bearer token, its model asked for by the deployment's
+// name for it, and nothing stored at the provider.
+#[tokio::test]
+async fn an_openai_deployment_answers_through_the_responses_api() {
+    let lab = Lab::new();
+    let (messages, _) = messages_server("unused").await;
+    let (responses, seen) =
+        loopback_server("/v1/responses", vec![(200, responses_answer("ready"))]).await;
+    two_providers(&lab, &messages, &responses);
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Provider,
+        "openai",
+    );
+    let outcome = rt
+        .prompt(session, "are you ready?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("ready"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = seen.lock().unwrap()[0].clone();
+    assert!(
+        sent.to_lowercase()
+            .contains(&format!("authorization: bearer {KEY}").to_lowercase()),
+        "the key, as a bearer token"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(body["model"], "gpt-test");
+    assert_eq!(body["store"], false);
+    let reader = lab.db.reader().unwrap();
+    let binding = credential::find(&reader, "gpt-key").unwrap().unwrap();
+    let route = lab.route();
+    assert_eq!(route.selected_credential_binding_id, Some(binding.id));
+    assert_eq!(
+        catalog::find_deployment(&reader, "gpt")
+            .unwrap()
+            .unwrap()
+            .provider,
+        ProviderKind::Openai
+    );
+}
+
+// The multi-provider routing acceptance: a route switches providers without
+// session loss. A session whose first provider fails mid-task finishes on the
+// second, which is shown what the first heard, from the same records.
+#[tokio::test]
+async fn a_session_whose_first_provider_fails_finishes_on_the_second_from_the_same_records() {
+    let lab = Lab::new();
+    let overloaded = json!({
+        "type": "error",
+        "error": { "type": "overloaded_error", "message": "busy" }
+    });
+    let (messages, _) = loopback_server(
+        "/v1/messages",
+        vec![(200, messages_answer("noted")), (529, overloaded)],
+    )
+    .await;
+    let (responses, seen) = loopback_server(
+        "/v1/responses",
+        vec![(200, responses_answer("the code word is heron"))],
+    )
+    .await;
+    two_providers(&lab, &messages, &responses);
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    let first = rt
+        .prompt(
+            session,
+            "remember: the code word is heron",
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.assistant_message.as_deref(), Some("noted"));
+
+    let second = rt
+        .prompt(session, "what is the code word?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        second.assistant_message.as_deref(),
+        Some("the code word is heron"),
+        "{:?}",
+        second.failure
+    );
+    let asked = seen.lock().unwrap()[0].clone();
+    assert!(
+        asked.contains("the code word is heron") && asked.contains("noted"),
+        "the second provider is shown the session's history from the records"
+    );
+    let reader = lab.db.reader().unwrap();
+    let gpt = catalog::find_deployment(&reader, "gpt").unwrap().unwrap();
+    let last = lab.routes().pop().unwrap();
+    assert_eq!(last.selected_deployment_id, gpt.id);
+    assert_eq!(
+        last.fallback_step,
+        Some(oath_core::inference::FallbackStep::CompatibleModel)
     );
 }

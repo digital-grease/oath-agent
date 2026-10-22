@@ -64,9 +64,6 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// imagines.
 pub const MAX_MODELS_BYTES: u64 = 256 * 1024;
 
-/// The Responses endpoint a deployment of `openai` names when it names none.
-pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
-
 /// The longest a configured timeout may be. **Provisional**: an hour is
 /// longer than any one call this harness makes should take.
 pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
@@ -759,7 +756,7 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         let endpoint = match (entry.text("endpoint", 2048)?, provider) {
             (Some(endpoint), _) => endpoint,
             (None, ProviderKind::Anthropic) => crate::anthropic::DEFAULT_ENDPOINT.to_owned(),
-            (None, ProviderKind::Openai) => OPENAI_DEFAULT_ENDPOINT.to_owned(),
+            (None, ProviderKind::Openai) => crate::openai::DEFAULT_ENDPOINT.to_owned(),
             (None, _) => return entry.fail("`endpoint` is required"),
         };
         check_endpoint(&entry, &endpoint, local_network)?;

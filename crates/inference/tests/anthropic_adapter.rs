@@ -7,8 +7,9 @@
 //! that memory and project text never reached the system content, and that a
 //! request the deployment cannot carry was never sent at all.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+mod support;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
@@ -24,120 +25,33 @@ use oath_inference::credential::{
 use oath_inference::error::ErrorClass;
 use oath_inference::http::HyperTransport;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const KEY: &str = "sk-ant-test-0123456789";
 
-/// One canned reply.
-#[derive(Clone)]
-struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: Value,
-    delay: Duration,
-}
+/// One canned reply in the Messages API's shape.
+struct Reply;
 
 impl Reply {
-    fn ok(body: Value) -> Self {
-        Self {
-            status: 200,
-            headers: vec![("request-id", "req_0001".into())],
-            body,
-            delay: Duration::ZERO,
-        }
+    fn ok(body: Value) -> support::Reply {
+        support::Reply::new(200, body, "request-id", "req_0001")
     }
 
-    fn error(status: u16, kind: &str, message: &str) -> Self {
-        Self {
+    fn error(status: u16, kind: &str, message: &str) -> support::Reply {
+        support::Reply::new(
             status,
-            headers: vec![("request-id", "req_err".into())],
-            body: json!({ "type": "error", "error": { "type": kind, "message": message } }),
-            delay: Duration::ZERO,
-        }
+            json!({ "type": "error", "error": { "type": kind, "message": message } }),
+            "request-id",
+            "req_err",
+        )
     }
 }
 
-/// A request the server received.
-#[derive(Debug, Clone)]
-struct Received {
-    headers: HashMap<String, String>,
-    body: Value,
-}
-
-/// A loopback server that answers every request with `reply`.
-struct Server {
-    url: String,
-    received: Arc<Mutex<Vec<Received>>>,
-}
+/// A loopback server speaking the Messages API.
+struct Server;
 
 impl Server {
-    async fn start(reply: Reply) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&received);
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let reply = reply.clone();
-                let log = Arc::clone(&log);
-                tokio::spawn(async move {
-                    let mut buffer = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let (head_end, length) = loop {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buffer.extend_from_slice(&chunk[..n]);
-                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
-                            let length = head
-                                .lines()
-                                .find_map(|l| l.strip_prefix("content-length:"))
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                .unwrap_or(0);
-                            break (end + 4, length);
-                        }
-                    };
-                    while buffer.len() < head_end + length {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        buffer.extend_from_slice(&chunk[..n]);
-                    }
-                    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-                    let headers = head
-                        .lines()
-                        .skip(1)
-                        .filter_map(|l| l.split_once(':'))
-                        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
-                        .collect();
-                    let body = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
-                    log.lock().unwrap().push(Received { headers, body });
-
-                    tokio::time::sleep(reply.delay).await;
-                    let payload = reply.body.to_string();
-                    let mut response = format!(
-                        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
-                        reply.status,
-                        payload.len()
-                    );
-                    for (name, value) in &reply.headers {
-                        response.push_str(&format!("{name}: {value}\r\n"));
-                    }
-                    response.push_str("\r\n");
-                    response.push_str(&payload);
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
-        Self { url, received }
-    }
-
-    fn requests(&self) -> Vec<Received> {
-        self.received.lock().unwrap().clone()
+    async fn start(reply: support::Reply) -> support::Server {
+        support::Server::start(reply, "/v1/messages").await
     }
 }
 

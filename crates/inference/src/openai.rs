@@ -1,0 +1,783 @@
+//! The second live provider adapter: OpenAI's Responses API.
+//!
+//! It is held to the rules [`crate::anthropic`] is, each enforced here rather
+//! than trusted upstream: the deployment is the host's, configured by its
+//! operator, and nothing a workspace contains can name a model or a
+//! capability; the credential is resolved per call through a resolver and
+//! goes nowhere but the `Authorization` header; and the transport refuses
+//! plain HTTP to anything but a loopback address.
+//!
+//! What makes it a second provider rather than a second rendering is where it
+//! differs from the first, which is what a second adapter to prove the contract
+//! survives:
+//!
+//! * **Rendering.** The system policy and the agent contract are the
+//!   request's `instructions`; everything else is one user input item, as
+//!   the first adapter has it.
+//! * **No provider state.** `store` is `false`, so nothing of a call is kept
+//!   at the provider for a later one to build on, and a switch of route
+//!   abandons nothing.
+//! * **Reasoning** is its `reasoning.effort`, `MINIMAL` to `HIGH`; `OFF` sends
+//!   no reasoning setting at all, which only a model that allows that should
+//!   be declared to support. A level it does not map is refused, never
+//!   approximated. Its reasoning items are private and never become output
+//!   items.
+//! * **Output** is a list of items, messages and function calls apart, a
+//!   refusal as a content part of its own, and a response cut short says why
+//!   in `incomplete_details`.
+//! * **Structured output** is strict JSON Schema under `text.format`, whose
+//!   rules differ from the first provider's: every property required, every
+//!   object closed, and fewer keywords.
+//! * **Usage** counts cached input inside its input and reasoning inside its
+//!   output. [`Usage`] keeps cached input apart, so it is taken out of the
+//!   input here; reasoning is billed as output, so it is not reported apart.
+//!
+//! # What is not here yet
+//!
+//! Wire streaming, as for the first adapter. Images and documents. Prompt-cache
+//! keys.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use http::header::{HeaderName, HeaderValue};
+use oath_core::ids::InvocationId;
+use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, Usage};
+use serde_json::{Value, json};
+
+use crate::contract::{
+    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
+    StreamEvent, ToolCall,
+};
+use crate::credential::{CredentialBinding, CredentialResolver};
+use crate::error::{ErrorClass, ProviderError};
+use crate::http::{HttpResponse, HttpTransport};
+use crate::wire::{Rendered, bounded, split, tool_names, transport_error};
+
+/// The Responses API endpoint.
+pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+
+/// How long one call may take, when the deployment names no limit.
+///
+/// **Provisional**, as the first adapter's: a long answer at a high effort
+/// can take minutes, and ten bounds a hung connection without cutting off an
+/// ordinary one.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The name a structured output's schema is sent under. The API asks for
+/// one; nothing reads it back.
+const SCHEMA_NAME: &str = "result";
+
+/// One configured Responses deployment, as the operator declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenaiDeployment {
+    /// The model name the API is asked for. Never a default of this crate's.
+    pub model: String,
+    /// The Responses endpoint.
+    pub endpoint: String,
+    /// What the operator declares the model can do (a claim until the provider
+    /// contract suite proves it).
+    pub constraints: ModelConstraints,
+    /// The credential the deployment uses.
+    pub binding: CredentialBinding,
+    /// How long one call may take.
+    pub timeout: Duration,
+}
+
+/// The Responses adapter.
+///
+/// `Debug` is written by hand: it shows the deployment and nothing of the
+/// resolver, so no credential source can leak material through a log line
+/// about the adapter (invariant 5).
+pub struct OpenaiAdapter {
+    deployment: OpenaiDeployment,
+    resolver: Arc<dyn CredentialResolver>,
+    transport: Arc<dyn HttpTransport>,
+    inflight: Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl std::fmt::Debug for OpenaiAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenaiAdapter")
+            .field("deployment", &self.deployment)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenaiAdapter {
+    /// An adapter for `deployment`, resolving its credential through
+    /// `resolver` and sending through `transport`.
+    #[must_use]
+    pub fn new(
+        deployment: OpenaiDeployment,
+        resolver: Arc<dyn CredentialResolver>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            deployment,
+            resolver,
+            transport,
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The deployment it serves.
+    #[must_use]
+    pub const fn deployment(&self) -> &OpenaiDeployment {
+        &self.deployment
+    }
+
+    /// The request body for `request`, and the map from rendered tool names
+    /// back to the catalogue's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorClass::UnsupportedParameter`] for what this deployment
+    /// cannot carry: attachments, a reasoning level it does not map, or a
+    /// schema it cannot constrain to; and [`ErrorClass::InvalidToolSchema`]
+    /// for tool names that cannot be rendered distinctly.
+    pub fn render(
+        &self,
+        request: &InferenceRequest,
+    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        let Rendered { system, user } = split(request)?;
+        let (tools, names) = tool_names(request)?;
+        let constraints = &self.deployment.constraints;
+        let max_output_tokens = request
+            .max_output_tokens
+            .unwrap_or(constraints.output_limit)
+            .min(constraints.output_limit);
+
+        let mut body = json!({
+            "model": self.deployment.model,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": user }],
+            }],
+            "max_output_tokens": max_output_tokens,
+            // Nothing of a call is kept at the provider, so a later call never
+            // depends on it.
+            "store": false,
+        });
+        if !system.is_empty() {
+            body["instructions"] = Value::String(system.join("\n\n"));
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(
+                tools
+                    .into_iter()
+                    .map(|(rendered, tool)| {
+                        json!({
+                            "type": "function",
+                            "name": rendered,
+                            "description": tool.description,
+                            "parameters": tool.input_schema,
+                            // A catalogue's tool schemas are not written to
+                            // strict mode's rules, and the host validates a
+                            // call's arguments whichever way they came.
+                            "strict": false,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        // A provider-native control, never an instruction.
+        let effort = match request.reasoning {
+            ReasoningIntensity::Off => None,
+            ReasoningIntensity::Minimal => Some("minimal"),
+            ReasoningIntensity::Low => Some("low"),
+            ReasoningIntensity::Medium => Some("medium"),
+            ReasoningIntensity::High => Some("high"),
+            other => {
+                // An unsupported level is not silently mapped to a nearby one.
+                // The deployment should not have advertised it.
+                return Err(ProviderError::new(
+                    ErrorClass::UnsupportedParameter,
+                    format!("reasoning level {other:?} has no mapping for this provider"),
+                ));
+            }
+        };
+        if let Some(effort) = effort {
+            body["reasoning"] = json!({ "effort": effort });
+        }
+        if let Some(schema) = &request.output_schema {
+            if !self.natively_represents(schema) {
+                return Err(ProviderError::new(
+                    ErrorClass::UnsupportedParameter,
+                    "the output schema uses a feature this provider cannot constrain to",
+                ));
+            }
+            body["text"] = json!({
+                "format": {
+                    "type": "json_schema",
+                    "name": SCHEMA_NAME,
+                    "schema": schema,
+                    "strict": true,
+                }
+            });
+        }
+        Ok((body, names))
+    }
+
+    fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
+        let secret = self
+            .deployment
+            .binding
+            .resolve(self.resolver.as_ref())
+            .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
+            .map_err(|_| {
+                ProviderError::new(
+                    ErrorClass::Authentication,
+                    format!(
+                        "credential binding {} holds material that is not a valid header value",
+                        self.deployment.binding.name
+                    ),
+                )
+            })?;
+        // Kept out of any debug rendering of the request, and out of HPACK's
+        // dynamic table on HTTP/2.
+        bearer.set_sensitive(true);
+        Ok(vec![
+            (http::header::AUTHORIZATION, bearer),
+            (
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ])
+    }
+
+    async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
+        let (body, names) = self.render(request)?;
+        // Resolved after rendering, so a request this deployment cannot carry
+        // never reads the credential at all.
+        let headers = self.headers()?;
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let response = self
+            .transport
+            .post(
+                &self.deployment.endpoint,
+                headers,
+                body,
+                self.deployment.timeout,
+            )
+            .await
+            .map_err(transport_error)?;
+        normalize(request, &response, &names, request.output_schema.is_some())
+    }
+}
+
+/// Whether `schema` is one strict mode can constrain output to.
+///
+/// From the provider's documentation: the root an object, every object closed
+/// with `additionalProperties: false` and naming each of its properties in
+/// `required`, no reference, and none of the keywords strict mode does not
+/// support. A schema outside that is not refused; it is routed as one this
+/// deployment cannot natively represent.
+///
+/// **Provisional**, as the list of keywords: it is the documented one, kept
+/// narrow, since a schema wrongly taken as constrainable fails at the
+/// provider while one wrongly refused is only parsed instead.
+fn constrainable(schema: &Value) -> bool {
+    let root_is_object = schema.get("type").is_some_and(|t| t == "object");
+    root_is_object && strict(schema)
+}
+
+fn strict(schema: &Value) -> bool {
+    const UNSUPPORTED: &[&str] = &[
+        "$ref",
+        "$dynamicRef",
+        "allOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentRequired",
+        "dependentSchemas",
+        "patternProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contains",
+        "minProperties",
+        "maxProperties",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ];
+    // A boolean schema is not one strict mode takes.
+    let Value::Object(map) = schema else {
+        return false;
+    };
+    if UNSUPPORTED.iter().any(|k| map.contains_key(*k)) {
+        return false;
+    }
+    let is_object = map.get("type").is_some_and(|t| {
+        t == "object"
+            || t.as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "object"))
+    }) || map.contains_key("properties");
+    if is_object {
+        if map.get("additionalProperties") != Some(&Value::Bool(false)) {
+            return false;
+        }
+        let properties = map.get("properties").and_then(Value::as_object);
+        let required: Vec<&str> = map
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if properties.is_some_and(|p| p.keys().any(|k| !required.contains(&k.as_str()))) {
+            return false;
+        }
+    }
+    // Only keywords that hold subschemas are walked: a property's *name* is
+    // not a keyword, and `const`, `enum`, `default` and `examples` hold data.
+    map.iter().all(|(keyword, value)| match keyword.as_str() {
+        "properties" | "$defs" | "definitions" => value
+            .as_object()
+            .is_some_and(|members| members.values().all(strict)),
+        "items" => strict(value),
+        "additionalProperties" => value == &Value::Bool(false),
+        "anyOf" | "prefixItems" => value
+            .as_array()
+            .is_some_and(|members| members.iter().all(strict)),
+        _ => true,
+    })
+}
+
+/// Turn a response into a normalized result or a normalized error.
+fn normalize(
+    request: &InferenceRequest,
+    response: &HttpResponse,
+    names: &HashMap<String, String>,
+    schema_requested: bool,
+) -> Result<InferenceResult, ProviderError> {
+    let request_id = response.header("x-request-id").map(str::to_owned);
+    if response.status != 200 {
+        return Err(error_from(response, request_id));
+    }
+    let body: Value = serde_json::from_slice(&response.body).map_err(|e| {
+        ProviderError::new(
+            ErrorClass::Unknown,
+            format!("the response is not JSON: {e}"),
+        )
+    })?;
+
+    // Read first: a 200 response this adapter refuses was still billed, and
+    // the refusal carries what it cost.
+    let usage = usage_of(&body["usage"]);
+    normalize_answer(request, &body, names, schema_requested, request_id, usage)
+        .map_err(|error| error.with_usage(usage))
+}
+
+/// The provider's usage, in [`Usage`]'s terms: cached input apart from the
+/// rest of the input, which the provider counts within it, and reasoning
+/// within output, as the provider bills it.
+fn usage_of(usage: &Value) -> Usage {
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+    Usage {
+        input_tokens: input.saturating_sub(cached.unwrap_or(0)),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+        reasoning_tokens: None,
+        cached_input_tokens: cached,
+        cache_write_tokens: None,
+        cost_micros: None,
+        provider_reported: true,
+        cost_source: None,
+    }
+}
+
+/// The answer of a 200 response, once its usage has been read.
+fn normalize_answer(
+    request: &InferenceRequest,
+    body: &Value,
+    names: &HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+    usage: Usage,
+) -> Result<InferenceResult, ProviderError> {
+    match body["status"].as_str().unwrap_or_default() {
+        "completed" | "incomplete" => {}
+        "failed" => return Err(failed(&body["error"])),
+        other => {
+            return Err(ProviderError::new(
+                ErrorClass::Unknown,
+                format!("the response's status is {other:?}, which no request here asks for"),
+            ));
+        }
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut refusals: Vec<String> = Vec::new();
+    for item in body["output"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        match item["type"].as_str().unwrap_or_default() {
+            "message" => {
+                for part in item["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    match part["type"].as_str().unwrap_or_default() {
+                        "output_text" => {
+                            texts.push(part["text"].as_str().unwrap_or_default().to_owned());
+                        }
+                        "refusal" => {
+                            refusals.push(bounded(part["refusal"].as_str().unwrap_or_default()));
+                        }
+                        other => {
+                            return Err(ProviderError::new(
+                                ErrorClass::Unknown,
+                                format!("unexpected message content {other:?}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            "function_call" => {
+                let rendered = item["name"].as_str().unwrap_or_default();
+                let Some(name) = names.get(rendered) else {
+                    return Err(ProviderError::new(
+                        ErrorClass::Unknown,
+                        format!("the model called {rendered:?}, which was not offered"),
+                    ));
+                };
+                calls.push(ToolCall {
+                    call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
+                    name: name.clone(),
+                    // The provider sends a call's arguments as a JSON string.
+                    arguments: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                });
+            }
+            // Private reasoning is not persisted; it never becomes an output
+            // item.
+            "reasoning" => {}
+            other => {
+                return Err(ProviderError::new(
+                    ErrorClass::Unknown,
+                    format!("unexpected output item {other:?}"),
+                ));
+            }
+        }
+    }
+
+    let finish_reason = match body["incomplete_details"]["reason"].as_str() {
+        None if !refusals.is_empty() => FinishReason::Refusal,
+        None if !calls.is_empty() => FinishReason::ToolCall,
+        None => FinishReason::Stop,
+        Some("max_output_tokens") => FinishReason::Length,
+        Some("content_filter") => FinishReason::ContentFilter,
+        Some(_) => FinishReason::Unknown,
+    };
+
+    let mut items: Vec<InferenceOutputItem> = Vec::new();
+    let text = texts.join("");
+    if schema_requested && finish_reason == FinishReason::Stop {
+        // The provider returns a constrained value as text. A value that does
+        // not parse is not re-parsed or repaired here: it stays text, and the
+        // loop records the missing value (no silent downgrade).
+        match serde_json::from_str::<Value>(text.trim()) {
+            Ok(value) => items.push(InferenceOutputItem::StructuredOutput { value }),
+            Err(_) => items.push(InferenceOutputItem::AssistantText { text }),
+        }
+    } else if !text.is_empty() {
+        items.push(InferenceOutputItem::AssistantText { text });
+    }
+    items.extend(calls.into_iter().map(InferenceOutputItem::ToolCall));
+    // A refusal, or an answer the provider's filter stopped, is the model's
+    // answer and says so as an item.
+    match finish_reason {
+        FinishReason::Refusal => items.push(InferenceOutputItem::Refusal {
+            message: refusals.join(" "),
+        }),
+        FinishReason::ContentFilter => items.push(InferenceOutputItem::Refusal {
+            message: "the provider's content filter stopped the answer".to_owned(),
+        }),
+        _ => {}
+    }
+
+    Ok(InferenceResult {
+        invocation_id: request.invocation_id,
+        items,
+        finish_reason,
+        usage,
+        provider_request_id: request_id,
+        provider_response_id: body["id"].as_str().map(str::to_owned),
+        provider_state: None,
+    })
+}
+
+/// A response that failed with this `error`, normalized by its code.
+fn failed(error: &Value) -> ProviderError {
+    let code = error["code"].as_str().unwrap_or_default().to_owned();
+    let class = match code.as_str() {
+        "rate_limit_exceeded" => ErrorClass::RateLimit,
+        "server_error" => ErrorClass::ProviderInternal,
+        _ => ErrorClass::Unknown,
+    };
+    let mut normalized = ProviderError::new(
+        class,
+        bounded(error["message"].as_str().unwrap_or("the response failed")),
+    );
+    if !code.is_empty() {
+        normalized = normalized.with_provider_code(code);
+    }
+    normalized
+}
+
+/// The prompt's tokens as an overflow's message counts them, where it does,
+/// `... resulted in 130000 tokens`: the number after `resulted in`. Nothing
+/// for a message that does not say, which the provider's mostly do not.
+fn counted_prompt(message: &str) -> Option<u64> {
+    let (_, after) = message.split_once("resulted in")?;
+    let digits: String = after
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// A non-200 response, normalized.
+fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    let error = &body["error"];
+    let code = error["code"].as_str().unwrap_or_default().to_owned();
+    let kind = error["type"].as_str().unwrap_or_default();
+    let message = bounded(error["message"].as_str().unwrap_or_default());
+    let class = match (response.status, code.as_str()) {
+        // The window is said by the error's code, not its words.
+        (400, "context_length_exceeded") => ErrorClass::ContextOverflow,
+        (400, _) => ErrorClass::InvalidRequest,
+        (401, _) => ErrorClass::Authentication,
+        (403, _) => ErrorClass::Authorization,
+        // An account out of credit is not a rate to wait out: its deployment
+        // is no good until a person acts, as with a rejected credential.
+        (429, "insufficient_quota") => ErrorClass::Authorization,
+        (429, _) => ErrorClass::RateLimit,
+        (404 | 413 | 422, _) => ErrorClass::InvalidRequest,
+        (502 | 503, _) => ErrorClass::Overloaded,
+        (504, _) => ErrorClass::Timeout,
+        (500..=599, _) => ErrorClass::ProviderInternal,
+        _ => ErrorClass::Unknown,
+    };
+    let mut normalized = ProviderError::new(
+        class,
+        format!(
+            "{} ({}){}",
+            if message.is_empty() {
+                "no message"
+            } else {
+                &message
+            },
+            response.status,
+            request_id
+                .map(|id| format!(", request {id}"))
+                .unwrap_or_default()
+        ),
+    );
+    let provider_code = if code.is_empty() { kind } else { &code };
+    if !provider_code.is_empty() {
+        normalized = normalized.with_provider_code(provider_code);
+    }
+    if class == ErrorClass::ContextOverflow
+        && let Some(counted) = counted_prompt(&message)
+    {
+        normalized = normalized.with_reported_input_tokens(counted);
+    }
+    let hint = response
+        .header("retry-after-ms")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| {
+            response
+                .header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|seconds| seconds.saturating_mul(1_000))
+        });
+    if let Some(ms) = hint {
+        normalized = normalized.with_retry_after_ms(ms);
+    }
+    normalized
+}
+
+#[async_trait]
+impl ProviderAdapter for OpenaiAdapter {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    fn provider_kind(&self) -> oath_core::inference::ProviderKind {
+        oath_core::inference::ProviderKind::Openai
+    }
+
+    fn constraints(&self) -> ModelConstraints {
+        self.deployment.constraints.clone()
+    }
+
+    fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
+        let (body, _) = self.render(request)?;
+        Ok(self.estimate_text_tokens(&body.to_string()))
+    }
+
+    /// **Provisional**, as the first adapter's: the provider's tokenizer is
+    /// not available offline, and one token per three bytes overestimates
+    /// ordinary prose and code, which is the safe direction.
+    fn estimate_text_tokens(&self, text: &str) -> u64 {
+        (text.len() as u64).div_ceil(3)
+    }
+
+    fn natively_represents(&self, schema: &Value) -> bool {
+        self.deployment.constraints.supports_structured_output && constrainable(schema)
+    }
+
+    async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
+        let invocation_id = request.invocation_id;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(invocation_id, stop);
+        let outcome = tokio::select! {
+            result = self.send(&request) => result,
+            _ = stopped => Err(ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime")),
+        };
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&invocation_id);
+        outcome
+    }
+
+    async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        // The completed answer, delivered as events: permits it, because deltas
+        // are transient and the completion is durable.
+        let result = self.invoke(request).await?;
+        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+        for item in &result.items {
+            match item {
+                InferenceOutputItem::AssistantText { text } => {
+                    events.push(Ok(StreamEvent::TextDelta { text: text.clone() }));
+                }
+                InferenceOutputItem::ToolCall(call) => {
+                    events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
+                }
+                _ => {}
+            }
+        }
+        events.push(Ok(StreamEvent::UsageUpdate(result.usage)));
+        events.push(Ok(StreamEvent::Completed(Box::new(result))));
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+
+    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
+        if let Some(stop) = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&invocation_id)
+        {
+            let _ = stop.send(());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Strict mode's rules, which are not the first provider's.
+    #[test]
+    fn a_closed_schema_requiring_every_property_is_constrainable() {
+        assert!(constrainable(&json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "kind": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["count", "tags", "kind"],
+            "additionalProperties": false
+        })));
+    }
+
+    #[test]
+    fn what_strict_mode_cannot_hold_routes_the_schema_as_not_native() {
+        for schema in [
+            // A property not required, which the first provider accepts.
+            json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": [], "additionalProperties": false }),
+            json!({ "type": "object", "properties": {}, "additionalProperties": true }),
+            json!({ "type": "object", "properties": {} }),
+            json!({ "type": "object", "properties": { "s": { "type": "string", "maxLength": 3 } }, "required": ["s"], "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "s": { "type": "string", "format": "email" } }, "required": ["s"], "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "x": { "$ref": "#/$defs/x" } }, "required": ["x"], "additionalProperties": false, "$defs": { "x": { "type": "string" } } }),
+            // A root that is not an object.
+            json!({ "type": "array", "items": { "type": "string" } }),
+            json!({ "anyOf": [{ "type": "object", "properties": {}, "additionalProperties": false }] }),
+            // A nested object left open.
+            json!({ "type": "object", "properties": { "o": { "type": "object", "properties": {} } }, "required": ["o"], "additionalProperties": false }),
+        ] {
+            assert!(!constrainable(&schema), "{schema}");
+        }
+    }
+
+    #[test]
+    fn property_names_and_data_are_not_mistaken_for_keywords() {
+        for schema in [
+            json!({ "type": "object", "properties": { "minimum": { "type": "integer" } }, "required": ["minimum"], "additionalProperties": false }),
+            json!({ "type": "object", "properties": { "k": { "type": "string", "enum": ["$ref", "pattern"] } }, "required": ["k"], "additionalProperties": false }),
+        ] {
+            assert!(constrainable(&schema), "{schema}");
+        }
+    }
+
+    #[test]
+    fn usage_keeps_cached_input_apart_and_reasoning_within_output() {
+        let usage = usage_of(&json!({
+            "input_tokens": 1_000,
+            "input_tokens_details": { "cached_tokens": 600 },
+            "output_tokens": 300,
+            "output_tokens_details": { "reasoning_tokens": 200 }
+        }));
+        assert_eq!(usage.input_tokens, 400);
+        assert_eq!(usage.cached_input_tokens, Some(600));
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.reasoning_tokens, None);
+        assert!(usage.provider_reported);
+    }
+
+    #[test]
+    fn an_overflows_count_is_read_where_its_message_gives_one() {
+        assert_eq!(
+            counted_prompt(
+                "This model's maximum context length is 128000 tokens. However, your messages \
+                 resulted in 130512 tokens."
+            ),
+            Some(130_512)
+        );
+        assert_eq!(
+            counted_prompt("Your input exceeds the context window of this model."),
+            None
+        );
+    }
+}

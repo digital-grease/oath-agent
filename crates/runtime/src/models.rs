@@ -43,6 +43,7 @@ use oath_inference::configuration::{
 };
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::credential::{CredentialBinding, CredentialKind, CredentialResolver};
+use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
 use oath_inference::routing::{RoutingPermissions, RoutingPreferences};
 use oath_inference::{ScriptFile, ScriptedModel};
 use oath_store::repository::{catalog, credential};
@@ -850,6 +851,29 @@ fn adapter(
                             .deployment
                             .timeout
                             .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
+                    },
+                    Arc::clone(resolver),
+                    https()?,
+                )))
+            }
+            ProviderKind::Openai => {
+                let binding = binding.expect("a live deployment of OpenAI names its binding");
+                Ok(Arc::new(OpenaiAdapter::new(
+                    OpenaiDeployment {
+                        model: deployment.provider_model.clone(),
+                        endpoint: deployment.endpoint.clone(),
+                        constraints,
+                        binding: CredentialBinding {
+                            id: binding.id,
+                            name: binding.name,
+                            kind: CredentialKind::ApiKey,
+                            provider: ProviderKind::Openai.config_name().to_owned(),
+                            sources: binding.storage_ref,
+                        },
+                        timeout: planned
+                            .deployment
+                            .timeout
+                            .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
                     },
                     Arc::clone(resolver),
                     https()?,

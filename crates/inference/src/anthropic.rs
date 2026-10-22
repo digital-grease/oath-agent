@@ -39,7 +39,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use http::header::{HeaderName, HeaderValue};
-use oath_core::context::SemanticRole;
 use oath_core::ids::InvocationId;
 use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, Usage};
 use serde_json::{Value, json};
@@ -50,7 +49,8 @@ use crate::contract::{
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
-use crate::http::{HttpResponse, HttpTransport, TransportError};
+use crate::http::{HttpResponse, HttpTransport};
+use crate::wire::{Rendered, bounded, split, tool_names, transport_error};
 
 /// The Messages API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
@@ -63,12 +63,6 @@ pub const API_VERSION: &str = "2023-06-01";
 /// **Provisional.** A long answer at a high effort level can take minutes; ten
 /// bounds a hung connection without cutting off an ordinary one.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// How much of a provider's error message is kept.
-///
-/// **Provisional.** Enough for the provider's explanation; an error body is
-/// not a channel for arbitrary text into the ledger.
-const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
 /// One configured Anthropic deployment, as the operator declared it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,35 +136,7 @@ impl AnthropicAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let mut system: Vec<&str> = Vec::new();
-        let mut user = String::new();
-        for message in &request.context.messages {
-            if !message.attachments.is_empty() {
-                return Err(ProviderError::new(
-                    ErrorClass::UnsupportedParameter,
-                    "this deployment carries text only, and a context message has attachments",
-                ));
-            }
-            match message.role {
-                SemanticRole::SystemPolicy | SemanticRole::AgentContract => {
-                    system.push(&message.content);
-                }
-                role => {
-                    let label = role_label(role);
-                    if !user.is_empty() {
-                        user.push_str("\n\n");
-                    }
-                    user.push_str(&format!("<{label}>\n{}\n</{label}>", message.content));
-                }
-            }
-        }
-        if user.is_empty() {
-            return Err(ProviderError::new(
-                ErrorClass::InvalidRequest,
-                "the compiled context has no content for the user turn",
-            ));
-        }
-
+        let Rendered { system, user } = split(request)?;
         let (tools, names) = render_tools(request)?;
         let constraints = &self.deployment.constraints;
         let max_tokens = request
@@ -284,74 +250,22 @@ impl AnthropicAdapter {
     }
 }
 
-/// The element name a semantic role is wrapped in.
-fn role_label(role: SemanticRole) -> &'static str {
-    match role {
-        SemanticRole::SystemPolicy => "system_policy",
-        SemanticRole::AgentContract => "agent_contract",
-        SemanticRole::CurrentUser => "current_user",
-        SemanticRole::ProjectInstruction => "project_instruction",
-        SemanticRole::TaskState => "task_state",
-        SemanticRole::Skill => "skill",
-        SemanticRole::MemoryEvidence => "memory_evidence",
-        SemanticRole::ToolObservation => "tool_observation",
-        SemanticRole::Transcript => "transcript",
-        SemanticRole::AgentResult => "agent_result",
-        SemanticRole::WorkingMemory => "working_memory",
-        // A third party's words, labelled as what they are.
-        SemanticRole::ExtensionCatalog => "extension_catalog",
-        // A role added after this renderer still reaches the user message and
-        // never the system content, which only the two roles above can.
-        _ => "context",
-    }
-}
-
-/// The provider's tool definitions, and the map back to catalogue names.
-///
-/// The API's tool names allow letters, digits, `_` and `-`; the catalogue's
-/// use dots (`inspect.file`). Each dot becomes `_`, and two catalogue names
-/// that would render alike are refused rather than one shadowing the other.
+/// The provider's tool definitions, under the names its API accepts
+/// ([`crate::wire::tool_names`]), and the map back to catalogue names.
 fn render_tools(
     request: &InferenceRequest,
 ) -> Result<(Vec<Value>, HashMap<String, String>), ProviderError> {
-    let mut tools = Vec::new();
-    let mut names = HashMap::new();
-    for tool in &request.tools {
-        let rendered: String = tool
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
+    let (tools, names) = tool_names(request)?;
+    let tools = tools
+        .into_iter()
+        .map(|(rendered, tool)| {
+            json!({
+                "name": rendered,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
             })
-            .collect();
-        if rendered.is_empty() || rendered.len() > 64 {
-            return Err(ProviderError::new(
-                ErrorClass::InvalidToolSchema,
-                format!(
-                    "tool name {:?} cannot be rendered for this provider",
-                    tool.name
-                ),
-            ));
-        }
-        if let Some(previous) = names.insert(rendered.clone(), tool.name.clone()) {
-            return Err(ProviderError::new(
-                ErrorClass::InvalidToolSchema,
-                format!(
-                    "tools {previous:?} and {:?} both render as {rendered:?}",
-                    tool.name
-                ),
-            ));
-        }
-        tools.push(json!({
-            "name": rendered,
-            "description": tool.description,
-            "input_schema": tool.input_schema,
-        }));
-    }
+        })
+        .collect();
     Ok((tools, names))
 }
 
@@ -413,26 +327,6 @@ fn constrainable(schema: &Value) -> bool {
             .is_some_and(|members| members.iter().all(constrainable)),
         _ => true,
     })
-}
-
-fn bounded(text: &str) -> String {
-    if text.len() <= MAX_ERROR_MESSAGE_BYTES {
-        return text.to_owned();
-    }
-    let mut end = MAX_ERROR_MESSAGE_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
-fn transport_error(error: TransportError) -> ProviderError {
-    let class = match &error {
-        TransportError::Refused(_) => ErrorClass::InvalidRequest,
-        TransportError::Connect(_) | TransportError::Read(_) => ErrorClass::Network,
-        TransportError::Timeout(_) => ErrorClass::Timeout,
-    };
-    ProviderError::new(class, error.to_string())
 }
 
 /// Turn a response into a normalized result or a normalized error.
@@ -782,24 +676,5 @@ mod tests {
         assert!(!constrainable(
             &json!({ "anyOf": [{ "type": "string", "minLength": 2 }] })
         ));
-    }
-
-    #[test]
-    fn every_semantic_role_has_its_own_element_name() {
-        use SemanticRole as R;
-        let all = [
-            R::SystemPolicy,
-            R::AgentContract,
-            R::CurrentUser,
-            R::ProjectInstruction,
-            R::TaskState,
-            R::Skill,
-            R::MemoryEvidence,
-            R::ToolObservation,
-            R::Transcript,
-            R::AgentResult,
-        ];
-        let labels: std::collections::BTreeSet<_> = all.iter().map(|r| role_label(*r)).collect();
-        assert_eq!(labels.len(), all.len());
     }
 }

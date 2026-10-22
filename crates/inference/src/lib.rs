@@ -48,7 +48,8 @@
 //! Recording them and building their adapters is the runtime's.
 //!
 //! Probing, health tracking, quota, stickiness, and the fallback chain
-//! likewise arrive.
+//! likewise arrive, and with them [`openai`], the second live adapter, speaking
+//! OpenAI's Responses API.
 
 #![forbid(unsafe_code)]
 
@@ -63,10 +64,12 @@ pub mod error;
 pub mod fallback;
 pub mod health;
 pub mod http;
+pub mod openai;
 pub mod routing;
 pub mod script;
 pub mod scripted;
 pub mod validation;
+mod wire;
 
 pub use catalog::{ModelRegistry, RegisteredDeployment};
 pub use contract::{
