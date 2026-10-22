@@ -351,6 +351,30 @@ enum VeracityArg {
     Retracted,
 }
 
+/// A provider, as configuration names it.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ProviderArg {
+    #[value(name = "anthropic")]
+    Anthropic,
+    #[value(name = "openai")]
+    Openai,
+    #[value(name = "openai_compatible")]
+    OpenaiCompatible,
+    #[value(name = "scripted")]
+    Scripted,
+}
+
+impl From<ProviderArg> for oath_protocol::dto::RouteProvider {
+    fn from(provider: ProviderArg) -> Self {
+        match provider {
+            ProviderArg::Anthropic => Self::Anthropic,
+            ProviderArg::Openai => Self::Openai,
+            ProviderArg::OpenaiCompatible => Self::OpenaiCompatible,
+            ProviderArg::Scripted => Self::Scripted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CurrencyArg {
     Active,
@@ -853,6 +877,29 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Pin a session's routing to one model or one provider.
+    ///
+    /// The pin is hard: every route the session's agents take, fallback
+    /// included, stays within it, and a turn no route within it can serve
+    /// ends blocked by policy rather than leaving it. It binds from the next
+    /// route decision, a running turn's included.
+    Pin {
+        /// The session.
+        session: SessionId,
+
+        /// A model, by the name `models.toml` gives it.
+        #[arg(long, value_name = "NAME", required_unless_present = "provider")]
+        model: Option<String>,
+
+        /// A provider.
+        #[arg(long, value_name = "PROVIDER", conflicts_with = "model")]
+        provider: Option<ProviderArg>,
+    },
+    /// Remove a session's pin, so that it routes freely again.
+    Unpin {
+        /// The session.
+        session: SessionId,
+    },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
@@ -983,7 +1030,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             })
         }
 
-        Command::Approval(_) | Command::Policy(_) | Command::Workspace(_) | Command::Grant(_) => {
+        Command::Approval(_)
+        | Command::Policy(_)
+        | Command::Workspace(_)
+        | Command::Grant(_)
+        | Command::Session(SessionCommand::Pin { .. } | SessionCommand::Unpin { .. }) => {
             let (request, reload) = authority_request(&cli.command)?;
             let response = match &remote {
                 Some(endpoint) => {
@@ -1757,6 +1808,23 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 Some(agent) => println!("agent     {agent}"),
                 None => println!("agent     none"),
             }
+            print_route(
+                oath_runtime::inspect::current_route(&db, *session)
+                    .map_err(CliError::Runtime)?
+                    .map(|(model, provider)| oath_protocol::dto::CurrentRoute {
+                        model,
+                        provider: provider.into(),
+                    })
+                    .as_ref(),
+            );
+            if let Some(pin) = &record.route_pin {
+                match oath_protocol::dto::RoutePinSummary::from_domain(pin) {
+                    Some(shown) => print_pin("pin      ", &shown),
+                    // Never recorded by this host; shown as stored rather
+                    // than hidden, since it still bounds every route.
+                    None => println!("pin       provider `{}` (not a provider kind)", pin.target),
+                }
+            }
             let pending =
                 oath_store::repository::approval::list_pending_for_session(&reader, *session)
                     .map_err(CliError::Store)?;
@@ -1991,6 +2059,39 @@ fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
     }
 }
 
+/// A pin, as the CLI shows it: what it holds the session to, and who set
+/// it when.
+fn print_pin(label: &str, pin: &oath_protocol::dto::RoutePinSummary) {
+    println!(
+        "{label} {} by {} at {}",
+        describe_target(&pin.target),
+        pin.set_by,
+        pin.set_at
+    );
+}
+
+fn describe_target(target: &oath_protocol::dto::RouteTarget) -> String {
+    match target {
+        oath_protocol::dto::RouteTarget::Model { name } => format!("model {name}"),
+        oath_protocol::dto::RouteTarget::Provider { provider } => format!(
+            "provider {}",
+            oath_core::inference::ProviderKind::from(*provider).config_name()
+        ),
+    }
+}
+
+/// The route a session's root holds, as the CLI shows it.
+fn print_route(route: Option<&oath_protocol::dto::CurrentRoute>) {
+    match route {
+        Some(route) => println!(
+            "route     model {} through {}",
+            route.model,
+            oath_core::inference::ProviderKind::from(route.provider).config_name()
+        ),
+        None => println!("route     none held"),
+    }
+}
+
 fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     println!("session   {}", snapshot.session.session_id);
     println!("principal {}", snapshot.session.principal_id);
@@ -2017,6 +2118,10 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     if let Some(turn) = snapshot.current_turn_id {
         println!("turn      {turn}");
+    }
+    print_route(snapshot.route.as_ref());
+    if let Some(pin) = &snapshot.route_pin {
+        print_pin("pin      ", pin);
     }
     for pending in &snapshot.pending_approvals {
         print_pending(pending);
@@ -2971,6 +3076,32 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             }),
             None,
         ),
+        Command::Session(SessionCommand::Pin {
+            session,
+            model,
+            provider,
+        }) => {
+            let target = match (model, provider) {
+                (Some(name), _) => oath_protocol::dto::RouteTarget::Model { name: name.clone() },
+                (None, Some(provider)) => oath_protocol::dto::RouteTarget::Provider {
+                    provider: (*provider).into(),
+                },
+                (None, None) => unreachable!("clap requires one of the two"),
+            };
+            (
+                Request::SessionPinRoute(oath_protocol::command::SessionPinRouteParams {
+                    session_id: *session,
+                    target,
+                }),
+                None,
+            )
+        }
+        Command::Session(SessionCommand::Unpin { session }) => (
+            Request::SessionUnpinRoute(oath_protocol::command::SessionUnpinRouteParams {
+                session_id: *session,
+            }),
+            None,
+        ),
         _ => unreachable!("only the authority commands are routed here"),
     })
 }
@@ -3005,6 +3136,16 @@ fn print_authority_response(response: &Response) {
             None => println!("not trusted"),
         },
         Response::GrantRevoke => println!("revoked"),
+        Response::SessionPinRoute(result) => {
+            print_pin("pinned   ", &result.pin);
+            if !result.changed {
+                println!("unchanged: the session was already pinned to it");
+            }
+        }
+        Response::SessionUnpinRoute(result) => match &result.unpinned {
+            Some(pin) => print_pin("unpinned ", pin),
+            None => println!("not pinned"),
+        },
         other => println!("{other:?}"),
     }
 }

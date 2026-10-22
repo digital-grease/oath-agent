@@ -144,6 +144,19 @@ impl ProviderKind {
             Self::Scripted => "scripted",
         }
     }
+
+    /// The kind configuration and policy settings name `name`, if any.
+    #[must_use]
+    pub fn from_config_name(name: &str) -> Option<Self> {
+        [
+            Self::Anthropic,
+            Self::Openai,
+            Self::OpenaiCompatible,
+            Self::Scripted,
+        ]
+        .into_iter()
+        .find(|kind| kind.config_name() == name)
+    }
 }
 
 /// Whether a model may be routed. Open: a later lifecycle state must not make a
@@ -1126,6 +1139,18 @@ mod tests {
             "openai_compatible"
         );
         assert_eq!(ProviderKind::Openai.config_name(), "openai");
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Openai,
+            ProviderKind::OpenaiCompatible,
+            ProviderKind::Scripted,
+        ] {
+            assert_eq!(
+                ProviderKind::from_config_name(kind.config_name()),
+                Some(kind)
+            );
+        }
+        assert_eq!(ProviderKind::from_config_name("OPENAI"), None);
     }
 
     // A model's name may carry a version's dots, and never a path, a space or

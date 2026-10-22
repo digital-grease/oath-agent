@@ -488,6 +488,20 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
             "memory.consolidate",
             serde_json::json!({ "session_id": SessionId::generate() }),
         ),
+        // A pin is the person's act on their session.
+        (
+            "pin_route",
+            "session.pin_route",
+            serde_json::json!({
+                "session_id": SessionId::generate(),
+                "target": { "kind": "PROVIDER", "provider": "OPENAI" },
+            }),
+        ),
+        (
+            "unpin_route",
+            "session.unpin_route",
+            serde_json::json!({ "session_id": SessionId::generate() }),
+        ),
         // Both inspections disclose a person's memory, and need a person too.
         (
             "context",

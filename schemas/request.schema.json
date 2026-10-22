@@ -361,6 +361,40 @@
       ]
     },
     {
+      "description": "See [`SessionPinRouteParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.pin_route"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionPinRouteParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionUnpinRouteParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.unpin_route"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionUnpinRouteParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`MemoryRememberParams`].",
       "type": "object",
       "properties": {
@@ -1062,6 +1096,103 @@
     },
     "SessionCloseParams": {
       "description": "Parameters for [`Method::SessionClose`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionPinRouteParams": {
+      "description": "Parameters for [`Method::SessionPinRoute`].\n\nWho pins is the connection's identified principal, and only a session of\ntheirs.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "target": {
+          "description": "What to hold its routing to. A model is named as the host's\nconfiguration names it, and must be one the host has recorded.",
+          "$ref": "#/$defs/RouteTarget"
+        }
+      },
+      "required": [
+        "session_id",
+        "target"
+      ]
+    },
+    "RouteTarget": {
+      "description": "What a pin holds a session's routing to (converted pin kinds): a model by\nits configured name, or a provider.",
+      "oneOf": [
+        {
+          "description": "One model.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Its configured name.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "MODEL"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "description": "One provider.",
+          "type": "object",
+          "properties": {
+            "provider": {
+              "description": "Which.",
+              "$ref": "#/$defs/RouteProvider"
+            },
+            "kind": {
+              "type": "string",
+              "const": "PROVIDER"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ]
+        }
+      ]
+    },
+    "RouteProvider": {
+      "description": "What a deployment's adapter speaks, as a client is shown it (converted\nproviders).",
+      "oneOf": [
+        {
+          "description": "The Anthropic Messages API.",
+          "type": "string",
+          "const": "ANTHROPIC"
+        },
+        {
+          "description": "OpenAI's Responses API.",
+          "type": "string",
+          "const": "OPENAI"
+        },
+        {
+          "description": "A server speaking the Chat Completions wire format.",
+          "type": "string",
+          "const": "OPENAI_COMPATIBLE"
+        },
+        {
+          "description": "The deterministic scripted model.",
+          "type": "string",
+          "const": "SCRIPTED"
+        }
+      ]
+    },
+    "SessionUnpinRouteParams": {
+      "description": "Parameters for [`Method::SessionUnpinRoute`].",
       "type": "object",
       "properties": {
         "session_id": {

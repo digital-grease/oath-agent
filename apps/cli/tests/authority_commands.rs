@@ -83,3 +83,92 @@ fn revoking_a_grant_that_does_not_exist_fails_and_says_so() {
         "{stderr}"
     );
 }
+
+// `oath session pin` and `unpin` are the person's acts, in process as through a
+// daemon, and `session show` says what a session is pinned to; a model the host
+// has not recorded is refused.
+#[test]
+fn a_session_is_pinned_and_unpinned_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    let workspace_arg = workspace.to_str().unwrap();
+    let session = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "route",
+                "--workspace",
+                workspace_arg,
+            ],
+        ),
+        "session new",
+    )
+    .trim()
+    .to_owned();
+
+    let pinned = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "pin",
+                &session,
+                "--provider",
+                "openai_compatible",
+            ],
+        ),
+        "pin",
+    );
+    assert!(
+        pinned.starts_with("pinned    provider openai_compatible by "),
+        "{pinned}"
+    );
+    let again = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "pin",
+                &session,
+                "--provider",
+                "openai_compatible",
+            ],
+        ),
+        "pin again",
+    );
+    assert!(again.contains("unchanged"), "{again}");
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    assert!(
+        shown.contains("pin       provider openai_compatible by "),
+        "{shown}"
+    );
+    assert!(shown.contains("route     none held"), "{shown}");
+
+    let refused = oath(dir.path(), &["session", "pin", &session, "--model", "opus"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not found"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let neither = oath(dir.path(), &["session", "pin", &session]);
+    assert!(!neither.status.success(), "a pin names what it pins to");
+
+    let unpinned = succeed(oath(dir.path(), &["session", "unpin", &session]), "unpin");
+    assert!(
+        unpinned.starts_with("unpinned  provider openai_compatible"),
+        "{unpinned}"
+    );
+    let nothing = succeed(
+        oath(dir.path(), &["session", "unpin", &session]),
+        "unpin again",
+    );
+    assert_eq!(nothing.trim(), "not pinned");
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    assert!(!shown.contains("pin "), "{shown}");
+}

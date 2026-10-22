@@ -1,5 +1,6 @@
 //! What a person does about authority: answer an approval, ask why policy
-//! decided as it did, trust or untrust a workspace, revoke a grant.
+//! decided as it did, trust or untrust a workspace, revoke a grant; and pin a
+//! session's routing, which says where its content may be sent.
 //!
 //! One implementation for every host. The daemon calls it for its protocol
 //! methods and the CLI calls it when it runs in-process, so the rules below
@@ -14,6 +15,9 @@
 //! - **When it takes effect.** Trusting or untrusting the directory a runtime
 //!   is rooted at re-reads its policy files at once, so a project's rules are
 //!   honoured or discounted from the next decision, not from the next start.
+//!   A pin, too, binds from the next route decision, a running turn's
+//!   included: routing reads the session's pin each time it decides, and
+//!   ends a lease the pin no longer admits.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,10 +27,11 @@ use oath_core::capability::{
     ResourceScope,
 };
 use oath_core::event::{
-    CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef, WorkspaceTrustGranted,
-    WorkspaceTrustRevoked,
+    CapabilityGrantRevoked, DomainEvent, NewEvent, SessionRoutePinned, SessionRouteUnpinned,
+    StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{ApprovalRequestId, GrantId, PrincipalId, SessionId};
+use oath_core::session::{RoutePin, RoutePinKind, Session, SessionStatus};
 use oath_core::time::Clock;
 use oath_core::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
 use oath_execution::{ApprovalDesk, ApprovalError, ApprovalOutcome, PolicyEvaluation, evaluate};
@@ -309,6 +314,143 @@ impl HostAuthority {
             vec![StateMutation::RevokeCapabilityGrant { grant_id }],
         )?;
         Ok(())
+    }
+
+    /// Pin `session_id`'s routing to `target`, a model by its configured
+    /// name or a provider by its configuration name. A pin replaces any other;
+    /// pinning to what it is already pinned to records nothing. Returns the
+    /// session's pin and whether this changed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session,
+    /// [`RuntimeError::NotFound`] for a model no configuration has recorded,
+    /// and [`RuntimeError::Refused`] for another principal's session, one
+    /// that has ended, or a target that names nothing a pin can.
+    pub fn pin_route(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        kind: RoutePinKind,
+        target: &str,
+    ) -> RuntimeResult<(RoutePin, bool)> {
+        let session = self.pinnable(by, session_id)?;
+        match kind {
+            // A model the host has never recorded would leave the session
+            // no route at all; a typo is refused here rather than found at
+            // the next turn. A recorded model whose deployments are gone
+            // may still be pinned: the turn then says so.
+            RoutePinKind::Model => {
+                if !oath_core::inference::valid_catalog_name(target) {
+                    return Err(RuntimeError::Refused(
+                        "a model is named as its configuration names it".to_owned(),
+                    ));
+                }
+                if oath_store::repository::catalog::find_model(&self.db.reader()?, target)?
+                    .is_none()
+                {
+                    return Err(RuntimeError::NotFound(format!("model `{target}`")));
+                }
+            }
+            RoutePinKind::Provider => {
+                if oath_core::inference::ProviderKind::from_config_name(target).is_none() {
+                    return Err(RuntimeError::Refused(
+                        "a provider is anthropic, openai, openai_compatible or scripted".to_owned(),
+                    ));
+                }
+            }
+        }
+        if let Some(pin) = session
+            .route_pin
+            .filter(|pin| pin.kind == kind && pin.target == target)
+        {
+            return Ok((pin, false));
+        }
+        let pin = RoutePin {
+            kind,
+            target: target.to_owned(),
+            principal_id: by,
+            set_at: self.clock.now(),
+        };
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                pin.set_at,
+                DomainEvent::SessionRoutePinned(SessionRoutePinned {
+                    session_id,
+                    pin: pin.clone(),
+                }),
+            )
+            .principal(by)
+            .session(session_id)
+            .build(),
+            vec![StateMutation::SetSessionRoutePin {
+                session_id,
+                pin: Some(Box::new(pin.clone())),
+            }],
+        )?;
+        Ok((pin, true))
+    }
+
+    /// Remove `session_id`'s pin, returning it; `None`, recording nothing,
+    /// when it has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for another principal's session or one that
+    /// has ended.
+    pub fn unpin_route(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<RoutePin>> {
+        let Some(pin) = self.pinnable(by, session_id)?.route_pin else {
+            return Ok(None);
+        };
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                self.clock.now(),
+                DomainEvent::SessionRouteUnpinned(SessionRouteUnpinned {
+                    session_id,
+                    unpinned_by: by,
+                }),
+            )
+            .principal(by)
+            .session(session_id)
+            .build(),
+            vec![StateMutation::SetSessionRoutePin {
+                session_id,
+                pin: None,
+            }],
+        )?;
+        Ok(Some(pin))
+    }
+
+    /// `session_id`, if `by` may pin it: theirs, and not ended. A paused
+    /// session may be, since it routes again when it resumes.
+    fn pinnable(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Session> {
+        let session = session_repo::get(&self.db.reader()?, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's to pin".to_owned(),
+            ));
+        }
+        if matches!(
+            session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Archived
+        ) {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {:?}; it routes nothing more",
+                session.status
+            )));
+        }
+        Ok(session)
     }
 
     /// The local user's principal, to record with an act it is the first to

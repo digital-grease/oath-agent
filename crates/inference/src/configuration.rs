@@ -718,14 +718,9 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
     if !valid_catalog_name(&model) {
         return entry.fail("`model` names a model by its configured name");
     }
-    let provider = match entry.required_text("provider", 32)?.as_str() {
-        "anthropic" => ProviderKind::Anthropic,
-        "openai" => ProviderKind::Openai,
-        "openai_compatible" => ProviderKind::OpenaiCompatible,
-        "scripted" => ProviderKind::Scripted,
-        _ => {
-            return entry.fail("`provider` is anthropic, openai, openai_compatible or scripted");
-        }
+    let Some(provider) = ProviderKind::from_config_name(&entry.required_text("provider", 32)?)
+    else {
+        return entry.fail("`provider` is anthropic, openai, openai_compatible or scripted");
     };
     let local_network = entry.flag("local_network")?.unwrap_or(false);
     let credential = entry.text("credential", 64)?;

@@ -33,6 +33,7 @@ use crate::dto::{
     RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
 use crate::dto::{ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect};
+use crate::dto::{RoutePinSummary, RouteTarget};
 use crate::envelope::{Hello, HelloResult};
 
 /// Every command name the protocol defines.
@@ -95,6 +96,12 @@ pub enum Method {
     /// End a session `COMPLETED` and consolidate it.
     #[serde(rename = "session.close")]
     SessionClose,
+    /// Pin a session's routing to a model or a provider: the person's act.
+    #[serde(rename = "session.pin_route")]
+    SessionPinRoute,
+    /// Remove a session's pin: the person's act.
+    #[serde(rename = "session.unpin_route")]
+    SessionUnpinRoute,
 
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
@@ -200,6 +207,8 @@ impl Method {
             Self::SessionFork => "session.fork",
             Self::SessionArchive => "session.archive",
             Self::SessionClose => "session.close",
+            Self::SessionPinRoute => "session.pin_route",
+            Self::SessionUnpinRoute => "session.unpin_route",
             Self::ApprovalResolve => "approval.resolve",
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
@@ -245,6 +254,8 @@ impl Method {
             Self::SessionFork,
             Self::SessionArchive,
             Self::SessionClose,
+            Self::SessionPinRoute,
+            Self::SessionUnpinRoute,
             Self::ApprovalResolve,
             Self::TaskInspect,
             Self::AgentInspect,
@@ -304,6 +315,8 @@ impl Method {
                 | Self::WorkspaceUntrust
                 | Self::GrantRevoke
                 | Self::SessionClose
+                | Self::SessionPinRoute
+                | Self::SessionUnpinRoute
                 | Self::MemoryRemember
                 | Self::MemoryForget
                 | Self::MemoryPin
@@ -795,6 +808,44 @@ pub struct SessionCloseResult {
     pub episode_id: Option<MemoryId>,
 }
 
+/// Parameters for [`Method::SessionPinRoute`].
+///
+/// Who pins is the connection's identified principal, and only a session of
+/// theirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPinRouteParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// What to hold its routing to. A model is named as the host's
+    /// configuration names it, and must be one the host has recorded.
+    pub target: RouteTarget,
+}
+
+/// Result of [`Method::SessionPinRoute`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPinRouteResult {
+    /// The session's pin now.
+    pub pin: RoutePinSummary,
+    /// Whether this changed it: false when the session was already pinned
+    /// to the same target, which records nothing.
+    pub changed: bool,
+}
+
+/// Parameters for [`Method::SessionUnpinRoute`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUnpinRouteParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionUnpinRoute`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUnpinRouteResult {
+    /// The pin removed; none when the session had none, which records
+    /// nothing.
+    pub unpinned: Option<RoutePinSummary>,
+}
+
 /// Parameters for [`Method::MemoryRemember`].
 ///
 /// Who remembers is the connection's identified principal. The project a
@@ -1220,6 +1271,12 @@ pub enum Request {
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
+    /// See [`SessionPinRouteParams`].
+    #[serde(rename = "session.pin_route")]
+    SessionPinRoute(SessionPinRouteParams),
+    /// See [`SessionUnpinRouteParams`].
+    #[serde(rename = "session.unpin_route")]
+    SessionUnpinRoute(SessionUnpinRouteParams),
     /// See [`MemoryRememberParams`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryRememberParams),
@@ -1281,6 +1338,8 @@ impl Request {
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke(_) => Method::GrantRevoke,
             Self::SessionClose(_) => Method::SessionClose,
+            Self::SessionPinRoute(_) => Method::SessionPinRoute,
+            Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget(_) => Method::MemoryForget,
             Self::MemoryPin(_) => Method::MemoryPin,
@@ -1310,6 +1369,8 @@ impl Request {
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
                 | Self::SessionClose(_)
+                | Self::SessionPinRoute(_)
+                | Self::SessionUnpinRoute(_)
                 | Self::MemoryRemember(_)
                 | Self::MemoryForget(_)
                 | Self::MemoryPin(_)
@@ -1340,7 +1401,7 @@ pub enum Response {
     SessionList(SessionListResult),
     /// See [`SessionAttachResult`].
     #[serde(rename = "session.attach")]
-    SessionAttach(SessionAttachResult),
+    SessionAttach(Box<SessionAttachResult>),
     /// Detaching returns nothing; the session is unaffected.
     #[serde(rename = "session.detach")]
     SessionDetach,
@@ -1392,6 +1453,12 @@ pub enum Response {
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
+    /// See [`SessionPinRouteResult`].
+    #[serde(rename = "session.pin_route")]
+    SessionPinRoute(SessionPinRouteResult),
+    /// See [`SessionUnpinRouteResult`].
+    #[serde(rename = "session.unpin_route")]
+    SessionUnpinRoute(SessionUnpinRouteResult),
     /// See [`MemoryActResult`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryActResult),
@@ -1453,6 +1520,8 @@ impl Response {
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
             Self::SessionClose(_) => Method::SessionClose,
+            Self::SessionPinRoute(_) => Method::SessionPinRoute,
+            Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget => Method::MemoryForget,
             Self::MemoryPin => Method::MemoryPin,

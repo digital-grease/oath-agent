@@ -769,11 +769,133 @@ pub struct SessionSnapshot {
     /// rejects.
     #[serde(default)]
     pub changesets: Vec<PendingChangeset>,
+    /// The route the root agent holds now, if it holds one: its lease's
+    /// model and provider, never its deployment.
+    #[serde(default)]
+    pub route: Option<CurrentRoute>,
+    /// The person's pin of the session's routing, if there is one.
+    #[serde(default)]
+    pub route_pin: Option<RoutePinSummary>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
     /// fresh simply starts here.
     pub cursor: EventCursor,
+}
+
+/// What a deployment's adapter speaks, as a client is shown it (converted
+/// providers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RouteProvider {
+    /// The Anthropic Messages API.
+    Anthropic,
+    /// OpenAI's Responses API.
+    Openai,
+    /// A server speaking the Chat Completions wire format.
+    OpenaiCompatible,
+    /// The deterministic scripted model.
+    Scripted,
+}
+
+impl From<oath_core::inference::ProviderKind> for RouteProvider {
+    fn from(kind: oath_core::inference::ProviderKind) -> Self {
+        use oath_core::inference::ProviderKind as K;
+        match kind {
+            K::Anthropic => Self::Anthropic,
+            K::Openai => Self::Openai,
+            K::OpenaiCompatible => Self::OpenaiCompatible,
+            K::Scripted => Self::Scripted,
+        }
+    }
+}
+
+impl From<RouteProvider> for oath_core::inference::ProviderKind {
+    fn from(provider: RouteProvider) -> Self {
+        match provider {
+            RouteProvider::Anthropic => Self::Anthropic,
+            RouteProvider::Openai => Self::Openai,
+            RouteProvider::OpenaiCompatible => Self::OpenaiCompatible,
+            RouteProvider::Scripted => Self::Scripted,
+        }
+    }
+}
+
+/// What a pin holds a session's routing to (converted pin kinds): a model by
+/// its configured name, or a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RouteTarget {
+    /// One model.
+    Model {
+        /// Its configured name.
+        name: String,
+    },
+    /// One provider.
+    Provider {
+        /// Which.
+        provider: RouteProvider,
+    },
+}
+
+impl RouteTarget {
+    /// The domain's kind and target for this.
+    #[must_use]
+    pub fn to_domain(&self) -> (oath_core::session::RoutePinKind, String) {
+        use oath_core::session::RoutePinKind;
+        match self {
+            Self::Model { name } => (RoutePinKind::Model, name.clone()),
+            Self::Provider { provider } => (
+                RoutePinKind::Provider,
+                oath_core::inference::ProviderKind::from(*provider)
+                    .config_name()
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// A person's pin of a session's routing, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RoutePinSummary {
+    /// What it holds the session to.
+    pub target: RouteTarget,
+    /// Who set it.
+    pub set_by: PrincipalId,
+    /// When.
+    pub set_at: Timestamp,
+}
+
+impl RoutePinSummary {
+    /// The client's view of `pin`; none for a provider pin naming no
+    /// provider kind, which the host never records.
+    #[must_use]
+    pub fn from_domain(pin: &oath_core::session::RoutePin) -> Option<Self> {
+        use oath_core::session::RoutePinKind;
+        let target = match pin.kind {
+            RoutePinKind::Model => RouteTarget::Model {
+                name: pin.target.clone(),
+            },
+            RoutePinKind::Provider => RouteTarget::Provider {
+                provider: oath_core::inference::ProviderKind::from_config_name(&pin.target)?.into(),
+            },
+        };
+        Some(Self {
+            target,
+            set_by: pin.principal_id,
+            set_at: pin.set_at,
+        })
+    }
+}
+
+/// The route an agent holds, as a person is shown it: its model's
+/// configured name and its provider, with no deployment's identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CurrentRoute {
+    /// The model's configured name.
+    pub model: String,
+    /// What its deployment's adapter speaks.
+    pub provider: RouteProvider,
 }
 
 /// A question waiting for a person's answer, as a client is shown it.
@@ -1701,6 +1823,53 @@ mod tests {
         }
     }
 
+    // A pin on the wire is the domain's, both ways, and a provider is named in
+    // the domain by its configuration name.
+    #[test]
+    fn a_route_pin_crosses_the_wire_and_back_unchanged() {
+        use oath_core::inference::ProviderKind;
+        use oath_core::session::{RoutePin, RoutePinKind};
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Openai,
+            ProviderKind::OpenaiCompatible,
+            ProviderKind::Scripted,
+        ] {
+            assert_eq!(ProviderKind::from(RouteProvider::from(kind)), kind);
+        }
+        let by = PrincipalId::generate();
+        for (kind, target, wire) in [
+            (
+                RoutePinKind::Model,
+                "sonnet",
+                serde_json::json!({"kind": "MODEL", "name": "sonnet"}),
+            ),
+            (
+                RoutePinKind::Provider,
+                "openai_compatible",
+                serde_json::json!({"kind": "PROVIDER", "provider": "OPENAI_COMPATIBLE"}),
+            ),
+        ] {
+            let pin = RoutePin {
+                kind,
+                target: target.to_owned(),
+                principal_id: by,
+                set_at: Timestamp::UNIX_EPOCH,
+            };
+            let shown = RoutePinSummary::from_domain(&pin).unwrap();
+            assert_eq!(serde_json::to_value(&shown.target).unwrap(), wire);
+            assert_eq!(shown.target.to_domain(), (kind, target.to_owned()));
+            assert_eq!(shown.set_by, by);
+        }
+        let unknown = RoutePin {
+            kind: RoutePinKind::Provider,
+            target: "gemini".to_owned(),
+            principal_id: by,
+            set_at: Timestamp::UNIX_EPOCH,
+        };
+        assert_eq!(RoutePinSummary::from_domain(&unknown), None);
+    }
+
     use oath_core::session::SessionLifecycle;
 
     fn domain_session() -> Session {
@@ -1828,6 +1997,8 @@ mod tests {
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
             changesets: Vec::new(),
+            route: None,
+            route_pin: None,
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();

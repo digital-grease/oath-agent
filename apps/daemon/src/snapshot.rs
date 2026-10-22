@@ -23,7 +23,8 @@ use oath_core::session::TurnStatus;
 use oath_core::task::TaskStatus;
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
-    AgentSummary, PendingApproval, SessionSnapshot, SessionSummary, TaskSummary, UsageSummary,
+    AgentSummary, CurrentRoute, PendingApproval, RoutePinSummary, SessionSnapshot, SessionSummary,
+    TaskSummary, UsageSummary,
 };
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
 use oath_store::{Database, EventQuery, EventStore};
@@ -32,13 +33,14 @@ use crate::error::{DaemonError, DaemonResult};
 
 /// Build the attach projection for one session.
 ///
-/// List ten things a snapshot carries. This builds the eight that have something behind them: the
-/// session, its root task, the tasks in flight, its agents, usage, its pending approvals, the
-/// results of children no turn has joined yet, and the cursor. The other two wait for what produces
-/// them, and the wait is recorded rather than assumed: processes with the process registry a client
-/// may see (they are withheld today), and the current model route with the model catalog that would
-/// let it be named as anything other than an opaque id. Pending approvals waited for the approval
-/// path, which built.
+/// List ten things a snapshot carries. This builds the nine that have something
+/// behind them: the session, its root task, the tasks in flight, its agents,
+/// usage, its pending approvals, the results of children no turn has joined
+/// yet, the current route with any pin, and the cursor. Processes wait for the
+/// process registry a client may see (they are withheld today), and the wait is
+/// recorded rather than assumed. Pending approvals waited for the approval
+/// path, which built. The route is shown by its model's configured name and its
+/// provider, never by its deployment.
 ///
 /// # Errors
 ///
@@ -96,6 +98,24 @@ pub fn build(
         .find(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting))
         .map(|turn| turn.id);
 
+    let route_pin = session
+        .route_pin
+        .as_ref()
+        .map(|pin| {
+            RoutePinSummary::from_domain(pin).ok_or_else(|| oath_store::StoreError::CorruptRow {
+                table: "sessions",
+                column: "route_pin",
+                message: "a provider pin names no provider kind".to_owned(),
+            })
+        })
+        .transpose()?;
+    let route = oath_runtime::inspect::current_route(db, session_id)?.map(|(model, provider)| {
+        CurrentRoute {
+            model,
+            provider: provider.into(),
+        }
+    });
+
     Ok(SessionSnapshot {
         session: SessionSummary::from_domain(&session),
         root_task,
@@ -136,6 +156,8 @@ pub fn build(
                 },
             )
             .collect(),
+        route,
+        route_pin,
         cursor,
     })
 }

@@ -58,7 +58,7 @@ async fn attach(
         .await
         .expect("attach")
     {
-        Response::SessionAttach(result) => result,
+        Response::SessionAttach(result) => *result,
         other => panic!("unexpected response {other:?}"),
     }
 }

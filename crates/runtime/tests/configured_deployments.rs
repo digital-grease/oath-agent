@@ -756,36 +756,27 @@ fn rule(
         .unwrap();
 }
 
-/// Pin `session` as a person would.
+/// The person's acts over `lab`'s store, as the CLI and the daemon take
+/// them.
+fn authority(lab: &Lab) -> oath_runtime::host_commands::HostAuthority {
+    oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+    )
+}
+
+/// Pin `session` as a person does.
 fn pin(
     lab: &Lab,
     session: oath_core::ids::SessionId,
     kind: oath_core::session::RoutePinKind,
     target: &str,
 ) {
-    let pin = oath_core::session::RoutePin {
-        kind,
-        target: target.into(),
-        principal_id: oath_core::principal::LOCAL_USER,
-        set_at: Timestamp::UNIX_EPOCH,
-    };
-    lab.writer
-        .commit(
-            oath_core::event::NewEvent::builder(
-                oath_core::event::StreamRef::session(session),
-                Timestamp::UNIX_EPOCH,
-                DomainEvent::SessionRoutePinned(oath_core::event::SessionRoutePinned {
-                    session_id: session,
-                    pin: pin.clone(),
-                }),
-            )
-            .build(),
-            vec![oath_store::StateMutation::SetSessionRoutePin {
-                session_id: session,
-                pin: Some(Box::new(pin)),
-            }],
-        )
+    let (_, changed) = authority(lab)
+        .pin_route(oath_core::principal::LOCAL_USER, session, kind, target)
         .unwrap();
+    assert!(changed);
 }
 
 /// Two Anthropic deployments of one model, one at the loopback server and
@@ -2134,5 +2125,137 @@ async fn a_deployment_is_recorded_again_where_its_connection_went() {
         lab.count("inference.deployment.recorded"),
         recorded + 1,
         "no change, no record"
+    );
+}
+
+// A pin is the person's act on a session of theirs that is still live, naming a
+// model the host has recorded or a provider kind. The same pin twice, or an
+// unpin of nothing, records nothing; each change is one event on the session's
+// stream, attributed to the person.
+#[tokio::test]
+async fn a_person_pins_only_their_live_session_to_what_the_host_has_recorded() {
+    use oath_core::session::RoutePinKind;
+    let lab = Lab::new();
+    let script = lab.script("agent", &[respond("one")]);
+    lab.models(&scripted_file(&[("homelab", &script, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    let person = oath_core::principal::LOCAL_USER;
+    let acts = authority(&lab);
+
+    for (kind, target) in [
+        (RoutePinKind::Model, "Not A Name"),
+        (RoutePinKind::Provider, "gemini"),
+        (RoutePinKind::Provider, "OPENAI"),
+    ] {
+        assert!(
+            matches!(
+                acts.pin_route(person, session, kind, target),
+                Err(RuntimeError::Refused(_))
+            ),
+            "{target}"
+        );
+    }
+    assert!(matches!(
+        acts.pin_route(person, session, RoutePinKind::Model, "opus"),
+        Err(RuntimeError::NotFound(_))
+    ));
+    let stranger = oath_core::ids::PrincipalId::generate();
+    assert!(matches!(
+        acts.pin_route(stranger, session, RoutePinKind::Model, "fake"),
+        Err(RuntimeError::Refused(_))
+    ));
+    assert!(matches!(
+        acts.pin_route(
+            person,
+            oath_core::ids::SessionId::generate(),
+            RoutePinKind::Model,
+            "fake"
+        ),
+        Err(RuntimeError::SessionNotFound(_))
+    ));
+    assert_eq!(
+        lab.count("session.route.pinned"),
+        0,
+        "a refusal records nothing"
+    );
+
+    let (pinned, changed) = acts
+        .pin_route(person, session, RoutePinKind::Model, "fake")
+        .unwrap();
+    assert!(changed);
+    assert_eq!(pinned.principal_id, person);
+    let (again, changed) = acts
+        .pin_route(person, session, RoutePinKind::Model, "fake")
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(again, pinned);
+    let (moved, changed) = acts
+        .pin_route(person, session, RoutePinKind::Provider, "scripted")
+        .unwrap();
+    assert!(changed);
+    assert_eq!(lab.count("session.route.pinned"), 2);
+    let pinned_event = lab
+        .events()
+        .into_iter()
+        .rev()
+        .find(|e| e.payload.type_name() == "session.route.pinned")
+        .unwrap();
+    assert_eq!(pinned_event.principal_id, Some(person));
+    assert_eq!(pinned_event.session_id, Some(session));
+    let stored = oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.route_pin, Some(moved.clone()));
+
+    assert!(matches!(
+        acts.unpin_route(stranger, session),
+        Err(RuntimeError::Refused(_))
+    ));
+    assert_eq!(acts.unpin_route(person, session).unwrap(), Some(moved));
+    assert_eq!(acts.unpin_route(person, session).unwrap(), None);
+    assert_eq!(lab.count("session.route.unpinned"), 1);
+
+    // A session that has ended routes nothing more, so it is not pinned.
+    rt.close(person, session, Cancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        acts.pin_route(person, session, RoutePinKind::Model, "fake"),
+        Err(RuntimeError::Refused(_))
+    ));
+}
+
+// The current route a person is shown is the root's open lease, by its model's
+// configured name and its provider; none before its first turn, and none once
+// its session's close has ended it.
+#[tokio::test]
+async fn the_current_route_is_the_roots_open_lease_by_model_and_provider() {
+    let lab = Lab::new();
+    let script = lab.script("agent", &[respond("one")]);
+    lab.models(&scripted_file(&[("homelab", &script, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    assert_eq!(
+        oath_runtime::inspect::current_route(&lab.db, session).unwrap(),
+        None
+    );
+    rt.prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        oath_runtime::inspect::current_route(&lab.db, session).unwrap(),
+        Some(("fake".to_owned(), ProviderKind::Scripted))
+    );
+    rt.close(
+        oath_core::principal::LOCAL_USER,
+        session,
+        Cancellation::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        oath_runtime::inspect::current_route(&lab.db, session).unwrap(),
+        None
     );
 }

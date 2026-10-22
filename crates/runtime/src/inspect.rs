@@ -572,3 +572,38 @@ pub fn session_changesets(
     out.sort_by_key(|(changeset, _, _)| changeset.created_at);
     Ok(out)
 }
+
+/// The route `session_id`'s root agent holds now, by its model's configured
+/// name and its provider: the root's open lease, the latest begun if it
+/// somehow holds two. `None` when it holds none, as before its first turn
+/// or after a host restart, until its next decision begins one. Its deployment
+/// is not returned: that is infrastructure.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+/// the store's error otherwise.
+pub fn current_route(
+    db: &Database,
+    session_id: SessionId,
+) -> RuntimeResult<Option<(String, oath_core::inference::ProviderKind)>> {
+    use oath_store::repository::{catalog, session as session_repo};
+    let reader = db.reader()?;
+    let session =
+        session_repo::get(&reader, session_id)?.ok_or(RuntimeError::SessionNotFound(session_id))?;
+    let Some(root) = session.root_agent_id else {
+        return Ok(None);
+    };
+    let Some(lease) = catalog::open_leases(&reader)?
+        .into_iter()
+        .filter(|lease| lease.session_id == session_id && lease.agent_id == Some(root))
+        .max_by_key(|lease| lease.started_at)
+    else {
+        return Ok(None);
+    };
+    let model = catalog::get_model(&reader, lease.model_id)?
+        .ok_or_else(|| RuntimeError::NotFound(format!("model {}", lease.model_id)))?;
+    let deployment = catalog::get_deployment(&reader, lease.deployment_id)?
+        .ok_or_else(|| RuntimeError::NotFound(format!("deployment {}", lease.deployment_id)))?;
+    Ok(Some((model.name, deployment.provider)))
+}

@@ -80,6 +80,30 @@
       },
       "default": []
     },
+    "route": {
+      "description": "The route the root agent holds now, if it holds one: its lease's model and\nprovider, never its deployment.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CurrentRoute"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "route_pin": {
+      "description": "The person's pin of the session's routing, if there is one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RoutePinSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -850,6 +874,113 @@
           "description": "Declined.",
           "type": "string",
           "const": "REJECTED"
+        }
+      ]
+    },
+    "CurrentRoute": {
+      "description": "The route an agent holds, as a person is shown it: its model's configured\nname and its provider, with no deployment's identity.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "The model's configured name.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "What its deployment's adapter speaks.",
+          "$ref": "#/$defs/RouteProvider"
+        }
+      },
+      "required": [
+        "model",
+        "provider"
+      ]
+    },
+    "RouteProvider": {
+      "description": "What a deployment's adapter speaks, as a client is shown it (converted\nproviders).",
+      "oneOf": [
+        {
+          "description": "The Anthropic Messages API.",
+          "type": "string",
+          "const": "ANTHROPIC"
+        },
+        {
+          "description": "OpenAI's Responses API.",
+          "type": "string",
+          "const": "OPENAI"
+        },
+        {
+          "description": "A server speaking the Chat Completions wire format.",
+          "type": "string",
+          "const": "OPENAI_COMPATIBLE"
+        },
+        {
+          "description": "The deterministic scripted model.",
+          "type": "string",
+          "const": "SCRIPTED"
+        }
+      ]
+    },
+    "RoutePinSummary": {
+      "description": "A person's pin of a session's routing, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "target": {
+          "description": "What it holds the session to.",
+          "$ref": "#/$defs/RouteTarget"
+        },
+        "set_by": {
+          "description": "Who set it.",
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "set_at": {
+          "description": "When.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "target",
+        "set_by",
+        "set_at"
+      ]
+    },
+    "RouteTarget": {
+      "description": "What a pin holds a session's routing to (converted pin kinds): a model by\nits configured name, or a provider.",
+      "oneOf": [
+        {
+          "description": "One model.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Its configured name.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "MODEL"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "description": "One provider.",
+          "type": "object",
+          "properties": {
+            "provider": {
+              "description": "Which.",
+              "$ref": "#/$defs/RouteProvider"
+            },
+            "kind": {
+              "type": "string",
+              "const": "PROVIDER"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ]
         }
       ]
     },

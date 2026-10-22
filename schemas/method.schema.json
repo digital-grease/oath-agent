@@ -64,6 +64,16 @@
       "const": "session.close"
     },
     {
+      "description": "Pin a session's routing to a model or a provider: the person's act.",
+      "type": "string",
+      "const": "session.pin_route"
+    },
+    {
+      "description": "Remove a session's pin: the person's act.",
+      "type": "string",
+      "const": "session.unpin_route"
+    },
+    {
       "description": "Answer a pending approval.",
       "type": "string",
       "const": "approval.resolve"

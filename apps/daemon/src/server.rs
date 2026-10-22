@@ -48,7 +48,8 @@ use oath_protocol::command::{
     PolicyExplainResult, Request, Response, SessionAttachParams, SessionAttachResult,
     SessionCancelParams, SessionCloseParams, SessionCloseResult, SessionCreateParams,
     SessionCreateResult, SessionDetachParams, SessionListParams, SessionListResult,
-    SessionPromptParams, SessionPromptResult, SessionResumeParams, TaskInspectParams,
+    SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams, SessionPromptResult,
+    SessionResumeParams, SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams,
     TaskInspectResult, WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
@@ -864,10 +865,10 @@ impl Daemon {
                     snapshot.cursor
                 };
                 Ok((
-                    Response::SessionAttach(SessionAttachResult {
+                    Response::SessionAttach(Box::new(SessionAttachResult {
                         snapshot,
                         replay_available,
-                    }),
+                    })),
                     Some(PostResponse::Attach { session_id, from }),
                 ))
             }
@@ -1255,7 +1256,9 @@ impl Daemon {
             | Request::PolicyExplain(_)
             | Request::WorkspaceTrust(_)
             | Request::WorkspaceUntrust(_)
-            | Request::GrantRevoke(_)) => {
+            | Request::GrantRevoke(_)
+            | Request::SessionPinRoute(_)
+            | Request::SessionUnpinRoute(_)) => {
                 let answered = match &authority {
                     Request::ApprovalResolve(params) => Some(params.approval_id),
                     _ => None,
@@ -1936,6 +1939,31 @@ pub fn answer_authority_request(
             Ok(Response::GrantRevoke)
         }
 
+        Request::SessionPinRoute(SessionPinRouteParams { session_id, target }) => {
+            let by = identified(principal)?;
+            if let oath_protocol::dto::RouteTarget::Model { name } = &target
+                && !oath_core::inference::valid_catalog_name(name)
+            {
+                return Err(DaemonError::InvalidParams(
+                    "a model is named as the host's configuration names it".to_owned(),
+                ));
+            }
+            let (kind, target) = target.to_domain();
+            let (pin, changed) = authority.pin_route(by, session_id, kind, &target)?;
+            Ok(Response::SessionPinRoute(SessionPinRouteResult {
+                pin: shown_pin(&pin)?,
+                changed,
+            }))
+        }
+
+        Request::SessionUnpinRoute(SessionUnpinRouteParams { session_id }) => {
+            let by = identified(principal)?;
+            let unpinned = authority.unpin_route(by, session_id)?;
+            Ok(Response::SessionUnpinRoute(SessionUnpinRouteResult {
+                unpinned: unpinned.as_ref().map(shown_pin).transpose()?,
+            }))
+        }
+
         other => Err(DaemonError::MethodNotServed {
             method: other.method().as_str().to_owned(),
             arrival: arrival(other.method()),
@@ -2232,6 +2260,20 @@ fn extension_entry(
                 available: tool.available,
             })
             .collect(),
+    })
+}
+
+/// A pin as a client is shown it. The host records a provider pin only by
+/// a provider kind's name, so one that names none is a corrupt row.
+fn shown_pin(
+    pin: &oath_core::session::RoutePin,
+) -> DaemonResult<oath_protocol::dto::RoutePinSummary> {
+    oath_protocol::dto::RoutePinSummary::from_domain(pin).ok_or_else(|| {
+        DaemonError::Store(oath_store::StoreError::CorruptRow {
+            table: "sessions",
+            column: "route_pin",
+            message: "a provider pin names no provider kind".to_owned(),
+        })
     })
 }
 
