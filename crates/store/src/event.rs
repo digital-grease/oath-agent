@@ -194,6 +194,28 @@ pub enum StateMutation {
         /// A bounded description of what went wrong, if anything.
         error: Option<String>,
     },
+    /// Mark a started operation dispatched, stamped with the commit's time.
+    ///
+    /// Commits with `operation.dispatched`, immediately before the effect
+    /// leaves the host's hands. Refused unless the operation is `STARTED` and
+    /// not yet marked.
+    DispatchOperation {
+        /// Which operation.
+        operation_id: oath_core::ids::OperationId,
+    },
+    /// Settle an `UNKNOWN` operation by a person's answer, stamped with the
+    /// commit's time.
+    ///
+    /// Commits with `operation.resolved`. Refused unless the operation is
+    /// `UNKNOWN`.
+    ResolveOperation {
+        /// Which operation.
+        operation_id: oath_core::ids::OperationId,
+        /// The person's answer.
+        resolution: oath_core::operation::OperationResolution,
+        /// The person.
+        resolved_by: oath_core::ids::PrincipalId,
+    },
     /// Record a pre-route context demand.
     InsertContextDemand(Box<oath_core::context::ContextDemand>),
     /// Record a route decision.
@@ -346,6 +368,18 @@ pub enum StateMutation {
     },
     /// Withdraw an active grant.
     RevokeCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+    },
+    /// Mark an active grant past its time `EXPIRED`. Commits with
+    /// `capability.grant.expired`.
+    ExpireCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+    },
+    /// Mark an active grant whose bound has ended `INVALID`. Commits with
+    /// `capability.grant.invalidated`.
+    InvalidateCapabilityGrant {
         /// Which grant.
         grant_id: oath_core::ids::GrantId,
     },
@@ -1050,9 +1084,21 @@ fn apply_mutation(
                 operation::set_status(tx, *operation_id, *status, error.as_deref(), finished_at)?;
             }
         }
+        StateMutation::DispatchOperation { operation_id } => {
+            operation::set_dispatched(tx, *operation_id, now)?;
+        }
+        StateMutation::ResolveOperation {
+            operation_id,
+            resolution,
+            resolved_by,
+        } => operation::resolve(tx, *operation_id, *resolution, *resolved_by, now)?,
         StateMutation::InsertCapabilityGrant(g) => grant::insert(tx, g)?,
         StateMutation::ConsumeCapabilityGrant { grant_id } => grant::consume(tx, *grant_id, now)?,
         StateMutation::RevokeCapabilityGrant { grant_id } => grant::revoke(tx, *grant_id)?,
+        StateMutation::ExpireCapabilityGrant { grant_id } => grant::expire(tx, *grant_id)?,
+        StateMutation::InvalidateCapabilityGrant { grant_id } => {
+            grant::invalidate(tx, *grant_id)?;
+        }
         StateMutation::InsertPolicyRule(r) => policy::insert(tx, r)?,
         StateMutation::InsertApprovalRequest(a) => approval::insert(tx, a)?,
         StateMutation::ResolveApprovalRequest {

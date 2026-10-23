@@ -185,6 +185,19 @@ fn samples() -> Vec<DomainEvent> {
             status: OperationStatus::Unknown,
             error: "the effect may or may not have happened".to_owned(),
         }),
+        // The design endings.
+        DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
+            operation_id: OperationId::generate(),
+            reason: "its host stopped before it was dispatched".to_owned(),
+        }),
+        DomainEvent::OperationUnknown(oath_core::event::OperationUnknown {
+            operation_id: OperationId::generate(),
+            reason: "its host stopped after it was dispatched".to_owned(),
+        }),
+        DomainEvent::OperationResolved(oath_core::event::OperationResolved {
+            operation_id: OperationId::generate(),
+            resolution: oath_core::operation::OperationResolution::DidNotHappen,
+        }),
         DomainEvent::TaskStateUpdated(TaskStateUpdated {
             task_id: TaskId::generate(),
             status: TaskStatus::Running,

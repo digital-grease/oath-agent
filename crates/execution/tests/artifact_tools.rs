@@ -212,6 +212,10 @@ fn a_working_memory_notes_words_are_not_readable_as_an_artifact() {
                 started_at: None,
                 finished_at: None,
                 error: None,
+                dispatched_at: None,
+                resolution: None,
+                resolved_by: None,
+                resolved_at: None,
             }))],
         )
         .unwrap();

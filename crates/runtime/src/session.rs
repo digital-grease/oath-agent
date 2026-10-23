@@ -2508,6 +2508,10 @@ impl InProcessSessionRuntime {
                     started_at: None,
                     finished_at: None,
                     error: None,
+                    dispatched_at: None,
+                    resolution: None,
+                    resolved_by: None,
+                    resolved_at: None,
                 }))],
             )?
             .id;

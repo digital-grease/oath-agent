@@ -87,6 +87,12 @@ pub enum PublicEvent {
     OperationCompleted,
     /// An operation did not finish successfully.
     OperationFailed,
+    /// An operation's effect never happened.
+    OperationCancelled,
+    /// The host cannot tell whether an operation's effect happened.
+    OperationUnknown,
+    /// A person settled an operation whose outcome was unknown.
+    OperationResolved,
     /// A task's execution state changed.
     TaskStateUpdated,
     /// A model invocation finished.
@@ -161,6 +167,9 @@ impl PublicEvent {
             Self::OperationStarted => "operation.started",
             Self::OperationCompleted => "operation.completed",
             Self::OperationFailed => "operation.failed",
+            Self::OperationCancelled => "operation.cancelled",
+            Self::OperationUnknown => "operation.unknown",
+            Self::OperationResolved => "operation.resolved",
             Self::TaskStateUpdated => "task.state.updated",
             Self::InferenceInvocationCompleted => "inference.invocation.completed",
             Self::AgentOutputDelta => "agent.output.delta",
@@ -203,6 +212,9 @@ impl PublicEvent {
         Self::OperationStarted,
         Self::OperationCompleted,
         Self::OperationFailed,
+        Self::OperationCancelled,
+        Self::OperationUnknown,
+        Self::OperationResolved,
         Self::TaskStateUpdated,
         Self::InferenceInvocationCompleted,
         Self::AgentOutputDelta,
@@ -449,6 +461,15 @@ pub const WITHHELD: &[&str] = &[
     "inference.route.lease.ended",
     "session.route.pinned",
     "session.route.unpinned",
+    // The dispatch mark is a timing internal to the host; the grant sweep's two
+    // are withheld as every grant event is; and a host's recovery is the
+    // host's, a client seeing the settlements that touch its session instead.
+    // Exposing one later is not a breaking change.
+    "operation.dispatched",
+    "capability.grant.expired",
+    "capability.grant.invalidated",
+    "recovery.started",
+    "recovery.completed",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -490,6 +511,11 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::OperationStarted(_) => Some(PublicEvent::OperationStarted),
         DomainEvent::OperationCompleted(_) => Some(PublicEvent::OperationCompleted),
         DomainEvent::OperationFailed(_) => Some(PublicEvent::OperationFailed),
+        // Exposed as `operation.failed` is: a person sees an uncertainty as it
+        // is recorded, and its settlement.
+        DomainEvent::OperationCancelled(_) => Some(PublicEvent::OperationCancelled),
+        DomainEvent::OperationUnknown(_) => Some(PublicEvent::OperationUnknown),
+        DomainEvent::OperationResolved(_) => Some(PublicEvent::OperationResolved),
         // ── Coordination state a client is meant to reflect ─────────────────
         DomainEvent::TaskStateUpdated(_) => Some(PublicEvent::TaskStateUpdated),
         // ── What an invocation cost ─────────────────────────────────────────

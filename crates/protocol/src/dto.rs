@@ -2118,6 +2118,38 @@ impl From<oath_core::operation::OperationStatus> for OperationState {
     }
 }
 
+/// A person's settlement of an operation whose outcome was unknown, as the
+/// wire describes it.
+///
+/// A deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationResolution {
+    /// The person says the effect happened.
+    Happened,
+    /// The person says the effect did not happen.
+    DidNotHappen,
+}
+
+impl From<oath_core::operation::OperationResolution> for OperationResolution {
+    fn from(resolution: oath_core::operation::OperationResolution) -> Self {
+        use oath_core::operation::OperationResolution as R;
+        match resolution {
+            R::Happened => Self::Happened,
+            R::DidNotHappen => Self::DidNotHappen,
+        }
+    }
+}
+
+impl From<OperationResolution> for oath_core::operation::OperationResolution {
+    fn from(resolution: OperationResolution) -> Self {
+        match resolution {
+            OperationResolution::Happened => Self::Happened,
+            OperationResolution::DidNotHappen => Self::DidNotHappen,
+        }
+    }
+}
+
 /// Which part of a task's execution state changed, as the wire describes it.
 ///
 /// A deliberate copy, for the reason given on [`SessionState`].
@@ -2354,6 +2386,8 @@ pub enum TurnOutcome {
     /// was a refusal. A client that rendered this as an error would be telling a
     /// person the system broke when it worked.
     Refused,
+    /// Its host stopped while it ran; the task continues in a new turn.
+    Interrupted,
 }
 
 impl From<oath_core::session::LoopOutcome> for TurnOutcome {
@@ -2368,6 +2402,7 @@ impl From<oath_core::session::LoopOutcome> for TurnOutcome {
             O::Cancelled => Self::Cancelled,
             O::Failed => Self::Failed,
             O::Refused => Self::Refused,
+            O::Interrupted => Self::Interrupted,
         }
     }
 }

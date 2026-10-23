@@ -610,6 +610,11 @@
           "description": "The model declined to answer.\n\nNot a failure and not an outage: the provider answered, and the answer was a\nrefusal. A client that rendered this as an error would be telling a person\nthe system broke when it worked.",
           "type": "string",
           "const": "REFUSED"
+        },
+        {
+          "description": "Its host stopped while it ran; the task continues in a new turn.",
+          "type": "string",
+          "const": "INTERRUPTED"
         }
       ]
     },
@@ -682,6 +687,9 @@
         "operation.started",
         "operation.completed",
         "operation.failed",
+        "operation.cancelled",
+        "operation.unknown",
+        "operation.resolved",
         "task.state.updated",
         "inference.invocation.completed",
         "agent.output.delta",

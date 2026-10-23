@@ -19,7 +19,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::ids::{AgentId, ArtifactId, OperationId, PrincipalId, TaskId};
-use oath_core::operation::{IdempotencyKey, Operation, OperationStatus};
+use oath_core::operation::{IdempotencyKey, Operation, OperationResolution, OperationStatus};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, opt_id_from_sql,
@@ -32,7 +32,7 @@ const ENTITY: &str = "operation";
 
 const COLUMNS: &str = "id, kind, principal_id, agent_id, task_id, status, idempotency_key, \
                        recovery_strategy, input_ref, output_ref, requested_at, started_at, \
-                       finished_at, error";
+                       finished_at, error, dispatched_at, resolution, resolved_by, resolved_at";
 
 /// The statuses an operation can be left in with its outcome still open.
 ///
@@ -52,8 +52,10 @@ pub(crate) fn insert(tx: &Transaction<'_>, operation: &Operation) -> StoreResult
     let result = tx.execute(
         "INSERT INTO operations (id, kind, principal_id, agent_id, task_id, status,
                                  idempotency_key, recovery_strategy, input_ref, output_ref,
-                                 requested_at, started_at, finished_at, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                 requested_at, started_at, finished_at, error,
+                                 dispatched_at, resolution, resolved_by, resolved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18)",
         params![
             operation.id.to_string(),
             operation.kind,
@@ -72,6 +74,10 @@ pub(crate) fn insert(tx: &Transaction<'_>, operation: &Operation) -> StoreResult
             operation.started_at.map(|at| at.to_rfc3339()),
             operation.finished_at.map(|at| at.to_rfc3339()),
             operation.error,
+            operation.dispatched_at.map(|at| at.to_rfc3339()),
+            operation.resolution.as_ref().map(enum_to_sql).transpose()?,
+            operation.resolved_by.map(|id| id.to_string()),
+            operation.resolved_at.map(|at| at.to_rfc3339()),
         ],
     );
     match result {
@@ -113,6 +119,9 @@ pub(crate) fn set_status(
         OperationStatus::Requested => &[],
         OperationStatus::Authorized => &[OperationStatus::Requested],
         OperationStatus::Started => &[OperationStatus::Requested, OperationStatus::Authorized],
+        // `UNKNOWN` is left only by a person's resolution, which [`resolve`]
+        // writes: nothing the host observes later settles an effect it could
+        // not see.
         OperationStatus::Completed
         | OperationStatus::Failed
         | OperationStatus::Cancelled
@@ -120,7 +129,6 @@ pub(crate) fn set_status(
             OperationStatus::Requested,
             OperationStatus::Authorized,
             OperationStatus::Started,
-            OperationStatus::Unknown,
         ],
     };
     let from: Vec<String> = from.iter().map(enum_to_sql).collect::<StoreResult<_>>()?;
@@ -223,6 +231,111 @@ pub(crate) fn set_started(
     Ok(())
 }
 
+/// Mark a started operation dispatched, immediately before its effect leaves
+/// the host's hands.
+///
+/// The outbox's mark: an operation started and never marked was definitely
+/// never sent. Only a `STARTED` operation not yet marked may be marked, so a
+/// mark is never moved and never lands on an operation that already has an
+/// outcome.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] if the operation does not exist,
+/// [`crate::StoreError::InvalidTransition`] if it is not `STARTED` or is
+/// already marked, and [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn set_dispatched(
+    tx: &Transaction<'_>,
+    operation_id: OperationId,
+    dispatched_at: Timestamp,
+) -> StoreResult<()> {
+    let id = operation_id.to_string();
+    let changed = tx.execute(
+        "UPDATE operations SET dispatched_at = ?1
+         WHERE id = ?2 AND status = ?3 AND dispatched_at IS NULL",
+        params![
+            dispatched_at.to_rfc3339(),
+            &id,
+            enum_to_sql(&OperationStatus::Started)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(unchanged(
+        tx,
+        id,
+        "dispatched, which only a STARTED operation not yet marked may be",
+    )?)
+}
+
+/// Settle an `UNKNOWN` operation by a person's answer.
+///
+/// The one move out of `UNKNOWN` there is: the status becomes what the
+/// resolution says, the resolution, its principal and its time are written with
+/// it, and `finished_at` is stamped, since the outcome is now settled. The
+/// resolution's presence keeps that the operation was `UNKNOWN`.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] if the operation does not exist,
+/// [`crate::StoreError::InvalidTransition`] if it is not `UNKNOWN`, and
+/// [`crate::StoreError::Sqlite`] for any other failure.
+pub(crate) fn resolve(
+    tx: &Transaction<'_>,
+    operation_id: OperationId,
+    resolution: OperationResolution,
+    resolved_by: PrincipalId,
+    resolved_at: Timestamp,
+) -> StoreResult<()> {
+    let id = operation_id.to_string();
+    let changed = tx.execute(
+        "UPDATE operations SET status = ?1, resolution = ?2, resolved_by = ?3,
+                               resolved_at = ?4, finished_at = ?4
+         WHERE id = ?5 AND status = ?6",
+        params![
+            enum_to_sql(&resolution.status())?,
+            enum_to_sql(&resolution)?,
+            resolved_by.to_string(),
+            resolved_at.to_rfc3339(),
+            &id,
+            enum_to_sql(&OperationStatus::Unknown)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(unchanged(
+        tx,
+        id,
+        "resolved, which only an UNKNOWN operation may be",
+    )?)
+}
+
+/// The error for an update that changed no row: absent, or in another state.
+fn unchanged(tx: &Transaction<'_>, id: String, target: &'static str) -> StoreResult<StoreError> {
+    let actual: Option<String> = tx
+        .query_row(
+            "SELECT status FROM operations WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    Ok(match actual {
+        None => StoreError::NotFound { entity: ENTITY, id },
+        Some(actual) => StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual,
+            target,
+        },
+    })
+}
+
 /// Read one operation.
 ///
 /// # Errors
@@ -303,6 +416,12 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Operation> {
         started_at: opt_timestamp_from_sql(TABLE, "started_at", opt_text(row, 11)?)?,
         finished_at: opt_timestamp_from_sql(TABLE, "finished_at", opt_text(row, 12)?)?,
         error: opt_text(row, 13)?,
+        dispatched_at: opt_timestamp_from_sql(TABLE, "dispatched_at", opt_text(row, 14)?)?,
+        resolution: opt_text(row, 15)?
+            .map(|raw| enum_from_sql::<OperationResolution>(TABLE, "resolution", &raw))
+            .transpose()?,
+        resolved_by: opt_id_from_sql::<PrincipalId>(TABLE, "resolved_by", opt_text(row, 16)?)?,
+        resolved_at: opt_timestamp_from_sql(TABLE, "resolved_at", opt_text(row, 17)?)?,
     })
 }
 

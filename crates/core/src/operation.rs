@@ -51,7 +51,37 @@ impl OperationStatus {
     }
 }
 
+/// A person's settlement of an [`OperationStatus::Unknown`] operation.
+///
+/// Closed. Only a person sets one: no model inference becomes the canonical
+/// fact that an effect happened. It moves the operation to
+/// [`OperationStatus::Completed`] or [`OperationStatus::Failed`], the one move
+/// out of `UNKNOWN` there is, and its presence keeps that the operation was
+/// `UNKNOWN` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationResolution {
+    /// The person says the effect happened.
+    Happened,
+    /// The person says the effect did not happen.
+    DidNotHappen,
+}
+
+impl OperationResolution {
+    /// The status a resolution settles an `UNKNOWN` operation to.
+    #[must_use]
+    pub const fn status(self) -> OperationStatus {
+        match self {
+            Self::Happened => OperationStatus::Completed,
+            Self::DidNotHappen => OperationStatus::Failed,
+        }
+    }
+}
+
 /// How an interrupted operation may be recovered.
+///
+/// Closed: nine cases. Which tool takes which is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -184,10 +214,20 @@ pub struct Operation {
     pub requested_at: Timestamp,
     /// When it started.
     pub started_at: Option<Timestamp>,
+    /// When it was marked dispatched, immediately before its effect left the
+    /// host's hands: the outbox's mark. An operation started and never marked
+    /// was definitely never sent. A read or a computation is never marked.
+    pub dispatched_at: Option<Timestamp>,
     /// When it finished.
     pub finished_at: Option<Timestamp>,
     /// A bounded description of the failure, when there is one.
     pub error: Option<String>,
+    /// A person's settlement of it, after it was `UNKNOWN`.
+    pub resolution: Option<OperationResolution>,
+    /// Who settled it.
+    pub resolved_by: Option<PrincipalId>,
+    /// When.
+    pub resolved_at: Option<Timestamp>,
 }
 
 #[cfg(test)]
@@ -242,6 +282,22 @@ mod tests {
             RecoveryStrategy::SafeRetry.action_for(OperationStatus::Started),
             RecoveryAction::Retry
         );
+    }
+
+    #[test]
+    fn a_resolution_settles_an_unknown_one_way_or_the_other() {
+        // A person's answer is the one move out of `UNKNOWN`, and it lands on a
+        // settled status.
+        assert_eq!(
+            OperationResolution::Happened.status(),
+            OperationStatus::Completed
+        );
+        assert_eq!(
+            OperationResolution::DidNotHappen.status(),
+            OperationStatus::Failed
+        );
+        assert!(OperationResolution::Happened.status().is_settled());
+        assert!(OperationResolution::DidNotHappen.status().is_settled());
     }
 
     #[test]

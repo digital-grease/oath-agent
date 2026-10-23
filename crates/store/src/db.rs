@@ -7,6 +7,11 @@
 //! `foreign_keys=ON`, `busy_timeout`, and a synchronous policy, and notes that
 //! the durability trade-off stays configurable because security and operation
 //! journals may need more than low-value telemetry does.
+//!
+//! The default is `synchronous=FULL` for the whole database: under `NORMAL` an
+//! operating system crash or a power loss can lose the last commits, among them
+//! the one recording that an effect started, and the effect could then be
+//! repeated with nothing to show it had happened.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -20,11 +25,11 @@ use crate::migration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SynchronousMode {
     /// `synchronous=FULL`. Survives an OS crash at the cost of an fsync per
-    /// commit.
+    /// commit. The default.
+    #[default]
     Full,
     /// `synchronous=NORMAL`. The usual WAL setting: durable across a process
     /// crash, and across an OS crash up to the last checkpoint.
-    #[default]
     Normal,
     /// `synchronous=OFF`. Test-only; a power loss can corrupt the database.
     Off,
@@ -61,7 +66,7 @@ impl DatabaseConfig {
         Self {
             path: path.into(),
             busy_timeout: std::time::Duration::from_secs(5),
-            synchronous: SynchronousMode::Normal,
+            synchronous: SynchronousMode::Full,
             check_integrity_on_open: false,
         }
     }
@@ -237,6 +242,20 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn the_writer_is_durable_at_every_commit_by_default() {
+        // Under NORMAL an OS crash could lose the commit that recorded an
+        // effect as started, and the effect could then be repeated with no
+        // trace. FULL is 2.
+        let (_dir, db) = temp_db();
+        let synchronous: i64 = db
+            .writer()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2);
+        assert_eq!(SynchronousMode::default(), SynchronousMode::Full);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
 };
 use crate::kernel::{KernelEndReason, KernelSnapshot, PythonKernel, SkippedVariable};
-use crate::operation::{OperationStatus, RecoveryStrategy};
+use crate::operation::{OperationResolution, OperationStatus, RecoveryStrategy};
 use crate::process::{CommandLine, ProcessLifecycleClass, ProcessStatus};
 use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
 use crate::session::{LoopOutcome, TurnStatus};
@@ -848,6 +848,85 @@ pub struct OperationFailed {
     pub error: String,
 }
 
+/// A started operation is about to leave the host's hands: the outbox's mark.
+///
+/// A commit of its own, after `operation.started` and immediately before the
+/// effect. An operation started and never marked was definitely never sent,
+/// so a host that finds one at start settles it `CANCELLED`; one marked may
+/// have reached its effect, and is settled by its strategy. A read or a
+/// computation is never marked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationDispatched {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// For a `patch`, each file it will change, with its content's digest
+    /// before and after, computed before any file is written, by which
+    /// recovery settles a patch its host's death interrupted. Empty for every
+    /// other operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DispatchedFile>,
+}
+
+/// A file a dispatched `patch` will change.
+///
+/// A digest is absent where the file is: before, for a file the patch
+/// creates, and after, for one it deletes or renames away. Digests are the
+/// content hashes the filesystem capability reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct DispatchedFile {
+    /// The workspace-relative path.
+    pub path: String,
+    /// Its content's digest before the patch, absent if it did not exist.
+    pub before: Option<String>,
+    /// Its content's digest after, absent if it will not exist.
+    pub after: Option<String>,
+}
+
+/// An operation ended `CANCELLED`: its effect never happened.
+///
+/// Stopped before it was dispatched, by request or because its host stopped,
+/// or settled so by recovery from evidence that it never ran. A cancellation
+/// was written as `operation.failed` with a status of `CANCELLED`, which is
+/// still read as one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationCancelled {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// Why, in the host's words.
+    pub reason: String,
+}
+
+/// An operation ended `UNKNOWN`: the host cannot tell whether its effect
+/// happened.
+///
+/// Not a failure and not a success, and never retried blindly; only a person
+/// settles one, by `operation.resolved`. One was written as `operation.failed`
+/// with a status of `UNKNOWN`, which is still read as one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationUnknown {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// What left it uncertain, in the host's words.
+    pub reason: String,
+}
+
+/// A person settled an `UNKNOWN` operation.
+///
+/// The person is the envelope's principal. The operation becomes `COMPLETED`
+/// or `FAILED` as the resolution says, and keeps that it was `UNKNOWN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OperationResolved {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// The person's answer.
+    pub resolution: OperationResolution,
+}
+
 /// Durable task state changed.
 ///
 /// One event carries every kind of execution-state change, so it has to say
@@ -995,6 +1074,82 @@ pub struct CapabilityGrantRevoked {
     /// open language ("may occur due to"), and a closed enum written here would
     /// be this payload deciding what has not.
     pub reason: String,
+}
+
+/// A grant's time passed, and the grant sweep marked it `EXPIRED`.
+///
+/// The check at use refused it already; this makes the ledger say so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantExpired {
+    /// The grant.
+    pub grant_id: GrantId,
+}
+
+/// A grant's bound ended, and the grant sweep marked it `INVALID`
+/// (item 4).
+///
+/// A grant whose task has ended, whose operation is settled, or whose parent
+/// is no longer active. Persisted grants are not trusted merely because they
+/// existed before a crash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantInvalidated {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// Why, in the sweep's words. Audit only, as a revocation's is.
+    pub reason: String,
+}
+
+/// A host's recovery at start began.
+///
+/// A daemon writes it at every start, once its store is open; an embedded
+/// command only when its recovery finds something to change. Every change
+/// recovery makes is caused by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RecoveryStarted {}
+
+/// A host's recovery at start finished, before the host accepted work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RecoveryCompleted {
+    /// What it did, by kind.
+    pub counts: RecoveryCounts,
+}
+
+/// What a host's recovery did, counted by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RecoveryCounts {
+    /// Publish journals completed.
+    pub journals_completed: u32,
+    /// Publish journals rolled back.
+    pub journals_rolled_back: u32,
+    /// Processes and kernels found running and ended lost.
+    pub processes_lost: u32,
+    /// Route leases ended.
+    pub leases_ended: u32,
+    /// Children ended lost.
+    pub children_lost: u32,
+    /// Turns found running and ended `INTERRUPTED`.
+    pub turns_interrupted: u32,
+    /// Operations settled `COMPLETED`.
+    pub operations_completed: u32,
+    /// Operations settled `FAILED`.
+    pub operations_failed: u32,
+    /// Operations settled `CANCELLED`.
+    pub operations_cancelled: u32,
+    /// Operations settled `UNKNOWN`.
+    pub operations_unknown: u32,
+    /// Inference invocations found started and ended `UNKNOWN`.
+    pub invocations_unknown: u32,
+    /// Grants marked `EXPIRED`.
+    pub grants_expired: u32,
+    /// Grants marked `INVALID`.
+    pub grants_invalidated: u32,
+    /// Approvals expired.
+    pub approvals_expired: u32,
 }
 
 /// The broker answered `DENIED`.
@@ -1849,6 +2004,30 @@ pub enum DomainEvent {
     /// See [`OperationFailed`].
     #[serde(rename = "operation.failed")]
     OperationFailed(OperationFailed),
+    /// See [`OperationDispatched`].
+    #[serde(rename = "operation.dispatched")]
+    OperationDispatched(OperationDispatched),
+    /// See [`OperationCancelled`].
+    #[serde(rename = "operation.cancelled")]
+    OperationCancelled(OperationCancelled),
+    /// See [`OperationUnknown`].
+    #[serde(rename = "operation.unknown")]
+    OperationUnknown(OperationUnknown),
+    /// See [`OperationResolved`].
+    #[serde(rename = "operation.resolved")]
+    OperationResolved(OperationResolved),
+    /// See [`CapabilityGrantExpired`].
+    #[serde(rename = "capability.grant.expired")]
+    CapabilityGrantExpired(CapabilityGrantExpired),
+    /// See [`CapabilityGrantInvalidated`].
+    #[serde(rename = "capability.grant.invalidated")]
+    CapabilityGrantInvalidated(CapabilityGrantInvalidated),
+    /// See [`RecoveryStarted`].
+    #[serde(rename = "recovery.started")]
+    RecoveryStarted(RecoveryStarted),
+    /// See [`RecoveryCompleted`].
+    #[serde(rename = "recovery.completed")]
+    RecoveryCompleted(RecoveryCompleted),
     /// See [`TaskStateUpdated`].
     #[serde(rename = "task.state.updated")]
     TaskStateUpdated(TaskStateUpdated),
@@ -2143,6 +2322,14 @@ impl DomainEvent {
             Self::OperationStarted(_) => "operation.started",
             Self::OperationCompleted(_) => "operation.completed",
             Self::OperationFailed(_) => "operation.failed",
+            Self::OperationDispatched(_) => "operation.dispatched",
+            Self::OperationCancelled(_) => "operation.cancelled",
+            Self::OperationUnknown(_) => "operation.unknown",
+            Self::OperationResolved(_) => "operation.resolved",
+            Self::CapabilityGrantExpired(_) => "capability.grant.expired",
+            Self::CapabilityGrantInvalidated(_) => "capability.grant.invalidated",
+            Self::RecoveryStarted(_) => "recovery.started",
+            Self::RecoveryCompleted(_) => "recovery.completed",
             Self::TaskStateUpdated(_) => "task.state.updated",
             Self::AssistantMessageCompleted(_) => "session.assistant_message.completed",
             Self::TurnCompleted(_) => "turn.completed",
@@ -2916,6 +3103,41 @@ mod tests {
                 capability: "tools".into(),
                 test_version: "oath-contract-1".into(),
             }),
+            DomainEvent::OperationDispatched(OperationDispatched {
+                operation_id: OperationId::generate(),
+                files: vec![DispatchedFile {
+                    path: "src/lib.rs".into(),
+                    before: Some("blake3:aa".into()),
+                    after: Some("blake3:bb".into()),
+                }],
+            }),
+            DomainEvent::OperationCancelled(OperationCancelled {
+                operation_id: OperationId::generate(),
+                reason: "its host stopped before it was dispatched".into(),
+            }),
+            DomainEvent::OperationUnknown(OperationUnknown {
+                operation_id: OperationId::generate(),
+                reason: "its host stopped after it was dispatched".into(),
+            }),
+            DomainEvent::OperationResolved(OperationResolved {
+                operation_id: OperationId::generate(),
+                resolution: OperationResolution::Happened,
+            }),
+            DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired {
+                grant_id: GrantId::generate(),
+            }),
+            DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
+                grant_id: GrantId::generate(),
+                reason: "its task has ended".into(),
+            }),
+            DomainEvent::RecoveryStarted(RecoveryStarted {}),
+            DomainEvent::RecoveryCompleted(RecoveryCompleted {
+                counts: RecoveryCounts {
+                    turns_interrupted: 1,
+                    operations_unknown: 1,
+                    ..RecoveryCounts::default()
+                },
+            }),
             DomainEvent::DeploymentHealthChanged(DeploymentHealthChanged {
                 deployment_id: crate::ids::DeploymentId::generate(),
                 from: crate::inference::HealthState::Healthy,
@@ -3137,11 +3359,19 @@ mod tests {
                 DomainEvent::SessionRoutePinned(_) => 98,
                 DomainEvent::SessionRouteUnpinned(_) => 99,
                 DomainEvent::InferenceCapabilityWithdrawn(_) => 100,
+                DomainEvent::OperationDispatched(_) => 101,
+                DomainEvent::OperationCancelled(_) => 102,
+                DomainEvent::OperationUnknown(_) => 103,
+                DomainEvent::OperationResolved(_) => 104,
+                DomainEvent::CapabilityGrantExpired(_) => 105,
+                DomainEvent::CapabilityGrantInvalidated(_) => 106,
+                DomainEvent::RecoveryStarted(_) => 107,
+                DomainEvent::RecoveryCompleted(_) => 108,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 101);
+        assert_eq!(listed.len(), 109);
     }
 
     #[test]
@@ -3191,8 +3421,9 @@ mod tests {
         // kernel rows, the twenty-one memory and session-close rows context
         // checkpoint, nine child-agent rows, verdict and two message rows, six
         // extension rows and two credential-binding rows, seven routing rows,
-        // two pin rows and a verification's withdrawal.
-        assert_eq!(all_variants().len(), 101);
+        // two pin rows and a verification's withdrawal, four operation rows,
+        // two grant-sweep rows and two recovery rows.
+        assert_eq!(all_variants().len(), 109);
     }
 
     #[test]
@@ -3240,6 +3471,8 @@ mod tests {
                 "capability.approval_required",
                 "capability.denied",
                 "capability.grant.consumed",
+                "capability.grant.expired",
+                "capability.grant.invalidated",
                 "capability.grant.issued",
                 "capability.grant.revoked",
                 "changeset.conflicted",
@@ -3295,13 +3528,19 @@ mod tests {
                 "memory.superseded",
                 "memory.verified",
                 "operation.authorized",
+                "operation.cancelled",
                 "operation.completed",
+                "operation.dispatched",
                 "operation.failed",
+                "operation.resolved",
                 "operation.started",
+                "operation.unknown",
                 "policy.rule.created",
                 "policy.rule.revoked",
                 "process.ended",
                 "process.started",
+                "recovery.completed",
+                "recovery.started",
                 "sandbox.denied",
                 "session.assistant_message.completed",
                 "session.closed",
@@ -3370,6 +3609,9 @@ mod tests {
                         | "skill"
                         | "integration"
                         | "credential"
+                        // A host's recovery at start is an object of its own,
+                        // on the system stream.
+                        | "recovery"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

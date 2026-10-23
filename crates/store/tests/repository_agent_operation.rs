@@ -21,11 +21,15 @@ use oath_core::agent::{
     ProfileStatus,
 };
 use oath_core::capability::{Capability, CapabilityNamespace, DelegationPolicy};
-use oath_core::event::{DomainEvent, NewEvent, OperationFailed, OperationStarted, StreamRef};
+use oath_core::event::{
+    DomainEvent, NewEvent, OperationDispatched, OperationFailed, OperationResolved,
+    OperationStarted, OperationUnknown, StreamRef,
+};
 use oath_core::ids::OperationId;
 use oath_core::inference::{InferenceRequirements, Modality, ReasoningIntensity};
 use oath_core::operation::{
-    IdempotencyKey, Operation, OperationStatus, RecoveryAction, RecoveryStrategy,
+    IdempotencyKey, Operation, OperationResolution, OperationStatus, RecoveryAction,
+    RecoveryStrategy,
 };
 use oath_core::task::TaskStatus;
 use oath_store::repository::{agent, operation, task};
@@ -146,6 +150,10 @@ fn operation(h: &Harness, b: Bootstrap, kind: &str, status: OperationStatus) -> 
         started_at: None,
         finished_at: None,
         error: None,
+        dispatched_at: None,
+        resolution: None,
+        resolved_by: None,
+        resolved_at: None,
     }
 }
 
@@ -969,6 +977,10 @@ fn an_operation_round_trips_with_its_idempotency_key_and_recovery_strategy() {
         started_at: Some(h.now()),
         finished_at: Some(h.now()),
         error: Some("first attempt timed out; the retry carried the same key".to_owned()),
+        dispatched_at: None,
+        resolution: None,
+        resolved_by: None,
+        resolved_at: None,
     };
 
     insert_operation(&h, b, &written).expect("insert the operation");
@@ -1299,11 +1311,19 @@ fn an_operations_status_moves_only_forward() {
         .unwrap();
     assert_eq!(stored.status, OperationStatus::Completed);
 
-    // An outcome nobody could determine may still be settled later.
+    // An outcome nobody could determine is not settled by a later status:
+    // only a person's resolution moves it, which
+    // `only_a_persons_resolution_moves_an_operation_out_of_unknown` covers.
     let unknown = operation(&h, b, "process.exec", OperationStatus::Requested);
     insert_operation(&h, b, &unknown).unwrap();
     set_operation_status(&h, b, unknown.id, OperationStatus::Unknown, None).unwrap();
-    set_operation_status(&h, b, unknown.id, OperationStatus::Failed, Some("checked")).unwrap();
+    assert!(
+        matches!(
+            set_operation_status(&h, b, unknown.id, OperationStatus::Failed, Some("checked")),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "UNKNOWN is left only by a resolution"
+    );
     assert!(is_not_found(
         &set_operation_status(
             &h,
@@ -1315,4 +1335,191 @@ fn an_operations_status_moves_only_forward() {
         .unwrap_err(),
         "operation"
     ));
+}
+
+// --------------------------------------------------------------------------------:
+// the dispatch mark and a person's resolution
+// --------------------------------------------------------------------------------
+
+/// Mark `operation_id` dispatched behind `operation.dispatched`.
+fn dispatch(h: &Harness, b: Bootstrap, operation_id: OperationId) -> Result<(), StoreError> {
+    commit_on_operation_stream(
+        h,
+        b,
+        operation_id,
+        DomainEvent::OperationDispatched(OperationDispatched {
+            operation_id,
+            files: Vec::new(),
+        }),
+        vec![StateMutation::DispatchOperation { operation_id }],
+    )
+}
+
+/// Leave `operation_id` `UNKNOWN` behind `operation.unknown`.
+fn leave_unknown(h: &Harness, b: Bootstrap, operation_id: OperationId) -> Result<(), StoreError> {
+    commit_on_operation_stream(
+        h,
+        b,
+        operation_id,
+        DomainEvent::OperationUnknown(OperationUnknown {
+            operation_id,
+            reason: "the call was cut off after it was sent".to_owned(),
+        }),
+        vec![StateMutation::SetOperationStatus {
+            operation_id,
+            status: OperationStatus::Unknown,
+            error: Some("the call was cut off after it was sent".to_owned()),
+        }],
+    )
+}
+
+/// A person's answer behind `operation.resolved`.
+fn resolve(
+    h: &Harness,
+    b: Bootstrap,
+    operation_id: OperationId,
+    resolution: OperationResolution,
+) -> Result<(), StoreError> {
+    commit_on_operation_stream(
+        h,
+        b,
+        operation_id,
+        DomainEvent::OperationResolved(OperationResolved {
+            operation_id,
+            resolution,
+        }),
+        vec![StateMutation::ResolveOperation {
+            operation_id,
+            resolution,
+            resolved_by: b.principal_id,
+        }],
+    )
+}
+
+fn read(h: &Harness, operation_id: OperationId) -> Operation {
+    let reader = h.db.reader().expect("open a reader");
+    operation::get(&reader, operation_id)
+        .expect("read the operation")
+        .expect("the operation exists")
+}
+
+#[test]
+fn a_dispatch_mark_lands_once_and_only_on_a_started_operation() {
+    // The mark is what tells an effect never sent from one that may have been.
+    // It must never move, and never land on an operation that has not started
+    // or has an outcome, or recovery would read the wrong one of the two.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let requested = operation(&h, b, "exec", OperationStatus::Requested);
+    insert_operation(&h, b, &requested).unwrap();
+    let err = dispatch(&h, b, requested.id).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { .. }),
+        "{err:?}"
+    );
+
+    let started = operation(&h, b, "exec", OperationStatus::Requested);
+    insert_operation(&h, b, &started).unwrap();
+    commit_on_operation_stream(
+        &h,
+        b,
+        started.id,
+        DomainEvent::OperationStarted(OperationStarted {
+            operation_id: started.id,
+            kind: started.kind.clone(),
+            recovery_strategy: started.recovery_strategy,
+        }),
+        vec![StateMutation::SetOperationStatus {
+            operation_id: started.id,
+            status: OperationStatus::Started,
+            error: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(read(&h, started.id).dispatched_at, None);
+
+    dispatch(&h, b, started.id).expect("a started operation is marked");
+    let marked = read(&h, started.id);
+    assert!(marked.dispatched_at.is_some());
+    assert_eq!(
+        marked.status,
+        OperationStatus::Started,
+        "the mark moves no status"
+    );
+
+    let err = dispatch(&h, b, started.id).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { .. }),
+        "a mark is never moved: {err:?}"
+    );
+
+    let err = dispatch(&h, b, h.world.next_id()).unwrap_err();
+    assert!(is_not_found(&err, "operation"), "{err:?}");
+}
+
+#[test]
+fn only_a_persons_resolution_moves_an_operation_out_of_unknown() {
+    // Nothing the host observes later settles an effect it could not see, so an
+    // ordinary status change out of `UNKNOWN` is refused, and a person's answer
+    // is the one move there is. It keeps that the operation was `UNKNOWN` by
+    // the resolution's presence.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let op = operation(&h, b, "mcp.github.create_issue", OperationStatus::Requested);
+    insert_operation(&h, b, &op).unwrap();
+    leave_unknown(&h, b, op.id).unwrap();
+    assert_eq!(read(&h, op.id).status, OperationStatus::Unknown);
+    assert_eq!(read(&h, op.id).finished_at, None, "UNKNOWN is not settled");
+
+    for status in [
+        OperationStatus::Completed,
+        OperationStatus::Failed,
+        OperationStatus::Cancelled,
+        OperationStatus::Unknown,
+    ] {
+        let err = set_operation_status(&h, b, op.id, status, None).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidTransition { .. }),
+            "{status:?} out of UNKNOWN is refused: {err:?}"
+        );
+    }
+
+    resolve(&h, b, op.id, OperationResolution::Happened).expect("a person settles it");
+    let settled = read(&h, op.id);
+    assert_eq!(settled.status, OperationStatus::Completed);
+    assert_eq!(settled.resolution, Some(OperationResolution::Happened));
+    assert_eq!(settled.resolved_by, Some(b.principal_id));
+    assert!(settled.resolved_at.is_some());
+    assert_eq!(
+        settled.finished_at, settled.resolved_at,
+        "settled when the person answered"
+    );
+
+    let err = resolve(&h, b, op.id, OperationResolution::DidNotHappen).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { .. }),
+        "a settled operation is never resolved again: {err:?}"
+    );
+}
+
+#[test]
+fn a_resolution_that_it_did_not_happen_settles_failed() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let op = operation(&h, b, "exec", OperationStatus::Requested);
+    insert_operation(&h, b, &op).unwrap();
+
+    let err = resolve(&h, b, op.id, OperationResolution::DidNotHappen).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { .. }),
+        "only an UNKNOWN operation is resolved: {err:?}"
+    );
+
+    leave_unknown(&h, b, op.id).unwrap();
+    resolve(&h, b, op.id, OperationResolution::DidNotHappen).unwrap();
+    let settled = read(&h, op.id);
+    assert_eq!(settled.status, OperationStatus::Failed);
+    assert_eq!(settled.resolution, Some(OperationResolution::DidNotHappen));
 }

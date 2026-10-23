@@ -166,6 +166,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0022_provider_model.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 23,
+        name: "operation_recovery",
+        sql: include_str!("migrations/0023_operation_recovery.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.
@@ -523,6 +529,77 @@ mod tests {
         assert_eq!(
             survived, "local",
             "upgrading does not disturb existing rows"
+        );
+    }
+
+    #[test]
+    fn an_operation_started_before_the_dispatch_mark_reads_as_dispatched() {
+        // An operation journaled before 0023 that is STARTED and unsettled may
+        // have reached its effect, so the upgrade marks it dispatched by a
+        // value on its row. Left without one, recovery would read it as never
+        // sent and cancel an effect that may have happened.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 23) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        assert_eq!(current_version(&connection).unwrap(), 22);
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                 INSERT INTO operations (id, kind, principal_id, status, recovery_strategy,
+                                         requested_at, started_at, finished_at)
+                 VALUES
+                 ('in_flight', 'exec', 'principal_1', 'STARTED', 'NON_IDEMPOTENT_AMBIGUOUS',
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', NULL),
+                 ('done', 'exec', 'principal_1', 'COMPLETED', 'NON_IDEMPOTENT_AMBIGUOUS',
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z'),
+                 ('asked', 'exec', 'principal_1', 'REQUESTED', 'NON_IDEMPOTENT_AMBIGUOUS',
+                  '2026-01-01T00:00:00Z', NULL, NULL);",
+            )
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+
+        let dispatched = |id: &str| -> Option<String> {
+            connection
+                .query_row(
+                    "SELECT dispatched_at FROM operations WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            dispatched("in_flight").as_deref(),
+            Some("2026-01-01T00:00:01Z"),
+            "a STARTED operation reads as dispatched, at its start"
+        );
+        assert_eq!(dispatched("done"), None, "a settled one is left as it was");
+        assert_eq!(
+            dispatched("asked"),
+            None,
+            "one never started was never sent"
         );
     }
 

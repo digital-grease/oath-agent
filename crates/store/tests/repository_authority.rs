@@ -19,8 +19,9 @@ use oath_core::capability::{
 };
 use oath_core::event::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
-    CapabilityGrantConsumed, CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent,
-    PolicyRuleCreated, StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    CapabilityGrantConsumed, CapabilityGrantExpired, CapabilityGrantInvalidated,
+    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleCreated,
+    StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{
     AgentId, ApprovalRequestId, GrantId, PolicyRuleId, ProcessId, SessionId, TaskId, WorkspaceId,
@@ -101,6 +102,41 @@ fn revoke(h: &Harness, grant_id: GrantId) -> Result<(), StoreError> {
             .id(h.world.next_id())
             .build(),
             vec![StateMutation::RevokeCapabilityGrant { grant_id }],
+        )
+        .map(|_| ())
+}
+
+/// The grant sweep's two endings, each on the grant's own stream as every grant
+/// event is.
+fn expire(h: &Harness, grant_id: GrantId) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant_id),
+                h.now(),
+                DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired { grant_id }),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::ExpireCapabilityGrant { grant_id }],
+        )
+        .map(|_| ())
+}
+
+fn invalidate(h: &Harness, grant_id: GrantId) -> Result<(), StoreError> {
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant_id),
+                h.now(),
+                DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
+                    grant_id,
+                    reason: "its task has ended".into(),
+                }),
+            )
+            .id(h.world.next_id())
+            .build(),
+            vec![StateMutation::InvalidateCapabilityGrant { grant_id }],
         )
         .map(|_| ())
 }
@@ -387,6 +423,76 @@ fn a_spent_grant_cannot_be_revoked_after_the_fact() {
         revoke(&h, standing.id).is_err(),
         "and a revocation is not repeatable"
     );
+}
+
+#[test]
+fn the_sweep_ends_only_an_active_grant_and_never_rewrites_an_ending() {
+    // The sweep makes the ledger say what is true of a grant whose time or
+    // bound has passed. It must not write over a record that already says what
+    // happened to a grant, a use or a withdrawal, nor end one twice.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let status = |id: GrantId| {
+        grant::get(&h.db.reader().unwrap(), id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let lapsed = a_grant(&h, &b, GrantLifetime::Session);
+    issue(&h, &lapsed).unwrap();
+    expire(&h, lapsed.id).unwrap();
+    assert_eq!(status(lapsed.id), GrantStatus::Expired);
+
+    let bound = a_grant(&h, &b, GrantLifetime::Task);
+    issue(&h, &bound).unwrap();
+    invalidate(&h, bound.id).unwrap();
+    assert_eq!(status(bound.id), GrantStatus::Invalid);
+
+    for ended in [lapsed.id, bound.id] {
+        assert!(matches!(
+            expire(&h, ended).unwrap_err(),
+            StoreError::InvalidTransition { .. }
+        ));
+        assert!(matches!(
+            invalidate(&h, ended).unwrap_err(),
+            StoreError::InvalidTransition { .. }
+        ));
+    }
+
+    let spent = a_grant(&h, &b, GrantLifetime::OneUse);
+    issue(&h, &spent).unwrap();
+    consume(&h, spent.id).unwrap();
+    assert!(matches!(
+        invalidate(&h, spent.id).unwrap_err(),
+        StoreError::InvalidTransition {
+            target: "INVALID",
+            ..
+        }
+    ));
+    assert_eq!(
+        status(spent.id),
+        GrantStatus::Consumed,
+        "the use stays recorded"
+    );
+
+    let withdrawn = a_grant(&h, &b, GrantLifetime::Session);
+    issue(&h, &withdrawn).unwrap();
+    revoke(&h, withdrawn.id).unwrap();
+    assert!(matches!(
+        expire(&h, withdrawn.id).unwrap_err(),
+        StoreError::InvalidTransition {
+            target: "EXPIRED",
+            ..
+        }
+    ));
+    assert_eq!(status(withdrawn.id), GrantStatus::Revoked);
+
+    let nobody: GrantId = h.world.next_id();
+    assert!(matches!(
+        expire(&h, nobody).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
 }
 
 #[test]

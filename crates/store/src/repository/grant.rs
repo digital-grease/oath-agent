@@ -145,10 +145,39 @@ pub(crate) fn consume(
 /// that already expired or was spent is refused rather than overwriting that
 /// history with a revocation that never took effect.
 pub(crate) fn revoke(tx: &Transaction<'_>, grant_id: GrantId) -> StoreResult<()> {
+    end(tx, grant_id, GrantStatus::Revoked, "REVOKED")
+}
+
+/// Mark an active grant past its time `EXPIRED`, as the grant sweep does.
+///
+/// # Errors
+///
+/// As [`revoke`]: only an `ACTIVE` grant moves.
+pub(crate) fn expire(tx: &Transaction<'_>, grant_id: GrantId) -> StoreResult<()> {
+    end(tx, grant_id, GrantStatus::Expired, "EXPIRED")
+}
+
+/// Mark an active grant whose bound has ended `INVALID`, as the grant sweep
+/// does (item 4).
+///
+/// # Errors
+///
+/// As [`revoke`]: only an `ACTIVE` grant moves.
+pub(crate) fn invalidate(tx: &Transaction<'_>, grant_id: GrantId) -> StoreResult<()> {
+    end(tx, grant_id, GrantStatus::Invalid, "INVALID")
+}
+
+/// Move an active grant to a terminal status, refusing any other.
+fn end(
+    tx: &Transaction<'_>,
+    grant_id: GrantId,
+    status: GrantStatus,
+    target: &'static str,
+) -> StoreResult<()> {
     let changed = tx.execute(
         "UPDATE capability_grants SET status = ?1 WHERE id = ?2 AND status = ?3",
         params![
-            enum_to_sql(&GrantStatus::Revoked)?,
+            enum_to_sql(&status)?,
             grant_id.to_string(),
             enum_to_sql(&GrantStatus::Active)?,
         ],
@@ -156,7 +185,7 @@ pub(crate) fn revoke(tx: &Transaction<'_>, grant_id: GrantId) -> StoreResult<()>
     if changed == 1 {
         return Ok(());
     }
-    Err(refused(tx, grant_id, "REVOKED")?)
+    Err(refused(tx, grant_id, target)?)
 }
 
 /// The error for a transition that changed no row: absent, or in the wrong state.

@@ -188,12 +188,20 @@ pub enum LoopOutcome {
     /// A refused turn produces no successful task deliverable. What the task
     /// does next is task policy, not this outcome's business.
     Refused,
+    /// The turn's host stopped while it was running, and the next host to
+    /// start found it so.
+    ///
+    /// Not [`Self::Failed`]: the turn did not fail, its host died, and the
+    /// task continues in a new turn whose trigger is the recovery that
+    /// settled this one. Recovery writes it for every turn it finds running,
+    /// a child's as well as a root's.
+    Interrupted,
 }
 
 impl LoopOutcome {
     /// The lifecycle state a turn ending this way reaches.
     ///
-    /// Total by construction. Three outcomes map to [`TurnStatus::Failed`] and
+    /// Total by construction. Four outcomes map to [`TurnStatus::Failed`] and
     /// none of them *becomes* it: the status answers "did the turn produce a
     /// result?", and the outcome, recorded alongside, still answers "why did it
     /// stop?".
@@ -208,6 +216,9 @@ impl LoopOutcome {
             Self::Waiting => TurnStatus::Waiting,
             Self::Cancelled => TurnStatus::Cancelled,
             Self::Failed | Self::BudgetExhausted | Self::PolicyBlocked => TurnStatus::Failed,
+            // A host's death is not the turn's failure, and the outcome keeps
+            // the difference while the status says no result was produced.
+            Self::Interrupted => TurnStatus::Failed,
         }
     }
 
@@ -229,6 +240,7 @@ impl LoopOutcome {
             Self::BudgetExhausted,
             Self::PolicyBlocked,
             Self::Refused,
+            Self::Interrupted,
         ]
     }
 }
@@ -276,8 +288,13 @@ mod tests {
     fn a_budget_or_policy_stop_never_becomes_an_ordinary_failure() {
         // The three share a status and must stay distinguishable. If this
         // fails, the ledger has lost the only thing that told a resource
-        // ceiling from a broken turn.
-        for stopped in [LoopOutcome::BudgetExhausted, LoopOutcome::PolicyBlocked] {
+        // ceiling from a broken turn. An interruption joins them: its host
+        // died, and the task resumes, which a failure's does not.
+        for stopped in [
+            LoopOutcome::BudgetExhausted,
+            LoopOutcome::PolicyBlocked,
+            LoopOutcome::Interrupted,
+        ] {
             assert_eq!(stopped.turn_status(), TurnStatus::Failed);
             assert_ne!(stopped, LoopOutcome::Failed);
         }
@@ -324,7 +341,7 @@ mod tests {
         }
         assert_eq!(
             LoopOutcome::all().len(),
-            8,
+            9,
             "this list is closed"
         );
     }

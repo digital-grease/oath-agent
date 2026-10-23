@@ -106,6 +106,20 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "status": crate::dto::OperationState::from(failed.status),
             "error": failed.error,
         })),
+        // The design endings: a reason in the host's words, as
+        // `operation.failed` carries an error.
+        DomainEvent::OperationCancelled(cancelled) => Some(json!({
+            "operation_id": cancelled.operation_id,
+            "reason": cancelled.reason,
+        })),
+        DomainEvent::OperationUnknown(unknown) => Some(json!({
+            "operation_id": unknown.operation_id,
+            "reason": unknown.reason,
+        })),
+        DomainEvent::OperationResolved(resolved) => Some(json!({
+            "operation_id": resolved.operation_id,
+            "resolution": crate::dto::OperationResolution::from(resolved.resolution),
+        })),
         DomainEvent::TaskStateUpdated(updated) => Some(json!({
             "task_id": updated.task_id,
             "status": crate::dto::TaskState::from(updated.status),
