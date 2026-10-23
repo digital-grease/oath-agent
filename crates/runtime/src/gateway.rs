@@ -452,6 +452,9 @@ impl McpGateway {
                 cancel: None,
                 python_runtime: None,
                 extensions,
+                // A local server's launch is no operation's effect: each
+                // call is marked when its request is written.
+                dispatch: None,
             })
             .await?;
         let control = Arc::clone(&channelled.control);

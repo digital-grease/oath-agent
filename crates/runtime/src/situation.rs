@@ -187,20 +187,23 @@ pub fn recent_from(
                     failed: false,
                 });
             }
-            DomainEvent::OperationFailed(failed) => {
-                let Some(tool) = names.get(&failed.operation_id).cloned() else {
+            // Failed, cancelled or unknown, each said as the host said it.
+            payload => {
+                let Some((operation_id, _, error)) = payload.operation_ending() else {
+                    continue;
+                };
+                let Some(tool) = names.get(&operation_id).cloned() else {
                     continue;
                 };
                 results.push(crate::observation::Observation {
                     tool,
-                    operation_id: failed.operation_id,
-                    text: failed.error.clone(),
+                    operation_id,
+                    text: error.to_owned(),
                     artifacts: artifacts(),
                     sources: Vec::new(),
                     failed: true,
                 });
             }
-            _ => {}
         }
     }
     Recent {

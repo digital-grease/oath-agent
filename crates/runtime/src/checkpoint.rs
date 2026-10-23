@@ -130,8 +130,12 @@ pub fn assemble(
                     push_unique(&mut body.files_changed, path);
                 }
             }
-            DomainEvent::OperationFailed(failed) => {
-                push_unique(&mut body.known_failures, failed.operation_id);
+            DomainEvent::OperationFailed(_)
+            | DomainEvent::OperationCancelled(_)
+            | DomainEvent::OperationUnknown(_) => {
+                if let Some((operation_id, _, _)) = event.payload.operation_ending() {
+                    push_unique(&mut body.known_failures, operation_id);
+                }
             }
             DomainEvent::ProcessStarted(started) => push_unique(
                 &mut body.important_identifiers,
@@ -185,12 +189,14 @@ pub fn fragment(
         _ => id.to_string(),
     };
     let failure = |operation: &OperationId| {
-        let gist = events.iter().find_map(|event| match &event.payload {
-            DomainEvent::OperationFailed(failed) if failed.operation_id == *operation => {
-                Some(failed.error.lines().next().unwrap_or_default().to_owned())
-            }
-            _ => None,
-        });
+        let gist = events
+            .iter()
+            .find_map(|event| match event.payload.operation_ending() {
+                Some((id, _, error)) if id == *operation => {
+                    Some(error.lines().next().unwrap_or_default().to_owned())
+                }
+                _ => None,
+            });
         match gist {
             Some(gist) if !gist.is_empty() => format!("{operation}: {gist}"),
             _ => operation.to_string(),

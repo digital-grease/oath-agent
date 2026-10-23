@@ -17,7 +17,8 @@ use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
 use oath_core::ids::{EventId, OperationId};
 use oath_execution::capability::filesystem::{FilesystemCapability, ReadRequest};
 use oath_execution::{
-    CapabilityContext, CapabilityError, LocalFilesystem, OperationBinding, WorkspaceRoot,
+    CapabilityContext, CapabilityError, LocalFilesystem, OperationBinding, Unjournaled,
+    WorkspaceRoot,
 };
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::{EventQuery, EventStore, SqliteEventStore};
@@ -124,7 +125,7 @@ fn an_effect_refuses_an_authorization_that_does_not_cover_it() {
     }))
     .unwrap();
     let refused = runtime()
-        .block_on(fs.patch_authorized(authorization, &patch))
+        .block_on(fs.patch_authorized(authorization, &patch, &mut Unjournaled))
         .unwrap_err();
     assert!(matches!(refused, CapabilityError::NotAuthorized { .. }));
     assert!(

@@ -36,7 +36,7 @@ use oath_execution::capability::process::{
 use oath_execution::sandbox::SandboxBackend;
 use oath_execution::{
     BubblewrapBackend, CapabilityContext, CapabilityError, ProcessSupervisor, ResultPayload,
-    WorkspaceRoot,
+    Unjournaled, WorkspaceRoot,
 };
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::repository::{process as process_repo, sandbox as sandbox_repo};
@@ -962,6 +962,7 @@ fn a_cancellation_ends_a_running_process_tree() {
                         timeout_ms: Some(60_000),
                     },
                     Some(cancel),
+                    &mut Unjournaled,
                 )
                 .await
         })
@@ -1014,6 +1015,7 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
                             timeout_ms: Some(60_000),
                         },
                         Some(cancel),
+                        &mut Unjournaled,
                     )
                     .await
             })

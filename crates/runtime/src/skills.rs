@@ -28,6 +28,7 @@ use oath_core::event::{
 use oath_core::extension::{Extension, ExtensionClass, ExtensionSource};
 use oath_core::ids::{ExtensionId, GrantId, OperationId};
 use oath_core::process::CommandLine;
+use oath_execution::DispatchMark;
 use oath_execution::capability::integration::{IntegrationCapability, require_skill_invoke};
 use oath_execution::capability::{Authorization, CapabilityContext};
 use oath_execution::python::kernel::HostCallHandler;
@@ -101,6 +102,13 @@ impl Installed {
             .map_or(&[], |m| m.exports.as_slice())
     }
 }
+
+/// What an invocation runs with from its caller: the answers to its host
+/// calls, and the mark of its own operation's dispatch, recorded when its
+/// runner is spawned. One object, since both write the caller's turn.
+pub trait SkillCalls: HostCallHandler + DispatchMark {}
+
+impl<T: HostCallHandler + DispatchMark> SkillCalls for T {}
 
 /// An invocation of an export, authorized and ready to run.
 #[derive(Debug, Clone)]
@@ -351,7 +359,7 @@ impl ExtensionHost {
         &self,
         authorization: &Authorization,
         call: SkillCall,
-        calls: &mut dyn HostCallHandler,
+        calls: &mut dyn SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ToolResult> {
         require_skill_invoke(authorization)?;
@@ -410,7 +418,7 @@ impl ExtensionHost {
         context: &CapabilityContext,
         call: &SkillCall,
         intersection: &Intersection,
-        calls: &mut dyn HostCallHandler,
+        calls: &mut dyn SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ToolResult> {
         let access = intersection.access();
@@ -435,6 +443,9 @@ impl ExtensionHost {
                     ExtensionMount::package(SANDBOX_SKILL_PACKAGE, &call.installed.package_dir),
                     ExtensionMount::environment(SANDBOX_SKILL_ENVIRONMENT, &environment.dir),
                 ],
+                // The invocation's operation is dispatched when its runner
+                // is spawned.
+                dispatch: Some(&mut *calls),
             })
             .await?;
         let mut gate = Gate {

@@ -1435,6 +1435,27 @@ async fn a_person_publishes_a_verified_change_set_and_the_act_is_journaled() {
         oath_core::operation::OperationStatus::Completed
     );
     assert_eq!(recorded.principal_id, PERSON);
+    // Started, then marked dispatched before its journal opened, so the
+    // next host settles it from the journal, or `CANCELLED` if none
+    // opened.
+    assert!(recorded.started_at.is_some() && recorded.dispatched_at.is_some());
+    let on_its_stream: Vec<String> = oath_store::SqliteEventStore::from_writer(&lab.writer)
+        .read(&EventQuery::for_stream(
+            oath_core::event::StreamRef::operation(operation),
+        ))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.event_type.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        on_its_stream,
+        [
+            "operation.authorized",
+            "operation.started",
+            "operation.dispatched",
+            "operation.completed"
+        ]
+    );
     // No grant to publish is left for anyone to spend.
     let root = lab.root(session_id);
     let left =

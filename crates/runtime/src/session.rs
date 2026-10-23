@@ -2515,7 +2515,41 @@ impl InProcessSessionRuntime {
                 }))],
             )?
             .id;
-        let outcome = workspaces.publish_verified(authorization, changeset_id, authorized);
+        // Started, then dispatched in a commit of its own before its journal
+        // opens, so a host that stops before then leaves it `CANCELLED` and
+        // one that stops after leaves the journal to settle it.
+        let started = self
+            .writer
+            .commit(
+                attributed(
+                    DomainEvent::OperationStarted(oath_core::event::OperationStarted {
+                        operation_id,
+                        kind: "changeset.publish".to_owned(),
+                        recovery_strategy: RecoveryStrategy::JournalReconcile,
+                    }),
+                    authorized,
+                ),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Started,
+                    error: None,
+                }],
+            )?
+            .id;
+        let dispatched = self
+            .writer
+            .commit(
+                attributed(
+                    DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
+                        operation_id,
+                        files: Vec::new(),
+                    }),
+                    started,
+                ),
+                vec![StateMutation::DispatchOperation { operation_id }],
+            )?
+            .id;
+        let outcome = workspaces.publish_verified(authorization, changeset_id, dispatched);
         let (ended, publication) = match outcome {
             Ok(PublishOutcome::Published) => (
                 DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
@@ -2541,10 +2575,9 @@ impl InProcessSessionRuntime {
                 Ok(ChangesetPublication::Conflicted(paths)),
             ),
             Ok(PublishOutcome::Interrupted) => (
-                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                DomainEvent::OperationUnknown(oath_core::event::OperationUnknown {
                     operation_id,
-                    status: OperationStatus::Unknown,
-                    error: "the publish was interrupted".to_owned(),
+                    reason: "the publish was interrupted".to_owned(),
                 }),
                 Err(RuntimeError::Refused(
                     "the publish was interrupted".to_owned(),
@@ -2567,15 +2600,17 @@ impl InProcessSessionRuntime {
         };
         let status = match &ended {
             DomainEvent::OperationCompleted(_) => OperationStatus::Completed,
+            DomainEvent::OperationUnknown(_) => OperationStatus::Unknown,
             DomainEvent::OperationFailed(failed) => failed.status,
             _ => OperationStatus::Failed,
         };
         let error = match &ended {
             DomainEvent::OperationFailed(failed) => Some(failed.error.clone()),
+            DomainEvent::OperationUnknown(unknown) => Some(unknown.reason.clone()),
             _ => None,
         };
         self.writer.commit(
-            attributed(ended, authorized),
+            attributed(ended, dispatched),
             vec![StateMutation::SetOperationStatus {
                 operation_id,
                 status,
@@ -3074,10 +3109,9 @@ impl InProcessSessionRuntime {
             let mut event = NewEvent::builder(
                 StreamRef::operation(operation_id),
                 self.clock.now(),
-                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
                     operation_id,
-                    status: OperationStatus::Cancelled,
-                    error: why.to_owned(),
+                    reason: why.to_owned(),
                 }),
             )
             .principal(identity.principal_id)
@@ -3114,10 +3148,9 @@ impl InProcessSessionRuntime {
             let mut event = NewEvent::builder(
                 StreamRef::operation(operation_id),
                 self.clock.now(),
-                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
                     operation_id,
-                    status: OperationStatus::Cancelled,
-                    error: why.to_owned(),
+                    reason: why.to_owned(),
                 }),
             )
             .principal(identity.principal_id)
@@ -3375,12 +3408,16 @@ impl InProcessSessionRuntime {
                         failed: false,
                     });
                 }
-                E::OperationFailed(failed) => {
-                    let name = names.get(&failed.operation_id).cloned().unwrap_or_default();
+                E::OperationFailed(_) | E::OperationCancelled(_) | E::OperationUnknown(_) => {
+                    let (operation_id, _, error) = event
+                        .payload
+                        .operation_ending()
+                        .expect("an operation's ending names it");
+                    let name = names.get(&operation_id).cloned().unwrap_or_default();
                     history.observations.push(crate::observation::Observation {
                         tool: name,
-                        operation_id: failed.operation_id,
-                        text: failed.error.clone(),
+                        operation_id,
+                        text: error.to_owned(),
                         artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
                         sources: Vec::new(),
                         failed: true,

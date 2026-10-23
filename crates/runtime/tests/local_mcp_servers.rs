@@ -213,10 +213,11 @@ impl Lab {
                     DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
                         Some((true, inline(&c.observation)))
                     }
-                    DomainEvent::OperationFailed(f) if f.operation_id == operation => {
-                        Some((false, f.error.clone()))
-                    }
-                    _ => None,
+                    // Failed, cancelled or unknown.
+                    payload => payload
+                        .operation_ending()
+                        .filter(|(id, _, _)| *id == operation)
+                        .map(|(_, _, error)| (false, error.to_owned())),
                 })
             })
             .collect()
@@ -573,10 +574,7 @@ async fn a_write_whose_server_dies_mid_call_is_unknown_and_the_server_starts_aga
     let events = lab.events(session_id);
     let unknown = events
         .iter()
-        .filter(|e| {
-            matches!(&e.payload, DomainEvent::OperationFailed(f)
-                if f.status == oath_core::operation::OperationStatus::Unknown)
-        })
+        .filter(|e| matches!(&e.payload, DomainEvent::OperationUnknown(_)))
         .count();
     assert_eq!(unknown, 2, "each cut-off write is UNKNOWN");
     let servers = lab.servers(session_id);
@@ -613,10 +611,7 @@ async fn a_connection_whose_answer_was_unreadable_is_not_used_again() {
     let unknown = lab
         .events(session_id)
         .iter()
-        .filter(|e| {
-            matches!(&e.payload, DomainEvent::OperationFailed(f)
-                if f.status == oath_core::operation::OperationStatus::Unknown)
-        })
+        .filter(|e| matches!(&e.payload, DomainEvent::OperationUnknown(_)))
         .count();
     assert_eq!(unknown, 2, "each unreadable answer to a write is UNKNOWN");
     let servers = lab.servers(session_id);

@@ -200,8 +200,10 @@ impl ModelCurator {
             DomainEvent::OperationCompleted(done) => {
                 ("a tool's result", content(&done.observation))
             }
-            DomainEvent::OperationFailed(failed) => ("a tool's failure", failed.error.clone()),
-            other => ("an event", other.type_name().to_owned()),
+            other => match other.operation_ending() {
+                Some((_, _, error)) => ("a tool's failure", error.to_owned()),
+                None => ("an event", other.type_name().to_owned()),
+            },
         };
         Some((kind.to_owned(), text))
     }

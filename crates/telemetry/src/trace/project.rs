@@ -716,15 +716,22 @@ impl<'a> Projection<'a> {
                     };
                 }
             }
-            DomainEvent::OperationFailed(failed) => {
+            DomainEvent::OperationFailed(_)
+            | DomainEvent::OperationCancelled(_)
+            | DomainEvent::OperationUnknown(_) => {
+                let (operation_id, status, error) = envelope
+                    .payload
+                    .operation_ending()
+                    .expect("an operation's ending names it");
                 let id = envelope.id;
                 let sensitivity = envelope.sensitivity;
-                if let Some(call) = self.tool_call_mut(failed.operation_id) {
+                let error = error.to_owned();
+                if let Some(call) = self.tool_call_mut(operation_id) {
                     call.outcome = ToolOutcomeTrace::Failed {
                         event_id: id,
                         sensitivity,
-                        status: failed.status,
-                        error: Evidence::Present(failed.error.clone()),
+                        status,
+                        error: Evidence::Present(error),
                     };
                 }
             }

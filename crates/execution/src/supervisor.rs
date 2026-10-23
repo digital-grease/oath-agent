@@ -13,7 +13,9 @@
 //! 3. **Register** the process and its sandbox with `process.started`, before
 //!    the launch, so there is never a process running that the store has not
 //!    heard of. This is the operation journal's rule applied one level down:
-//!    record the intent, then act.
+//!    record the intent, then act. The operation the process is the effect of
+//!    is then marked dispatched, through the caller's [`DispatchMark`], the
+//!    last commit before the spawn.
 //! 4. **Launch and wait**, draining both pipes, under the timeout. A timeout
 //!    ends the backend's process, which ends the whole sandbox.
 //! 5. **Record the end** with `process.ended`, which also ends the sandbox.
@@ -40,6 +42,7 @@ use oath_store::{EventWriter, StateMutation};
 use crate::background::{
     Adoption, HeldError, HeldProcesses, MAX_RUNNING_PER_SESSION, Report, StreamRead, record_end,
 };
+use crate::capability::dispatch::DispatchMark;
 use crate::capability::{CapabilityContext, ResultPayload, classify};
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::sandbox::{
@@ -58,7 +61,6 @@ use crate::sandbox::{
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// One process to run.
-#[derive(Debug)]
 pub struct Launch<'a> {
     /// Whose authority it runs under, and for which operation.
     pub context: &'a CapabilityContext,
@@ -81,6 +83,29 @@ pub struct Launch<'a> {
     /// Extension directories to mount read-only: a local MCP server's
     /// install directory. Empty for every other process.
     pub extensions: Vec<ExtensionMount>,
+    /// What marks the operation this process is the effect of dispatched,
+    /// once its sandbox is built and it is registered, immediately before it
+    /// is spawned. `None` for a process that is no operation's effect: a
+    /// kernel, or a local MCP server, whose launch serves the calls that later
+    /// reach it.
+    pub dispatch: Option<&'a mut dyn DispatchMark>,
+}
+
+impl std::fmt::Debug for Launch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("context", &self.context)
+            .field("access", &self.access)
+            .field("workspace_root", &self.workspace_root)
+            .field("cwd", &self.cwd)
+            .field("command", &self.command)
+            .field("timeout", &self.timeout)
+            .field("cancel", &self.cancel)
+            .field("python_runtime", &self.python_runtime)
+            .field("extensions", &self.extensions)
+            .field("dispatch", &self.dispatch.is_some())
+            .finish()
+    }
 }
 
 /// Why the supervisor ended a process, when it did.
@@ -171,7 +196,7 @@ impl ProcessSupervisor {
     /// the registered process could not be launched or waited for. A timeout
     /// is not an error here: it is a `CANCELLED` process, which the caller
     /// reports.
-    pub async fn run(&self, launch: Launch<'_>) -> CapabilityResult<Supervised> {
+    pub async fn run(&self, mut launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
         let (prepared, process_id, sandbox_id) = self
             .register(
@@ -183,6 +208,7 @@ impl ProcessSupervisor {
                 &launch.extensions,
             )
             .await?;
+        self.dispatch(&mut launch, process_id)?;
 
         let began = Instant::now();
         let mut child = match self
@@ -212,7 +238,7 @@ impl ProcessSupervisor {
     /// As [`ProcessSupervisor::run`], and
     /// [`CapabilityError::InvalidArguments`] when the session already has
     /// [`crate::background::MAX_RUNNING_PER_SESSION`] running.
-    pub async fn start(&self, launch: Launch<'_>) -> CapabilityResult<ProcessId> {
+    pub async fn start(&self, mut launch: Launch<'_>) -> CapabilityResult<ProcessId> {
         let context = launch.context;
         if self.held.running_in(context.session_id) >= MAX_RUNNING_PER_SESSION {
             return Err(CapabilityError::InvalidArguments {
@@ -229,6 +255,7 @@ impl ProcessSupervisor {
                 &launch.extensions,
             )
             .await?;
+        self.dispatch(&mut launch, process_id)?;
         let child = match self
             .backend
             .spawn(&prepared, &launch.cwd, &launch.command, true)
@@ -265,7 +292,7 @@ impl ProcessSupervisor {
     /// As [`ProcessSupervisor::run`].
     pub async fn start_channelled(
         &self,
-        launch: Launch<'_>,
+        mut launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
         let (prepared, process_id, _sandbox_id) = self
@@ -278,6 +305,7 @@ impl ProcessSupervisor {
                 &launch.extensions,
             )
             .await?;
+        self.dispatch(&mut launch, process_id)?;
         let child = match self
             .backend
             .spawn(&prepared, &launch.cwd, &launch.command, true)
@@ -301,6 +329,18 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
         }))
+    }
+
+    /// Mark a registered process's operation dispatched, before it is
+    /// spawned. A mark that cannot be recorded ends the record `FAILED`, since
+    /// nothing is spawned.
+    fn dispatch(&self, launch: &mut Launch<'_>, process_id: ProcessId) -> CapabilityResult<()> {
+        let Some(mark) = launch.dispatch.as_mut() else {
+            return Ok(());
+        };
+        mark.dispatched(Vec::new()).inspect_err(|_| {
+            self.ended(launch.context, process_id, empty_end(ProcessStatus::Failed));
+        })
     }
 
     /// The processes this supervisor holds.

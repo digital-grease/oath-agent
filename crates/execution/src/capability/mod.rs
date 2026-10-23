@@ -24,6 +24,7 @@
 pub mod agents;
 pub mod artifact;
 pub mod diff;
+pub mod dispatch;
 pub mod filesystem;
 pub mod glob;
 pub mod history;

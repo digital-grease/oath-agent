@@ -234,10 +234,11 @@ impl Lab {
                     DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
                         Some((true, inline(&c.observation)))
                     }
-                    DomainEvent::OperationFailed(f) if f.operation_id == operation => {
-                        Some((false, f.error.clone()))
-                    }
-                    _ => None,
+                    // Failed, cancelled or unknown.
+                    payload => payload
+                        .operation_ending()
+                        .filter(|(id, _, _)| *id == operation)
+                        .map(|(_, _, error)| (false, error.to_owned())),
                 })
             })
             .collect()
@@ -380,6 +381,10 @@ async fn an_export_is_found_selected_and_invoked_with_what_its_invocation_holds(
     assert_eq!(runs[0].status, ProcessStatus::Exited);
     let record = operation::get(&reader, invoked).unwrap().unwrap();
     assert_eq!(record.recovery_strategy, RecoveryStrategy::SafeRetry);
+    assert_eq!(
+        record.dispatched_at, None,
+        "a read is never marked"
+    );
 }
 
 // Roadmap acceptance criterion: an executable skill cannot exceed its caller's
@@ -456,6 +461,23 @@ async fn an_executable_skill_cannot_exceed_its_callers_grant_or_its_ceiling() {
             .recovery_strategy,
         RecoveryStrategy::NonIdempotentAmbiguous
     );
+    // Marked dispatched once its runner is registered and before it is spawned,
+    // so before any call the export made.
+    let events = lab.events(session_id);
+    let position = |wanted: &dyn Fn(&DomainEvent) -> bool| {
+        events
+            .iter()
+            .position(|e| wanted(&e.payload))
+            .expect("recorded")
+    };
+    let registered = position(
+        &|p| matches!(p, DomainEvent::ProcessStarted(s) if s.operation_id == Some(within)),
+    );
+    let dispatched =
+        position(&|p| matches!(p, DomainEvent::OperationDispatched(d) if d.operation_id == within));
+    let first_call =
+        position(&|p| matches!(p, DomainEvent::ToolCallRequested(r) if r.tool_name == "patch"));
+    assert!(registered < dispatched && dispatched < first_call);
 }
 
 // An executable skill's own code, acting directly rather than through `oath`,

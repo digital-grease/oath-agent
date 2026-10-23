@@ -23,7 +23,8 @@ use oath_execution::capability::process::{
 };
 use oath_execution::sandbox::ProcessSignal;
 use oath_execution::{
-    BubblewrapBackend, CapabilityContext, CapabilityError, ProcessSupervisor, WorkspaceRoot,
+    BubblewrapBackend, CapabilityContext, CapabilityError, ProcessSupervisor, Unjournaled,
+    WorkspaceRoot,
 };
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::repository::process as process_repo;
@@ -100,6 +101,7 @@ impl Lab {
                     argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                     cwd: None,
                 },
+                &mut Unjournaled,
             )
             .await?
             .process_id)
@@ -112,7 +114,7 @@ impl Lab {
     ) -> Result<ControlOutcome, CapabilityError> {
         let authorization = self.process.authorize_control(context, &control)?;
         self.process
-            .control_authorized(authorization, &control)
+            .control_authorized(authorization, &control, &mut Unjournaled)
             .await
     }
 
@@ -533,4 +535,209 @@ fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
             .is_err(),
         "and nobody else can"
     );
+}
+
+/// Counts the marks it is asked for, and notes what was true at each: how
+/// many processes the store had registered, and whether the command had run.
+struct Watching {
+    db: Arc<oath_store::Database>,
+    task: oath_core::ids::TaskId,
+    ran: std::path::PathBuf,
+    /// At each mark: processes registered, and whether the command had run.
+    marks: Vec<(usize, bool)>,
+}
+
+impl oath_execution::DispatchMark for Watching {
+    fn dispatched(
+        &mut self,
+        files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        assert!(files.is_empty(), "only a patch names files");
+        let registered = process_repo::list_for_task(&self.db.reader().unwrap(), self.task)
+            .unwrap()
+            .len();
+        self.marks.push((registered, self.ran.exists()));
+        Ok(())
+    }
+}
+
+/// A ledger that refuses the mark.
+struct Refusing;
+
+impl oath_execution::DispatchMark for Refusing {
+    fn dispatched(
+        &mut self,
+        _files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "the ledger refused the mark".to_owned(),
+        })
+    }
+}
+
+impl Lab {
+    fn watching(&self) -> Watching {
+        Watching {
+            db: Arc::clone(&self.world.db),
+            task: self.world.task_id,
+            ran: self.world.dir.path().join("workspace/ran"),
+            marks: Vec::new(),
+        }
+    }
+
+    async fn start_marked(
+        &self,
+        script: &str,
+        mark: &mut dyn oath_execution::DispatchMark,
+    ) -> Result<ProcessId, CapabilityError> {
+        let authorization = self.process.authorize_start(&self.context)?;
+        Ok(self
+            .process
+            .start_authorized(
+                authorization,
+                &StartRequest {
+                    argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                    cwd: None,
+                },
+                mark,
+            )
+            .await?
+            .process_id)
+    }
+
+    async fn control_marked(
+        &self,
+        control: ProcessControl,
+        mark: &mut dyn oath_execution::DispatchMark,
+    ) -> Result<ControlOutcome, CapabilityError> {
+        let authorization = self.process.authorize_control(&self.context, &control)?;
+        self.process
+            .control_authorized(authorization, &control, mark)
+            .await
+    }
+}
+
+#[test]
+fn a_process_is_marked_dispatched_once_registered_and_before_it_runs() {
+    // Item 6: the supervisor's record comes first, so a record says the process
+    // may have started; the mark comes next, the last commit before the spawn.
+    let lab = Lab::with(EVERYTHING);
+    runtime().block_on(async {
+        let mut mark = lab.watching();
+        let id = lab
+            .start_marked("touch ran; echo ready; sleep 30", &mut mark)
+            .await
+            .unwrap();
+        lab.wait_for_output(id, "ready").await;
+        assert_eq!(mark.marks, vec![(1, false)]);
+        assert!(lab.world.dir.path().join("workspace/ran").exists());
+        lab.supervisor.shutdown().await;
+    });
+}
+
+#[test]
+fn a_process_whose_mark_is_refused_is_never_spawned() {
+    // Nothing is sent whose dispatch the ledger does not hold. The registration
+    // stands, ended `FAILED`, as a launch that never ran.
+    let lab = Lab::with(EVERYTHING);
+    runtime().block_on(async {
+        let refused = lab
+            .start_marked("touch ran; sleep 30", &mut Refusing)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, CapabilityError::UnsupportedOperation { .. }),
+            "{refused}"
+        );
+        let recorded =
+            process_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id)
+                .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].status, ProcessStatus::Failed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lab.world.dir.path().join("workspace/ran").exists());
+    });
+}
+
+#[test]
+fn what_acts_on_a_process_is_marked_and_what_reads_it_is_not() {
+    // A write to its input, a signal and a stop leave the host; a read and a
+    // status change nothing.
+    let lab = Lab::with(EVERYTHING);
+    runtime().block_on(async {
+        let id = lab
+            .start("trap '' HUP; echo ready; while true; do sleep 0.05; done")
+            .await
+            .unwrap();
+        lab.wait_for_output(id, "ready").await;
+        let count = |control: ProcessControl| {
+            let lab = &lab;
+            async move {
+                let mut mark = lab.watching();
+                lab.control_marked(control, &mut mark).await.unwrap();
+                mark.marks.len()
+            }
+        };
+        assert_eq!(count(ProcessControl::Status { process_id: id }).await, 0);
+        assert_eq!(
+            count(ProcessControl::Read {
+                process_id: id,
+                stdout_from: 0,
+                stderr_from: 0,
+                max_bytes: None,
+            })
+            .await,
+            0
+        );
+        assert_eq!(
+            count(ProcessControl::Stdin {
+                process_id: id,
+                data: "x\n".into(),
+                close: false,
+            })
+            .await,
+            1
+        );
+        assert_eq!(
+            count(ProcessControl::Signal {
+                process_id: id,
+                signal: ProcessSignal::Hangup,
+            })
+            .await,
+            1
+        );
+        assert_eq!(
+            count(ProcessControl::Stop {
+                process_id: id,
+                grace_ms: Some(100),
+            })
+            .await,
+            1
+        );
+
+        // A write the ledger would not mark never reaches it.
+        let id = lab
+            .start("echo ready; read line; echo \"got $line\"; sleep 30")
+            .await
+            .unwrap();
+        lab.wait_for_output(id, "ready").await;
+        let refused = lab
+            .control_marked(
+                ProcessControl::Stdin {
+                    process_id: id,
+                    data: "hello\n".into(),
+                    close: false,
+                },
+                &mut Refusing,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            CapabilityError::UnsupportedOperation { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lab.wait_for_output(id, "ready").await.contains("got hello"));
+        lab.supervisor.shutdown().await;
+    });
 }

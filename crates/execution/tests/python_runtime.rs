@@ -113,6 +113,7 @@ impl Lab {
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
                 extensions,
+                dispatch: None,
             }))
             .unwrap();
         assert_eq!(supervised.status, ProcessStatus::Exited, "{supervised:?}");
@@ -300,6 +301,7 @@ mod kernel_client {
                     cancel: None,
                     python_runtime: Some(runtime.dir.clone()),
                     extensions: Vec::new(),
+                    dispatch: None,
                 })
                 .await
                 .unwrap();
@@ -1032,6 +1034,7 @@ def isolated():
                             ExtensionMount::package(SANDBOX_SKILL_PACKAGE, package),
                             ExtensionMount::environment(SANDBOX_SKILL_ENVIRONMENT, &environment),
                         ],
+                        dispatch: None,
                     })
                     .await
                     .unwrap();

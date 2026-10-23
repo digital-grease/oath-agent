@@ -41,6 +41,7 @@ use oath_core::capability::Capability;
 use oath_core::process::CommandLine;
 use serde::{Deserialize, Serialize};
 
+use super::dispatch::{DispatchMark, Unjournaled};
 use super::{Authorization, CapabilityContext, ResultPayload, truncate_on_char_boundary};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
@@ -126,7 +127,8 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
     fn authorize_exec(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 
     /// Run one process to completion, under an authorization, ending it early
-    /// if `cancel` becomes `true`.
+    /// if `cancel` becomes `true`, and marking it dispatched through `mark`
+    /// immediately before it is spawned.
     ///
     /// # Errors
     ///
@@ -139,6 +141,7 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         authorization: Authorization,
         request: &ExecRequest,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ExecOutcome>;
 
     /// Authorize starting a long-running process (`process.spawn_background`).
@@ -148,7 +151,8 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
     /// Returns [`CapabilityError::Denied`] if authority refuses.
     fn authorize_start(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 
-    /// Start a long-running process under an authorization.
+    /// Start a long-running process under an authorization, marking it
+    /// dispatched through `mark` immediately before it is spawned.
     ///
     /// # Errors
     ///
@@ -157,6 +161,7 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         &self,
         authorization: Authorization,
         request: &StartRequest,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<StartOutcome>;
 
     /// Authorize `control`, with the capability it needs.
@@ -170,7 +175,10 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         control: &ProcessControl,
     ) -> CapabilityResult<Authorization>;
 
-    /// Act on a started process under an authorization.
+    /// Act on a started process under an authorization. A write to its
+    /// input, a signal and a stop are marked dispatched through `mark`
+    /// immediately before they reach it; a read or a status changes nothing
+    /// and is not.
     ///
     /// # Errors
     ///
@@ -181,6 +189,7 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         &self,
         authorization: Authorization,
         control: &ProcessControl,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ControlOutcome>;
 
     /// The workspace access a Python kernel runs with, under an
@@ -214,7 +223,8 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         request: &ExecRequest,
     ) -> CapabilityResult<ExecOutcome> {
         let authorization = self.authorize_exec(context)?;
-        self.exec_authorized(authorization, request, None).await
+        self.exec_authorized(authorization, request, None, &mut Unjournaled)
+            .await
     }
 }
 
@@ -497,6 +507,7 @@ impl ProcessCapability for LocalProcess {
         &self,
         authorization: Authorization,
         request: &StartRequest,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<StartOutcome> {
         authorization.require(&[spawn_background_capability()])?;
         let (program, arguments) = command_of(&request.argv)?;
@@ -520,6 +531,7 @@ impl ProcessCapability for LocalProcess {
                 cancel: None,
                 python_runtime: None,
                 extensions,
+                dispatch: Some(mark),
             })
             .await?;
         Ok(StartOutcome {
@@ -541,6 +553,7 @@ impl ProcessCapability for LocalProcess {
         &self,
         authorization: Authorization,
         control: &ProcessControl,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ControlOutcome> {
         authorization.require(&[control.capability()])?;
         let owner = authorization.context().agent_id;
@@ -588,6 +601,7 @@ impl ProcessCapability for LocalProcess {
                         ),
                     });
                 }
+                mark.dispatched(Vec::new())?;
                 held.write(*process_id, owner, data.as_bytes(), *close)
                     .await
                     .map_err(held_error)?;
@@ -597,6 +611,7 @@ impl ProcessCapability for LocalProcess {
                 held.report(*process_id, owner).map_err(held_error)?,
             )),
             ProcessControl::Signal { process_id, signal } => {
+                mark.dispatched(Vec::new())?;
                 held.signal(*process_id, owner, *signal)
                     .map_err(held_error)?;
                 Ok(ControlOutcome::Signalled)
@@ -618,6 +633,7 @@ impl ProcessCapability for LocalProcess {
                         held.report(*process_id, owner).map_err(held_error)?,
                     ));
                 }
+                mark.dispatched(Vec::new())?;
                 Ok(ControlOutcome::Report(
                     held.stop(*process_id, owner, std::time::Duration::from_millis(grace))
                         .await
@@ -637,6 +653,7 @@ impl ProcessCapability for LocalProcess {
         authorization: Authorization,
         request: &ExecRequest,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ExecOutcome> {
         authorization.require(&[exec_capability()])?;
         let (program, arguments) = command_of(&request.argv)?;
@@ -667,6 +684,7 @@ impl ProcessCapability for LocalProcess {
                 cancel,
                 python_runtime: None,
                 extensions,
+                dispatch: Some(mark),
             })
             .await?;
         if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {

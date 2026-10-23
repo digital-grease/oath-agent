@@ -94,6 +94,7 @@ pub use broker::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason, DenyAllBroker,
     OperationBinding,
 };
+pub use capability::dispatch::{DispatchMark, Unjournaled};
 pub use capability::filesystem::{FilesystemCapability, LocalFilesystem};
 pub use capability::process::{LocalProcess, ProcessCapability};
 pub use capability::{Authorization, CapabilityContext, ResultPayload};

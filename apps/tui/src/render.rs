@@ -104,6 +104,28 @@ pub fn describe(frame: &EventFrame) -> String {
                 _ => format!("  failed{detail}"),
             })
         }
+        // The design endings name themselves: the name is the status, and the
+        // reason is the host's words.
+        "operation.cancelled" | "operation.unknown" => {
+            let detail = frame
+                .data
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .map_or_else(String::new, |why| format!(": {why}"));
+            Some(if frame.event.as_str() == "operation.unknown" {
+                format!("  outcome unknown{detail}")
+            } else {
+                format!("  cancelled{detail}")
+            })
+        }
+        "operation.resolved" => frame
+            .data
+            .get("resolution")
+            .and_then(|value| value.as_str())
+            .map(|resolution| match resolution {
+                "HAPPENED" => "  settled by a person: it happened".to_owned(),
+                _ => "  settled by a person: it did not happen".to_owned(),
+            }),
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -223,6 +245,30 @@ mod tests {
             serde_json::json!({ "status": "FAILED", "error": "no such file" }),
         ));
         assert!(failed.contains("failed: no such file"), "{failed}");
+    }
+
+    #[test]
+    fn an_unknown_ending_of_its_own_is_not_shown_as_a_failure_either() {
+        // Since `operation.unknown` is its own event, it says so by its name
+        // rather than a status.
+        let unknown = describe(&frame(
+            PublicEvent::OperationUnknown,
+            serde_json::json!({ "reason": "the host stopped after the request left" }),
+        ));
+        assert!(unknown.contains("outcome unknown"), "{unknown}");
+        assert!(!unknown.contains("failed"), "{unknown}");
+
+        let cancelled = describe(&frame(
+            PublicEvent::OperationCancelled,
+            serde_json::json!({ "reason": "the turn ended" }),
+        ));
+        assert_eq!(cancelled, "  cancelled: the turn ended");
+
+        let resolved = describe(&frame(
+            PublicEvent::OperationResolved,
+            serde_json::json!({ "resolution": "DID_NOT_HAPPEN" }),
+        ));
+        assert!(resolved.contains("did not happen"), "{resolved}");
     }
 
     #[test]

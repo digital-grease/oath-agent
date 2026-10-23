@@ -302,6 +302,28 @@ fn an_sdk_call_is_an_operation_caused_by_the_execution() {
         })
         .expect("the SDK call was requested");
     assert_eq!(read_requested.causation_id, Some(execution_started.id));
+    // The execution was marked dispatched before its request reached the
+    // kernel, so before the code could make the call; a read the code makes is
+    // never marked.
+    let DomainEvent::OperationStarted(execution) = &execution_started.payload else {
+        unreachable!()
+    };
+    let dispatched = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload, DomainEvent::OperationDispatched(d)
+                if d.operation_id == execution.operation_id)
+        })
+        .expect("the execution was marked dispatched");
+    assert_eq!(dispatched.causation_id, Some(execution_started.id));
+    assert!(dispatched.global_seq < read_requested.global_seq);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.payload, DomainEvent::OperationDispatched(_)))
+            .count(),
+        1
+    );
     let DomainEvent::ToolCallRequested(requested) = &read_requested.payload else {
         unreachable!()
     };
@@ -395,17 +417,25 @@ fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
     let session_id = block_on(runtime.create_session("spin")).unwrap();
     block_on(runtime.prompt(session_id, "spin", Cancellation::new())).unwrap();
 
-    let failed: Vec<_> = lab
+    // Recorded by an event of its own, never as a failure.
+    assert_eq!(lab.count(session_id, "operation.failed"), 0);
+    let unknown: Vec<_> = lab
         .events(session_id)
         .into_iter()
         .filter_map(|e| match e.payload {
-            DomainEvent::OperationFailed(failed) => Some(failed),
+            DomainEvent::OperationUnknown(unknown) => Some(unknown),
             _ => None,
         })
         .collect();
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].status, OperationStatus::Unknown);
-    assert!(failed[0].error.contains("timeout"), "{:?}", failed[0]);
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert!(unknown[0].reason.contains("timeout"), "{:?}", unknown[0]);
+    assert_eq!(
+        operation::get(&lab.db.reader().unwrap(), unknown[0].operation_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        OperationStatus::Unknown
+    );
     let observations = lab.observations(session_id);
     assert!(
         observations.last().unwrap().contains("result: 42"),

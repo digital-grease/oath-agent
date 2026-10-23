@@ -18,7 +18,6 @@ use std::sync::Arc;
 use oath_core::event::{DomainEvent, EventEnvelope};
 use oath_core::ids::SessionId;
 use oath_core::kernel::{KernelEndReason, SkipReason};
-use oath_core::operation::OperationStatus;
 use oath_core::time::{FixedClock, Timestamp};
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
@@ -284,10 +283,7 @@ fn the_kernel_restarts_while_task_state_survives() {
     let unknown = lab
         .events(session_id)
         .into_iter()
-        .filter(|e| {
-            matches!(&e.payload, DomainEvent::OperationFailed(f)
-                if f.status == OperationStatus::Unknown)
-        })
+        .filter(|e| matches!(&e.payload, DomainEvent::OperationUnknown(_)))
         .count();
     assert_eq!(unknown, 1);
 
@@ -685,10 +681,7 @@ fn endless_output_is_bounded_and_kept_as_an_artifact() {
     let flooded = lab
         .events(session_id)
         .into_iter()
-        .find(|e| {
-            matches!(&e.payload, DomainEvent::OperationFailed(f)
-                if f.status == OperationStatus::Unknown)
-        })
+        .find(|e| matches!(&e.payload, DomainEvent::OperationUnknown(_)))
         .expect("the flood was interrupted");
     let stored = flooded
         .artifact_refs

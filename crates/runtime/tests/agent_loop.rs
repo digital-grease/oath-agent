@@ -570,6 +570,126 @@ fn the_slice_inspects_edits_and_tests() {
     }
 }
 
+#[test]
+fn each_effect_is_marked_dispatched_before_it_leaves_and_a_read_is_not() {
+    // The operation row is the outbox item, and a commit of its own marks it
+    // dispatched after it starts and immediately before its effect leaves the
+    // host. A read is never marked. A patch's mark carries each file's digest
+    // before; a command's comes after the supervisor registers its process and
+    // before it runs.
+    let h = Harness::with(&script(&[
+        tools(&[
+            (
+                "1",
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            ),
+            (
+                "2",
+                "patch",
+                serde_json::json!({
+                    "path": "src/lib.rs",
+                    "operations": [{
+                        "op": "REPLACE_RANGE",
+                        "first_line": 2,
+                        "last_line": 2,
+                        "content": "    a + b"
+                    }]
+                }),
+            ),
+            (
+                "3",
+                "exec",
+                serde_json::json!({ "argv": ["/bin/sh", "-c", "echo ok"], "timeout_ms": 10000 }),
+            ),
+        ]),
+        text("done"),
+    ]));
+    let before =
+        oath_execution::capability::content_hash(h.workspace_file("src/lib.rs").as_bytes());
+    let session = open(&h, "fix add");
+    run(&h, session, "fix it");
+
+    let events = h.all_events();
+    let operation_of = |tool: &str| {
+        events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let stream = |operation: oath_core::ids::OperationId| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.stream == oath_core::event::StreamRef::operation(operation))
+            .map(|e| e.event_type.as_str().to_owned())
+            .collect()
+    };
+    let reader = h.db.reader().unwrap();
+    let row = |operation| {
+        oath_store::repository::operation::get(&reader, operation)
+            .unwrap()
+            .unwrap()
+    };
+
+    let read = operation_of("inspect.file");
+    assert_eq!(
+        stream(read),
+        [
+            "operation.authorized",
+            "operation.started",
+            "operation.completed"
+        ],
+        "a read is never marked"
+    );
+    assert_eq!(row(read).dispatched_at, None);
+
+    let patch = operation_of("patch");
+    assert_eq!(
+        stream(patch),
+        [
+            "operation.authorized",
+            "operation.started",
+            "operation.dispatched",
+            "operation.completed"
+        ]
+    );
+    let after = oath_execution::capability::content_hash(h.workspace_file("src/lib.rs").as_bytes());
+    let files = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationDispatched(d) if d.operation_id == patch => Some(d.files.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        files,
+        vec![oath_core::event::DispatchedFile {
+            path: "src/lib.rs".to_owned(),
+            before: Some(before),
+            after: Some(after),
+        }]
+    );
+    assert!(row(patch).dispatched_at.is_some());
+
+    let exec = operation_of("exec");
+    assert_eq!(
+        stream(exec),
+        [
+            "operation.authorized",
+            "operation.started",
+            "process.started",
+            "operation.dispatched",
+            "process.ended",
+            "operation.completed"
+        ],
+        "registered, then marked, then run"
+    );
+    assert!(row(exec).dispatched_at.is_some());
+}
+
 // --------------------------------------------------------------------------------
 // Authority
 // --------------------------------------------------------------------------------
@@ -1849,7 +1969,8 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
         "tool.call.requested",
         "operation.authorized",
         "operation.started",
-        "operation.failed",
+        "operation.dispatched",
+        "operation.unknown",
     ] {
         assert!(
             events
@@ -1859,19 +1980,22 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
         );
     }
 
-    let failed = events
+    // A timeout is ambiguous, not a definite failure, so by an event of its
+    // own.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::OperationFailed(_))),
+        "never recorded as a failure"
+    );
+    let unknown = events
         .into_iter()
         .find_map(|e| match e.payload {
-            DomainEvent::OperationFailed(failed) => Some(failed),
+            DomainEvent::OperationUnknown(unknown) => Some(unknown),
             _ => None,
         })
         .expect("the operation reported an outcome");
-    assert!(failed.error.contains("timed out"), "{}", failed.error);
-    assert_eq!(
-        failed.status,
-        oath_core::operation::OperationStatus::Unknown,
-        "a timeout is ambiguous, not a definite failure"
-    );
+    assert!(unknown.reason.contains("timed out"), "{}", unknown.reason);
 
     let reader = h.db.reader().unwrap();
     let unsettled = oath_store::repository::operation::list_unsettled(&reader).unwrap();

@@ -146,6 +146,18 @@ impl RecoveryStrategy {
             Self::NonIdempotentAmbiguous => RecoveryAction::RequireReconciliation,
         }
     }
+
+    /// Whether an operation with this strategy is marked dispatched before
+    /// its effect leaves the host.
+    ///
+    /// A read and a computation are not: neither leaves anything behind for
+    /// a host to settle, so the commit would buy nothing. Every other
+    /// strategy is, so the next host can tell an effect that never left from
+    /// one that may have.
+    #[must_use]
+    pub const fn is_dispatch_marked(self) -> bool {
+        !matches!(self, Self::SafeRetry | Self::Recompute)
+    }
 }
 
 /// An idempotency key, where the external system supports one.
@@ -281,6 +293,30 @@ mod tests {
         assert_eq!(
             RecoveryStrategy::SafeRetry.action_for(OperationStatus::Started),
             RecoveryAction::Retry
+        );
+    }
+
+    // Only a read and a computation go unmarked.
+    #[test]
+    fn every_strategy_but_a_read_and_a_computation_is_marked_dispatched() {
+        use RecoveryStrategy as S;
+        let unmarked: Vec<_> = [
+            S::SafeRetry,
+            S::Recompute,
+            S::JournalReconcile,
+            S::IdempotentRetry,
+            S::QueryThenReconcile,
+            S::NonIdempotentAmbiguous,
+            S::NewInvocation,
+            S::ReconcileAgentRegistry,
+            S::ReconcileSupervisor,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_dispatch_marked())
+        .collect();
+        assert_eq!(
+            unmarked,
+            vec![RecoveryStrategy::SafeRetry, RecoveryStrategy::Recompute]
         );
     }
 

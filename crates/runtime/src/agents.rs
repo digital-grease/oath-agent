@@ -2463,7 +2463,13 @@ fn of_a_note(note_calls: &[oath_core::ids::OperationId], e: &EventEnvelope) -> b
         DomainEvent::OperationAuthorized(o) => note_calls.contains(&o.operation_id),
         DomainEvent::OperationStarted(o) => note_calls.contains(&o.operation_id),
         DomainEvent::OperationCompleted(o) => note_calls.contains(&o.operation_id),
-        DomainEvent::OperationFailed(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::OperationDispatched(o) => note_calls.contains(&o.operation_id),
+        DomainEvent::OperationFailed(_)
+        | DomainEvent::OperationCancelled(_)
+        | DomainEvent::OperationUnknown(_) => e
+            .payload
+            .operation_ending()
+            .is_some_and(|(operation_id, _, _)| note_calls.contains(&operation_id)),
         DomainEvent::WorkingMemoryItemCreated(_) | DomainEvent::WorkingMemoryItemExpired(_) => true,
         _ => false,
     }

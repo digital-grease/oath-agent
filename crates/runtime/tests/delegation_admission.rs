@@ -140,10 +140,11 @@ impl Lab {
                 DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
                     Some((true, format!("{:?}", c.observation)))
                 }
-                DomainEvent::OperationFailed(f) if f.operation_id == operation => {
-                    Some((false, f.error.clone()))
-                }
-                _ => None,
+                // Failed, cancelled or unknown.
+                payload => payload
+                    .operation_ending()
+                    .filter(|(id, _, _)| *id == operation)
+                    .map(|(_, _, error)| (false, error.to_owned())),
             })
             .expect("it finished")
     }

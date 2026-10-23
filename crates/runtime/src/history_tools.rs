@@ -399,15 +399,21 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                 format!("{} ({tool}) completed: {observed}", completed.operation_id)
             }
         }
-        DomainEvent::OperationFailed(failed) => format!(
-            "{} failed, {}: {}",
-            failed.operation_id,
-            serde_json::to_value(failed.status)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            failed.error
-        ),
+        DomainEvent::OperationFailed(_)
+        | DomainEvent::OperationCancelled(_)
+        | DomainEvent::OperationUnknown(_) => {
+            let (operation_id, status, error) = event
+                .payload
+                .operation_ending()
+                .expect("an operation's ending names it");
+            format!(
+                "{operation_id} ended {}: {error}",
+                serde_json::to_value(status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            )
+        }
         DomainEvent::TaskStateUpdated(updated) => format!(
             "task {} now {} (version {}), changed {}",
             updated.task_id,

@@ -882,6 +882,7 @@ impl ExtensionHost {
         &self,
         authorization: &Authorization,
         call: McpCall,
+        mark: &mut dyn oath_execution::DispatchMark,
     ) -> CapabilityResult<ToolResult> {
         oath_execution::capability::integration::require_mcp(
             authorization,
@@ -897,6 +898,9 @@ impl ExtensionHost {
         let connection = gateway
             .connection(context, &call.extension, &call.name, &call.config)
             .await?;
+        // Its request leaves the host next, once there is a connection to
+        // write it.
+        mark.dispatched(Vec::new())?;
         let outcome = gateway
             .call(
                 context.session_id,

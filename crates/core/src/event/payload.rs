@@ -2292,6 +2292,33 @@ pub enum DomainEvent {
 }
 
 impl DomainEvent {
+    /// An operation's ending other than its completion, as the operation,
+    /// the status it ended in, and the host's words: `operation.failed`,
+    /// `operation.cancelled` or `operation.unknown`.
+    ///
+    /// One reading for all three, so a reader that shows a call's result
+    /// treats an ending written, an `operation.failed` whose status is
+    /// `CANCELLED` or `UNKNOWN`, as the same ending written.
+    #[must_use]
+    pub fn operation_ending(&self) -> Option<(OperationId, OperationStatus, &str)> {
+        match self {
+            Self::OperationFailed(failed) => {
+                Some((failed.operation_id, failed.status, failed.error.as_str()))
+            }
+            Self::OperationCancelled(cancelled) => Some((
+                cancelled.operation_id,
+                OperationStatus::Cancelled,
+                cancelled.reason.as_str(),
+            )),
+            Self::OperationUnknown(unknown) => Some((
+                unknown.operation_id,
+                OperationStatus::Unknown,
+                unknown.reason.as_str(),
+            )),
+            _ => None,
+        }
+    }
+
     /// The type name stored in the ledger's `type` column.
     ///
     /// # Panics

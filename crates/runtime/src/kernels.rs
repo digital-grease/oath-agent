@@ -223,6 +223,9 @@ impl PythonHost {
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
                 extensions: Vec::new(),
+                // A kernel's launch is no operation's effect: the execution
+                // that uses it is marked when its request is written.
+                dispatch: None,
             })
             .await
             .map_err(|e| RuntimeError::Python(python_error(&e.to_string())))?;

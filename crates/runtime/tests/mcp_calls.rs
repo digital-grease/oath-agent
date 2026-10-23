@@ -231,10 +231,11 @@ impl Lab {
                     DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
                         Some((true, inline(&c.observation)))
                     }
-                    DomainEvent::OperationFailed(f) if f.operation_id == operation => {
-                        Some((false, f.error.clone()))
-                    }
-                    _ => None,
+                    // Failed, cancelled or unknown.
+                    payload => payload
+                        .operation_ending()
+                        .filter(|(id, _, _)| *id == operation)
+                        .map(|(_, _, error)| (false, error.to_owned())),
                 })
             })
             .collect()
@@ -418,6 +419,10 @@ async fn a_selected_tool_is_called_once_a_person_answers() {
         .unwrap()
         .unwrap();
     assert_eq!(record.recovery_strategy, RecoveryStrategy::SafeRetry);
+    assert_eq!(
+        record.dispatched_at, None,
+        "a read is never marked"
+    );
     let reader = lab.db.reader().unwrap();
     let last = oath_store::repository::inference::latest_manifest_for_session(&reader, session_id)
         .unwrap()
@@ -493,6 +498,54 @@ async fn a_tool_is_called_only_selected_and_with_arguments_its_schema_accepts() 
     assert_eq!(
         record.recovery_strategy,
         RecoveryStrategy::NonIdempotentAmbiguous
+    );
+    assert_eq!(record.dispatched_at, None, "held, never sent");
+
+    // Answered, it is sent once, marked dispatched before its request left.
+    lab.answer(session_id, ApprovalResolution::AllowedOnce);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "tools/call")
+            .count(),
+        1
+    );
+    let on_its_stream: Vec<String> = lab
+        .all_events()
+        .into_iter()
+        .filter(|e| e.stream == oath_core::event::StreamRef::operation(held))
+        .map(|e| e.event_type.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        on_its_stream,
+        [
+            "operation.authorized",
+            "operation.started",
+            "operation.dispatched",
+            "operation.completed"
+        ]
+    );
+    // Selecting a tool is recorded in this host's store, and is marked as
+    // every effect is that is not a read.
+    let used = lab
+        .events(session_id)
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "integrations.use" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        operation::get(&lab.db.reader().unwrap(), used)
+            .unwrap()
+            .unwrap()
+            .dispatched_at
+            .is_some()
     );
 }
 

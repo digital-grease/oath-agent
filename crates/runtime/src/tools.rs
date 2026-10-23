@@ -10,29 +10,29 @@
 //!               Capability SDK
 //! ```
 //!
-//! "The direct tool layer is an adapter." That is all it is. It parses the
-//! model's arguments into a typed capability request, calls the capability, and
-//! turns the answer into a bounded observation. It does **not** authorize:
-//! authorization happens inside the capability so that the Python SDK reaching
-//! the same method later cannot miss it (–).
+//! "The direct tool layer is an adapter." That is all it is. It parses the model's
+//! arguments into a typed capability request, calls the capability, and turns the
+//! answer into a bounded observation. It does **not** authorize: authorization
+//! happens inside the capability so that the Python SDK reaching the same method
+//! later cannot miss it (–).
 //!
 //! # The catalogue
 //!
 //! The design names four tools the same first batch. `task.update` is offered
-//! alongside them because makes it the only way a model can propose a
-//! task-state change, and a model that cannot see the tool cannot use it. The
-//! design adds the long-running process tools and the artifact tools.
+//! alongside them because makes it the only way a model can propose a task-state
+//! change, and a model that cannot see the tool cannot use it. The design adds the
+//! long-running process tools and the artifact tools.
 //!
 //! `python.execute` is offered by a host that runs Python
 //! ([`ToolCatalog::python_descriptor`]); the loop runs it against the session's
-//! kernel rather than through [`ToolCatalog::execute`], because a kernel is the
+//! kernel rather than through [`ToolCatalog::execute_until`], because a kernel is the
 //! runtime's and its host calls are journaled as operations of their own. Its
 //! authority is decided here like any other call's.
 //!
 //! The design adds the memory tools and `memory.propose`
-//! ([`ToolCatalog::memory_descriptors`]), offered by a host that keeps memory
-//! and authorized by `memory.read` and `memory.propose`; their work is the
-//! memory host's ([`crate::memory_tools`]).
+//! ([`ToolCatalog::memory_descriptors`]), offered by a host that keeps memory and
+//! authorized by `memory.read` and `memory.propose`; their work is the memory host's
+//! ([`crate::memory_tools`]).
 //!
 //! `agents.delegate` is deliberately **not** offered. Its subsystem does not
 //! exist, and advertising a tool whose call cannot be honoured would teach a
@@ -54,7 +54,9 @@ use oath_execution::capability::filesystem::{
 use oath_execution::capability::process::{
     ControlOutcome, ExecRequest, ProcessCapability, ProcessControl, StartRequest,
 };
-use oath_execution::{Authorization, CapabilityContext, CapabilityError, ResultPayload};
+use oath_execution::{
+    Authorization, CapabilityContext, CapabilityError, DispatchMark, ResultPayload,
+};
 use oath_inference::contract::{ToolCall, ToolDescriptor};
 
 /// How much of a tool result reaches the model as an observation.
@@ -991,30 +993,12 @@ impl ToolCatalog {
         Self::descriptors().iter().any(|tool| tool.name == name)
     }
 
-    /// Run one direct tool call: [`Self::prepare`], then [`Self::execute`].
-    ///
-    /// Never returns an error: a tool that failed produces a [`ToolOutcome`]
-    /// carrying the failure, because makes a tool result into events and
-    /// observations rather than into a control-flow exception, and the model
-    /// needs to see what went wrong to do anything about it.
-    pub async fn dispatch(
-        &self,
-        operation_id: OperationId,
-        context: &CapabilityContext,
-        call: &ToolCall,
-    ) -> ToolOutcome {
-        match self.prepare(operation_id, context, call) {
-            Ok(prepared) => self.execute(prepared).await,
-            Err(refused) => *refused,
-        }
-    }
-
     /// Parse a call and decide its authority, without exercising it.
     ///
     /// Authorization comes before the operation starts, so the runtime can
     /// journal `operation.authorized` between the two. The decision is still
     /// the capability SDK's, made once; the returned [`PreparedCall`] carries
-    /// the proof into [`Self::execute`].
+    /// the proof into [`Self::execute_until`].
     ///
     /// # Errors
     ///
@@ -1297,17 +1281,19 @@ impl ToolCatalog {
         }
     }
 
-    /// Exercise a call whose authority [`Self::prepare`] decided.
-    pub async fn execute(&self, prepared: PreparedCall) -> ToolOutcome {
-        self.execute_until(prepared, None).await
-    }
-
-    /// As [`Self::execute`], ending a running process early if `cancel`
-    /// becomes `true`.
+    /// Exercise a call whose authority [`Self::prepare`] decided, ending a
+    /// running process early if `cancel` becomes `true`, and marking it
+    /// dispatched through `mark` immediately before its effect leaves the host.
+    ///
+    /// Never fails: a tool that failed produces a [`ToolOutcome`] carrying the
+    /// failure, because makes a tool result into events and observations rather
+    /// than into a control-flow exception, and the model needs to see what went
+    /// wrong to do anything about it.
     pub async fn execute_until(
         &self,
         prepared: PreparedCall,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mark: &mut dyn DispatchMark,
     ) -> ToolOutcome {
         let PreparedCall {
             operation_id,
@@ -1315,7 +1301,7 @@ impl ToolCatalog {
             authorization,
             request,
         } = prepared;
-        match self.run(authorization, request, cancel).await {
+        match self.run(authorization, request, cancel, mark).await {
             Ok(success) => ToolOutcome {
                 operation_id,
                 kind: call.name.clone(),
@@ -1342,7 +1328,7 @@ impl ToolCatalog {
     pub async fn execute_skill(
         &self,
         prepared: PreparedCall,
-        calls: &mut dyn oath_execution::python::kernel::HostCallHandler,
+        calls: &mut dyn crate::skills::SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> ToolOutcome {
         let PreparedCall {
@@ -1500,11 +1486,19 @@ impl ToolCatalog {
         rendered
     }
 
+    /// Each effect is marked dispatched where it leaves: the capabilities
+    /// mark a patch, a process and a control inside, at the last moment
+    /// before it acts; an MCP call is marked once its connection is made;
+    /// what this host's own store records, a memory, a note, a message, a
+    /// child's admission or cancellation, a publish and a selection, is
+    /// marked here, before the call that records it. `mark` leaves a read
+    /// unmarked by its strategy.
     async fn run(
         &self,
         authorization: Authorization,
         request: PreparedRequest,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mark: &mut dyn DispatchMark,
     ) -> Result<Success, CapabilityError> {
         match request {
             PreparedRequest::Read(request) => {
@@ -1552,7 +1546,7 @@ impl ToolCatalog {
             PreparedRequest::Patch(request) => {
                 let outcome = self
                     .filesystem
-                    .patch_authorized(authorization, &request)
+                    .patch_authorized(authorization, &request, mark)
                     .await?;
                 let mut rendered = match &outcome.new_hash {
                     Some(hash) => format!(
@@ -1578,7 +1572,7 @@ impl ToolCatalog {
             PreparedRequest::Exec(request) => {
                 let outcome = self
                     .process
-                    .exec_authorized(authorization, &request, cancel)
+                    .exec_authorized(authorization, &request, cancel, mark)
                     .await?;
                 let artifacts = [&outcome.stdout, &outcome.stderr]
                     .into_iter()
@@ -1598,7 +1592,7 @@ impl ToolCatalog {
             PreparedRequest::Start(request) => {
                 let started = self
                     .process
-                    .start_authorized(authorization, &request)
+                    .start_authorized(authorization, &request, mark)
                     .await?;
                 Ok(Success::text(format!(
                     "started {} as {}; read its output with process.read",
@@ -1609,20 +1603,23 @@ impl ToolCatalog {
             PreparedRequest::Control(control) => {
                 let outcome = self
                     .process
-                    .control_authorized(authorization, &control)
+                    .control_authorized(authorization, &control, mark)
                     .await?;
                 Ok(render_control(outcome))
             }
             PreparedRequest::Memory(request) => match &self.memory {
-                Some((_, host)) => host
-                    .run_tool(&authorization, &request)
-                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                Some((_, host)) => {
+                    mark.dispatched(Vec::new())?;
+                    host.run_tool(&authorization, &request)
+                        .map(|(observation, value)| Success::text(observation).with_value(&value))
+                }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this host keeps no memory".to_owned(),
                 }),
             },
             PreparedRequest::Delegate(request) => match &self.agents {
                 Some((_, host)) => {
+                    mark.dispatched(Vec::new())?;
                     let admitted = host.delegate(&authorization, &request)?;
                     Ok(Success::text(format!(
                         "admitted child agent {} ({}) for task {}; it reports a structured \
@@ -1650,6 +1647,7 @@ impl ToolCatalog {
             },
             PreparedRequest::Note(request) => match &self.notes {
                 Some((_, notes)) => {
+                    mark.dispatched(Vec::new())?;
                     let (text, value) = notes.note(&authorization, &request)?;
                     Ok(Success::text(text).with_value(&value))
                 }
@@ -1659,6 +1657,7 @@ impl ToolCatalog {
             },
             PreparedRequest::Message(request) => match &self.messages {
                 Some((_, messages)) => {
+                    mark.dispatched(Vec::new())?;
                     let (text, value) = messages.send(&authorization, &request)?;
                     Ok(Success::text(text).with_value(&value))
                 }
@@ -1668,6 +1667,7 @@ impl ToolCatalog {
             },
             PreparedRequest::Publish(changeset_id) => match &self.agents {
                 Some((_, host)) => {
+                    mark.dispatched(Vec::new())?;
                     let (text, value) = host.publish(authorization, changeset_id)?;
                     Ok(Success::text(text).with_value(&value))
                 }
@@ -1679,6 +1679,7 @@ impl ToolCatalog {
             PreparedRequest::CancelChild(child) => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_cancel(&authorization)?;
+                    mark.dispatched(Vec::new())?;
                     let (text, value) = host.cancel_child(child)?;
                     Ok(Success::text(text).with_value(&value))
                 }
@@ -1687,17 +1688,19 @@ impl ToolCatalog {
                 }),
             },
             PreparedRequest::Extension(request) => match &self.extensions {
-                Some((_, host)) => host
-                    .run_tool(&authorization, &request)
-                    .await
-                    .map(Success::from_extension),
+                Some((_, host)) => {
+                    mark.dispatched(Vec::new())?;
+                    host.run_tool(&authorization, &request)
+                        .await
+                        .map(Success::from_extension)
+                }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this host offers no extensions".to_owned(),
                 }),
             },
             PreparedRequest::Mcp(call) => match &self.extensions {
                 Some((_, host)) => host
-                    .call_mcp(&authorization, *call)
+                    .call_mcp(&authorization, *call, mark)
                     .await
                     .map(Success::from_extension),
                 None => Err(CapabilityError::UnsupportedOperation {
@@ -2138,16 +2141,24 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         "skills.activate" => RecoveryStrategy::SafeRetry,
         // Ending a child is settled by reading the agent registry: a child
         // with a result has ended, and cancelling it again changes nothing.
-        "agents.cancel" => RecoveryStrategy::ReconcileAgentRegistry,
+        // Admitting one, sending a message, and a memory's proposal or a
+        // note are settled the same way, by whether this host's own store
+        // committed it (item 16): a person is not asked what the store can
+        // answer.
+        "agents.cancel" | "agents.delegate" | "agents.message" | "memory.propose"
+        | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
+        // The supervisor commits a process's record before it spawns it, so
+        // a record says it may have started and its absence that it did not.
+        "process.start" => RecoveryStrategy::ReconcileSupervisor,
         // A staged local mutation with content hashes to reconcile against,
         // which is precisely what this strategy names; a publish has its own
         // journal, which host start reconciles.
         "patch" | "changeset.publish" => RecoveryStrategy::JournalReconcile,
         // Fail closed. Some commands are safe to re-run and the runtime cannot
         // tell which, so an interrupted `exec` is an ambiguous non-idempotent
-        // effect blindly retrying one. The supervisor now records what it
-        // started; using that to recover belongs to supervisor recovery, not
-        // here.
+        // effect blindly retrying one. The supervisor records what it started,
+        // but a command's effects are not in the store, and a record says only
+        // that it ran.
         _ => RecoveryStrategy::NonIdempotentAmbiguous,
     }
 }
@@ -2367,13 +2378,47 @@ mod tests {
 
     #[test]
     fn starting_a_process_is_never_blindly_retried_and_reading_one_is() {
-        // As for exec.
+        // As for exec. A start is reconciled from the supervisor's record,
+        // which says only that it may have started, and that is never a retry.
         assert_eq!(
             recovery_for("process.start"),
-            RecoveryStrategy::NonIdempotentAmbiguous
+            RecoveryStrategy::ReconcileSupervisor
+        );
+        assert_ne!(
+            recovery_for("process.start")
+                .action_for(oath_core::operation::OperationStatus::Unknown),
+            oath_core::operation::RecoveryAction::Retry
         );
         assert_eq!(recovery_for("process.read"), RecoveryStrategy::SafeRetry);
         assert_eq!(recovery_for("artifact.read"), RecoveryStrategy::SafeRetry);
+    }
+
+    // Item 16: what this host's own store records is reconciled from it, so a
+    // person is never asked to resolve whether a child was admitted, a message
+    // sent or a note kept.
+    #[test]
+    fn what_the_store_records_is_reconciled_from_the_store() {
+        for tool in [
+            "agents.delegate",
+            "agents.message",
+            "agents.cancel",
+            "memory.propose",
+            "memory.note",
+        ] {
+            assert_eq!(
+                recovery_for(tool),
+                RecoveryStrategy::ReconcileAgentRegistry,
+                "{tool}"
+            );
+        }
+        // A command's and an execution's effects are not in the store.
+        for tool in ["exec", "python.execute", "process.stdin", "process.signal"] {
+            assert_eq!(
+                recovery_for(tool),
+                RecoveryStrategy::NonIdempotentAmbiguous,
+                "{tool}"
+            );
+        }
     }
 
     #[test]

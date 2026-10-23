@@ -30,11 +30,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use oath_core::artifact::ArtifactKind;
 use oath_core::capability::Capability;
+use oath_core::event::DispatchedFile;
 use oath_core::ids::ArtifactId;
 use oath_store::artifact::ArtifactStore;
 use serde::{Deserialize, Serialize};
 
 use super::diff::{self, LineRange};
+use super::dispatch::{DispatchMark, Unjournaled};
 use super::{Authorization, CapabilityContext, content_hash, glob};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
@@ -279,7 +281,10 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         request: &SearchRequest,
     ) -> CapabilityResult<SearchResults>;
 
-    /// Apply a patch to one file, under an authorization.
+    /// Apply a patch to one file, under an authorization, marking it
+    /// dispatched through `mark` once its result is computed and before its
+    /// first file is written, with each file's digest before and after
+    /// (item 3).
     ///
     /// # Errors
     ///
@@ -287,11 +292,12 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
     /// cover every operation, [`CapabilityError::StaleRevision`] when the
     /// precondition does not hold and [`CapabilityError::PatchConflict`] when an
     /// operation cannot be applied, in every case without having written
-    /// anything.
+    /// anything, and the mark's own error, also before anything is written.
     async fn patch_authorized(
         &self,
         authorization: Authorization,
         request: &PatchRequest,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<PatchOutcome>;
 
     /// The current content hash of a workspace-relative `path`, the hash a
@@ -348,7 +354,8 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         request: &PatchRequest,
     ) -> CapabilityResult<PatchOutcome> {
         let authorization = self.authorize_patch(context, request)?;
-        self.patch_authorized(authorization, request).await
+        self.patch_authorized(authorization, request, &mut Unjournaled)
+            .await
     }
 }
 
@@ -768,6 +775,7 @@ impl FilesystemCapability for LocalFilesystem {
         &self,
         authorization: Authorization,
         request: &PatchRequest,
+        mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<PatchOutcome> {
         if request.operations.is_empty() {
             return Err(CapabilityError::InvalidArguments {
@@ -865,7 +873,14 @@ impl FilesystemCapability for LocalFilesystem {
             }
         }
 
+        let before_hash = exists.then(|| content_hash(before.as_bytes()));
         if deleted {
+            // Nothing is written before the mark.
+            mark.dispatched(vec![DispatchedFile {
+                path: request.path.clone(),
+                before: before_hash,
+                after: None,
+            }])?;
             std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
                 path: request.path.clone(),
                 source: e,
@@ -881,7 +896,32 @@ impl FilesystemCapability for LocalFilesystem {
         }
 
         let after = join_lines(&lines, line_ending(&before));
+        let after_hash = content_hash(after.as_bytes());
         let target = self.root.resolve(&destination)?;
+        // What the patch will leave, file by file, so the next host can tell
+        // from the files alone whether it was applied: a rename names the file
+        // it empties and the one it fills.
+        let files = if target != resolved && exists {
+            vec![
+                DispatchedFile {
+                    path: request.path.clone(),
+                    before: before_hash,
+                    after: None,
+                },
+                DispatchedFile {
+                    path: destination.clone(),
+                    before: None,
+                    after: Some(after_hash.clone()),
+                },
+            ]
+        } else {
+            vec![DispatchedFile {
+                path: destination.clone(),
+                before: before_hash,
+                after: Some(after_hash.clone()),
+            }]
+        };
+        mark.dispatched(files)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| CapabilityError::Io {
                 path: destination.clone(),
@@ -902,7 +942,7 @@ impl FilesystemCapability for LocalFilesystem {
         let diff = diff::unified(&destination, &before, &after);
         Ok(PatchOutcome {
             path: destination,
-            new_hash: Some(content_hash(after.as_bytes())),
+            new_hash: Some(after_hash),
             changed_ranges: diff.changed_ranges.clone(),
             diff_artifact_id: self.store_diff(&diff)?,
             workspace_revision: self.workspace_revision(),

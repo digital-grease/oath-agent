@@ -1023,10 +1023,9 @@ impl TurnRunner<'_> {
                     NewEvent::builder(
                         StreamRef::operation(operation_id),
                         self.clock.now(),
-                        DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                        DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
                             operation_id,
-                            status: OperationStatus::Cancelled,
-                            error: why.clone(),
+                            reason: why.clone(),
                         }),
                     )
                     .principal(handle.principal_id)
@@ -1058,10 +1057,9 @@ impl TurnRunner<'_> {
                     NewEvent::builder(
                         StreamRef::operation(operation_id),
                         self.clock.now(),
-                        DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                        DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
                             operation_id,
-                            status: OperationStatus::Cancelled,
-                            error: "the turn ended before its approval was answered".to_owned(),
+                            reason: "the turn ended before its approval was answered".to_owned(),
                         }),
                     )
                     .principal(handle.principal_id)
@@ -2567,11 +2565,20 @@ impl TurnRunner<'_> {
             self.run_python(handle, turn_id, progress, operation_id, call, prepared)
                 .await?
         } else if prepared.skill().is_some() {
-            self.run_skill(handle, turn_id, progress, prepared).await?
+            self.run_skill(handle, turn_id, progress, operation_id, call, prepared)
+                .await?
         } else {
-            self.catalog
-                .execute_until(prepared, Some(self.cancellation.watch()))
-                .await
+            let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
+            let outcome = self
+                .catalog
+                .execute_until(prepared, Some(self.cancellation.watch()), &mut mark)
+                .await;
+            // The ledger refused the dispatch mark, so nothing was sent and
+            // the turn cannot go on recording.
+            if let Some(stop) = mark.failure {
+                return Err(stop);
+            }
+            outcome
         };
         self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
         // The messages a join showed whole are read with it, and not
@@ -2674,6 +2681,41 @@ impl TurnRunner<'_> {
         Ok(())
     }
 
+    /// Mark an operation dispatched, in a commit of its own, immediately
+    /// before its effect leaves the host: the next host settles an operation
+    /// `STARTED` and unmarked `CANCELLED`, since its effect never left, and one
+    /// marked by its strategy.
+    fn record_dispatch(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        files: Vec<oath_core::event::DispatchedFile>,
+    ) -> Result<(), StopReason> {
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation_id),
+                    self.clock.now(),
+                    DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
+                        operation_id,
+                        files,
+                    }),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+                .caused_by(progress.last_event),
+                vec![StateMutation::DispatchOperation { operation_id }],
+            )?
+            .id;
+        Ok(())
+    }
+
     /// The tools offered to the model: the catalogue's, and `python.execute`
     /// where the host runs Python.
     fn offered_tools(
@@ -2767,13 +2809,17 @@ impl TurnRunner<'_> {
             }
         };
 
+        // Its start causes every call it makes, and its request is written to
+        // its kernel next, so it is marked dispatched now.
         let started = progress.last_event;
+        self.record_dispatch(handle, turn_id, progress, operation_id, Vec::new())?;
         let mut calls = SdkCalls {
             runner: self,
             handle,
             turn_id,
             progress,
             execution_started: started,
+            dispatching: None,
             failure: None,
         };
         let ran = session
@@ -2889,6 +2935,8 @@ impl TurnRunner<'_> {
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
         prepared: crate::tools::PreparedCall,
     ) -> Result<ToolOutcome, StopReason> {
         let started = progress.last_event;
@@ -2898,6 +2946,10 @@ impl TurnRunner<'_> {
             turn_id,
             progress,
             execution_started: started,
+            dispatching: Some(Dispatching::new(
+                operation_id,
+                self.catalog.recovery_of(&call.name),
+            )),
             failure: None,
         };
         let outcome = self
@@ -2955,6 +3007,10 @@ impl TurnRunner<'_> {
                         turn_id,
                         progress,
                         execution_started: started,
+                        dispatching: Some(Dispatching::new(
+                            operation_id,
+                            self.catalog.recovery_of(&call.name),
+                        )),
                         failure: None,
                     };
                     let outcome = self
@@ -2966,7 +3022,15 @@ impl TurnRunner<'_> {
                     }
                     outcome
                 } else {
-                    self.catalog.execute_until(prepared, Some(stop)).await
+                    let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
+                    let outcome = self
+                        .catalog
+                        .execute_until(prepared, Some(stop), &mut mark)
+                        .await;
+                    if let Some(failure) = mark.failure {
+                        return Err(failure);
+                    }
+                    outcome
                 }
             }
             Err(refused) => *refused,
@@ -3142,11 +3206,11 @@ impl TurnRunner<'_> {
                 sources: outcome.sources.clone(),
             })
         } else {
-            DomainEvent::OperationFailed(oath_core::event::OperationFailed {
-                operation_id: outcome.operation_id,
-                status: outcome.status,
-                error: outcome.error.clone().unwrap_or_default(),
-            })
+            operation_ending(
+                outcome.operation_id,
+                outcome.status,
+                outcome.error.clone().unwrap_or_default(),
+            )
         };
 
         // Every artifact the tool produced is declared, not just the first.
@@ -4239,6 +4303,36 @@ impl TurnRunner<'_> {
     }
 }
 
+/// The event that ends an operation that did not complete, by how it ended:
+/// `operation.unknown` for an outcome nobody can confirm, `operation.cancelled`
+/// for an effect that never happened by a stop, and `operation.failed` only for
+/// a definite failure.
+pub(crate) fn operation_ending(
+    operation_id: OperationId,
+    status: OperationStatus,
+    error: String,
+) -> DomainEvent {
+    match status {
+        OperationStatus::Unknown => {
+            DomainEvent::OperationUnknown(oath_core::event::OperationUnknown {
+                operation_id,
+                reason: error,
+            })
+        }
+        OperationStatus::Cancelled => {
+            DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
+                operation_id,
+                reason: error,
+            })
+        }
+        status => DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+            operation_id,
+            status,
+            error,
+        }),
+    }
+}
+
 /// How long a rejection's detail may be.
 ///
 /// **Provisional.** A validator's message names the path and the violated
@@ -4266,8 +4360,140 @@ struct SdkCalls<'r, 'a> {
     progress: &'r mut TurnProgress,
     /// The execution's `operation.started`, which causes every call it makes.
     execution_started: EventId,
+    /// The skill invocation these calls answer, whose operation is marked
+    /// dispatched when its runner is spawned; `None` for a Python
+    /// execution's, which the loop marks before writing its request.
+    dispatching: Option<Dispatching>,
     /// Why the turn must stop, if recording a call failed.
     failure: Option<StopReason>,
+}
+
+impl oath_execution::DispatchMark for SdkCalls<'_, '_> {
+    fn dispatched(
+        &mut self,
+        files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        let Some(dispatching) = self.dispatching.as_mut() else {
+            // Fail closed: an effect that has no operation to mark is not
+            // sent unrecorded.
+            return Err(oath_execution::CapabilityError::UnsupportedOperation {
+                detail: "these calls answer no invocation whose dispatch could be marked"
+                    .to_owned(),
+            });
+        };
+        dispatching.mark(
+            self.runner,
+            self.handle,
+            self.turn_id,
+            self.progress,
+            &mut self.failure,
+            files,
+        )
+    }
+}
+
+/// One operation's dispatch mark, made once.
+#[derive(Debug, Clone, Copy)]
+struct Dispatching {
+    operation_id: OperationId,
+    strategy: oath_core::operation::RecoveryStrategy,
+    marked: bool,
+}
+
+impl Dispatching {
+    const fn new(
+        operation_id: OperationId,
+        strategy: oath_core::operation::RecoveryStrategy,
+    ) -> Self {
+        Self {
+            operation_id,
+            strategy,
+            marked: false,
+        }
+    }
+
+    /// Record the mark, unless the strategy leaves the operation unmarked or
+    /// it is marked already. A mark the ledger refuses is kept in `failure`
+    /// for the loop, and refused to the capability, which then sends
+    /// nothing.
+    fn mark(
+        &mut self,
+        runner: &TurnRunner<'_>,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        failure: &mut Option<StopReason>,
+        files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        if self.marked || !self.strategy.is_dispatch_marked() {
+            return Ok(());
+        }
+        let unrecorded = || oath_execution::CapabilityError::UnsupportedOperation {
+            detail: "the host could not record that the call was dispatched, so it was not sent"
+                .to_owned(),
+        };
+        if failure.is_some() {
+            return Err(unrecorded());
+        }
+        match runner.record_dispatch(handle, turn_id, progress, self.operation_id, files) {
+            Ok(()) => {
+                self.marked = true;
+                Ok(())
+            }
+            Err(stop) => {
+                *failure = Some(stop);
+                Err(unrecorded())
+            }
+        }
+    }
+}
+
+/// What marks a direct call dispatched for the turn that runs it, handed to
+/// the capability that performs its effect.
+struct Marker<'r, 'a> {
+    runner: &'r TurnRunner<'a>,
+    handle: &'r SessionHandle,
+    turn_id: TurnId,
+    progress: &'r mut TurnProgress,
+    dispatching: Dispatching,
+    /// Why the turn must stop, if the mark could not be recorded.
+    failure: Option<StopReason>,
+}
+
+impl<'r, 'a> Marker<'r, 'a> {
+    fn new(
+        runner: &'r TurnRunner<'a>,
+        handle: &'r SessionHandle,
+        turn_id: TurnId,
+        progress: &'r mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Self {
+        Self {
+            runner,
+            handle,
+            turn_id,
+            progress,
+            dispatching: Dispatching::new(operation_id, runner.catalog.recovery_of(&call.name)),
+            failure: None,
+        }
+    }
+}
+
+impl oath_execution::DispatchMark for Marker<'_, '_> {
+    fn dispatched(
+        &mut self,
+        files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        self.dispatching.mark(
+            self.runner,
+            self.handle,
+            self.turn_id,
+            self.progress,
+            &mut self.failure,
+            files,
+        )
+    }
 }
 
 #[async_trait::async_trait]
