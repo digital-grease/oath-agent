@@ -33,7 +33,10 @@ writes does so in its own overlay, and what it changed reaches the workspace
 only as a change set a verifier child has passed and a person has approved
 publishing. It uses the skills and MCP servers a person has configured, shown a
 bounded catalog and selecting only what it needs, each server and executable
-skill in a sandbox of its own with no more authority than its caller's.
+skill in a sandbox of its own with no more authority than its caller's. It
+routes each call among the models and deployments a person has configured,
+local or in the cloud, under policy that can keep it on this host's network,
+and falls back when a route fails without losing the session.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -131,6 +134,22 @@ What works today:
   sandbox with its caller's grants within its ceiling, as a direct tool or
   from the kernel. A project's code takes part only once a person enables it,
   with `oath extension enable`, at the digest they were shown;
+- multi-provider routing: models and deployments declared in `models.toml`,
+  each recorded by name, a provider's key bound to its deployment in
+  `credentials.toml`; one router for every agent and the memory curator,
+  scoring each candidate by its configured quality, cost and observed latency,
+  preferring a local one within a margin, and recording every candidate it
+  excluded and why. Each agent holds its route for its task in a recorded
+  lease; each host watches its deployments' health, and a failed call is
+  retried and then falls back order, never past a person's pin or policy, while
+  a refusal ends the turn rather than shopping for another model and an
+  overflowing context is compacted from the records before any larger model is
+  tried. Policy settings deny the cloud or a provider, and with the cloud
+  denied every call is confined to this host's network, a deployment placed
+  where its connections actually go. A verifier prefers a model family other
+  than its implementer's. A person pins a session to a model or a provider with
+  `oath session pin`, and `oath model probe` runs the provider contract suite
+  against a deployment and records what it found;
 - working memory: each agent keeps tentative, private notes with
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
@@ -142,10 +161,14 @@ What works today:
 - task contracts and execution state as two records, with model proposals
   validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference
-  contract, and a live Anthropic Messages adapter: the operator names the model
-  and its limits, and the key is read from the Secret Service keyring or an
-  environment variable by the host at the moment of a call, never by the agent
-  loop and never persisted;
+  contract, and three live adapters: the Anthropic Messages API, OpenAI's
+  Responses API with nothing stored at the provider, and any server speaking
+  the Chat Completions wire format, assumed to do nothing it is not declared
+  or found to. The operator declares each model's limits, and a key is read
+  from the Secret Service keyring or an environment variable by the host at
+  the moment of a call, never by the agent loop and never persisted. Plain
+  HTTP reaches loopback, or this host's network for a deployment an operator
+  flags as there;
 - the client protocol schema with deterministic generation and a CI drift check;
 - a daemon serving that protocol over a Unix socket, with a session registry,
   per-session workers, snapshot and replay, and a slow client that cannot stall
@@ -154,13 +177,14 @@ What works today:
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
-  `context`, `agent`, `python` and `extension` subcommands,
+  `context`, `agent`, `changeset`, `model`, `python` and `extension`
+  subcommands,
   running each session either in process or through the daemon.
 
 What deliberately does not exist yet: project instructions, and skills and MCP
-tools for child agents; MCP resources, prompts and OAuth; and multi-provider
-routing, so a session's route is never switched mid-session and compaction is
-triggered by length alone..
+tools for child agents; MCP resources, prompts and OAuth; credential pools and
+quotas, providers beyond the three, streaming on the wire, a local inference
+server the harness manages, and learned routing..
 
 ## Building
 
@@ -188,6 +212,10 @@ $ cargo run -p oath-cli -- version
 
 ## Milestone records
 
+- Multi-provider routing: the recorded catalog, the router, leases, health and
+  fallback, compaction before a model switch, the second and third adapters,
+  placement by connection, pins, the contract suite and `oath model probe`, and
+  what its sweep found.
 - Skills and MCP: the catalog and its discovery tools, remote and local MCP
   servers, executable skills and their environments, and what its sweep found.
 - Write-isolated agents and orchestration: change sets verified before they are
