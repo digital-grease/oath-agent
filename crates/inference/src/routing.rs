@@ -1,12 +1,12 @@
 //! Deterministic route selection.
 //!
-//! Routing is deterministic policy, not model judgement. V1 is a deterministic
-//! hard filter and a static quality score, route changes to be auditable.
+//! Routing is deterministic policy, not model judgement. V1 is a deterministic hard filter and a
+//! static quality score, route changes to be auditable.
 //!
-//! The design is what makes that last part real: every decision records the
-//! candidates it *excluded* and why. A router that reports only its winner cannot
-//! be debugged, because the interesting question when routing goes wrong is
-//! always about the candidate that should have won.
+//! The design is what makes that last part real: every decision records the candidates it
+//! *excluded* and why. A router that reports only its winner cannot be debugged, because the
+//! interesting question when routing goes wrong is always about the candidate that should have
+//! won.
 //!
 //! # Order of operations
 //!
@@ -17,8 +17,10 @@
 //!      ↓               a person's pin, and its health: a cooldown, an open
 //!      ↓               circuit, a rejected credential
 //! score                its model's configured quality for the workload,
-//!      ↓               discounted by its expected cost as configured and
-//!      ↓               while it is degraded
+//!      ↓               discounted by its expected cost and its observed
+//!      ↓               latency as configured, while it is degraded, and
+//!      ↓               for a verifier where its model is of the
+//!      ↓               implementer's family
 //! local first          a local candidate within the configured margin wins
 //!      ↓
 //! deterministic tie    configuration order
@@ -27,15 +29,14 @@
 //!                      excluded or another scores at least a fifth higher
 //! ```
 //!
-//! Hard policy is never softened by scoring. A candidate eliminated by the filter
-//! does not come back because it scored well.
+//! Hard policy is never softened by scoring. A candidate eliminated by the filter does not come
+//! back because it scored well.
 //!
 //! # What is not here yet
 //!
-//! The design builds this in units. Latency arrives with the unit after health
-//! and the fallback chain; quota has no milestone yet. [`Router::reconsider`]
-//! exists because needs it — a compilation that cannot fit must be able to send
-//! the loop back to routing — and it is a re-filter rather than a fallback chain.
+//! Quota has no milestone yet, and learned routing none either. [`Router::reconsider`] exists
+//! because needs it — a compilation that cannot fit must be able to send the loop back to
+//! routing — and it is a re-filter rather than a fallback chain.
 
 use oath_core::context::ContextDemand;
 use oath_core::ids::{DeploymentId, RouteDecisionId};
@@ -248,6 +249,10 @@ pub struct RouteRequest<'a> {
     pub lease: Option<&'a RouteLease>,
     /// The fallback step a failed attempt asks for, if one failed.
     pub fallback: Option<Fallback>,
+    /// For a verifier, the model family of the implementer whose change set
+    /// it checks, which its route is preferred away: a soft preference that
+    /// never excludes a candidate.
+    pub other_family_than: Option<&'a str>,
 }
 
 /// What a decision after a failure is restricted: the step, and the route that
@@ -270,6 +275,15 @@ pub struct Fallback {
 /// calls failed loses a quarter of its score, so an equal healthy one is
 /// preferred and a much better degraded one still wins.
 pub const DEGRADED_KEEPS: u64 = 75;
+
+/// How much of its score a verifier's candidate keeps where its model is of
+/// the implementer's family, in percent.
+///
+/// **Provisional**: another family's model is chosen over the implementer's
+/// unless the implementer's family scores at least a quarter higher, so that
+/// diversity is preferred and never bought with a much weaker model. It
+/// never excludes a candidate, and never raises a verdict's authority.
+pub const SAME_FAMILY_KEEPS: u64 = 80;
 
 /// A route chosen, and what it means for the lease the request held.
 #[derive(Debug, Clone, PartialEq)]
@@ -315,6 +329,7 @@ impl<'a> RouteRequest<'a> {
             already_tried: &[],
             lease: None,
             fallback: None,
+            other_family_than: None,
         }
     }
 }
@@ -589,7 +604,7 @@ impl Router {
         }
 
         let preferences = self.registry.preferences();
-        let scores = score(&viable, preferences);
+        let scores = score(&viable, preferences, request.other_family_than);
         let candidate_scores = viable
             .iter()
             .zip(&scores)
@@ -927,7 +942,11 @@ fn relative(value: u128, most: u128) -> u64 {
 /// is taken as the dearest; one whose latency is unknown is taken as the
 /// fastest, as an `UNKNOWN` deployment routes as a healthy one, since a host
 /// must try a route once to learn anything of it.
-fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
+fn score(
+    viable: &[Viable<'_>],
+    preferences: RoutingPreferences,
+    other_family_than: Option<&str>,
+) -> Vec<u64> {
     let dearest = viable.iter().filter_map(|v| v.cost).max().unwrap_or(0);
     let slowest = viable
         .iter()
@@ -951,8 +970,14 @@ fn score(viable: &[Viable<'_>], preferences: RoutingPreferences) -> Vec<u64> {
                 score * (100 * SCORE_SCALE - latency_weight * latency) / (100 * SCORE_SCALE);
             // Deployment score: a degraded deployment loses part of its score,
             // and an unknown one routes as healthy does.
-            if v.health == HealthState::Degraded {
+            let score = if v.health == HealthState::Degraded {
                 score * DEGRADED_KEEPS / 100
+            } else {
+                score
+            };
+            // A verifier prefers a family other than its implementer's.
+            if other_family_than.is_some_and(|family| v.entry.model.family == family) {
+                score * SAME_FAMILY_KEEPS / 100
             } else {
                 score
             }
@@ -1292,6 +1317,53 @@ mod tests {
             model,
             quality,
         )
+    }
+
+    // A verifier prefers a family other than its implementer's, softly: an
+    // equal model of another family wins, a much better one of the
+    // implementer's still does, and nothing is excluded for its family.
+    #[test]
+    fn a_verifier_prefers_another_family_and_never_excludes_its_implementers() {
+        let of = |family: &str, quality: u32| {
+            let mut e = entry(constraints(128_000, true), quality);
+            e.model.family = family.into();
+            e
+        };
+        let decide = |router: &Router, family: Option<&str>| {
+            let intent = intent(InferenceRequirements::default());
+            let demand = demand(1_000, Vec::new());
+            router
+                .route(
+                    RouteDecisionId::generate(),
+                    &RouteRequest {
+                        permissions: RoutingPermissions::SILENCE,
+                        other_family_than: family,
+                        ..RouteRequest::new(&intent, &demand)
+                    },
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap()
+                .decision
+        };
+        let same = of("alpha", 100);
+        let other = of("beta", 100);
+        let (same_id, other_id) = (same.id(), other.id());
+        let router = Router::new(ModelRegistry::new(vec![same, other]));
+        assert_eq!(decide(&router, None).selected_deployment_id, same_id);
+        let chosen = decide(&router, Some("alpha"));
+        assert_eq!(chosen.selected_deployment_id, other_id);
+        assert!(
+            chosen.exclusions.is_empty(),
+            "a preference excludes nothing"
+        );
+
+        let much_better = of("alpha", 130);
+        let better_id = much_better.id();
+        let router = Router::new(ModelRegistry::new(vec![much_better, of("beta", 100)]));
+        assert_eq!(
+            decide(&router, Some("alpha")).selected_deployment_id,
+            better_id
+        );
     }
 
     fn route_with(
@@ -2469,7 +2541,7 @@ mod tests {
             entry(constraints(128_000, true), 10),
         ]))
         .with_health(Arc::clone(&health));
-        health.lease_began(lease.id, held_id);
+        health.lease_began(lease.id, held_id, Timestamp::UNIX_EPOCH);
         assert_eq!(
             route_held(
                 &router,

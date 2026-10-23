@@ -17,7 +17,8 @@
 //! crash between model result and tool dispatch        ✓
 //! Python execution
 //! child delegation
-//! model failure/fallback — no second route to fall back to
+//! model failure/fallback, in configured_deployments.rs, where
+//!                         a second route exists to fall back to
 //! user steering — needs a client that can interrupt
 //! tool failure/retry — a failure is fed back for the model to
 //!                         retry; acting on `RecoveryStrategy` needs the startup
@@ -1233,7 +1234,7 @@ fn a_budget_stop_and_an_authority_stop_survive_a_restart_distinguishably() {
 #[test]
 fn a_provider_reported_overflow_recompiles_and_retries() {
     // When a provider reports an overflow the estimate did not predict, the
-    // loop compacts and recompiles for the same route and retries — it does not
+    // loop compacts and recompiles for the same route and retries: it does not
     // treat it as a dead end, nor move to another model for it.
     let overflowing = serde_json::json!({
         "turns": [

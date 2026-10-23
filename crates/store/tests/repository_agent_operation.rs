@@ -216,6 +216,7 @@ fn an_agent_profile_round_trips_with_its_requirements_and_ceiling_intact() {
             requires_tools: true,
             requires_structured_output: true,
             desired_reasoning: Some(ReasoningIntensity::High),
+            prefer_different_model_family: true,
         },
         capability_ceiling: CapabilityCeiling {
             allowed: vec![

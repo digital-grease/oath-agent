@@ -2666,10 +2666,14 @@ impl InProcessSessionRuntime {
     }
 
     /// The estimator a demand is planned with, before a route exists: the
-    /// most conservative of the deployments that serve an agent's turn.
+    /// most conservative of the deployments that serve an agent's turn, a
+    /// verifier's included.
     /// Final compilation estimates with the selected deployment's own.
     fn estimator(&self) -> ConservativeEstimator {
-        ConservativeEstimator::serving(&self.router, &[WorkloadClass::AgentForeground])
+        ConservativeEstimator::serving(
+            &self.router,
+            &[WorkloadClass::AgentForeground, WorkloadClass::Verification],
+        )
     }
 }
 

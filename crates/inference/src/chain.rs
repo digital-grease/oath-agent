@@ -119,6 +119,24 @@ impl Chain {
         Self::default()
     }
 
+    /// A chain whose first `attempts` invocations failed before it began,
+    /// each met by compacting the context rather than by the chain: they
+    /// are attempts all the same, and count toward [`MAX_ATTEMPTS`].
+    #[must_use]
+    pub fn after_compactions(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
+    }
+
+    /// Count an attempt the chain did not decide on, an overflow met by
+    /// compacting the context. Says whether another attempt may follow.
+    pub fn count_compaction(&mut self) -> bool {
+        self.attempts = self.attempts.saturating_add(1);
+        self.attempts < MAX_ATTEMPTS
+    }
+
     /// How many attempts failed.
     #[must_use]
     pub const fn attempts(&self) -> u32 {
@@ -327,6 +345,30 @@ mod tests {
     }
 
     // A chain makes at most six invocations.
+    #[test]
+    fn an_overflow_met_by_compacting_counts_toward_the_six() {
+        // The invocation an overflow ended is an attempt, though compaction
+        // rather than the chain met it, so a chain that began after one makes
+        // five more at most.
+        let timing = RetryTiming::default();
+        let mut chain = Chain::after_compactions(1);
+        let mut made = 1;
+        loop {
+            made += 1;
+            match chain.after(route(), ErrorClass::Overloaded, None, timing) {
+                Next::Stop(Stopped::Spent) => break,
+                Next::Stop(other) => panic!("{other:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(made, MAX_ATTEMPTS);
+        let mut counting = Chain::new();
+        for _ in 1..MAX_ATTEMPTS {
+            assert!(counting.count_compaction());
+        }
+        assert!(!counting.count_compaction());
+    }
+
     #[test]
     fn a_chain_is_spent_after_six_attempts() {
         let timing = RetryTiming::default();

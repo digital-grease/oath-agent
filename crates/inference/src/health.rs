@@ -71,6 +71,14 @@ pub const OPEN_HOLD: Duration = Duration::from_secs(60);
 /// **Provisional**.
 pub const COOLDOWN_DEFAULT: Duration = Duration::from_secs(60);
 
+/// How long an open circuit's claimed trial keeps others out before it is
+/// claimable again, should the call that claimed it end without saying
+/// anything of the deployment: a decision whose context then did not fit, a
+/// budget that stopped the turn. **Provisional**: longer than any adapter's
+/// call may take, so that a trial in flight is never doubled, and short
+/// enough that a deployment is not lost for the host's life.
+pub const TRIAL_HOLD: Duration = Duration::from_secs(600);
+
 /// The longest a hint may cool a deployment for, so that a provider's
 /// mistaken or hostile hint cannot remove a route for the host's life.
 /// **Provisional**.
@@ -159,8 +167,9 @@ struct Track {
     consecutive_failures: u32,
     /// When a `COOLDOWN` passes, or an `OPEN_CIRCUIT`'s hold ends.
     until: Option<Timestamp>,
-    /// Whether an open circuit's one trial call has been admitted.
-    trial: bool,
+    /// When an open circuit's one trial call was admitted, while it is
+    /// claimed.
+    trial: Option<Timestamp>,
 }
 
 impl Default for Track {
@@ -170,7 +179,7 @@ impl Default for Track {
             window: VecDeque::with_capacity(WINDOW),
             consecutive_failures: 0,
             until: None,
-            trial: false,
+            trial: None,
         }
     }
 }
@@ -181,6 +190,17 @@ impl Track {
             self.window.pop_front();
         }
         self.window.push_back(call);
+    }
+
+    /// The state the router admits it in at `now`: a cooldown past its time
+    /// is what its window says.
+    fn effective(&self, now: Timestamp) -> HealthState {
+        match self.state {
+            HealthState::Cooldown if self.until.is_none_or(|until| now >= until) => {
+                self.by_window()
+            }
+            state => state,
+        }
     }
 
     /// `HEALTHY` or `DEGRADED`, by the window alone.
@@ -263,7 +283,8 @@ impl Health {
     /// it cools or its circuit is held open, and not once its credential was
     /// rejected. An open circuit past its hold admits one trial call, claimed
     /// here; [`Health::release_trial`] gives it back if the decision chose
-    /// elsewhere.
+    /// elsewhere or the call said nothing of the deployment, and a claim older
+    /// than [`TRIAL_HOLD`] lapses.
     pub fn admit(&self, deployment: DeploymentId, now: Timestamp) -> Admission {
         let mut book = self.book();
         if book.credential_failed.contains(&deployment) {
@@ -284,11 +305,17 @@ impl Health {
             HealthState::OpenCircuit if !passed => Admission::Refused(
                 "OPEN_CIRCUIT: it failed repeatedly, and its circuit is held open".to_owned(),
             ),
-            HealthState::OpenCircuit if track.trial => Admission::Refused(
-                "OPEN_CIRCUIT: its one trial call is already in flight".to_owned(),
-            ),
+            HealthState::OpenCircuit
+                if track
+                    .trial
+                    .is_some_and(|claimed| now < claimed.saturating_add(TRIAL_HOLD)) =>
+            {
+                Admission::Refused(
+                    "OPEN_CIRCUIT: its one trial call is already in flight".to_owned(),
+                )
+            }
             HealthState::OpenCircuit => {
-                track.trial = true;
+                track.trial = Some(now);
                 Admission::Admitted(HealthState::OpenCircuit)
             }
             // A cooldown past its time routes as its window says.
@@ -298,12 +325,15 @@ impl Health {
     }
 
     /// Give back an open circuit's trial claimed by a decision that chose
-    /// another route.
+    /// another route, or by a call that ended saying nothing of the
+    /// deployment: refused, cancelled, or failed for a cause not its own.
+    /// The circuit stays open, its hold passed, so the next decision may
+    /// try it.
     pub fn release_trial(&self, deployment: DeploymentId) {
         if let Some(track) = self.book().tracks.get_mut(&deployment)
             && track.state == HealthState::OpenCircuit
         {
-            track.trial = false;
+            track.trial = None;
         }
     }
 
@@ -315,7 +345,39 @@ impl Health {
         observed: Observed,
         now: Timestamp,
     ) -> Option<Transition> {
+        Self::apply(&mut self.book(), deployment, observed, now)
+    }
+
+    /// [`Health::record`], with `commit` given the change it made, if any,
+    /// before any other observation of the host's can be made: so that
+    /// changes of one deployment observed by several sessions at once are
+    /// recorded in the order they were made. The change is kept if `commit`
+    /// fails, since health is an observation, not a record; the event alone is
+    /// lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns `commit`'s error.
+    pub fn record_then<E>(
+        &self,
+        deployment: DeploymentId,
+        observed: Observed,
+        now: Timestamp,
+        commit: impl FnOnce(&Transition) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut book = self.book();
+        match Self::apply(&mut book, deployment, observed, now) {
+            Some(changed) => commit(&changed),
+            None => Ok(()),
+        }
+    }
+
+    fn apply(
+        book: &mut Book,
+        deployment: DeploymentId,
+        observed: Observed,
+        now: Timestamp,
+    ) -> Option<Transition> {
         match observed {
             Observed::Failed {
                 class: ErrorClass::Authentication | ErrorClass::Authorization,
@@ -324,7 +386,14 @@ impl Health {
                 book.credential_failed.insert(deployment);
                 return None;
             }
-            Observed::Failed { class, .. } if !is_availability_failure(class) => return None,
+            Observed::Failed { class, .. } if !is_availability_failure(class) => {
+                // It says nothing of the deployment, so a trial it was is
+                // given back for another call to decide.
+                if let Some(track) = book.tracks.get_mut(&deployment) {
+                    track.trial = None;
+                }
+                return None;
+            }
             _ => {}
         }
         let track = book.tracks.entry(deployment).or_default();
@@ -338,7 +407,7 @@ impl Health {
                 track.push(call);
                 track.consecutive_failures = 0;
                 track.until = None;
-                track.trial = false;
+                track.trial = None;
                 // An open circuit's trial succeeding closes it outright.
                 if from == HealthState::OpenCircuit {
                     track.window.clear();
@@ -355,7 +424,7 @@ impl Health {
                     latency: None,
                 });
                 track.consecutive_failures = track.consecutive_failures.saturating_add(1);
-                track.trial = false;
+                track.trial = None;
                 let to = if class == ErrorClass::RateLimit {
                     let hint = retry_after_ms.map_or(COOLDOWN_DEFAULT, Duration::from_millis);
                     track.until = Some(now.saturating_add(hint.min(COOLDOWN_MAX)));
@@ -459,10 +528,17 @@ impl Health {
         Ok(true)
     }
 
-    /// Note the state `deployment` was in as `lease` began on it.
-    pub fn lease_began(&self, lease: RouteLeaseId, deployment: DeploymentId) {
-        let state = self.state(deployment);
-        self.book().lease_began.insert(lease, state);
+    /// Note the state `deployment` was admitted in as `lease` began on it
+    /// at `now`: a cooldown already past is what its window says, as the
+    /// router admitted it, so that a later `DEGRADED` is judged worse than
+    /// how it began.
+    pub fn lease_began(&self, lease: RouteLeaseId, deployment: DeploymentId, now: Timestamp) {
+        let mut book = self.book();
+        let state = book
+            .tracks
+            .get(&deployment)
+            .map_or(HealthState::Unknown, |track| track.effective(now));
+        book.lease_began.insert(lease, state);
     }
 
     /// The state a lease's deployment was in as it began, `UNKNOWN` for one
@@ -654,8 +730,92 @@ mod tests {
             health.record(d, failed(ErrorClass::Overloaded), at(second * 10));
             health.record(d, ANSWERED, at(second * 10 + 1));
         }
-        health.lease_began(lease, d);
+        health.lease_began(lease, d, at(1_000));
         assert_eq!(health.began(lease), HealthState::Degraded);
+    }
+
+    // A lease begun on a cooldown already past begins in the state the router
+    // admitted it in, so that the deployment turning `DEGRADED` later is worse
+    // than how the lease began.
+    #[test]
+    fn a_lease_on_a_passed_cooldown_begins_as_its_window_says() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        health.record(d, ANSWERED, at(0));
+        health.record(d, failed(ErrorClass::RateLimit), at(1));
+        assert_eq!(health.state(d), HealthState::Cooldown);
+        let lease = RouteLeaseId::generate();
+        let after = at(1 + COOLDOWN_DEFAULT.as_secs());
+        assert_eq!(
+            health.admit(d, after),
+            Admission::Admitted(HealthState::Healthy)
+        );
+        health.lease_began(lease, d, after);
+        assert_eq!(health.began(lease), HealthState::Healthy);
+    }
+
+    // An open circuit's trial that ends saying nothing of the deployment, a
+    // request wrong anywhere, a refusal or a cancellation, is given back for
+    // another call to decide, and a claim nothing gave back lapses after
+    // `TRIAL_HOLD`; the circuit stays open meanwhile.
+    #[test]
+    fn a_trial_that_says_nothing_of_the_deployment_is_given_back() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        for second in 0..u64::from(OPEN_AFTER) {
+            health.record(d, failed(ErrorClass::Overloaded), at(second));
+        }
+        let open = at(2 + OPEN_HOLD.as_secs());
+        assert_eq!(
+            health.admit(d, open),
+            Admission::Admitted(HealthState::OpenCircuit)
+        );
+        assert_eq!(
+            health.record(d, failed(ErrorClass::InvalidRequest), open),
+            None
+        );
+        assert_eq!(health.state(d), HealthState::OpenCircuit);
+        assert_eq!(
+            health.admit(d, open),
+            Admission::Admitted(HealthState::OpenCircuit),
+            "given back by an observation that says nothing of it"
+        );
+        // A refusal or a cancellation is never observed: the turn gives it
+        // back.
+        health.release_trial(d);
+        assert_eq!(
+            health.admit(d, open),
+            Admission::Admitted(HealthState::OpenCircuit)
+        );
+        // Claimed, and given back by nothing: refused while it may be in
+        // flight, then claimable again.
+        assert!(matches!(health.admit(d, open), Admission::Refused(_)));
+        assert_eq!(
+            health.admit(d, open.saturating_add(TRIAL_HOLD)),
+            Admission::Admitted(HealthState::OpenCircuit)
+        );
+    }
+
+    // A change committed through `record_then` is committed before another
+    // observation can be made, and none is offered where nothing changed.
+    #[test]
+    fn a_change_is_committed_as_it_is_made() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let mut committed = Vec::new();
+        health
+            .record_then(d, ANSWERED, at(0), |changed| {
+                committed.push(changed.to);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        health
+            .record_then(d, ANSWERED, at(1), |changed| {
+                committed.push(changed.to);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(committed, vec![HealthState::Healthy]);
     }
 
     // Latency is the median of the window's answered calls, a failure's

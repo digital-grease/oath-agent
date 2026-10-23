@@ -2175,3 +2175,64 @@ async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
     assert!(!ran.contains("status=0"), "{ran}");
     assert!(!lab.workspace_path("built").exists());
 }
+
+// Sweep: a verifier's turn is routed as the `VERIFICATION` workload, by
+// `verifier@2`, which prefers a model family other than its implementer's. With
+// one deployment, of the implementer's family, the verifier is still routed to
+// it: the preference is scored and never excludes, and its decision records the
+// score it kept.
+#[tokio::test]
+async fn a_verifier_routes_as_verification_preferring_another_family() {
+    let (lab, session_id, _) = run_naming(|_| {}, implement_then_verify("PASS")).await;
+    let verifier = the_child(&lab, session_id, "verifier");
+    let implementer = the_child(&lab, session_id, "implementer");
+    let reader = lab.db.reader().unwrap();
+    let profile = agent::get_profile(&reader, verifier.profile_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.version, 2);
+    assert!(profile.inference_requirements.prefer_different_model_family);
+
+    let leases =
+        |agent_id| oath_store::repository::catalog::leases_of_agent(&reader, agent_id).unwrap();
+    let verifying = leases(verifier.id);
+    assert!(!verifying.is_empty());
+    assert!(
+        verifying
+            .iter()
+            .all(|l| l.workload_class == oath_core::inference::WorkloadClass::Verification)
+    );
+    let implementing = leases(implementer.id);
+    assert!(
+        implementing
+            .iter()
+            .all(|l| l.workload_class == oath_core::inference::WorkloadClass::AgentForeground)
+    );
+    assert_eq!(verifying[0].deployment_id, implementing[0].deployment_id);
+
+    // The verifier's decision scored the one candidate, of the implementer's
+    // family, at the share it keeps; the implementer's at the whole.
+    let scored = |agent_id| {
+        lab.events(session_id)
+            .into_iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::RouteSelected(selected) if e.agent_id == Some(agent_id) => {
+                    Some(selected.route_decision_id)
+                }
+                _ => None,
+            })
+            .map(|id| {
+                oath_store::repository::inference::get_route(&reader, id)
+                    .unwrap()
+                    .unwrap()
+            })
+            .expect("a decision")
+    };
+    let verified = scored(verifier.id);
+    let implemented = scored(implementer.id);
+    assert!(verified.exclusions.is_empty());
+    let kept = verified.candidate_scores[0].score / implemented.candidate_scores[0].score;
+    #[allow(clippy::cast_precision_loss)]
+    let share = oath_inference::routing::SAME_FAMILY_KEEPS as f64 / 100.0;
+    assert!((kept - share).abs() < 1e-9, "{kept}");
+}

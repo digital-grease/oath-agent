@@ -96,7 +96,8 @@ async fn every_adapter_against_a_capable_deployment_is_verified_for_everything()
 // A server that answers text alone is found without tools, a schema or a
 // reasoning setting, on every wire format, each recorded absent rather than
 // assumed; and it still answers text. Each tool check offers its tools, so a
-// server that refuses them fails all three.
+// server that refuses them fails each; the first is asserted, since discovery
+// reads it.
 #[tokio::test]
 async fn a_server_that_answers_text_alone_is_found_without_what_it_lacks() {
     for wire in Wire::ALL {

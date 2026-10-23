@@ -865,7 +865,8 @@ fn pricing(entry: &Entry<'_>) -> Result<Option<DeclaredPricing>> {
             _ => f64::NAN,
         };
         // A million currency units per million tokens is a bound no price
-        // reaches, and keeps the micro-units well inside a u64.
+        // reaches, and keeps the micro-units well inside a u64. Provisional:
+        // the bound only refuses a mistyped price, so any as generous serves.
         if !(0.0..=1_000_000.0).contains(&units) {
             return entry.fail(format!(
                 "`pricing.{key}` is a price per million tokens, from 0 to 1000000"

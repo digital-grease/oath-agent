@@ -606,6 +606,25 @@ pub fn open_leases(connection: &Connection) -> StoreResult<Vec<RouteLease>> {
     Ok(out)
 }
 
+/// Every lease `agent_id` has held, open or ended, oldest first: the
+/// models it was routed.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn leases_of_agent(connection: &Connection, agent_id: AgentId) -> StoreResult<Vec<RouteLease>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {LEASE_COLUMNS} FROM route_leases WHERE agent_id = ?1
+         ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query(params![agent_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(lease_from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The open lease an agent holds for a task, or for a turn with no task;
 /// with no agent, the curator's for `workload`.
 ///

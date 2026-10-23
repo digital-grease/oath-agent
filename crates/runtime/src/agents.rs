@@ -94,10 +94,12 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
-/// Its version.
-pub const VERIFIER_VERSION: u32 = 1;
+/// Its version: 2, whose `verifier@2` prefers a model family other than its
+/// implementer's. A version is never changed once recorded, so the preference
+/// is a new one.
+pub const VERIFIER_VERSION: u32 = 2;
 
-/// The capabilities `verifier@1` may hold: the explorer's, and `exec` over its
+/// The capabilities `verifier@2` may hold: the explorer's, and `exec` over its
 /// own `EPHEMERAL` view, which is mounted read-write so it can build and test
 /// what it judges without being able to change it with its tools.
 pub const VERIFIER_CEILING: &[&str] = &[
@@ -182,8 +184,11 @@ pub fn builtin_profile(
         role: role.to_owned(),
         epistemic_role,
         // The root's requirements: a profile asks for capabilities, never a
-        // model.
-        inference_requirements: InferenceRequirements::default(),
+        // model; a verifier prefers a family other than its implementer's.
+        inference_requirements: InferenceRequirements {
+            prefer_different_model_family: epistemic_role == EpistemicRole::Verifier,
+            ..InferenceRequirements::default()
+        },
         capability_ceiling: CapabilityCeiling {
             allowed: ceiling
                 .iter()

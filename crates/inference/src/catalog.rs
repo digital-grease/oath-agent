@@ -6,20 +6,20 @@
 //!
 //! [`constraints_of`] reads what a deployment can do from its records, them.
 //!
-//! # Scope
+//! # What is recorded, and what is observed
 //!
-//! A registry, and nothing behind it. Discovery, probing, and verification,
-//! health tracking and quota accounting, arrive together with the second
-//! provider that makes them worth having. What exists now is the shape the
-//! router selects over, so that selection is a real decision with recorded
-//! candidates rather than "call the only adapter there is".
+//! Built a registry the router selects over; what it holds, each model and
+//! deployment by name with its claims, and reads capabilities from those
+//! records. A deployment's health is the host's observation of it
+//! ([`crate::health`]), not a record, and probing and verification are
+//! [`crate::probe`]'s. Quota accounting has no milestone yet.
 
 use std::sync::Arc;
 
 use oath_core::ids::{DeploymentId, ModelId};
 use oath_core::inference::{
     CapabilityClaim, CostSource, DeploymentDescriptor, ModelConstraints, ModelDescriptor,
-    PolicyTag, Pricing, ReasoningIntensity, Usage, capability,
+    PolicyTag, Pricing, ProviderKind, ReasoningIntensity, Usage, capability,
 };
 
 use crate::contract::ProviderAdapter;
@@ -49,8 +49,19 @@ pub fn constraints_of(
         strongest(deployment_claims, name).or_else(|| strongest(&model.capability_claims, name))
     };
     let flag = |name: &str| read(name).and_then(serde_json::Value::as_bool);
+    // The levels claimed, within what the deployment's adapter can carry, so
+    // that an unmappable level excludes the deployment at routing rather than
+    // failing its call. The scripted model sends nothing, and takes whatever
+    // level it is declared to.
     let reasoning = read(capability::REASONING)
         .and_then(|v| serde_json::from_value::<Vec<ReasoningIntensity>>(v.clone()).ok())
+        .map(|mut levels| {
+            if deployment.provider != ProviderKind::Scripted {
+                let mappable = crate::probe::mappable_reasoning(deployment.provider);
+                levels.retain(|level| mappable.contains(level));
+            }
+            levels
+        })
         .filter(|levels| !levels.is_empty())
         .unwrap_or_else(|| vec![ReasoningIntensity::Off]);
     ModelConstraints {
@@ -466,6 +477,42 @@ mod tests {
             [ReasoningIntensity::Off, ReasoningIntensity::High]
         );
         assert_eq!(constraints.context_limit, 32_000);
+    }
+
+    // A level the deployment's adapter cannot carry is not advertised, whatever
+    // is declared, so the router excludes the deployment for it rather than its
+    // call failing; the scripted model takes whatever it is declared to.
+    #[test]
+    fn a_declared_level_its_adapter_cannot_carry_is_not_advertised() {
+        use oath_core::inference::{CapabilityClaimSource as Source, ClaimSubject};
+        let mut entry = deployment(100);
+        let of_model = ClaimSubject::Model {
+            model_id: entry.model.id,
+        };
+        entry.model.capability_claims = vec![claim(
+            of_model,
+            capability::REASONING,
+            serde_json::json!(["MINIMAL", "LOW", "MAX"]),
+            Source::Declared,
+        )];
+        let scripted = constraints_of(&entry.model, &entry.deployment, &[]);
+        assert_eq!(scripted.supported_reasoning.len(), 3);
+        entry.deployment.provider = ProviderKind::Anthropic;
+        assert_eq!(
+            constraints_of(&entry.model, &entry.deployment, &[]).supported_reasoning,
+            [ReasoningIntensity::Low]
+        );
+        entry.model.capability_claims = vec![claim(
+            of_model,
+            capability::REASONING,
+            serde_json::json!(["MINIMAL"]),
+            Source::Declared,
+        )];
+        assert_eq!(
+            constraints_of(&entry.model, &entry.deployment, &[]).supported_reasoning,
+            [ReasoningIntensity::Off],
+            "nothing it can carry is nothing sent"
+        );
     }
 
     // Silence claims nothing, and a malformed claim is no claim.

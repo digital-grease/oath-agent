@@ -428,6 +428,11 @@ pub struct InferenceRequirements {
     pub requires_structured_output: bool,
     /// The reasoning effort the profile prefers.
     pub desired_reasoning: Option<ReasoningIntensity>,
+    /// Whether the profile prefers a model family other than the one whose
+    /// work it checks: a verifier's soft preference, scored and never a
+    /// filter, and never a source of a verdict's authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_different_model_family: bool,
 }
 
 /// A reasoning system identity, independent of where it is served.

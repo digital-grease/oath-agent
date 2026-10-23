@@ -445,13 +445,15 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         says_overflow(&message) || code.contains("context") || code == "exceed_context_size_error";
     let class = match response.status {
         400 | 413 if overflow => ErrorClass::ContextOverflow,
-        400 | 404 | 413 | 422 => ErrorClass::InvalidRequest,
         401 => ErrorClass::Authentication,
         403 => ErrorClass::Authorization,
         408 | 504 => ErrorClass::Timeout,
         429 => ErrorClass::RateLimit,
         502 | 503 => ErrorClass::Overloaded,
         500..=599 => ErrorClass::ProviderInternal,
+        // Every other 4xx is the request's, a 405 or a 415 from a server that
+        // will not take it as any other does.
+        400..=499 => ErrorClass::InvalidRequest,
         _ => ErrorClass::Unknown,
     };
     let mut normalized = ProviderError::new(

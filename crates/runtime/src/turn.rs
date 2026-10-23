@@ -572,7 +572,7 @@ impl TurnRunner<'_> {
                         session_id: handle.session_id,
                         agent_id: Some(handle.agent_id),
                         task_id: Some(progress.task.id),
-                        workload: oath_core::inference::WorkloadClass::AgentForeground,
+                        workload: self.routing_role(handle, &progress.task)?.workload,
                     },
                     Some(completed.id),
                 )?;
@@ -1361,6 +1361,16 @@ impl TurnRunner<'_> {
         // by an answer, and the failure it last met, which a chain left with
         // nowhere to go reports.
         let mut attempting: Option<(oath_inference::chain::Chain, String)> = None;
+        // Overflows met by compacting before any chain began: attempts all
+        // the same, which the chain counts when it begins.
+        let mut compacted_attempts: u32 = 0;
+        // How this agent is routed: a verifier as `VERIFICATION`, preferring
+        // a family other than its implementer's.
+        let RoutingRole {
+            workload,
+            prefers_another_family,
+            other_family,
+        } = self.routing_role(handle, &progress.task)?;
 
         'attempt: loop {
             self.pass_gate().await;
@@ -1422,8 +1432,8 @@ impl TurnRunner<'_> {
                 )?
                 .id;
 
-            // Route, compile, and — if the chosen route cannot hold the
-            // mandatory material even compacted — reconsider once for a larger
+            // Route and compile; if the chosen route cannot hold the
+            // mandatory material even compacted, reconsider once for a larger
             // route.
             let mut reconsidered = false;
             let mut unsatisfied: Option<ContextUnsatisfied> = None;
@@ -1447,10 +1457,7 @@ impl TurnRunner<'_> {
                 }
                 None => std::collections::VecDeque::from([None]),
                 Some((chain, _)) => {
-                    let minimum = self
-                        .router
-                        .registry()
-                        .minimum_quality(WorkloadClass::AgentForeground);
+                    let minimum = self.router.registry().minimum_quality(workload);
                     chain
                         .next_steps(permissions.degraded_fallback, minimum.is_some())
                         .into_iter()
@@ -1459,7 +1466,8 @@ impl TurnRunner<'_> {
                 }
             };
             let (route, compiled, adapter) = loop {
-                let mut intent = self.intent(handle, &task, &demand);
+                let mut intent = self.intent(handle, &task, &demand, workload);
+                intent.requirements.prefer_different_model_family = prefers_another_family;
                 // Past a window a compacted context did not fit, only a larger
                 // one is a candidate, and a decision says so of each it
                 // excludes.
@@ -1490,6 +1498,7 @@ impl TurnRunner<'_> {
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &excluded,
                     lease: lease.as_ref(),
+                    other_family_than: other_family.as_deref(),
                     fallback: step.and_then(|step| match compacting {
                         Some(route) if step == FallbackStep::SameRoute => Some(route),
                         _ => attempting
@@ -1585,9 +1594,11 @@ impl TurnRunner<'_> {
                 if verdict != oath_inference::routing::LeaseVerdict::Held
                     && let Some(lease_id) = route.route_lease_id
                 {
-                    self.router
-                        .health()
-                        .lease_began(lease_id, route.selected_deployment_id);
+                    self.router.health().lease_began(
+                        lease_id,
+                        route.selected_deployment_id,
+                        self.clock.now(),
+                    );
                 }
 
                 let entry = self
@@ -1875,6 +1886,11 @@ impl TurnRunner<'_> {
             });
             let Some(answered) = answered else {
                 let _ = adapter.cancel(invocation_id).await;
+                // A cancelled call says nothing of its deployment: an open
+                // circuit's trial it was is given back.
+                self.router
+                    .health()
+                    .release_trial(route.selected_deployment_id);
                 self.close_invocation(
                     handle,
                     turn_id,
@@ -1900,6 +1916,9 @@ impl TurnRunner<'_> {
             // A cancellation raised as the answer arrived wins over it: the
             // answer is not acted on, and its usage is still accounted for.
             if self.cancellation.is_cancelled() {
+                self.router
+                    .health()
+                    .release_trial(route.selected_deployment_id);
                 if let Ok(result) = &answered {
                     budget
                         .record_usage(&result.usage)
@@ -1924,12 +1943,18 @@ impl TurnRunner<'_> {
                         progress,
                     )?;
                     attempting = None;
+                    compacted_attempts = 0;
                     result
                 }
                 // A refusal returned as an error is the model's answer,
                 // recorded as a refusal item, and ends the turn `REFUSED` as
                 // one would. Never a failure, never retried.
-                Err(error) if error.class.is_refusal() => refusal_result(invocation_id, error),
+                Err(error) if error.class.is_refusal() => {
+                    self.router
+                        .health()
+                        .release_trial(route.selected_deployment_id);
+                    refusal_result(invocation_id, error)
+                }
                 Err(error) => {
                     self.observe(
                         route.selected_deployment_id,
@@ -1966,6 +1991,22 @@ impl TurnRunner<'_> {
                             );
                         }
                         if self.compacts(handle, progress) {
+                            // The overflowed invocation is an attempt, and
+                            // the chain's bound counts it.
+                            let more = match attempting.as_mut() {
+                                Some((chain, _)) => chain.count_compaction(),
+                                None => {
+                                    compacted_attempts += 1;
+                                    compacted_attempts < oath_inference::chain::MAX_ATTEMPTS
+                                }
+                            };
+                            if !more {
+                                return Err(StopReason::Failed(format!(
+                                    "the provider failed: {error}; the attempt chain made its \
+                                     {} invocations",
+                                    oath_inference::chain::MAX_ATTEMPTS
+                                )));
+                            }
                             compact_on = Some(oath_inference::routing::Fallback {
                                 step: FallbackStep::SameRoute,
                                 deployment_id: route.selected_deployment_id,
@@ -2008,7 +2049,10 @@ impl TurnRunner<'_> {
                         }),
                     };
                     let (chain, last) = attempting.get_or_insert_with(|| {
-                        (oath_inference::chain::Chain::new(), String::new())
+                        (
+                            oath_inference::chain::Chain::after_compactions(compacted_attempts),
+                            String::new(),
+                        )
                     });
                     *last = format!("{error} ({:?})", error.class);
                     match chain.after(failed, error.class, error.retry_after_ms, self.retry_timing)
@@ -3423,19 +3467,14 @@ impl TurnRunner<'_> {
         observed: Observed,
         progress: &mut TurnProgress,
     ) -> RuntimeResult<()> {
-        if let Some(changed) = self
-            .router
+        // Committed as it is made, so that sessions observing one
+        // deployment at once record its changes in order.
+        let now = self.clock.now();
+        self.router
             .health()
-            .record(deployment, observed, self.clock.now())
-        {
-            crate::models::record_health(
-                self.writer,
-                self.clock.now(),
-                &changed,
-                Some(progress.last_event),
-            )?;
-        }
-        Ok(())
+            .record_then(deployment, observed, now, |changed| {
+                crate::models::record_health(self.writer, now, changed, Some(progress.last_event))
+            })
     }
 
     /// What routing could not find, naming each deployment by its configured
@@ -3871,15 +3910,73 @@ impl TurnRunner<'_> {
         }
     }
 
+    /// How `handle`'s agent is routed for `task`: as `VERIFICATION` for a
+    /// verifier, `AGENT_FOREGROUND` for any other agent; and for a verifier
+    /// whose profile prefers it, the model family of the implementer whose
+    /// change set it checks, read from the model of the implementer's latest
+    /// lease, which every decision it made was made under. None where the
+    /// records name no such model: the preference is soft, and finding nothing
+    /// to prefer away from is not a failure.
+    fn routing_role(&self, handle: &SessionHandle, task: &Task) -> RuntimeResult<RoutingRole> {
+        use oath_core::agent::EpistemicRole;
+        use oath_store::repository::{agent as agent_repo, catalog, changeset as changeset_repo};
+        let reader = self.writer.database().reader()?;
+        let Some(profile) = agent_repo::get_agent(&reader, handle.agent_id)?
+            .map(|agent| agent_repo::get_profile(&reader, agent.profile_id))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(RoutingRole::FOREGROUND);
+        };
+        if profile.epistemic_role != EpistemicRole::Verifier {
+            return Ok(RoutingRole::FOREGROUND);
+        }
+        let verifying = RoutingRole {
+            workload: WorkloadClass::Verification,
+            prefers_another_family: profile.inference_requirements.prefer_different_model_family,
+            other_family: None,
+        };
+        if !verifying.prefers_another_family {
+            return Ok(verifying);
+        }
+        let Some(changeset) = task
+            .context_spec
+            .changesets()
+            .next()
+            .map(|id| changeset_repo::get(&reader, id))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(verifying);
+        };
+        let implementer = agent_repo::list_for_session(&reader, handle.session_id)?
+            .into_iter()
+            .find(|agent| agent.workspace_id == Some(changeset.source_workspace_id));
+        let family = match implementer {
+            Some(implementer) => catalog::leases_of_agent(&reader, implementer.id)?
+                .last()
+                .map(|lease| catalog::get_model(&reader, lease.model_id))
+                .transpose()?
+                .flatten()
+                .map(|model| model.family),
+            None => None,
+        };
+        Ok(RoutingRole {
+            other_family: family,
+            ..verifying
+        })
+    }
+
     fn intent(
         &self,
         handle: &SessionHandle,
         task: &Task,
         demand: &oath_core::context::ContextDemand,
+        workload: WorkloadClass,
     ) -> InferenceIntent {
         InferenceIntent {
             id: self.writer.ids().next(),
-            workload_class: WorkloadClass::AgentForeground,
+            workload_class: workload,
             session_id: handle.session_id,
             agent_id: Some(handle.agent_id),
             task_id: Some(task.id),
@@ -3896,6 +3993,9 @@ impl TurnRunner<'_> {
                 // requested and the router asks for the least the deployment
                 // offers.
                 desired_reasoning: None,
+                // The profile's, set by the caller with the family it prefers
+                // away.
+                prefer_different_model_family: false,
             },
             desired_reasoning: None,
             created_at: self.clock.now(),
@@ -4775,6 +4875,26 @@ fn digest_of(text: &str) -> String {
         text.chars().count(),
         &text[..end]
     )
+}
+
+/// How an agent's turn is routed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutingRole {
+    /// Its workload class.
+    workload: WorkloadClass,
+    /// Whether its profile prefers a family other than its implementer's.
+    prefers_another_family: bool,
+    /// That implementer's model family, where the records name one.
+    other_family: Option<String>,
+}
+
+impl RoutingRole {
+    /// Any agent but a verifier.
+    const FOREGROUND: Self = Self {
+        workload: WorkloadClass::AgentForeground,
+        prefers_another_family: false,
+        other_family: None,
+    };
 }
 
 #[cfg(test)]

@@ -484,6 +484,12 @@ async fn each_servers_failures_are_normalized() {
             ErrorClass::InvalidRequest,
             None,
         ),
+        // Any other 4xx is the request's, never `UNKNOWN`.
+        (
+            failing(405, json!({ "detail": "Method Not Allowed" })),
+            ErrorClass::InvalidRequest,
+            None,
+        ),
         (
             failing(401, json!({ "error": { "message": "bad token" } })),
             ErrorClass::Authentication,

@@ -1286,6 +1286,48 @@ async fn a_refusal_returned_as_an_error_ends_the_turn_refused_and_asks_no_one_el
     assert!(lab.health().is_empty(), "a refusal says nothing of health");
 }
 
+// The multi-provider routing acceptance, against loopback servers: a refusal
+// the Messages API answers with, as an item of a completed answer, ends the
+// turn refused, and the Responses deployment beside it, there to be shopped to,
+// is never asked. The error form is above: no live provider sends one this
+// harness can provoke, so the scripted model raises it.
+#[tokio::test]
+async fn a_providers_refusal_ends_the_turn_and_shops_nowhere() {
+    let lab = Lab::new();
+    let (messages, first) = loopback_server(
+        "/v1/messages",
+        vec![(
+            200,
+            json!({
+                "id": "msg_refused",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "stop_reason": "refusal",
+                "usage": { "input_tokens": 10, "output_tokens": 1 }
+            }),
+        )],
+    )
+    .await;
+    let (responses, second) =
+        loopback_server("/v1/responses", vec![(200, responses_answer("shopped"))]).await;
+    two_providers(&lab, &messages, &responses);
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::Refused,
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(first.lock().unwrap().len(), 1);
+    assert!(
+        second.lock().unwrap().is_empty(),
+        "no route was shopped for"
+    );
+    assert_eq!(lab.invocations().len(), 1, "no second attempt");
+}
+
 // A rejected credential is never tried again; the chain moves on at once, and
 // later decisions exclude it as `CREDENTIAL_FAILED`.
 #[tokio::test]
@@ -1776,6 +1818,68 @@ async fn an_overflow_is_met_by_a_forced_checkpoint_on_its_route_not_by_another()
         "{:?} then {:?}",
         transcript(overflowed),
         transcript(compacted)
+    );
+}
+
+// The multi-provider routing acceptance, against loopback servers has every
+// criterion run, and found missing by the sweep: a Messages API overflow, as
+// the provider words it, is met by a checkpoint forced on that route, which
+// answers; the Responses deployment, there to be switched to, is never asked.
+#[tokio::test]
+async fn a_providers_overflow_compacts_on_its_route_before_any_switch() {
+    let lab = Lab::new();
+    let mut replies: Vec<(u16, serde_json::Value)> = (1..=4)
+        .map(|n| (200, messages_answer(&format!("noted {n}"))))
+        .collect();
+    replies.push((
+        400,
+        json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 250000 tokens > 200000 maximum"
+            }
+        }),
+    ));
+    replies.push((200, messages_answer("after compaction")));
+    let (messages, first) = loopback_server("/v1/messages", replies).await;
+    let (responses, second) = loopback_server(
+        "/v1/responses",
+        vec![(200, responses_answer("from the second"))],
+    )
+    .await;
+    two_providers(&lab, &messages, &responses);
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    for n in 1..=4 {
+        rt.prompt(session, &format!("point {n}"), Cancellation::new())
+            .await
+            .unwrap();
+    }
+    let outcome = rt
+        .prompt(session, "and now?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("after compaction"),
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(lab.count("context.checkpoint.created"), 1, "forced");
+    assert_eq!(first.lock().unwrap().len(), 6, "every call was the first's");
+    assert!(
+        second.lock().unwrap().is_empty(),
+        "the second is never asked"
+    );
+    let overflowed = lab
+        .invocations()
+        .into_iter()
+        .find(|i| i.error_class == Some(oath_inference::error::ErrorClass::ContextOverflow.into()))
+        .expect("the overflow is recorded on its invocation");
+    assert_eq!(
+        overflowed.status,
+        oath_core::inference::InvocationStatus::Failed
     );
 }
 

@@ -340,6 +340,7 @@ impl ModelCurator {
                     requires_tools: false,
                     requires_structured_output: false,
                     desired_reasoning: None,
+                    prefer_different_model_family: false,
                 },
                 desired_reasoning: None,
                 created_at: now,
@@ -444,9 +445,11 @@ impl ModelCurator {
                 .pop()
                 .map(|committed| committed.id);
             if begins && let Some(lease_id) = route.route_lease_id {
-                self.router
-                    .health()
-                    .lease_began(lease_id, route.selected_deployment_id);
+                self.router.health().lease_began(
+                    lease_id,
+                    route.selected_deployment_id,
+                    self.clock.now(),
+                );
             }
             let entry = self
                 .router
@@ -603,24 +606,33 @@ impl ModelCurator {
             )
             .map_err(failed)?;
             // Its calls are the deployment's as an agent's are, and teach the
-            // host the same of its health; a refusal teaches it nothing.
+            // host the same of its health; a refusal teaches it nothing, and
+            // nor does a timeout spent waiting for a slot, since the deployment
+            // was never called.
             let observed = match &answered {
                 Ok(_) => Some(Observed::Answered { latency }),
                 Err(error) if error.class.is_refusal() => None,
+                Err(_) if began.is_none() => None,
                 Err(error) => Some(Observed::Failed {
                     class: error.class,
                     retry_after_ms: error.retry_after_ms,
                 }),
             };
-            if let Some(observed) = observed
-                && let Some(changed) = self.router.health().record(
-                    route.selected_deployment_id,
-                    observed,
-                    self.clock.now(),
-                )
-            {
-                crate::models::record_health(&self.writer, self.clock.now(), &changed, last)
-                    .map_err(failed)?;
+            match observed {
+                Some(observed) => {
+                    let now = self.clock.now();
+                    self.router
+                        .health()
+                        .record_then(route.selected_deployment_id, observed, now, |changed| {
+                            crate::models::record_health(&self.writer, now, changed, last)
+                        })
+                        .map_err(failed)?;
+                }
+                // An open circuit's trial it was is given back.
+                None => self
+                    .router
+                    .health()
+                    .release_trial(route.selected_deployment_id),
             }
             let error = match answered {
                 Ok(result) => {

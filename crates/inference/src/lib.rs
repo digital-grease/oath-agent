@@ -47,10 +47,11 @@
 //! declares, read and checked, with what each declares it can do as its claims.
 //! Recording them and building their adapters is the runtime's.
 //!
-//! Probing, health tracking, quota, stickiness, and the fallback chain
-//! likewise arrive, and with them [`openai`], the second live adapter, speaking
-//! OpenAI's Responses API, and [`compatible`], the third, for any server
-//! speaking the Chat Completions wire format and assuming nothing from its name.
+//! Probing, health tracking, stickiness, and the fallback chain likewise
+//! arrive; quota waits, with credential pools. With them come [`openai`], the
+//! second live adapter, speaking OpenAI's Responses API, and [`compatible`], the
+//! third, for any server speaking the Chat Completions wire format and assuming
+//! nothing from its name.
 //!
 //! # The contract suite
 //!
