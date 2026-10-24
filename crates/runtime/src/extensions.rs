@@ -910,6 +910,8 @@ impl ExtensionHost {
                 call.arguments,
             )
             .await?;
+        // The service answered, and its answer is not yet recorded.
+        oath_core::failpoint!("mcp.response_received");
         let now = self.clock.now();
         let selected_at =
             extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?

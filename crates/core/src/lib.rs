@@ -28,7 +28,10 @@
 //! scope questions, episodes and embedding spaces. Added a delegated task's
 //! contract ([`task::ContextSpec`], [`task::WorkspaceSpec`],
 //! [`task::RequestedCapability`]), stored budgets, a child's [`agent::AgentResult`]
-//! and its findings, and the working-memory item.
+//! and its findings, and the working-memory item. Added
+//! [`operation::settle_at_start`] and the grant sweep's rule beside the records
+//! they judge, and [`mod@failpoint`], the named points the fault injection matrix
+//! kills the host at, compiled in only under the `fault-injection` feature.
 
 #![forbid(unsafe_code)]
 
@@ -42,6 +45,7 @@ pub mod context;
 pub mod error;
 pub mod event;
 pub mod extension;
+pub mod failpoint;
 pub mod ids;
 pub mod inference;
 pub mod kernel;

@@ -463,8 +463,12 @@ impl ArtifactStore for LocalCasArtifactStore {
             file.sync_all()
                 .map_err(|e| StoreError::io(temp.display(), e))?;
             drop(file);
+            // Written whole to its temporary, and not yet in place.
+            oath_core::failpoint!("artifact.temporary_written");
 
             std::fs::rename(&temp, &target).map_err(|e| StoreError::io(target.display(), e))?;
+            // In place, and its catalog row not yet committed.
+            oath_core::failpoint!("artifact.blob_stored");
         }
 
         let artifact = Artifact {

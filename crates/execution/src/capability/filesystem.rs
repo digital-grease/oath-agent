@@ -932,6 +932,8 @@ impl FilesystemCapability for LocalFilesystem {
             path: destination.clone(),
             source: e,
         })?;
+        // Written, and the outcome not yet recorded.
+        oath_core::failpoint!("patch.written");
         if target != resolved && exists {
             std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
                 path: request.path.clone(),

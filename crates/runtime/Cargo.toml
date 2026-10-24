@@ -11,6 +11,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Named failpoints for the fault injection matrix, for tests only
+# (item 19).
+fault-injection = ["oath-core/fault-injection", "oath-store/fault-injection", "oath-execution/fault-injection"]
+
 [dependencies]
 blake3 = { workspace = true }
 oath-core = { workspace = true }

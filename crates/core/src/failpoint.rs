@@ -1,0 +1,314 @@
+//! Named failpoints, for the fault injection matrix
+//! (items 7 and 19).
+//!
+//! A failpoint is a name at a point in the host's code. A test starts the
+//! real `oath` binary, built with the `fault-injection` feature, with
+//! `OATH_FAILPOINT` naming one point, and the process acts there:
+//!
+//! ```text
+//! OATH_FAILPOINT=<name>[#<hit>][=<action>]
+//! ```
+//!
+//! - `<hit>` is which time the point is reached that acts, from 1, the
+//!   first by default; an error acts from that hit on, as a full disk keeps
+//!   refusing every write once it is full;
+//! - `<action>` is `abort`, the default: the process ends at once, with no
+//!   destructor, flush or rollback, leaving its state as `kill -9` would;
+//!   or, at a point that can return one, an error: `error`, `full` (a full
+//!   disk) or `readonly` (a read-only file system).
+//!
+//! A point is written with [`failpoint!`](crate::failpoint!), which expands to nothing unless
+//! the crate using it is built with its own `fault-injection` feature, each
+//! of which enables this crate's. A release build has neither the points
+//! nor the variable. Before it aborts, a point says on standard error that it was reached, so
+//! that a test can tell a row that passed from a point that was never reached.
+
+/// Every point the host has, with where it is: the matrix drives each
+/// (`apps/cli/tests/fault_matrix.rs`, which checks this list against the
+/// code and against its own rows).
+pub const POINTS: &[(&str, &str)] = &[
+    (
+        "turn.tool_requested",
+        "a model's call recorded, nothing of it run",
+    ),
+    (
+        "turn.operation_authorized",
+        "a call authorized, `operation.started` not committed",
+    ),
+    (
+        "turn.operation_started",
+        "a call started, not marked dispatched",
+    ),
+    (
+        "turn.operation_dispatched",
+        "a call marked dispatched, its effect not sent",
+    ),
+    (
+        "inference.calling",
+        "a model invocation recorded started, no answer",
+    ),
+    (
+        "mcp.response_received",
+        "an MCP service answered, its answer not recorded",
+    ),
+    (
+        "patch.written",
+        "a patch's file written, its outcome not recorded",
+    ),
+    (
+        "publish.journal_opened",
+        "a publish's journal open, no file written",
+    ),
+    (
+        "publish.file_written",
+        "a publish's file written, its journal open",
+    ),
+    (
+        "agents.admitting",
+        "a child's view made, its admission not committed",
+    ),
+    ("messages.sending", "a message not yet committed"),
+    (
+        "messages.sent",
+        "a message committed, its call's outcome not recorded",
+    ),
+    (
+        "memory.curated",
+        "a curation committed, the records it implies not written",
+    ),
+    (
+        "artifact.temporary_written",
+        "an artifact's temporary written, not renamed",
+    ),
+    (
+        "artifact.blob_stored",
+        "an artifact's blob in place, its catalog row not committed",
+    ),
+    (
+        "store.commit",
+        "every commit, before it commits: an abort, or a store error",
+    ),
+];
+
+/// What a point does when it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// End the process at once.
+    Abort,
+    /// Return an error, at a point that can.
+    Fail(Injected),
+}
+
+/// The error a point returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Injected {
+    /// An error with no more said.
+    Error,
+    /// The disk is full.
+    Full,
+    /// The file system is read-only.
+    ReadOnly,
+}
+
+impl Injected {
+    /// As an I/O error, of the kind the operating system would give.
+    #[must_use]
+    pub fn io_error(self, point: &str) -> std::io::Error {
+        let kind = match self {
+            Self::Error => std::io::ErrorKind::Other,
+            Self::Full => std::io::ErrorKind::StorageFull,
+            Self::ReadOnly => std::io::ErrorKind::ReadOnlyFilesystem,
+        };
+        std::io::Error::new(kind, format!("injected at failpoint {point}"))
+    }
+}
+
+/// One point set for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// The point's name.
+    pub name: String,
+    /// Which time it is reached that acts, from 1.
+    pub hit: u64,
+    /// What it does.
+    pub action: Action,
+}
+
+/// Read `OATH_FAILPOINT`'s value. `None` for a value that names no point
+/// or says something this build does not understand, which sets nothing.
+#[must_use]
+pub fn parse(value: &str) -> Option<Setting> {
+    let (point, action) = match value.split_once('=') {
+        Some((point, action)) => (point, action),
+        None => (value, "abort"),
+    };
+    let (name, hit) = match point.split_once('#') {
+        Some((name, hit)) => (name, hit.parse::<u64>().ok().filter(|hit| *hit > 0)?),
+        None => (point, 1),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let action = match action {
+        "abort" => Action::Abort,
+        "error" => Action::Fail(Injected::Error),
+        "full" => Action::Fail(Injected::Full),
+        "readonly" => Action::Fail(Injected::ReadOnly),
+        _ => return None,
+    };
+    Some(Setting {
+        name: name.to_owned(),
+        hit,
+        action,
+    })
+}
+
+// A point says it was reached on standard error, written and unbuffered
+// before the process ends: a log line could still be in a buffer when it
+// aborts, and the test reads this line to know the row ran.
+#[cfg(feature = "fault-injection")]
+#[allow(clippy::print_stderr)]
+mod armed {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Action, Injected, Setting, parse};
+
+    static SETTING: OnceLock<Option<Setting>> = OnceLock::new();
+    static HITS: AtomicU64 = AtomicU64::new(0);
+
+    fn setting() -> Option<&'static Setting> {
+        SETTING
+            .get_or_init(|| {
+                std::env::var("OATH_FAILPOINT")
+                    .ok()
+                    .and_then(|value| parse(&value))
+            })
+            .as_ref()
+    }
+
+    /// Reach `name`: act if it is the point set and this is the hit that
+    /// acts. An abort does not return; an error is returned for the point
+    /// to give.
+    #[must_use]
+    pub fn fire(name: &'static str) -> Option<Injected> {
+        let setting = setting()?;
+        if setting.name != name {
+            return None;
+        }
+        let hit = HITS.fetch_add(1, Ordering::SeqCst) + 1;
+        let acts = match setting.action {
+            Action::Abort => hit == setting.hit,
+            Action::Fail(_) => hit >= setting.hit,
+        };
+        if !acts {
+            return None;
+        }
+        match setting.action {
+            Action::Abort => abort_now(name),
+            Action::Fail(injected) => {
+                if hit == setting.hit {
+                    eprintln!("oath: failpoint {name} reached; failing");
+                }
+                Some(injected)
+            }
+        }
+    }
+
+    /// Reach `name` at a point that can only abort: any action set there
+    /// aborts.
+    pub fn abort_at(name: &'static str) {
+        if fire(name).is_some() {
+            abort_now(name);
+        }
+    }
+
+    fn abort_now(name: &str) -> ! {
+        eprintln!("oath: failpoint {name} reached; aborting");
+        std::process::abort()
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub use armed::{abort_at, fire};
+
+/// A named failpoint (see the module documentation).
+///
+/// `failpoint!("name")` ends the process there when the point is set.
+/// `failpoint!("name", |injected| error)` also returns
+/// `Err(error)` from the enclosing function when the point is set to fail.
+/// Both expand to nothing unless the crate that writes them is built with
+/// its `fault-injection` feature.
+#[macro_export]
+macro_rules! failpoint {
+    ($name:literal) => {
+        #[cfg(feature = "fault-injection")]
+        {
+            $crate::failpoint::abort_at($name);
+        }
+    };
+    ($name:literal, $error:expr) => {
+        #[cfg(feature = "fault-injection")]
+        {
+            if let ::core::option::Option::Some(injected) = $crate::failpoint::fire($name) {
+                return ::core::result::Result::Err(($error)(injected));
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_names_its_point_its_hit_and_its_action() {
+        assert_eq!(
+            parse("turn.operation_started"),
+            Some(Setting {
+                name: "turn.operation_started".into(),
+                hit: 1,
+                action: Action::Abort,
+            })
+        );
+        assert_eq!(
+            parse("publish.file_written#2"),
+            Some(Setting {
+                name: "publish.file_written".into(),
+                hit: 2,
+                action: Action::Abort,
+            })
+        );
+        assert_eq!(
+            parse("store.commit#3=full"),
+            Some(Setting {
+                name: "store.commit".into(),
+                hit: 3,
+                action: Action::Fail(Injected::Full),
+            })
+        );
+        assert_eq!(
+            parse("store.commit=readonly").map(|s| s.action),
+            Some(Action::Fail(Injected::ReadOnly))
+        );
+    }
+
+    #[test]
+    fn a_setting_this_build_does_not_understand_sets_nothing() {
+        for value in ["", "#2", "x#0", "x#two", "x=explode"] {
+            assert_eq!(parse(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_injected_error_is_the_kind_the_system_would_give() {
+        assert_eq!(
+            Injected::Full.io_error("p").kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert_eq!(
+            Injected::ReadOnly.io_error("p").kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem
+        );
+    }
+}

@@ -76,11 +76,19 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The failpoints and the matrix that drives them exist only under a
+      # feature no other build enables.
+      - name: Lint with failpoints
+        run: cargo clippy -p oath-cli --all-targets --features fault-injection -- -D warnings
+
       - name: Build
         run: cargo build --workspace --all-targets
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Fault injection matrix
+        run: cargo test -p oath-cli --features fault-injection --test fault_matrix
 
       # Repository layout: generated artifacts are deterministic and CI checks
       # that the checked-in copies match.

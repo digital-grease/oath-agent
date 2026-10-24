@@ -2556,6 +2556,21 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
     Ok(build_host(cli, run)?.0)
 }
 
+/// Identifiers from `OATH_ID_SEED=<seed>:<start>`, in a build for the fault
+/// injection matrix only: the seeded source, its counter starting at `<start>`,
+/// so that a test can name in a model's script the task and change set a run
+/// will make, and each process of one scenario, given a later start, mints
+/// identities unique to it and ordered after the last's.
+#[cfg(feature = "fault-injection")]
+fn seeded_ids() -> Option<Arc<dyn oath_core::ids::IdSource>> {
+    let value = std::env::var("OATH_ID_SEED").ok()?;
+    let (seed, start) = value.split_once(':')?;
+    Some(Arc::new(oath_core::ids::SeededIds::starting_at(
+        seed.parse().ok()?,
+        start.parse().ok()?,
+    )))
+}
+
 /// [`build_runtime`], with what the host's recovery at start did.
 fn build_host(
     cli: &Cli,
@@ -2572,15 +2587,20 @@ fn build_host(
     // subscriber to miss frames rather than block the runtime, and durable
     // replay is how it catches up. The CLI has no subscriber at all, so the
     // number bounds a buffer nobody reads; it matters.
-    let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
-    let artifacts = Arc::new(
-        LocalCasArtifactStore::open(
-            paths::artifact_root(&data_dir),
-            Arc::clone(&db),
-            clock.clone(),
-        )
-        .map_err(CliError::Store)?,
-    );
+    let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 64);
+    let artifacts = LocalCasArtifactStore::open(
+        paths::artifact_root(&data_dir),
+        Arc::clone(&db),
+        clock.clone(),
+    )
+    .map_err(CliError::Store)?;
+    #[cfg(feature = "fault-injection")]
+    let (writer, artifacts) = match seeded_ids() {
+        Some(ids) => (writer.with_ids(Arc::clone(&ids)), artifacts.with_ids(ids)),
+        None => (writer, artifacts),
+    };
+    let writer = Arc::new(writer);
+    let artifacts = Arc::new(artifacts);
 
     // A command that invokes no model is still a host, and records what
     // models.toml declares; with nothing declared, an unplanned model call

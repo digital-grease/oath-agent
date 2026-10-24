@@ -1,0 +1,1809 @@
+//! The fault injection matrix.
+//!
+//! Each row starts the real `oath`, built with its failpoints, with
+//! `OATH_FAILPOINT` naming one; the process ends there as `kill -9` would
+//! leave it, or meets an injected store error, and a new host over the same
+//! data directory must reach the outcome the row declares. Every row checks
+//! first that its point was reached, so that none passes because nothing
+//! happened.
+//!
+//! Identifiers are seeded per process (`OATH_ID_SEED`), so a script can name
+//! the task or change set a run will make: a scenario that needs one is run
+//! once to learn it, and again with the failpoint.
+
+use std::cell::Cell;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use oath_core::event::{DomainEvent, EventEnvelope};
+use oath_core::ids::{OperationId, SessionId, TurnId};
+use oath_core::inference::InvocationStatus;
+use oath_core::operation::{Operation, OperationStatus};
+use oath_core::session::{LoopOutcome, Turn, TurnStatus};
+use oath_store::repository::{
+    inference as inference_repo, operation as operation_repo, session as session_repo,
+};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
+use serde_json::{Value, json};
+
+/// What a turn's command grants when it names nothing, which `--allow`
+/// replaces.
+const DEFAULT_GRANTS: &[&str] = &[
+    "filesystem.read",
+    "filesystem.create",
+    "filesystem.write",
+    "filesystem.delete",
+    "filesystem.rename",
+    "process.exec",
+    "process.spawn_background",
+    "process.signal",
+    "artifact.read",
+    "memory.read",
+    "memory.propose",
+    "memory.note",
+    "history.read",
+    "agents.spawn",
+    "agents.cancel",
+    "agents.message",
+];
+
+/// The seed every process of a scenario mints identifiers from.
+const SEED: u64 = 12;
+
+/// How many identifiers a process may mint before the next one's begin.
+const PER_PROCESS: u64 = 1_000_000;
+
+/// A data directory, a project, and the processes run over them in order.
+struct Lab {
+    dir: tempfile::TempDir,
+    processes: Cell<u64>,
+    scripts: Cell<u64>,
+    /// Capabilities a turn's command grants beside the defaults.
+    allow: std::cell::RefCell<Vec<&'static str>>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["repo/src", "config/oath", "run"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("repo/src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+        )
+        .unwrap();
+        Self {
+            dir,
+            processes: Cell::new(0),
+            scripts: Cell::new(0),
+            allow: std::cell::RefCell::default(),
+        }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    /// Run `oath` with `failpoint` set, as the next process of the scenario.
+    fn oath(&self, arguments: &[&str], failpoint: Option<&str>) -> Output {
+        let process = self.processes.get();
+        self.processes.set(process + 1);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        command
+            .arg("--data-dir")
+            .arg(self.data())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("OATH_ID_SEED", format!("{SEED}:{}", process * PER_PROCESS))
+            .env("TRACKER_TOKEN", "token-for-the-fixture")
+            .env_remove("OATH_FAILPOINT")
+            .stdin(std::process::Stdio::null())
+            .args(arguments);
+        if let Some(failpoint) = failpoint {
+            command.env("OATH_FAILPOINT", failpoint);
+        }
+        command.output().expect("run oath")
+    }
+
+    fn succeed(&self, arguments: &[&str]) -> String {
+        let output = self.oath(arguments, None);
+        assert!(
+            output.status.success(),
+            "{arguments:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Run `oath` and check that it ended at `failpoint`, as a killed
+    /// process does.
+    fn crash(&self, failpoint: &str, arguments: &[&str]) -> Output {
+        let output = self.oath(arguments, Some(failpoint));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let name = failpoint.split(['#', '=']).next().unwrap();
+        assert!(
+            stderr.contains(&format!("failpoint {name} reached; aborting")),
+            "the point was never reached:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            output.status.signal(),
+            Some(6),
+            "it ended by its abort: {:?}",
+            output.status
+        );
+        output
+    }
+
+    fn script(&self, turns: &[Value]) -> String {
+        let n = self.scripts.get();
+        self.scripts.set(n + 1);
+        let path = self.dir.path().join(format!("script-{n}.json"));
+        std::fs::write(&path, json!({ "turns": turns }).to_string()).unwrap();
+        path.display().to_string()
+    }
+
+    fn session(&self) -> SessionId {
+        let repo = self.repo().display().to_string();
+        self.succeed(&[
+            "session",
+            "new",
+            "--objective",
+            "make add() add",
+            "--workspace",
+            &repo,
+        ])
+        .trim()
+        .parse()
+        .unwrap()
+    }
+
+    /// The arguments of a turn's command over `turns`.
+    fn turn_arguments(&self, verb: &str, session: SessionId, turns: &[Value]) -> Vec<String> {
+        let mut arguments = vec!["session".to_owned(), verb.to_owned(), session.to_string()];
+        if verb == "prompt" {
+            arguments.push("go on".to_owned());
+        }
+        arguments.extend([
+            "--workspace".to_owned(),
+            self.repo().display().to_string(),
+            "--model-script".to_owned(),
+            self.script(turns),
+        ]);
+        let allow = self.allow.borrow();
+        if !allow.is_empty() {
+            arguments.push("--allow".to_owned());
+            arguments.push(
+                DEFAULT_GRANTS
+                    .iter()
+                    .chain(allow.iter())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        arguments
+    }
+
+    fn prompt(&self, session: SessionId, turns: &[Value], failpoint: Option<&str>) -> Output {
+        let arguments = self.turn_arguments("prompt", session, turns);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        match failpoint {
+            Some(failpoint) => self.crash(failpoint, &arguments),
+            None => self.oath(&arguments, None),
+        }
+    }
+
+    /// Resume `session` over `turns`, ending at `failpoint`.
+    fn resume_crashing(&self, session: SessionId, turns: &[Value], failpoint: &str) -> Output {
+        let arguments = self.turn_arguments("resume", session, turns);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        self.crash(failpoint, &arguments)
+    }
+
+    /// Answer every question waiting, yes this once, as the person would.
+    fn allow_once(&self) {
+        let pending =
+            oath_store::repository::approval::list_pending(&self.db().reader().unwrap()).unwrap();
+        assert!(!pending.is_empty(), "a question waits");
+        for question in pending {
+            self.succeed(&["approval", "resolve", &question.id.to_string(), "once"]);
+        }
+    }
+
+    fn resume(&self, session: SessionId, turns: &[Value]) -> String {
+        let arguments = self.turn_arguments("resume", session, turns);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        self.succeed(&arguments)
+    }
+
+    fn db(&self) -> Arc<Database> {
+        Arc::new(Database::open(DatabaseConfig::new(self.data().join("state.db"))).unwrap())
+    }
+
+    fn events(&self) -> Vec<EventEnvelope> {
+        SqliteEventStore::new(
+            self.db(),
+            Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+        )
+        .read(&EventQuery::default())
+        .unwrap()
+    }
+
+    /// The operations `tool`'s calls made, in the order they were asked for.
+    fn operations(&self, tool: &str) -> Vec<Operation> {
+        let reader = self.db().reader().unwrap();
+        self.events()
+            .iter()
+            .filter_map(|event| match &event.payload {
+                DomainEvent::ToolCallRequested(requested) if requested.tool_name == tool => {
+                    Some(requested.operation_id)
+                }
+                _ => None,
+            })
+            .map(|id: OperationId| operation_repo::get(&reader, id).unwrap().unwrap())
+            .collect()
+    }
+
+    fn operation(&self, tool: &str) -> Operation {
+        let mut all = self.operations(tool);
+        assert_eq!(all.len(), 1, "{tool}: {all:?}");
+        all.remove(0)
+    }
+
+    fn turns(&self, session: SessionId) -> Vec<Turn> {
+        session_repo::list_turns(&self.db().reader().unwrap(), session).unwrap()
+    }
+
+    fn outcome(&self, turn: TurnId) -> LoopOutcome {
+        self.events()
+            .iter()
+            .find_map(|event| match &event.payload {
+                DomainEvent::TurnCompleted(done) if done.turn_id == turn => Some(done.outcome),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("turn {turn} never ended"))
+    }
+
+    /// A host's start over the data directory, which recovers, and nothing
+    /// else.
+    fn start_a_host(&self) {
+        self.succeed(&["doctor", "--repair"]);
+    }
+
+    fn doctor(&self) -> Value {
+        let output = self.oath(&["doctor", "--json"], None);
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "doctor printed no report: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+}
+
+fn findings(report: &Value, kind: &str) -> Vec<Value> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+// ── The HTTP fixture ───────────────────────────────────────────
+
+/// A fake issue tracker, reached as an MCP server over streamable HTTP, that
+/// counts the tool calls it receives: what lets a row say an effect was
+/// never repeated. A test service only, on loopback, in a thread of the
+/// test's own, so a killed host cannot take it down.
+struct Tracker {
+    port: u16,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Tracker {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || serve_one(stream, &counted));
+            }
+        });
+        Self { port, calls }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Declare it to `lab`'s host as the integration `tracker`, whose
+    /// `close_issue` writes.
+    fn declare(&self, lab: &Lab) {
+        let config = lab.dir.path().join("config/oath");
+        std::fs::create_dir_all(config.join("integrations")).unwrap();
+        std::fs::write(
+            config.join("integrations/tracker.toml"),
+            format!(
+                "schema_version = 1\ntransport = \"http\"\nurl = \"http://127.0.0.1:{}/mcp\"\n\
+                 credential = \"tracker\"\nread = [\"get_issue\"]\n",
+                self.port
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("credentials.toml"),
+            "schema_version = 1\n[credentials.tracker]\nintegration = \"tracker\"\n\
+             environment = \"TRACKER_TOKEN\"\n",
+        )
+        .unwrap();
+        lab.allow.borrow_mut().push("integration.catalog.read");
+    }
+}
+
+fn serve_one(mut stream: std::net::TcpStream, calls: &std::sync::atomic::AtomicUsize) {
+    use std::io::{Read as _, Write as _};
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut read = 0;
+    let body = loop {
+        let Ok(n) = stream.read(&mut buffer[read..]) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        read += n;
+        let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+        if let Some(split) = text.find("\r\n\r\n") {
+            let length: usize = text[..split]
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if read >= split + 4 + length {
+                break text[split + 4..split + 4 + length].to_owned();
+            }
+        }
+    };
+    let message: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let answer = |result: Value| json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
+    let reply = match message["method"].as_str().unwrap_or("") {
+        "initialize" => Some(answer(json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "tracker", "version": "1" },
+        }))),
+        "tools/list" => Some(answer(json!({ "tools": [
+            { "name": "get_issue", "description": "Read an issue by id.",
+              "inputSchema": { "type": "object", "required": ["id"],
+                               "properties": { "id": { "type": "integer" } } } },
+            { "name": "close_issue", "description": "Close an issue by id.",
+              "inputSchema": { "type": "object", "required": ["id"],
+                               "properties": { "id": { "type": "integer" } } } },
+        ] }))),
+        "tools/call" => {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = &message["params"]["arguments"]["id"];
+            Some(answer(json!({ "content": [
+                { "type": "text", "text": format!("issue {id} is closed") } ] })))
+        }
+        _ => None,
+    };
+    let (status, body) = match reply {
+        Some(reply) => ("200 OK", reply.to_string()),
+        None => ("202 Accepted", String::new()),
+    };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: s-1\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+// ── Scripts ─────────────────────────────────────────────────────────────────
+
+fn call(name: &str, arguments: Value) -> Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
+                    "arguments": arguments.to_string() }]
+    })
+}
+
+fn answer(text: &str) -> Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": text }]
+    })
+}
+
+/// A command that leaves a mark in the project, so a row can tell whether it
+/// ran.
+fn touch_sent() -> Value {
+    call(
+        "exec",
+        json!({ "argv": ["/bin/sh", "-c", "echo ran > sent"], "timeout_ms": 10_000 }),
+    )
+}
+
+/// A command whose output is kept as an artifact.
+fn print_lines() -> Value {
+    call(
+        "exec",
+        json!({ "argv": ["/bin/sh", "-c", "seq 1 2000"], "timeout_ms": 10_000 }),
+    )
+}
+
+fn fix_line_two() -> Value {
+    call(
+        "patch",
+        json!({ "path": "src/lib.rs",
+                "operations": [{ "op": "REPLACE_RANGE", "first_line": 2, "last_line": 2,
+                                 "content": "    a + b" }] }),
+    )
+}
+
+fn source(lab: &Lab) -> String {
+    std::fs::read_to_string(lab.repo().join("src/lib.rs")).unwrap()
+}
+
+fn sent(lab: &Lab) -> bool {
+    lab.repo().join("sent").exists()
+}
+
+/// The turn of `session` that ran first.
+fn first_turn(lab: &Lab, session: SessionId) -> Turn {
+    let mut turns = lab.turns(session);
+    turns.sort_by_key(|turn| turn.started_at);
+    turns.remove(0)
+}
+
+/// The interrupted turn's task continues in a new turn, triggered by the
+/// recovery that interrupted it and told what stopped.
+fn continues(lab: &Lab, session: SessionId, interrupted: TurnId) {
+    let resumed = lab.resume(session, &[answer("picked up where it stopped")]);
+    assert!(resumed.contains("picked up where it stopped"), "{resumed}");
+    let turns = lab.turns(session);
+    let next = turns
+        .iter()
+        .filter(|turn| turn.id != interrupted)
+        .max_by_key(|turn| turn.started_at)
+        .unwrap();
+    assert_eq!(next.status, TurnStatus::Completed);
+    let events = lab.events();
+    let trigger = events
+        .iter()
+        .find(|event| event.id == next.trigger_event_id)
+        .unwrap();
+    assert_eq!(trigger.event_type.as_str(), "recovery.completed");
+}
+
+// ── Before the effect ───────────────────────────────────────────────────────
+
+// Killed before `operation.started` commits, a call never ran; it is
+// `CANCELLED`, its turn interrupted, and its task continues.
+#[test]
+fn before_its_start_commits_a_call_is_cancelled_and_its_task_continues() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_authorized"),
+    );
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Running, "as the host left it");
+
+    lab.start_a_host();
+    assert_eq!(lab.operation("exec").status, OperationStatus::Cancelled);
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    continues(&lab, session, turn.id);
+    assert!(!sent(&lab), "it never ran, and was not run again");
+}
+
+// Started and never marked dispatched, a call's effect never left.
+#[test]
+fn started_and_never_dispatched_a_call_is_cancelled_and_never_sent() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    lab.start_a_host();
+    let exec = lab.operation("exec");
+    assert_eq!(exec.status, OperationStatus::Cancelled);
+    assert!(exec.dispatched_at.is_none());
+    assert!(!sent(&lab));
+}
+
+// Dispatched and then killed, a command may have run; it is `UNKNOWN`, and
+// nothing runs it again, a resumed turn included.
+#[test]
+fn dispatched_and_then_killed_a_command_is_unknown_and_never_run_again() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_dispatched"),
+    );
+    let turn = first_turn(&lab, session);
+    lab.start_a_host();
+    let exec = lab.operation("exec");
+    assert_eq!(exec.status, OperationStatus::Unknown);
+    assert!(
+        exec.error.as_deref().unwrap().contains("did not retry it"),
+        "{exec:?}"
+    );
+    continues(&lab, session, turn.id);
+    assert!(!sent(&lab), "killed before it ran, and never run again");
+    assert_eq!(lab.operations("exec").len(), 1);
+    let listed = lab.succeed(&["operation", "list"]);
+    assert!(listed.contains(&exec.id.to_string()), "{listed}");
+}
+
+// Killed between the model's answer and its call's dispatch, the answer stands
+// and the call never ran.
+#[test]
+fn between_a_models_answer_and_its_call_the_answer_stands_and_the_call_is_cancelled() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.tool_requested"),
+    );
+    let turn = first_turn(&lab, session);
+    lab.start_a_host();
+    let exec = lab.operation("exec");
+    assert_eq!(exec.status, OperationStatus::Cancelled);
+    let reader = lab.db().reader().unwrap();
+    let invocation = lab
+        .events()
+        .iter()
+        .find_map(|event| match &event.payload {
+            DomainEvent::InferenceInvocationStarted(started) if event.turn_id == Some(turn.id) => {
+                Some(started.invocation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        inference_repo::get_invocation(&reader, invocation)
+            .unwrap()
+            .unwrap()
+            .status,
+        InvocationStatus::Completed
+    );
+    continues(&lab, session, turn.id);
+    assert!(!sent(&lab));
+}
+
+// Killed while the model was asked, the call's answer is unknown and it charges
+// nothing; the task continues with a new call.
+#[test]
+fn during_a_model_call_the_invocation_is_unknown_and_charges_nothing() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(session, &[answer("never heard")], Some("inference.calling"));
+    let turn = first_turn(&lab, session);
+    lab.start_a_host();
+    let reader = lab.db().reader().unwrap();
+    let invocations = inference_repo::list_started_invocations(&reader).unwrap();
+    assert!(invocations.is_empty(), "none is left started");
+    let invocation = lab
+        .events()
+        .iter()
+        .find_map(|event| match &event.payload {
+            DomainEvent::InferenceInvocationStarted(started) if event.turn_id == Some(turn.id) => {
+                Some(started.invocation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let recorded = inference_repo::get_invocation(&reader, invocation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.status, InvocationStatus::Unknown);
+    assert_eq!(recorded.usage.input_tokens, 0);
+    assert_eq!(recorded.usage.output_tokens, 0);
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    continues(&lab, session, turn.id);
+}
+
+// Item 3: a patch is settled from what its file holds.
+#[test]
+fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
+    let before = Lab::new();
+    let session = before.session();
+    before.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("turn.operation_dispatched"),
+    );
+    before.start_a_host();
+    assert_eq!(before.operation("patch").status, OperationStatus::Cancelled);
+    assert!(source(&before).contains("a - b"));
+
+    let after = Lab::new();
+    let session = after.session();
+    after.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("patch.written"),
+    );
+    after.start_a_host();
+    assert_eq!(after.operation("patch").status, OperationStatus::Completed);
+    assert!(source(&after).contains("a + b"));
+}
+
+// ── An external effect ('s first criterion) ────────────────
+
+/// A session whose turn waits for the person to allow closing issue 7 on
+/// the tracker.
+fn waiting_to_close_an_issue(lab: &Lab, tracker: &Tracker) -> SessionId {
+    tracker.declare(lab);
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "close" })),
+            call(
+                "integrations.use",
+                json!({ "tool": "mcp.tracker.close_issue" }),
+            ),
+            call("mcp.tracker.close_issue", json!({ "id": 7 })),
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lab.allow_once();
+    session
+}
+
+// Dispatched and killed before the request left, a write to an external service
+// is `UNKNOWN`; the service saw nothing, and is never asked again.
+#[test]
+fn an_external_write_killed_after_its_dispatch_is_unknown_and_never_sent_twice() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    let session = waiting_to_close_an_issue(&lab, &tracker);
+    lab.resume_crashing(session, &[answer("closed")], "turn.operation_dispatched");
+    assert_eq!(tracker.calls(), 0, "killed before the request left");
+    lab.start_a_host();
+    let close = lab.operation("mcp.tracker.close_issue");
+    assert_eq!(close.status, OperationStatus::Unknown);
+    let turn = lab
+        .turns(session)
+        .into_iter()
+        .find(|turn| lab.outcome(turn.id) == LoopOutcome::Interrupted)
+        .unwrap();
+    continues(&lab, session, turn.id);
+    assert_eq!(tracker.calls(), 0, "and never asked again");
+}
+
+// Killed after the service answered and before the answer was recorded, the
+// write is `UNKNOWN`, and the service saw exactly one request, before and after
+// the task continues.
+#[test]
+fn an_external_write_killed_after_its_send_is_unknown_and_was_sent_once() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    let session = waiting_to_close_an_issue(&lab, &tracker);
+    lab.resume_crashing(session, &[answer("closed")], "mcp.response_received");
+    assert_eq!(tracker.calls(), 1);
+    lab.start_a_host();
+    let close = lab.operation("mcp.tracker.close_issue");
+    assert_eq!(close.status, OperationStatus::Unknown);
+    let turn = lab
+        .turns(session)
+        .into_iter()
+        .find(|turn| lab.outcome(turn.id) == LoopOutcome::Interrupted)
+        .unwrap();
+    continues(&lab, session, turn.id);
+    assert_eq!(tracker.calls(), 1, "never blindly duplicated");
+    // A person, who can ask the tracker, settles it.
+    lab.succeed(&["operation", "resolve", &close.id.to_string(), "--happened"]);
+    assert_eq!(
+        lab.operation("mcp.tracker.close_issue").status,
+        OperationStatus::Completed
+    );
+}
+
+// ── Children, messages and publishing ───────────────────────────────────────
+
+/// The identities a scenario's scripts name, by role, learned by running it.
+type Names = std::collections::BTreeMap<&'static str, String>;
+
+/// A placeholder for an identity of `prefix` not yet learned, distinct by
+/// `n`.
+fn placeholder(prefix: &str, n: u64) -> String {
+    format!("{prefix}_00000000-0000-7000-8000-{n:012x}")
+}
+
+/// Run `scenario` in fresh labs until every identity its scripts name is the
+/// one the run produces (identifiers are seeded per process, so each run
+/// learns at least one more), and return the last lab and what it named.
+fn settle(
+    mut names: Names,
+    scenario: impl Fn(&Lab, &Names),
+    learn: impl Fn(&Lab, &Names) -> Names,
+) -> (Lab, Names) {
+    for _ in 0..8 {
+        let lab = Lab::new();
+        scenario(&lab, &names);
+        let learned = learn(&lab, &names);
+        if learned == names {
+            return (lab, names);
+        }
+        names = learned;
+    }
+    panic!("the identities never settled: {names:?}");
+}
+
+fn root_of(lab: &Lab, session: SessionId) -> oath_core::ids::AgentId {
+    session_repo::get(&lab.db().reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .root_agent_id
+        .unwrap()
+}
+
+/// The root's children, oldest first, each with its profile's name.
+fn children(lab: &Lab, session: SessionId) -> Vec<(oath_core::agent::AgentInstance, String)> {
+    let reader = lab.db().reader().unwrap();
+    let mut children =
+        oath_store::repository::agent::list_children(&reader, root_of(lab, session)).unwrap();
+    children.sort_by_key(|child| child.created_at);
+    children
+        .into_iter()
+        .map(|child| {
+            let profile = oath_store::repository::agent::get_profile(&reader, child.profile_id)
+                .unwrap()
+                .unwrap()
+                .name;
+            (child, profile)
+        })
+        .collect()
+}
+
+/// The only session a lab has.
+fn the_session(lab: &Lab) -> SessionId {
+    lab.events()
+        .iter()
+        .find_map(|event| match &event.payload {
+            DomainEvent::SessionCreated(created) => Some(created.session_id),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn explore() -> Value {
+    call(
+        "agents.delegate",
+        json!({ "profile": "explorer", "objective": "find where add is defined",
+                "budget": { "max_calls": 6 } }),
+    )
+}
+
+fn join() -> Value {
+    call("agents.join", json!({}))
+}
+
+fn read_source() -> Value {
+    call("inspect.file", json!({ "path": "src/lib.rs" }))
+}
+
+/// A child's answer that delivers its result and completes its task, at the
+/// version it saw.
+fn complete(task: &str, version: u64, result: Value) -> Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [
+            { "kind": "STRUCTURED_OUTPUT", "value": result },
+            { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+              "arguments": json!({ "task_id": task, "expected_task_state_version": version,
+                                   "status": "COMPLETED" }).to_string() }
+        ]
+    })
+}
+
+fn found_add() -> Value {
+    json!({ "summary": "add is in src/lib.rs", "findings": [], "unresolved": [] })
+}
+
+// Killed while admitting a child, nothing of the child stands and its
+// delegation is `CANCELLED`, the registry and the operation agreeing.
+#[test]
+fn killed_admitting_a_child_admits_nothing_and_cancels_the_delegation() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[explore(), join(), answer("done")],
+        Some("agents.admitting"),
+    );
+    lab.start_a_host();
+    assert!(children(&lab, session).is_empty());
+    assert_eq!(
+        lab.operation("agents.delegate").status,
+        OperationStatus::Cancelled
+    );
+}
+
+// 's fifth criterion: killed during a child's turn, the child is `LOST` and its
+// delegation `COMPLETED`, which the registry and the operation agree on; the
+// parent, resumed, restarts it as a new task that continues the lost one, and
+// the restart finishes.
+#[test]
+fn a_child_lost_to_a_killed_host_is_restarted_as_a_task_that_continues_it() {
+    let scenario = |lab: &Lab, names: &Names| {
+        let session = lab.session();
+        // The parent's two calls, then the child's first: killed there.
+        lab.prompt(
+            session,
+            &[explore(), join(), read_source()],
+            Some("inference.calling#3"),
+        );
+        lab.start_a_host();
+        lab.resume(
+            session,
+            &[
+                call("agents.restart", json!({ "agent_id": names["lost"] })),
+                join(),
+                read_source(),
+                complete(&names["restarted task"], 2, found_add()),
+                answer("found it"),
+                answer("the restarted child found add"),
+            ],
+        );
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        let session = the_session(lab);
+        let all = children(lab, session);
+        if let Some((lost, _)) = all.first() {
+            learned.insert("lost", lost.id.to_string());
+        }
+        if let Some((restarted, _)) = all.get(1) {
+            learned.insert("restarted task", restarted.task_id.to_string());
+        }
+        learned
+    };
+    let (lab, names) = settle(
+        Names::from([
+            ("lost", placeholder("agent", 1)),
+            ("restarted task", placeholder("task", 2)),
+        ]),
+        scenario,
+        learn,
+    );
+    let session = the_session(&lab);
+    let all = children(&lab, session);
+    assert_eq!(all.len(), 2, "{all:?}");
+    let (lost, restarted) = (&all[0].0, &all[1].0);
+    assert_eq!(lost.id.to_string(), names["lost"]);
+    assert_eq!(lost.status, oath_core::agent::AgentStatus::Lost);
+    let delegations = lab.operations("agents.delegate");
+    assert_eq!(delegations[0].status, OperationStatus::Completed);
+    assert_eq!(restarted.restart_of, Some(lost.id));
+    let reader = lab.db().reader().unwrap();
+    let task = oath_store::repository::task::get(&reader, restarted.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.continues_task_id, Some(lost.task_id));
+    assert_eq!(
+        lab.operation("agents.restart").status,
+        OperationStatus::Completed
+    );
+    assert_eq!(
+        oath_store::repository::task::get_state(&reader, restarted.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::task::TaskStatus::Completed,
+        "the restart finished what the lost child could not"
+    );
+}
+
+/// A child's message to its parent, the root, killed at `failpoint`: the
+/// message's operation and the message table must agree.
+fn a_message_killed_at(failpoint: &'static str) -> (Lab, Operation, usize) {
+    // The root is the first process's, `session new`'s, so a run of that
+    // alone names it.
+    let probe = Lab::new();
+    let root = root_of(&probe, probe.session()).to_string();
+    let lab = Lab::new();
+    let session = lab.session();
+    assert_eq!(root_of(&lab, session).to_string(), root);
+    lab.prompt(
+        session,
+        &[
+            explore(),
+            join(),
+            call(
+                "agents.message",
+                json!({ "to": root, "type": "STATUS", "body": "reading src/lib.rs" }),
+            ),
+        ],
+        Some(failpoint),
+    );
+    lab.start_a_host();
+    let message = lab.operation("agents.message");
+    // A message's row commits with its event, so the one counts the other.
+    let stored = lab
+        .events()
+        .iter()
+        .filter(|event| matches!(event.payload, DomainEvent::AgentMessageSent(_)))
+        .count();
+    (lab, message, stored)
+}
+
+// Item 16: a message is settled from the message table: one killed before it
+// was committed is `CANCELLED` and absent, one killed after `COMPLETED` and
+// there.
+#[test]
+fn a_message_killed_in_its_send_is_settled_from_the_message_table() {
+    let (_lab, message, stored) = a_message_killed_at("messages.sending");
+    assert_eq!(message.status, OperationStatus::Cancelled);
+    assert_eq!(stored, 0);
+    let (_lab, message, stored) = a_message_killed_at("messages.sent");
+    assert_eq!(message.status, OperationStatus::Completed);
+    assert_eq!(stored, 1);
+}
+
+/// An implementer that adds notes, then a verifier of its change set that
+/// passes it, all in one turn of the parent's.
+fn implement_then_verify(names: &Names) -> Vec<Value> {
+    let summary = |text: &str| json!({ "summary": text, "findings": [], "unresolved": [] });
+    vec![
+        call(
+            "agents.delegate",
+            json!({ "profile": "implementer", "objective": "add a notes file",
+                    "budget": { "max_calls": 6 } }),
+        ),
+        join(),
+        call(
+            "patch",
+            json!({ "path": "notes.txt",
+                    "operations": [{ "op": "CREATE_FILE", "content": "written by the child\n" }] }),
+        ),
+        complete(&names["implementer"], 2, summary("notes added")),
+        answer("done"),
+        call(
+            "agents.delegate",
+            json!({ "profile": "verifier", "objective": "check that notes.txt says who wrote it",
+                    "inputs": [{ "kind": "CHANGESET", "id": names["changeset"] }],
+                    "budget": { "max_calls": 3 } }),
+        ),
+        join(),
+        call(
+            "exec",
+            json!({ "argv": ["/bin/sh", "-c", "cat notes.txt"], "timeout_ms": 10_000 }),
+        ),
+        json!({
+            "kind": "RESPOND",
+            "finish_reason": "TOOL_CALL",
+            "items": [
+                { "kind": "STRUCTURED_OUTPUT", "value": {
+                    "summary": "the change set PASSES", "findings": [], "unresolved": [],
+                    "details": { "verdict": "PASS", "checks": [
+                        { "subject": "cat notes.txt", "outcome": "PASSED",
+                          "detail": "it says who wrote it" } ] } } },
+                { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+                  "arguments": json!({ "task_id": names["verifier"],
+                                       "expected_task_state_version": 2,
+                                       "status": "COMPLETED" }).to_string() }
+            ]
+        }),
+        answer("checked"),
+        answer("the change set was verified"),
+    ]
+}
+
+/// A session whose implementer's change set a verifier passed, ready for a
+/// person to publish, and its identities.
+fn a_verified_change_set() -> (Lab, Names) {
+    let scenario = |lab: &Lab, names: &Names| {
+        let session = lab.session();
+        // A run that names a placeholder fails part way, which is how it
+        // learns the next identity.
+        lab.prompt(session, &implement_then_verify(names), None);
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        let reader = lab.db().reader().unwrap();
+        for (child, profile) in children(lab, the_session(lab)) {
+            match profile.as_str() {
+                "implementer" => {
+                    learned.insert("implementer", child.task_id.to_string());
+                    if let Some(result) =
+                        oath_store::repository::agent::result_for_agent(&reader, child.id).unwrap()
+                        && let Some(changeset) = result.changesets.first()
+                    {
+                        learned.insert("changeset", changeset.to_string());
+                    }
+                }
+                "verifier" => {
+                    learned.insert("verifier", child.task_id.to_string());
+                }
+                _ => {}
+            }
+        }
+        learned
+    };
+    settle(
+        Names::from([
+            ("implementer", placeholder("task", 1)),
+            ("changeset", placeholder("changeset", 2)),
+            ("verifier", placeholder("task", 3)),
+        ]),
+        scenario,
+        learn,
+    )
+}
+
+/// The person's publish of `lab`'s change set, killed at `failpoint`.
+fn publish_killed_at(lab: &Lab, names: &Names, failpoint: &str) {
+    let session = the_session(lab).to_string();
+    let repo = lab.repo().display().to_string();
+    lab.crash(
+        failpoint,
+        &[
+            "changeset",
+            "publish",
+            &session,
+            &names["changeset"],
+            "--workspace",
+            &repo,
+        ],
+    );
+}
+
+fn publish_operation(lab: &Lab) -> Operation {
+    let id = lab
+        .events()
+        .iter()
+        .find_map(|event| match &event.payload {
+            DomainEvent::ChangeSetPublishStarted(started) => Some(started.operation_id),
+            _ => None,
+        })
+        .expect("the publish began");
+    operation_repo::get(&lab.db().reader().unwrap(), id)
+        .unwrap()
+        .unwrap()
+}
+
+fn notes(lab: &Lab) -> Option<String> {
+    std::fs::read_to_string(lab.repo().join("notes.txt")).ok()
+}
+
+// 's fourth criterion: a host killed during a publish leaves its journal
+// `OPEN`, which `doctor` reports before any recovery; the next host finishes
+// the publish, and its operation is `COMPLETED`, at each step.
+#[test]
+fn a_publish_killed_at_any_step_is_finished_at_start_and_doctor_sees_it_first() {
+    for failpoint in ["publish.journal_opened", "publish.file_written#1"] {
+        let (lab, names) = a_verified_change_set();
+        publish_killed_at(&lab, &names, failpoint);
+        let report = lab.doctor();
+        assert_eq!(
+            findings(&report, "journal_open").len(),
+            1,
+            "{failpoint}: {report}"
+        );
+        assert!(
+            report["defects"].as_u64().unwrap() >= 1,
+            "an open journal is a defect"
+        );
+        lab.start_a_host();
+        assert_eq!(
+            publish_operation(&lab).status,
+            OperationStatus::Completed,
+            "{failpoint}"
+        );
+        assert_eq!(notes(&lab).as_deref(), Some("written by the child\n"));
+        assert!(findings(&lab.doctor(), "journal_open").is_empty());
+    }
+}
+
+// A publish whose target changed while no host ran is undone at start, and its
+// operation is `FAILED`, matching what the journal did.
+#[test]
+fn a_publish_whose_target_changed_while_stopped_is_rolled_back_and_failed() {
+    let (lab, names) = a_verified_change_set();
+    publish_killed_at(&lab, &names, "publish.journal_opened");
+    std::fs::write(lab.repo().join("notes.txt"), "a person's own notes\n").unwrap();
+    lab.start_a_host();
+    assert_eq!(publish_operation(&lab).status, OperationStatus::Failed);
+    assert_eq!(notes(&lab).as_deref(), Some("a person's own notes\n"));
+}
+
+// Fourth criterion: a catalog row whose content was removed is reported
+// missing.
+#[test]
+fn doctor_reports_an_artifact_whose_content_was_removed() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(session, &[print_lines(), answer("done")], None);
+    let blobs = lab.data().join("artifacts/blobs");
+    let blob = std::fs::read_dir(&blobs)
+        .unwrap()
+        .flatten()
+        .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten())
+        .next()
+        .unwrap()
+        .path();
+    std::fs::remove_file(blob).unwrap();
+    let report = lab.doctor();
+    assert!(
+        !findings(&report, "artifact_missing").is_empty(),
+        "{report}"
+    );
+}
+
+// ── Memory ────────────────────────────────────────────────────
+
+// Killed after a curation committed and before the records it implies were
+// written, a host leaves them for the next start, which writes them, caused by
+// the curation as they would have been.
+#[test]
+fn killed_promoting_a_memory_its_records_are_written_at_the_next_start() {
+    let lab = Lab::new();
+    lab.crash(
+        "memory.curated",
+        &[
+            "memory",
+            "remember",
+            "deploys go out on Tuesdays",
+            "--type",
+            "decision",
+            "--everywhere",
+        ],
+    );
+    let created = |lab: &Lab| {
+        lab.events()
+            .iter()
+            .filter(|event| event.event_type.as_str() == "memory.created")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(created(&lab).is_empty(), "the record was never written");
+    lab.start_a_host();
+    let records = created(&lab);
+    assert_eq!(records.len(), 1);
+    let events = lab.events();
+    let cause = events
+        .iter()
+        .find(|event| Some(event.id) == records[0].causation_id)
+        .unwrap();
+    assert_eq!(cause.event_type.as_str(), "memory.curated");
+    let listed = lab.succeed(&["memory", "list"]);
+    assert!(listed.contains("deploys go out on Tuesdays"), "{listed}");
+}
+
+// ── Python ────────────────────────────────────────────────────
+
+/// The managed Python runtime, provisioned once for every test that needs
+/// it, tests do (it needs `uv`, and the network once), and given to `lab`'s
+/// data directory.
+fn with_python(lab: &Lab) {
+    static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+        oath_runtime::python::install(&data)
+            .expect("the managed Python runtime provisions (needs uv, and the network once)");
+        data.join("python")
+    });
+    std::fs::create_dir_all(lab.data()).unwrap();
+    std::os::unix::fs::symlink(shared, lab.data().join("python")).unwrap();
+}
+
+fn python(code: &str) -> Value {
+    call("python.execute", json!({ "code": code }))
+}
+
+// Dispatched and then killed, an execution may have run; it is `UNKNOWN`, and
+// nothing runs it again.
+#[test]
+fn a_python_execution_killed_after_its_dispatch_is_unknown_and_never_run_again() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[
+            python("import pathlib\npathlib.Path('sent').write_text('ran')"),
+            answer("done"),
+        ],
+        Some("turn.operation_dispatched"),
+    );
+    let turn = first_turn(&lab, session);
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+    continues(&lab, session, turn.id);
+    assert!(!sent(&lab), "killed before it ran, and never run again");
+}
+
+// Item 7: a kernel's death is the kernel's, not the host's: the host goes on,
+// and the execution the kernel died in is `UNKNOWN`.
+#[test]
+fn a_kernels_death_leaves_its_host_running_and_its_execution_unknown() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[
+            python("import os\nos._exit(1)"),
+            answer("the kernel died; going on"),
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("going on"));
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+    assert!(lab.events().iter().any(|event| matches!(
+        &event.payload,
+        DomainEvent::KernelEnded(ended)
+            if ended.reason == oath_core::kernel::KernelEndReason::Crashed
+    )));
+}
+
+/// An executable skill whose one export writes a file through the host,
+/// installed by a person as `oath extension install` installs one.
+fn with_a_skill(lab: &Lab) {
+    with_python(lab);
+    let dir = lab.dir.path().join("config/oath/skills/notes");
+    let write = |path: &str, content: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "SKILL.md",
+        "---\nname: notes\ndescription: Keep notes in the project.\n---\nUse it.\n",
+    );
+    write(
+        "skill.toml",
+        "schema_version = 1\nname = \"notes\"\nversion = \"1.0.0\"\npublisher = \"acme\"\n\
+         [runtime]\nlanguage = \"python\"\n[[exports]]\nname = \"note\"\n\
+         entrypoint = \"notes:note\"\ndescription = \"Write a note.\"\n\
+         input_schema = \"schemas/in.json\"\noutput_schema = \"schemas/out.json\"\n\
+         capability_ceiling = [\"filesystem.read\", \"filesystem.create\"]\n",
+    );
+    write("requirements.txt", "# the standard library only\n");
+    write(
+        "notes.py",
+        "import oath\n\nasync def note(path):\n    await oath.fs.patch(path=path, \
+         operations=[{\"op\": \"CREATE_FILE\", \"content\": \"noted\\n\"}])\n    \
+         return {\"written\": True}\n",
+    );
+    write(
+        "schemas/in.json",
+        r#"{"type": "object", "properties": {"path": {"type": "string"}}}"#,
+    );
+    write(
+        "schemas/out.json",
+        r#"{"type": "object", "required": ["written"], "properties": {"written": {"type": "boolean"}}}"#,
+    );
+    lab.succeed(&["extension", "install", &dir.display().to_string()]);
+    lab.allow
+        .borrow_mut()
+        .extend(["integration.catalog.read", "integration.skill.invoke"]);
+}
+
+// Dispatched and then killed, a skill's export may have run; it is `UNKNOWN`,
+// and nothing runs it again.
+#[test]
+fn a_skills_export_killed_after_its_dispatch_is_unknown_and_never_run_again() {
+    let lab = Lab::new();
+    with_a_skill(&lab);
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "note" })),
+            call("integrations.use", json!({ "tool": "skill.notes.note" })),
+            call("skill.notes.note", json!({ "path": "sent" })),
+            answer("noted"),
+        ],
+        Some("turn.operation_dispatched"),
+    );
+    let turn = first_turn(&lab, session);
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("skill.notes.note").status,
+        OperationStatus::Unknown
+    );
+    continues(&lab, session, turn.id);
+    assert!(!sent(&lab), "killed before it ran, and never run again");
+}
+
+// ── A daemon ('s second criterion) ───────────────────
+
+/// A daemon serving `lab` over `turns`, stopped when dropped.
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Lab {
+    /// Start a daemon, as the next process, and wait until it serves.
+    fn daemon(&self, turns: &[Value]) -> Daemon {
+        let process = self.processes.get();
+        self.processes.set(process + 1);
+        let script = self.script(turns);
+        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+            .arg("--data-dir")
+            .arg(self.data())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("OATH_ID_SEED", format!("{SEED}:{}", process * PER_PROCESS))
+            .env_remove("OATH_FAILPOINT")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args(["daemon", "run", "--workspace"])
+            .arg(self.repo())
+            .arg("--model-script")
+            .arg(script)
+            .spawn()
+            .unwrap();
+        let daemon = Daemon(child);
+        let socket = oath_store::paths::socket_path(&self.dir.path().join("run/oath"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon never served"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        daemon
+    }
+}
+
+// Second criterion: a host killed mid-turn, started again as a daemon,
+// continues the task by itself in a new turn that is told what was interrupted.
+#[test]
+fn a_daemon_continues_a_task_a_killed_host_left_and_tells_its_model_what_stopped() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let _daemon = lab.daemon(&[answer("continued after the stop")]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let continued = loop {
+        if let Some(turn) = lab
+            .turns(session)
+            .into_iter()
+            .find(|turn| turn.id != interrupted && turn.status == TurnStatus::Completed)
+        {
+            break turn;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon never continued the task"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
+    let task = session_repo::get(&lab.db().reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let manifests =
+        inference_repo::list_manifests_for_turn(&lab.db().reader().unwrap(), continued.id).unwrap();
+    assert!(!manifests.is_empty());
+    let source = format!("task:{task}/interruption");
+    for manifest in &manifests {
+        assert!(
+            manifest
+                .selected_fragments
+                .iter()
+                .any(|fragment| fragment.source_ref == source),
+            "the model is told what stopped"
+        );
+    }
+    assert!(!sent(&lab));
+}
+
+// A task whose turns were interrupted three times in a row is not continued by
+// a daemon by itself; it waits for a person.
+#[test]
+fn a_task_interrupted_three_times_in_a_row_is_not_continued_by_itself() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(session, &[touch_sent()], Some("turn.operation_started"));
+    for _ in 0..2 {
+        let arguments = lab.turn_arguments("resume", session, &[touch_sent()]);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        lab.crash("turn.operation_started", &arguments);
+    }
+    assert_eq!(lab.turns(session).len(), 3);
+    {
+        let _daemon = lab.daemon(&[answer("should not be asked")]);
+        // The daemon chose what to continue before it served; give a
+        // continuation it had chosen the time to begin.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    let turns = lab.turns(session);
+    assert_eq!(turns.len(), 3, "no fourth turn: {turns:?}");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| lab.outcome(turn.id) == LoopOutcome::Interrupted)
+    );
+    // A person's resume still continues it.
+    let resumed = lab.resume(session, &[answer("a person asked me to go on")]);
+    assert!(resumed.contains("a person asked me to go on"), "{resumed}");
+}
+
+// ── Grants (item 4, third criterion) ──────────────
+
+// A host killed holding its task's grants and a time-bound grant marks at
+// start the one whose time passed, and keeps the task's, which resumes.
+#[test]
+fn a_killed_hosts_grants_past_their_time_expire_and_a_resumed_tasks_are_kept() {
+    use oath_core::capability::GrantStatus;
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let db = lab.db();
+    let reader = db.reader().unwrap();
+    let held = oath_store::repository::grant::list_active(&reader).unwrap();
+    assert!(!held.is_empty(), "the task holds grants");
+    // A grant whose time passes while no host runs.
+    let writer =
+        oath_store::EventWriter::new(Arc::clone(&db), Arc::new(oath_core::time::SystemClock), 16);
+    let lapsed = lapsed_grant(&writer);
+    drop((reader, writer, db));
+
+    lab.start_a_host();
+    let reader = lab.db().reader().unwrap();
+    assert_eq!(
+        oath_store::repository::grant::get(&reader, lapsed)
+            .unwrap()
+            .unwrap()
+            .status,
+        GrantStatus::Expired
+    );
+    for grant in &held {
+        assert_eq!(
+            oath_store::repository::grant::get(&reader, grant.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            GrantStatus::Active,
+            "the interrupted task's grants stay for the turn that resumes it"
+        );
+    }
+    let turn = first_turn(&lab, session);
+    continues(&lab, session, turn.id);
+}
+
+/// The answer's one-use grants, by status.
+fn answers(lab: &Lab) -> Vec<oath_core::capability::CapabilityGrant> {
+    let reader = lab.db().reader().unwrap();
+    lab.events()
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::CapabilityGrantIssued(issued)
+                if matches!(
+                    issued.issued_by,
+                    oath_core::capability::GrantIssuer::Approval { .. }
+                ) =>
+            {
+                oath_store::repository::grant::get(&reader, issued.grant_id).unwrap()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// A person is not asked again because a host died. Killed after the person
+// answered and before the resumed turn used the answer, a host leaves the
+// answer's one-use grant unspent, and the next host's turn makes the call with
+// it, asking nothing.
+#[test]
+fn an_answer_given_once_survives_a_host_killed_before_using_it() {
+    use oath_core::capability::GrantStatus;
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    let session = waiting_to_close_an_issue(&lab, &tracker);
+    // The resumed turn's first commit: nothing of it stands.
+    lab.resume_crashing(session, &[answer("closed")], "store.commit#1");
+    lab.start_a_host();
+    let kept = answers(&lab);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].status, GrantStatus::Active, "kept, unspent");
+
+    let resumed = lab.resume(session, &[answer("closed it without asking again")]);
+    assert!(resumed.contains("without asking again"), "{resumed}");
+    assert!(!resumed.contains("waiting   approval"), "{resumed}");
+    assert_eq!(tracker.calls(), 1);
+    assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
+    assert_eq!(
+        lab.operation("mcp.tracker.close_issue").status,
+        OperationStatus::Completed
+    );
+}
+
+// A one-use grant is spent as its call is authorized, in a commit before
+// `operation.authorized`. Killed after that spend and before the dispatch,
+// the call never ran and is `CANCELLED`, and the answer is spent with it:
+// the resumed turn's equivalent request asks the person again. It fails
+// closed, nothing runs without an answer or twice; whether the spend
+// should move into the dispatch's commit, so that this window keeps the
+// answer too, is put to the maintainer.
+#[test]
+fn an_answer_spent_by_a_call_killed_before_dispatch_is_asked_again() {
+    use oath_core::capability::GrantStatus;
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    let session = waiting_to_close_an_issue(&lab, &tracker);
+    lab.resume_crashing(session, &[answer("closed")], "turn.operation_authorized");
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("mcp.tracker.close_issue").status,
+        OperationStatus::Cancelled
+    );
+    assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
+    let output = lab.prompt(
+        session,
+        &[call("mcp.tracker.close_issue", json!({ "id": 7 }))],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(tracker.calls(), 0, "never sent without an answer");
+}
+
+fn lapsed_grant(writer: &oath_store::EventWriter) -> oath_core::ids::GrantId {
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject, HOST_CONFIGURATION_RULE, ResourceScope,
+    };
+    use oath_core::time::Clock as _;
+    let now = oath_core::time::SystemClock.now();
+    let grant = CapabilityGrant {
+        id: writer.ids().next(),
+        principal_id: oath_core::principal::LOCAL_USER,
+        subject: GrantSubject::Agent(oath_core::ids::AgentId::generate()),
+        capability: "filesystem.read".parse().unwrap(),
+        resource_scope: ResourceScope::Nothing,
+        constraints: GrantConstraints::default(),
+        issued_by: GrantIssuer::Policy {
+            rule_id: HOST_CONFIGURATION_RULE,
+        },
+        reason: "lapses while no host runs".to_owned(),
+        parent_grant_id: None,
+        lifetime: GrantLifetime::TimeLease,
+        delegation_policy: DelegationPolicy {
+            allowed: false,
+            max_depth: 0,
+        },
+        created_at: now,
+        expires_at: Some(
+            oath_core::time::Timestamp::from_unix_nanos(now.unix_nanos() - 1_000_000_000).unwrap(),
+        ),
+        consumed_at: None,
+        status: GrantStatus::Active,
+    };
+    let id = grant.id;
+    writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::capability(id),
+                now,
+                DomainEvent::CapabilityGrantIssued(oath_core::event::CapabilityGrantIssued::from(
+                    &grant,
+                )),
+            )
+            .principal(oath_core::principal::LOCAL_USER)
+            .build(),
+            vec![oath_store::StateMutation::InsertCapabilityGrant(Box::new(
+                grant,
+            ))],
+        )
+        .unwrap();
+    id
+}
+
+// ── The store ───────────────────────────────────────────────────────────────
+
+// Killed in an artifact's finalization, a host leaves at most a temporary,
+// which the next start removes, or content no row names; never a row without
+// its content.
+#[test]
+fn killed_finalizing_an_artifact_leaves_no_row_without_its_content() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[print_lines(), answer("done")],
+        Some("artifact.temporary_written"),
+    );
+    let temporaries = lab.data().join("artifacts/tmp");
+    assert_eq!(std::fs::read_dir(&temporaries).unwrap().count(), 1);
+    let report = lab.doctor();
+    assert_eq!(findings(&report, "artifact_temporary").len(), 1, "{report}");
+    assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
+    lab.start_a_host();
+    assert_eq!(std::fs::read_dir(&temporaries).unwrap().count(), 0);
+
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[print_lines(), answer("done")],
+        Some("artifact.blob_stored"),
+    );
+    let report = lab.doctor();
+    assert_eq!(findings(&report, "artifact_orphan").len(), 1, "{report}");
+    assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
+}
+
+/// A turn's command meeting a store error at its `n`th commit: the command
+/// fails, saying why, with nothing half-written, and the next host recovers.
+fn a_store_error_stops_the_host_honestly(action: &str, says: &str) {
+    let lab = Lab::new();
+    let session = lab.session();
+    let arguments = lab.turn_arguments("prompt", session, &[touch_sent(), answer("done")]);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let before = lab.events().len();
+    let output = lab.oath(&arguments, Some(&format!("store.commit#6={action}")));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failpoint store.commit reached; failing"),
+        "{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "it stops, and says so");
+    assert!(stderr.contains(says), "{stderr}");
+    // Every write failed from the sixth commit on, as on a full disk: the
+    // turn could not record its own end, and nothing of a failed commit
+    // stands.
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Running);
+    assert!(!lab.events().iter().any(
+        |e| matches!(&e.payload, DomainEvent::TurnCompleted(done) if done.turn_id == turn.id)
+    ),);
+    assert!(lab.events().len() > before);
+    let report = lab.doctor();
+    for kind in [
+        "database_integrity",
+        "ledger_gap",
+        "stream_gap",
+        "foreign_key",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{report}");
+    }
+    lab.start_a_host();
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    continues(&lab, session, turn.id);
+    assert_eq!(lab.doctor()["defects"], 0);
+}
+
+// A full disk and a read-only file system are injected at the commit, where
+// SQLite meets them; the limitation that no file system shim is used is
+// recorded.
+#[test]
+fn a_full_disk_stops_the_host_honestly() {
+    a_store_error_stops_the_host_honestly("full", "database or disk is full");
+}
+
+#[test]
+fn a_read_only_file_system_stops_the_host_honestly() {
+    a_store_error_stops_the_host_honestly("readonly", "attempt to write a readonly database");
+}
+
+// ── The list of points ──────────────────────────────────────────────────────
+
+/// Every name a `failpoint!` in `dir`'s Rust sources gives, the macro's own
+/// definition aside.
+fn points_in(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            points_in(&path, found);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("failpoint.rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("failpoint!(") {
+                let rest = text[at + "failpoint!(".len()..].trim_start();
+                if let Some(quoted) = rest.strip_prefix('"') {
+                    found.insert(quoted[..quoted.find('"').unwrap()].to_owned());
+                }
+            }
+        }
+    }
+}
+
+// The list of points is the code's, and the matrix drives each.
+#[test]
+fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut in_code = std::collections::BTreeSet::new();
+    for root in ["crates", "apps"] {
+        for member in std::fs::read_dir(workspace.join(root)).unwrap().flatten() {
+            let src = member.path().join("src");
+            if src.is_dir() {
+                points_in(&src, &mut in_code);
+            }
+        }
+    }
+    let listed: std::collections::BTreeSet<String> = oath_core::failpoint::POINTS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(in_code, listed, "the code's points and the list differ");
+    let rows = include_str!("fault_matrix.rs");
+    for name in &listed {
+        assert!(
+            [
+                format!("\"{name}\""),
+                format!("\"{name}#"),
+                format!("\"{name}=")
+            ]
+            .iter()
+            .any(|form| rows.contains(form.as_str())),
+            "no row drives {name}"
+        );
+    }
+}

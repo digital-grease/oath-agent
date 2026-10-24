@@ -17,6 +17,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Named failpoints for the fault injection matrix, for tests only
+# (item 19).
+fault-injection = ["oath-daemon/fault-injection", "oath-runtime/fault-injection"]
+
 [dependencies]
 oath-core = { workspace = true }
 oath-daemon = { workspace = true }
@@ -36,3 +41,10 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# The fault injection matrix: the real binary, killed at named failpoints,
+# needs them compiled in (item 19), so a plain `cargo test --workspace` skips
+# it.
+[[test]]
+name = "fault_matrix"
+required-features = ["fault-injection"]

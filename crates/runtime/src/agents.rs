@@ -991,6 +991,8 @@ impl AgentHost {
                 ))],
             ));
         }
+        // Its view made, and nothing of its admission committed.
+        oath_core::failpoint!("agents.admitting");
         if let Err(error) = self.writer.commit_all(batch) {
             let _ = self
                 .workspaces

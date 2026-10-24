@@ -299,10 +299,13 @@ impl Messages {
                 event = event.artifact(ArtifactRef::new(*id, ArtifactRole::Evidence));
             }
         }
+        oath_core::failpoint!("messages.sending");
         self.writer.commit(
             event.build(),
             vec![StateMutation::InsertAgentMessage(Box::new(message.clone()))],
         )?;
+        // Sent, and the call's outcome not yet recorded.
+        oath_core::failpoint!("messages.sent");
         if let Some(sent) = &self.sent {
             sent.send_modify(|n| *n = n.wrapping_add(1));
         }

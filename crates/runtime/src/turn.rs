@@ -1866,6 +1866,8 @@ impl TurnRunner<'_> {
                     };
                     let _slot = self.model_slots.acquire().await.ok();
                     began = Some(self.clock.now());
+                    // The invocation is recorded started and no answer is.
+                    oath_core::failpoint!("inference.calling");
                     adapter.invoke(request).await
                 } => Some(answered),
                 () = self.cancellation.cancelled() => None,
@@ -2505,6 +2507,8 @@ impl TurnRunner<'_> {
                 }))],
             )?
             .id;
+        // The model's call is recorded and nothing of it has run.
+        oath_core::failpoint!("turn.tool_requested");
         Ok(operation_id)
     }
 
@@ -2664,6 +2668,9 @@ impl TurnRunner<'_> {
             )?
             .id;
 
+        // Authorized, and `operation.started` not yet committed.
+        oath_core::failpoint!("turn.operation_authorized");
+
         progress.last_event = self
             .commit(
                 NewEvent::builder(
@@ -2689,6 +2696,8 @@ impl TurnRunner<'_> {
                 }],
             )?
             .id;
+        // Started, and not yet marked dispatched: its effect never left.
+        oath_core::failpoint!("turn.operation_started");
         Ok(())
     }
 
@@ -2724,6 +2733,8 @@ impl TurnRunner<'_> {
                 vec![StateMutation::DispatchOperation { operation_id }],
             )?
             .id;
+        // Marked dispatched, and its effect not yet sent.
+        oath_core::failpoint!("turn.operation_dispatched");
         Ok(())
     }
 

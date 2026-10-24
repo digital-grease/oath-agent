@@ -1044,6 +1044,9 @@ impl MemoryHost {
         );
         event.id = curated_id;
         let envelope = self.writer.commit(event, mutations)?;
+        // Curated, and the records it implies not yet written: the next start
+        // writes them.
+        oath_core::failpoint!("memory.curated");
         // Embedded once it exists and before its record is written, so the
         // record names the space its words were sent.
         if let Some(memory_id) = created {

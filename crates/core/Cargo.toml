@@ -17,6 +17,9 @@ default = []
 # protocol DTOs can embed domain identity value types without `core` taking on a
 # schema dependency by default.
 schemars = ["dep:schemars"]
+# Named failpoints for the fault injection matrix, for tests only
+# (item 19).
+fault-injection = []
 
 [dependencies]
 serde = { workspace = true }

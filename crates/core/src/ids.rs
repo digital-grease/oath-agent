@@ -87,9 +87,18 @@ impl SeededIds {
     /// A source seeded with `seed`, starting at its first identifier.
     #[must_use]
     pub const fn new(seed: u64) -> Self {
+        Self::starting_at(seed, 0)
+    }
+
+    /// A source seeded with `seed` whose first identifier is the one after
+    /// `start` others: a second process of one scenario, given a start past
+    /// every identifier the first minted, mints none of the first's and
+    /// orders after them.
+    #[must_use]
+    pub const fn starting_at(seed: u64, start: u64) -> Self {
         Self {
             seed,
-            counter: std::sync::atomic::AtomicU64::new(0),
+            counter: std::sync::atomic::AtomicU64::new(start),
         }
     }
 }

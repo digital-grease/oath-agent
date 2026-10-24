@@ -1197,6 +1197,8 @@ impl WorkspaceService {
             )),
             vec![StateMutation::StartPublish(Box::new(journal.clone()))],
         )?;
+        // The journal open, and no file written.
+        oath_core::failpoint!("publish.journal_opened");
 
         let mut written = 0;
         for index in application_order(&changeset) {
@@ -1217,6 +1219,8 @@ impl WorkspaceService {
                 return self.undo(&changeset, &journal, &by, vec![change.path.clone()], None);
             }
             written += 1;
+            // A file written, the journal still open: `#n` is after the nth.
+            oath_core::failpoint!("publish.file_written");
         }
         self.complete(&changeset, &journal, &by, None)?;
         Ok(PublishOutcome::Published)

@@ -791,6 +791,14 @@ impl EventWriter {
         for (event, mutations) in batch {
             envelopes.push(self.append(&tx, event, &mutations, recorded_at)?);
         }
+        // Where a full disk or a read-only file system meets a commit: the
+        // transaction rolls back when it is dropped, and nothing of it stays.
+        oath_core::failpoint!(
+            "store.commit",
+            |injected: oath_core::failpoint::Injected| {
+                StoreError::Sqlite(injected_sqlite(injected))
+            }
+        );
         tx.commit()?;
         drop(connection);
 
@@ -965,6 +973,27 @@ impl EventWriter {
 
         Ok(envelope)
     }
+}
+
+/// The error SQLite gives a commit for what a failpoint injects: `SQLITE_FULL`
+/// for a full disk, `SQLITE_READONLY` for a read-only file system, and
+/// `SQLITE_IOERR` otherwise.
+#[cfg(feature = "fault-injection")]
+fn injected_sqlite(injected: oath_core::failpoint::Injected) -> rusqlite::Error {
+    use oath_core::failpoint::Injected;
+    // In SQLite's own words for each, so the host says what it would.
+    let (code, says) = match injected {
+        Injected::Full => (rusqlite::ffi::SQLITE_FULL, "database or disk is full"),
+        Injected::ReadOnly => (
+            rusqlite::ffi::SQLITE_READONLY,
+            "attempt to write a readonly database",
+        ),
+        Injected::Error => (rusqlite::ffi::SQLITE_IOERR, "disk I/O error"),
+    };
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(code),
+        Some(format!("{says} (injected at failpoint store.commit)")),
+    )
 }
 
 fn next_stream_seq(tx: &rusqlite::Transaction<'_>, stream: &StreamRef) -> StoreResult<StreamSeq> {

@@ -24,10 +24,12 @@ fmt-check:
 # Lint with warnings as errors.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p oath-cli --all-targets --features fault-injection -- -D warnings
 
 # Run every test.
 test:
     cargo test --workspace
+    cargo test -p oath-cli --features fault-injection --test fault_matrix
 
 # The deterministic subset: no network, no live model, no wall clock.
 #
