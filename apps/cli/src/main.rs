@@ -169,6 +169,11 @@ enum Command {
     #[command(subcommand)]
     Grant(GrantCommand),
 
+    /// List and settle the operations whose outcome the host could not
+    /// confirm.
+    #[command(subcommand)]
+    Operation(OperationCommand),
+
     /// Provision and inspect the managed Python runtime.
     #[command(subcommand)]
     Python(PythonCommand),
@@ -665,6 +670,37 @@ enum GrantCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum OperationCommand {
+    /// List the operations whose outcome is unknown, oldest first, that no
+    /// person has settled.
+    List {
+        /// Only this session's.
+        #[arg(long)]
+        session: Option<SessionId>,
+        /// Those whose outcome is unknown: the default, and so far the only
+        /// listing.
+        #[arg(long)]
+        unknown: bool,
+    },
+    /// Settle an operation whose outcome is unknown, as having happened or
+    /// not. Only a person does: the agent never settles one.
+    Resolve {
+        /// The operation.
+        operation: oath_core::ids::OperationId,
+        /// Its effect happened.
+        #[arg(
+            long,
+            conflicts_with = "did_not_happen",
+            required_unless_present = "did_not_happen"
+        )]
+        happened: bool,
+        /// Its effect did not happen.
+        #[arg(long)]
+        did_not_happen: bool,
+    },
+}
+
 // Parsed once per process from the command line; boxing `RunArgs` would
 // save nothing that matters and cost a layer of indirection at every use.
 #[allow(clippy::large_enum_variant)]
@@ -1058,6 +1094,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         | Command::Policy(_)
         | Command::Workspace(_)
         | Command::Grant(_)
+        | Command::Operation(OperationCommand::Resolve { .. })
         | Command::Session(SessionCommand::Pin { .. } | SessionCommand::Unpin { .. }) => {
             let (request, reload) = authority_request(&cli.command)?;
             let response = match &remote {
@@ -2034,6 +2071,50 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Task(TaskCommand::Show { task }) => {
             let db = open_database(cli)?;
             print_task(&db, *task)
+        }
+
+        Command::Operation(OperationCommand::List { session, .. }) => {
+            // A read of the records, which a serving daemon does not stop.
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let db = Arc::new(open_database(cli)?);
+            let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+            let artifacts = LocalCasArtifactStore::open(
+                paths::artifact_root(&data_dir),
+                Arc::clone(&db),
+                clock,
+            )
+            .map_err(CliError::Store)?;
+            let events = SqliteEventStore::new(
+                Arc::clone(&db),
+                Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+            );
+            let unknown =
+                oath_runtime::inspect::unknown_operations(&db, &events, &artifacts, *session)
+                    .map_err(CliError::Runtime)?;
+            if unknown.is_empty() {
+                println!("no operation's outcome is unknown");
+            }
+            for operation in unknown {
+                println!(
+                    "{}  {}  {}",
+                    operation.operation_id,
+                    operation
+                        .started_at
+                        .map_or_else(|| "never started".to_owned(), |at| at.to_rfc3339()),
+                    oath_runtime::interruption::described(
+                        operation.tool.as_deref().unwrap_or(&operation.kind),
+                        operation.target.as_deref(),
+                    ),
+                );
+                if let Some(session) = operation.session_id {
+                    println!("    session {session}");
+                }
+                if let Some(reason) = operation.reason {
+                    println!("    {reason}");
+                }
+            }
+            Ok(())
         }
 
         Command::Events(args) => {
@@ -3155,6 +3236,21 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             }),
             None,
         ),
+        Command::Operation(OperationCommand::Resolve {
+            operation,
+            happened,
+            ..
+        }) => (
+            Request::OperationResolve(oath_protocol::command::OperationResolveParams {
+                operation_id: *operation,
+                resolution: if *happened {
+                    oath_protocol::dto::OperationResolution::Happened
+                } else {
+                    oath_protocol::dto::OperationResolution::DidNotHappen
+                },
+            }),
+            None,
+        ),
         _ => unreachable!("only the authority commands are routed here"),
     })
 }
@@ -3194,6 +3290,9 @@ fn print_authority_response(response: &Response) {
             if !result.changed {
                 println!("unchanged: the session was already pinned to it");
             }
+        }
+        Response::OperationResolve(result) => {
+            println!("resolved  {} {:?}", result.operation_id, result.status);
         }
         Response::SessionUnpinRoute(result) => match &result.unpinned {
             Some(pin) => print_pin("unpinned ", pin),

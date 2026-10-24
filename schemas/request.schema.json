@@ -344,6 +344,23 @@
       ]
     },
     {
+      "description": "See [`OperationResolveParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "operation.resolve"
+        },
+        "params": {
+          "$ref": "#/$defs/OperationResolveParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -1093,6 +1110,44 @@
       "description": "Opaque durable identifier of the form `grant_<uuid>`.",
       "type": "string",
       "pattern": "^grant_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "OperationResolveParams": {
+      "description": "Parameters for [`Method::OperationResolve`].\n\nWho settles is the connection's identified principal, and only an operation\nof a session of theirs.",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "description": "Which operation.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "resolution": {
+          "description": "Whether its effect happened, in the person's judgement.",
+          "$ref": "#/$defs/OperationResolution"
+        }
+      },
+      "required": [
+        "operation_id",
+        "resolution"
+      ]
+    },
+    "OperationId": {
+      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
+      "type": "string",
+      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "OperationResolution": {
+      "description": "A person's settlement of an operation whose outcome was unknown, as the wire\ndescribes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The person says the effect happened.",
+          "type": "string",
+          "const": "HAPPENED"
+        },
+        {
+          "description": "The person says the effect did not happen.",
+          "type": "string",
+          "const": "DID_NOT_HAPPEN"
+        }
+      ]
     },
     "SessionCloseParams": {
       "description": "Parameters for [`Method::SessionClose`].",

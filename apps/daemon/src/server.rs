@@ -852,7 +852,12 @@ impl Daemon {
             }
 
             Request::SessionAttach(SessionAttachParams { session_id, cursor }) => {
-                let snapshot = snapshot::build(&self.db, self.events.as_ref(), session_id)?;
+                let snapshot = snapshot::build(
+                    &self.db,
+                    self.events.as_ref(),
+                    self.artifacts.as_ref(),
+                    session_id,
+                )?;
                 // Replay is the conditional half, and the client must be able
                 // to read whether it was satisfiable rather than infer it from
                 // an empty replay, which is what a caught-up client sees.
@@ -1261,7 +1266,8 @@ impl Daemon {
             | Request::WorkspaceUntrust(_)
             | Request::GrantRevoke(_)
             | Request::SessionPinRoute(_)
-            | Request::SessionUnpinRoute(_)) => {
+            | Request::SessionUnpinRoute(_)
+            | Request::OperationResolve(_)) => {
                 let answered = match &authority {
                     Request::ApprovalResolve(params) => Some(params.approval_id),
                     _ => None,
@@ -2005,6 +2011,20 @@ pub fn answer_authority_request(
                 pin: shown_pin(&pin)?,
                 changed,
             }))
+        }
+
+        Request::OperationResolve(oath_protocol::command::OperationResolveParams {
+            operation_id,
+            resolution,
+        }) => {
+            let by = identified(principal)?;
+            let status = authority.resolve_operation(by, operation_id, resolution.into())?;
+            Ok(Response::OperationResolve(
+                oath_protocol::command::OperationResolveResult {
+                    operation_id,
+                    status: status.into(),
+                },
+            ))
         }
 
         Request::SessionUnpinRoute(SessionUnpinRouteParams { session_id }) => {

@@ -1416,3 +1416,127 @@ fn a_turn_a_person_starts_after_an_interruption_is_told_what_stopped() {
         "and once that turn ends, nothing is left to continue"
     );
 }
+
+// A person sees what the host could not confirm, its call named by its tool and
+// target, and settles it as having happened or not; the record keeps that it
+// was UNKNOWN, a settled one leaves the list, and nothing else settles one.
+#[test]
+fn a_person_sees_an_unknown_operation_and_settles_it_and_no_one_else_does() {
+    use oath_core::operation::OperationResolution;
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.interrupt(&session);
+    let events = oath_store::SqliteEventStore::from_writer(&lab.writer);
+
+    let listed =
+        oath_runtime::inspect::unknown_operations(&lab.db, &events, lab.artifacts.as_ref(), None)
+            .unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let unknown = &listed[0];
+    assert_eq!(unknown.session_id, Some(session.id));
+    assert_eq!(unknown.tool.as_deref(), Some("exec"));
+    assert_eq!(unknown.target.as_deref(), Some("touch sent"));
+    assert!(unknown.started_at.is_some());
+    assert!(
+        unknown
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("did not retry it"))
+    );
+    assert_eq!(
+        oath_runtime::inspect::unknown_operations(
+            &lab.db,
+            &events,
+            lab.artifacts.as_ref(),
+            Some(oath_core::ids::SessionId::generate())
+        )
+        .unwrap(),
+        Vec::new(),
+        "another session's list holds none of it"
+    );
+
+    let authority = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+    );
+    let someone_else = oath_core::ids::PrincipalId::generate();
+    assert!(matches!(
+        authority.resolve_operation(
+            someone_else,
+            unknown.operation_id,
+            OperationResolution::Happened
+        ),
+        Err(oath_runtime::RuntimeError::Refused(_))
+    ));
+    // The read the same interruption cancelled is not anyone's to settle.
+    let cancelled = lab
+        .events(&EventQuery::for_stream(StreamRef::turn(turn)))
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "inspect.file" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        authority.resolve_operation(session.principal, cancelled, OperationResolution::Happened),
+        Err(oath_runtime::RuntimeError::Refused(_))
+    ));
+
+    let status = authority
+        .resolve_operation(
+            session.principal,
+            unknown.operation_id,
+            OperationResolution::DidNotHappen,
+        )
+        .unwrap();
+    assert_eq!(status, OperationStatus::Failed);
+    let settled = lab.operation(unknown.operation_id);
+    assert_eq!(settled.status, OperationStatus::Failed);
+    assert_eq!(settled.resolution, Some(OperationResolution::DidNotHappen));
+    assert_eq!(settled.resolved_by, Some(session.principal));
+    assert!(
+        settled.resolved_at.is_some(),
+        "the record keeps that it was UNKNOWN"
+    );
+    let resolved = lab
+        .events(&EventQuery::for_stream(StreamRef::operation(
+            unknown.operation_id,
+        )))
+        .pop()
+        .unwrap();
+    assert_eq!(resolved.event_type.as_str(), "operation.resolved");
+    assert_eq!(
+        resolved.principal_id,
+        Some(session.principal),
+        "the person's act"
+    );
+    assert_eq!(resolved.session_id, Some(session.id));
+    assert!(
+        oath_runtime::inspect::unknown_operations(&lab.db, &events, lab.artifacts.as_ref(), None)
+            .unwrap()
+            .is_empty(),
+        "a resolved operation leaves the list"
+    );
+    assert!(
+        matches!(
+            authority.resolve_operation(
+                session.principal,
+                unknown.operation_id,
+                OperationResolution::Happened
+            ),
+            Err(oath_runtime::RuntimeError::Refused(_))
+        ),
+        "settled once, it is settled"
+    );
+    assert!(matches!(
+        authority.resolve_operation(
+            session.principal,
+            oath_core::ids::OperationId::generate(),
+            OperationResolution::Happened
+        ),
+        Err(oath_runtime::RuntimeError::NotFound(_))
+    ));
+}

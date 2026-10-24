@@ -49,6 +49,7 @@ use crate::error::{DaemonError, DaemonResult};
 pub fn build(
     db: &Arc<Database>,
     events: &dyn EventStore,
+    artifacts: &dyn oath_store::artifact::ArtifactStore,
     session_id: SessionId,
 ) -> DaemonResult<SessionSnapshot> {
     // First, per the module note.
@@ -158,6 +159,22 @@ pub fn build(
             .collect(),
         route,
         route_pin,
+        unknown_operations: oath_runtime::inspect::unknown_operations(
+            db,
+            events,
+            artifacts,
+            Some(session_id),
+        )?
+        .into_iter()
+        .map(|unknown| oath_protocol::dto::UnknownOperationSummary {
+            operation_id: unknown.operation_id,
+            kind: unknown.kind,
+            tool: unknown.tool,
+            target: unknown.target,
+            started_at: unknown.started_at,
+            reason: unknown.reason,
+        })
+        .collect(),
         cursor,
     })
 }

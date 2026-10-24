@@ -464,6 +464,24 @@ pub struct VerdictSummary {
     pub checks: Vec<CheckSummary>,
 }
 
+/// An operation whose outcome is `UNKNOWN`, as the snapshot lists it for a
+/// person to settle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UnknownOperationSummary {
+    /// The operation.
+    pub operation_id: oath_core::ids::OperationId,
+    /// What kind of effect it is.
+    pub kind: String,
+    /// The tool its call named, if a call asked for it.
+    pub tool: Option<String>,
+    /// What it acted on, as its call named it.
+    pub target: Option<String>,
+    /// When it started.
+    pub started_at: Option<oath_core::time::Timestamp>,
+    /// Why its outcome is unknown, in the host's words.
+    pub reason: Option<String>,
+}
+
 /// A change set waiting on a person or a verifier, as the snapshot lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingChangeset {
@@ -776,6 +794,11 @@ pub struct SessionSnapshot {
     /// The person's pin of the session's routing, if there is one.
     #[serde(default)]
     pub route_pin: Option<RoutePinSummary>,
+    /// The session's operations whose outcome is `UNKNOWN` and that no person
+    /// has resolved, oldest first: what a client settles with
+    /// `operation.resolve`.
+    #[serde(default)]
+    pub unknown_operations: Vec<UnknownOperationSummary>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -1999,6 +2022,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            unknown_operations: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();

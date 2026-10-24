@@ -258,3 +258,118 @@ fn a_deployment_is_probed_from_the_command_line() {
     );
     assert!(!unknown.status.success());
 }
+
+// A person lists what the host could not confirm and settles it from the
+// command line, through the host authority a daemon answers with; a settled one
+// leaves the list and is not settled again.
+#[test]
+fn an_unknown_operation_is_listed_and_settled_from_the_command_line() {
+    use std::sync::Arc;
+
+    use oath_core::event::{DomainEvent, NewEvent, OperationUnknown, StreamRef};
+    use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
+    use oath_core::time::Clock as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    // A session, so that the local person is recorded.
+    succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "send it",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        ),
+        "session new",
+    );
+    assert_eq!(
+        succeed(oath(dir.path(), &["operation", "list"]), "list").trim(),
+        "no operation's outcome is unknown"
+    );
+
+    // An operation of the person's own whose outcome is unknown.
+    let db = Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            oath_store::paths::database_path(&dir.path().join("data")),
+        ))
+        .unwrap(),
+    );
+    let clock = Arc::new(oath_core::time::SystemClock);
+    let writer = oath_store::EventWriter::new(Arc::clone(&db), clock.clone(), 16);
+    let operation_id: oath_core::ids::OperationId = writer.ids().next();
+    let now = clock.now();
+    writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::operation(operation_id),
+                now,
+                DomainEvent::OperationUnknown(OperationUnknown {
+                    operation_id,
+                    reason: "it may have taken effect".to_owned(),
+                }),
+            )
+            .principal(oath_core::principal::LOCAL_USER)
+            .build(),
+            vec![oath_store::StateMutation::InsertOperation(Box::new(
+                Operation {
+                    id: operation_id,
+                    kind: "changeset.publish".to_owned(),
+                    principal_id: oath_core::principal::LOCAL_USER,
+                    agent_id: None,
+                    task_id: None,
+                    status: OperationStatus::Unknown,
+                    idempotency_key: None,
+                    recovery_strategy: RecoveryStrategy::JournalReconcile,
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: now,
+                    started_at: Some(now),
+                    dispatched_at: Some(now),
+                    finished_at: Some(now),
+                    error: Some("it may have taken effect".to_owned()),
+                    resolution: None,
+                    resolved_by: None,
+                    resolved_at: None,
+                },
+            ))],
+        )
+        .unwrap();
+    drop(writer);
+    drop(db);
+
+    let id = operation_id.to_string();
+    let listed = succeed(
+        oath(dir.path(), &["operation", "list", "--unknown"]),
+        "list",
+    );
+    assert!(listed.contains(&id), "{listed}");
+    assert!(listed.contains("changeset.publish"), "{listed}");
+    assert!(listed.contains("it may have taken effect"), "{listed}");
+
+    let resolved = succeed(
+        oath(dir.path(), &["operation", "resolve", &id, "--happened"]),
+        "resolve",
+    );
+    assert_eq!(resolved.trim(), format!("resolved  {id} Completed"));
+    assert_eq!(
+        succeed(oath(dir.path(), &["operation", "list"]), "list again").trim(),
+        "no operation's outcome is unknown"
+    );
+    let again = oath(
+        dir.path(),
+        &["operation", "resolve", &id, "--did-not-happen"],
+    );
+    assert!(
+        !again.status.success(),
+        "a settled operation is not settled again"
+    );
+    let neither = oath(dir.path(), &["operation", "resolve", &id]);
+    assert!(!neither.status.success(), "a person says which");
+}

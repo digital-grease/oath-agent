@@ -324,6 +324,23 @@
       ]
     },
     {
+      "description": "See [`OperationResolveResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "operation.resolve"
+        },
+        "result": {
+          "$ref": "#/$defs/OperationResolveResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -982,6 +999,14 @@
             }
           ],
           "default": null
+        },
+        "unknown_operations": {
+          "description": "The session's operations whose outcome is `UNKNOWN` and that no person has\nresolved, oldest first: what a client settles with `operation.resolve`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnknownOperationSummary"
+          },
+          "default": []
         },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
@@ -1653,6 +1678,61 @@
           ]
         }
       ]
+    },
+    "UnknownOperationSummary": {
+      "description": "An operation whose outcome is `UNKNOWN`, as the snapshot lists it for a\nperson to settle.",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "description": "The operation.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "kind": {
+          "description": "What kind of effect it is.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The tool its call named, if a call asked for it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "What it acted on, as its call named it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "description": "When it started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "description": "Why its outcome is unknown, in the host's words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "kind"
+      ]
+    },
+    "OperationId": {
+      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
+      "type": "string",
+      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
@@ -2552,6 +2632,64 @@
           ]
         }
       }
+    },
+    "OperationResolveResult": {
+      "description": "Result of [`Method::OperationResolve`].",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "description": "The operation.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "status": {
+          "description": "Its status now: `COMPLETED` for an effect that happened, `FAILED` for\none that did not.",
+          "$ref": "#/$defs/OperationState"
+        }
+      },
+      "required": [
+        "operation_id",
+        "status"
+      ]
+    },
+    "OperationState": {
+      "description": "How an operation ended, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. `UNKNOWN` is a\nvalue in its own right and not an absence: an ambiguous outcome\ndistinguishable from a failed one, and a client that rendered them alike\nwould be telling a person something did not happen when nobody knows.",
+      "oneOf": [
+        {
+          "description": "Asked for, not yet authorized.",
+          "type": "string",
+          "const": "REQUESTED"
+        },
+        {
+          "description": "Authorized, not yet started.",
+          "type": "string",
+          "const": "AUTHORIZED"
+        },
+        {
+          "description": "Running.",
+          "type": "string",
+          "const": "STARTED"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Finished unsuccessfully.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Stopped by request.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "The outcome is not known.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
     },
     "SessionCloseResult": {
       "description": "Result of [`Method::SessionClose`].",

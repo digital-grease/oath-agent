@@ -41,6 +41,23 @@ pub trait Renderer: Send {
                 snapshot.usage.invocations
             ));
         }
+        // What the host could not confirm, for the person to settle: never
+        // shown as a failure.
+        for unknown in &snapshot.unknown_operations {
+            let call = unknown.tool.as_deref().unwrap_or(&unknown.kind);
+            self.line(&format!(
+                "unknown   {} {}{}: may have taken effect; settle it with \
+                 `oath operation resolve {} --happened` or `--did-not-happen`",
+                unknown.operation_id,
+                call,
+                unknown
+                    .target
+                    .as_deref()
+                    .map(|target| format!(" ({target})"))
+                    .unwrap_or_default(),
+                unknown.operation_id,
+            ));
+        }
         self.line(&format!(
             "cursor    {}{}",
             snapshot.cursor,
@@ -191,6 +208,64 @@ mod tests {
             recorded_at: None,
             data,
         }
+    }
+
+    struct Lines(Vec<String>);
+
+    impl Renderer for Lines {
+        fn line(&mut self, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    // The shell shows a session's unknown operations from its snapshot, as
+    // uncertain and for the person to settle, never as failed.
+    #[test]
+    fn a_snapshot_shows_what_the_host_could_not_confirm_and_how_to_settle_it() {
+        let operation_id = oath_core::ids::OperationId::generate();
+        let now = oath_core::time::Timestamp::UNIX_EPOCH;
+        let snapshot = SessionSnapshot {
+            session: oath_protocol::dto::SessionSummary {
+                session_id: oath_core::ids::SessionId::generate(),
+                principal_id: oath_core::principal::LOCAL_USER,
+                status: oath_protocol::dto::SessionState::Active,
+                forked_from: None,
+                created_at: now,
+                updated_at: now,
+            },
+            root_task: None,
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: oath_protocol::dto::UsageSummary::default(),
+            pending_approvals: Vec::new(),
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: vec![oath_protocol::dto::UnknownOperationSummary {
+                operation_id,
+                kind: "exec".to_owned(),
+                tool: Some("exec".to_owned()),
+                target: Some("git push".to_owned()),
+                started_at: Some(now),
+                reason: None,
+            }],
+            cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("unknown"))
+            .expect("the unknown operation is shown");
+        assert!(shown.contains(&operation_id.to_string()), "{shown}");
+        assert!(shown.contains("exec (git push)"), "{shown}");
+        assert!(shown.contains("may have taken effect"), "{shown}");
+        assert!(shown.contains("oath operation resolve"), "{shown}");
+        assert!(!shown.to_lowercase().contains("failed"), "{shown}");
     }
 
     #[test]

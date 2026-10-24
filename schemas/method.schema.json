@@ -202,6 +202,11 @@
       "description": "Revoke a grant.",
       "type": "string",
       "const": "grant.revoke"
+    },
+    {
+      "description": "Settle an operation whose outcome is `UNKNOWN` as having happened or not:\nthe person's act.",
+      "type": "string",
+      "const": "operation.resolve"
     }
   ]
 }

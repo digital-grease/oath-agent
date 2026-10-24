@@ -371,6 +371,26 @@ pub fn list_unsettled(connection: &Connection) -> StoreResult<Vec<Operation>> {
     Ok(out)
 }
 
+/// Every operation whose outcome is `UNKNOWN`, oldest request first: what a
+/// person is shown to settle. A resolved one is not among them, since its
+/// resolution settled it.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_unknown(connection: &Connection) -> StoreResult<Vec<Operation>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM operations WHERE status = 'UNKNOWN'
+         ORDER BY requested_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// Look up the operation an idempotency key already belongs to.
 ///
 /// The key is how a retry avoids duplicating an external effect, so the answer

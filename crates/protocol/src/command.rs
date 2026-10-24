@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use oath_core::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextCheckpointId, ContextManifestId, EventId,
     ExtensionId, GrantId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId,
-    PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
+    OperationId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId, WorkspaceId,
+    WorkspaceTrustId,
 };
 
 use oath_core::time::Timestamp;
@@ -33,7 +34,7 @@ use crate::dto::{
     RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
 use crate::dto::{ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect};
-use crate::dto::{RoutePinSummary, RouteTarget};
+use crate::dto::{OperationResolution, OperationState, RoutePinSummary, RouteTarget};
 use crate::envelope::{Hello, HelloResult};
 
 /// Every command name the protocol defines.
@@ -188,6 +189,11 @@ pub enum Method {
     /// Revoke a grant.
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
+
+    /// Settle an operation whose outcome is `UNKNOWN` as having happened or
+    /// not: the person's act.
+    #[serde(rename = "operation.resolve")]
+    OperationResolve,
 }
 
 impl Method {
@@ -235,6 +241,7 @@ impl Method {
             Self::WorkspaceTrust => "workspace.trust",
             Self::WorkspaceUntrust => "workspace.untrust",
             Self::GrantRevoke => "grant.revoke",
+            Self::OperationResolve => "operation.resolve",
         }
     }
 
@@ -282,6 +289,7 @@ impl Method {
             Self::WorkspaceTrust,
             Self::WorkspaceUntrust,
             Self::GrantRevoke,
+            Self::OperationResolve,
         ]
     }
 
@@ -314,6 +322,7 @@ impl Method {
                 | Self::WorkspaceTrust
                 | Self::WorkspaceUntrust
                 | Self::GrantRevoke
+                | Self::OperationResolve
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -683,6 +692,28 @@ pub struct GrantRevokeParams {
     pub grant_id: GrantId,
     /// Why, for the audit record.
     pub reason: String,
+}
+
+/// Parameters for [`Method::OperationResolve`].
+///
+/// Who settles is the connection's identified principal, and only an operation
+/// of a session of theirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationResolveParams {
+    /// Which operation.
+    pub operation_id: OperationId,
+    /// Whether its effect happened, in the person's judgement.
+    pub resolution: OperationResolution,
+}
+
+/// Result of [`Method::OperationResolve`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationResolveResult {
+    /// The operation.
+    pub operation_id: OperationId,
+    /// Its status now: `COMPLETED` for an effect that happened, `FAILED` for
+    /// one that did not.
+    pub status: OperationState,
 }
 
 /// Parameters for [`Method::ExtensionList`]: none, so every client asks
@@ -1268,6 +1299,9 @@ pub enum Request {
     /// See [`GrantRevokeParams`].
     #[serde(rename = "grant.revoke")]
     GrantRevoke(GrantRevokeParams),
+    /// See [`OperationResolveParams`].
+    #[serde(rename = "operation.resolve")]
+    OperationResolve(OperationResolveParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -1337,6 +1371,7 @@ impl Request {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke(_) => Method::GrantRevoke,
+            Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -1368,6 +1403,7 @@ impl Request {
                 | Self::WorkspaceTrust(_)
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
+                | Self::OperationResolve(_)
                 | Self::SessionClose(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
@@ -1450,6 +1486,9 @@ pub enum Response {
     /// Revoking returns nothing; the record says what happened.
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
+    /// See [`OperationResolveResult`].
+    #[serde(rename = "operation.resolve")]
+    OperationResolve(OperationResolveResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -1519,6 +1558,7 @@ impl Response {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
+            Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,

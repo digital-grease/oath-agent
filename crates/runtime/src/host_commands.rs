@@ -428,6 +428,88 @@ impl HostAuthority {
         Ok(Some(pin))
     }
 
+    /// Settle an operation whose outcome is `UNKNOWN`, as `by` says it
+    /// went: the one move out of `UNKNOWN`, the person's act recorded with
+    /// their principal as `operation.resolved`. The operation becomes
+    /// `COMPLETED` or `FAILED` and keeps that it was `UNKNOWN`. Returns its new
+    /// status.
+    ///
+    /// Only a person settles one: no model and no host infers it, so no
+    /// inference becomes the canonical fact that an effect happened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::NotFound`] for an unknown operation, and
+    /// [`RuntimeError::Refused`] for one that is not `UNKNOWN` or belongs to
+    /// another principal's session.
+    pub fn resolve_operation(
+        &self,
+        by: PrincipalId,
+        operation_id: oath_core::ids::OperationId,
+        resolution: oath_core::operation::OperationResolution,
+    ) -> RuntimeResult<oath_core::operation::OperationStatus> {
+        let operation =
+            oath_store::repository::operation::get(&self.db.reader()?, operation_id)?
+                .ok_or_else(|| RuntimeError::NotFound(format!("operation {operation_id}")))?;
+        let events = oath_store::SqliteEventStore::from_writer(&self.writer);
+        let called = crate::inspect::called(&self.db, &events, None, operation_id)?;
+        // Whose it is to settle: the person of the session its call ran in,
+        // or, for an act no session's call asked for, whoever's authority it
+        // exercised.
+        let owner = match called.session_id {
+            Some(session_id) => {
+                session_repo::get(&self.db.reader()?, session_id)?
+                    .ok_or(RuntimeError::SessionNotFound(session_id))?
+                    .principal_id
+            }
+            None => operation.principal_id,
+        };
+        if owner != by {
+            return Err(RuntimeError::Refused(
+                "the operation is another principal's to settle".to_owned(),
+            ));
+        }
+        if operation.status != oath_core::operation::OperationStatus::Unknown {
+            return Err(RuntimeError::Refused(format!(
+                "operation {operation_id} is {:?}; only an UNKNOWN one is settled by a person",
+                operation.status
+            )));
+        }
+        let mut event = NewEvent::builder(
+            StreamRef::operation(operation_id),
+            self.clock.now(),
+            DomainEvent::OperationResolved(oath_core::event::OperationResolved {
+                operation_id,
+                resolution,
+            }),
+        )
+        .principal(by);
+        if let Some(session_id) = called.session_id {
+            event = event.session(session_id);
+        }
+        if let Some(task_id) = operation.task_id {
+            event = event.task(task_id);
+        }
+        if let Some(agent_id) = operation.agent_id {
+            event = event.agent(agent_id);
+        }
+        match self.writer.commit(
+            event.build(),
+            vec![StateMutation::ResolveOperation {
+                operation_id,
+                resolution,
+                resolved_by: by,
+            }],
+        ) {
+            Ok(_) => Ok(resolution.status()),
+            // Settled by someone else between the read and the write.
+            Err(oath_store::StoreError::InvalidTransition { .. }) => Err(RuntimeError::Refused(
+                format!("operation {operation_id} is no longer UNKNOWN"),
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// `session_id`, if `by` may pin it: theirs, and not ended. A paused
     /// session may be, since it routes again when it resumes.
     fn pinnable(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Session> {

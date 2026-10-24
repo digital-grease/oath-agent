@@ -607,3 +607,107 @@ pub fn current_route(
         .ok_or_else(|| RuntimeError::NotFound(format!("deployment {}", lease.deployment_id)))?;
     Ok(Some((model.name, deployment.provider)))
 }
+
+/// An operation whose outcome is `UNKNOWN`, as a person is shown it to
+/// settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownOperation {
+    /// The operation.
+    pub operation_id: oath_core::ids::OperationId,
+    /// The session it belongs to, if a session's call asked for it.
+    pub session_id: Option<SessionId>,
+    /// What kind of effect it is.
+    pub kind: String,
+    /// The tool the call named, if a call asked for it.
+    pub tool: Option<String>,
+    /// What it acted on, as the call named it.
+    pub target: Option<String>,
+    /// When it started.
+    pub started_at: Option<oath_core::time::Timestamp>,
+    /// Why its outcome is unknown, in the host's words.
+    pub reason: Option<String>,
+}
+
+/// What the ledger says of the call that asked for an operation: its session,
+/// its tool and its arguments.
+#[derive(Debug, Default)]
+pub(crate) struct Called {
+    pub(crate) session_id: Option<SessionId>,
+    pub(crate) tool: Option<String>,
+    pub(crate) arguments: Option<serde_json::Value>,
+}
+
+/// Read `operation_id`'s call from the ledger: its `tool.call.requested`,
+/// and its own stream for an operation no call asked for, as a person's
+/// publish is. Arguments too large to be inline are read from `artifacts`
+/// when it is given.
+pub(crate) fn called(
+    db: &Database,
+    events: &dyn EventStore,
+    artifacts: Option<&dyn ArtifactStore>,
+    operation_id: oath_core::ids::OperationId,
+) -> RuntimeResult<Called> {
+    let mut called = Called::default();
+    if let Some(request) =
+        oath_store::repository::operation::request_event(&db.reader()?, operation_id)?
+            .map(|id| events.read_one(id))
+            .transpose()?
+            .flatten()
+    {
+        called.session_id = request.session_id;
+        if let DomainEvent::ToolCallRequested(requested) = &request.payload {
+            called.tool = Some(requested.tool_name.clone());
+            called.arguments = match &requested.arguments {
+                oath_core::event::ContentRef::Inline { text, .. } => {
+                    serde_json::from_str(text).ok()
+                }
+                oath_core::event::ContentRef::Artifact { artifact_id, .. } => artifacts
+                    .and_then(|artifacts| artifacts.get(*artifact_id).ok())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+            };
+        }
+    }
+    if called.session_id.is_none() {
+        called.session_id = events
+            .read(&EventQuery::for_stream(
+                oath_core::event::StreamRef::operation(operation_id),
+            ))?
+            .iter()
+            .find_map(|event| event.session_id);
+    }
+    Ok(called)
+}
+
+/// The operations whose outcome is `UNKNOWN`, oldest first, of `session_id`
+/// or of every session. A resolved one is not listed.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn unknown_operations(
+    db: &Database,
+    events: &dyn EventStore,
+    artifacts: &dyn ArtifactStore,
+    session_id: Option<SessionId>,
+) -> RuntimeResult<Vec<UnknownOperation>> {
+    let mut out = Vec::new();
+    for operation in oath_store::repository::operation::list_unknown(&db.reader()?)? {
+        let called = called(db, events, Some(artifacts), operation.id)?;
+        if session_id.is_some() && called.session_id != session_id {
+            continue;
+        }
+        out.push(UnknownOperation {
+            operation_id: operation.id,
+            session_id: called.session_id,
+            kind: operation.kind,
+            tool: called.tool,
+            target: called
+                .arguments
+                .as_ref()
+                .and_then(crate::interruption::target_of),
+            started_at: operation.started_at,
+            reason: operation.error,
+        });
+    }
+    Ok(out)
+}
