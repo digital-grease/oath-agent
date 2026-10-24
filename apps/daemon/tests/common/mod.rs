@@ -85,6 +85,20 @@ impl Harness {
             ANSWERS,
             256,
             Some(idle),
+            None,
+        )
+        .await
+    }
+
+    /// Start a daemon that sweeps the stored grants every `every` while it
+    /// serves.
+    pub async fn start_with_grant_sweep(every: std::time::Duration) -> Self {
+        Self::build_configured(
+            tempfile::tempdir().expect("temp dir"),
+            ANSWERS,
+            256,
+            None,
+            Some(every),
         )
         .await
     }
@@ -115,9 +129,10 @@ impl Harness {
     }
 
     async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
-        // Never consolidated for being idle, unless a test asks: a background
-        // consolidation would add events a test counting them does not expect.
-        Self::build_configured(dir, script, live_buffer, None).await
+        // Never consolidated for being idle, and its grants swept only at
+        // start, unless a test asks: background work would add events a test
+        // counting them does not expect.
+        Self::build_configured(dir, script, live_buffer, None, None).await
     }
 
     async fn build_configured(
@@ -125,6 +140,7 @@ impl Harness {
         script: &str,
         live_buffer: usize,
         idle: Option<std::time::Duration>,
+        grant_sweep: Option<std::time::Duration>,
     ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
@@ -154,6 +170,7 @@ impl Harness {
         let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
         config.live_buffer = live_buffer;
         config.idle_consolidation = idle;
+        config.grant_sweep = grant_sweep;
         let daemon = Daemon::open(&config).expect("open the daemon");
         let shutdown = Shutdown::new();
 

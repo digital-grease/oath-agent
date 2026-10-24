@@ -40,7 +40,7 @@ pub mod registry;
 pub mod server;
 pub mod snapshot;
 
-pub use config::{DEFAULT_IDLE_CONSOLIDATION, DaemonConfig};
+pub use config::{DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DaemonConfig};
 pub use error::{DaemonError, DaemonResult};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{

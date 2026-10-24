@@ -141,6 +141,11 @@ pub struct Daemon {
     /// How long a session goes without work before it is consolidated, if
     /// ever. Set by the host after it is built.
     idle_consolidation: std::sync::Mutex<Option<std::time::Duration>>,
+    /// How often the stored grants are swept while serving, if at all. Set by
+    /// the host after it is built.
+    grant_sweep: std::sync::Mutex<Option<std::time::Duration>>,
+    /// The host's clock, which the periodic grant sweep reads.
+    clock: Arc<dyn Clock>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -281,7 +286,17 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
+        daemon.sweep_grants_every(config.grant_sweep);
         Ok(daemon)
+    }
+
+    /// Sweep the stored grants every `every` while serving, or only at start
+    /// for `None`. Takes effect when serving begins.
+    pub fn sweep_grants_every(&self, every: Option<std::time::Duration>) {
+        *self
+            .grant_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = every;
     }
 
     /// Consolidate a session once it has gone `idle` without work, or never
@@ -339,9 +354,11 @@ impl Daemon {
             catalog,
             runtime,
             authority,
-            registry: SessionRegistry::new(clock),
+            registry: SessionRegistry::new(Arc::clone(&clock)),
             host_lock: std::sync::Mutex::new(None),
             idle_consolidation: std::sync::Mutex::new(None),
+            grant_sweep: std::sync::Mutex::new(None),
+            clock,
             server_name,
             connections: AtomicU64::new(0),
             live: std::sync::Mutex::new(Vec::new()),
@@ -417,6 +434,7 @@ impl Daemon {
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
         self.resume_what_waited();
         self.watch_for_idle_sessions(shutdown.clone());
+        self.sweep_grants_while_serving(shutdown.clone());
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
@@ -1309,6 +1327,45 @@ impl Daemon {
                     () = tokio::time::sleep(every) => {}
                 }
                 daemon.consolidate_idle(idle).await;
+            }
+        });
+    }
+
+    /// While serving, sweep the stored grants at the configured interval: the
+    /// sweep at start is recovery's, and this keeps the ledger close behind
+    /// every grant's time and bound after. A failure is logged and the next
+    /// sweep tries again; the check at use enforces meanwhile.
+    fn sweep_grants_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(every) = *self
+            .grant_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                match oath_runtime::grant_sweep::sweep(
+                    &daemon.db,
+                    &daemon.writer,
+                    daemon.clock.as_ref(),
+                    &oath_store::DeferredCause::none(),
+                ) {
+                    Ok(swept) if swept != oath_runtime::grant_sweep::Swept::default() => {
+                        tracing::info!(
+                            expired = swept.expired,
+                            invalidated = swept.invalidated,
+                            "swept the stored grants"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "could not sweep the stored grants"),
+                }
             }
         });
     }

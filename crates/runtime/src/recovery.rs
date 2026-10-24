@@ -13,7 +13,9 @@
 //! 8. every turn still `RUNNING` ended `INTERRUPTED`;
 //! 9. every unsettled operation settled from what the earlier steps left;
 //! 10. every inference invocation still `STARTED` ended `UNKNOWN`;
-//! 11. grants, which of the milestone sweeps;
+//! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
+//!     ([`crate::grant_sweep`]), after the turns, operations and tasks they
+//!     are bound to are settled;
 //! 12. approvals past their time expired;
 //! 13. `recovery.completed`.
 //!
@@ -231,6 +233,11 @@ impl HostRecovery {
         self.settle_operations(runtime)?;
         // 10. Inference invocations.
         self.end_invocations()?;
+        // 11. Grants.
+        let swept =
+            crate::grant_sweep::sweep(&self.db, &self.writer, self.clock.as_ref(), &self.cause)?;
+        self.counts.grants_expired = swept.expired;
+        self.counts.grants_invalidated = swept.invalidated;
         // 12. Approvals past their time (a failure here stops the host, as
         //     every step's does).
         self.counts.approvals_expired = count(

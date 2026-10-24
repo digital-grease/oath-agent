@@ -116,6 +116,7 @@ pub mod error;
 pub mod eval;
 pub mod extensions;
 pub mod gateway;
+pub mod grant_sweep;
 pub mod grants;
 pub mod history_tools;
 pub mod host_commands;

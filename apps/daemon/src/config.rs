@@ -43,10 +43,20 @@ pub struct DaemonConfig {
     /// read is not interrupted by a consolidation, and short enough that a
     /// session left open overnight is remembered by morning.
     pub idle_consolidation: Option<std::time::Duration>,
+    /// How often a serving daemon sweeps the stored grants, or `None` for
+    /// only at start.
+    ///
+    /// **Provisional.** Five minutes is frequent enough that the ledger lags
+    /// a grant's expiry by little, since the check at use refuses it already,
+    /// and rare enough that a sweep costs nothing measurable.
+    pub grant_sweep: Option<std::time::Duration>,
 }
 
 /// The idle-consolidation interval a daemon takes unless told otherwise.
 pub const DEFAULT_IDLE_CONSOLIDATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The grant sweep's interval a daemon takes unless told otherwise.
+pub const DEFAULT_GRANT_SWEEP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 impl DaemonConfig {
     /// A configuration serving `endpoint` from `data_dir`.
@@ -58,6 +68,7 @@ impl DaemonConfig {
             server_name: "oath".to_owned(),
             live_buffer: 256,
             idle_consolidation: Some(DEFAULT_IDLE_CONSOLIDATION),
+            grant_sweep: Some(DEFAULT_GRANT_SWEEP),
         }
     }
 }

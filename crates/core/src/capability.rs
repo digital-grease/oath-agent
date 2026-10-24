@@ -588,6 +588,89 @@ pub struct CapabilityGrant {
     pub status: GrantStatus,
 }
 
+/// What the grant sweep found of the record a grant's lifetime binds it to
+/// (item 4).
+///
+/// Found by the host, since no grant names a task, an operation or a
+/// session: a task through the approval that minted the grant or its holder
+/// agent's task, an operation through a skill invocation's subject, a
+/// session through its holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantBound {
+    /// It is still under way.
+    Live,
+    /// It has ended: a task in a terminal status, an operation with an
+    /// outcome, a session closed.
+    Ended,
+    /// None could be found. The check at use refuses such a grant as
+    /// unenforceable; the sweep leaves it, since it invents no ending.
+    Unbound,
+}
+
+/// What the grant sweep does to a grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantSweep {
+    /// Its time has passed: `EXPIRED`.
+    Expire,
+    /// Its bound has ended, or its parent has: `INVALID`, for this reason.
+    Invalidate(&'static str),
+}
+
+/// How the grant sweep judges one grant (item 4). `None` leaves it as it is.
+///
+/// Only an `ACTIVE` grant moves; one already `REVOKED`, `CONSUMED`,
+/// `EXPIRED` or `INVALID` is left. A grant past its time is `EXPIRED` before
+/// anything else is asked of it. Then one whose parent is `REVOKED`,
+/// `EXPIRED` or `INVALID` is `INVALID`, as the check at use already treats it;
+/// a spent one-use grant is never a parent, since none may be delegated from. A
+/// turn's grant names no turn and is `INVALID` on sight. A task's, a session's
+/// and an operation's are `INVALID` once their bound has ended, and so is an
+/// approval's one-use grant once its task has: a task interrupted by its host's
+/// death has not ended, so its grants, and an answer not yet spent, stay for
+/// the turn that resumes it. A time lease and a grant derived from a standing
+/// rule end only by their time.
+#[must_use]
+pub fn sweep_grant(
+    grant: &CapabilityGrant,
+    now: Timestamp,
+    parent: Option<GrantStatus>,
+    bound: GrantBound,
+) -> Option<GrantSweep> {
+    if grant.status != GrantStatus::Active {
+        return None;
+    }
+    if grant.expires_at.is_some_and(|at| at <= now) {
+        return Some(GrantSweep::Expire);
+    }
+    if matches!(
+        parent,
+        Some(GrantStatus::Revoked | GrantStatus::Expired | GrantStatus::Invalid)
+    ) {
+        return Some(GrantSweep::Invalidate(
+            "its parent grant is no longer active",
+        ));
+    }
+    let ended = bound == GrantBound::Ended;
+    match grant.lifetime {
+        GrantLifetime::Turn => Some(GrantSweep::Invalidate(
+            "a turn's grant names no turn to be bounded by",
+        )),
+        GrantLifetime::Task if ended => Some(GrantSweep::Invalidate("its task has ended")),
+        GrantLifetime::OneUse
+            if ended && matches!(grant.issued_by, GrantIssuer::Approval { .. }) =>
+        {
+            Some(GrantSweep::Invalidate(
+                "the task its answer was given for has ended",
+            ))
+        }
+        GrantLifetime::Session if ended => Some(GrantSweep::Invalidate("its session has ended")),
+        GrantLifetime::Operation if ended => {
+            Some(GrantSweep::Invalidate("its operation has an outcome"))
+        }
+        _ => None,
+    }
+}
+
 /// Why an authorization check answered `DENIED`.
 ///
 /// Durable, because `capability.denied` records it, and closed.
@@ -1249,6 +1332,200 @@ pub struct ApprovalRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn swept(lifetime: GrantLifetime, issued_by: GrantIssuer) -> CapabilityGrant {
+        CapabilityGrant {
+            id: GrantId::generate(),
+            principal_id: crate::principal::LOCAL_USER,
+            subject: GrantSubject::Agent(AgentId::generate()),
+            capability: "filesystem.read".parse().unwrap(),
+            resource_scope: ResourceScope::Nothing,
+            constraints: GrantConstraints::default(),
+            issued_by,
+            reason: "a test".to_owned(),
+            parent_grant_id: None,
+            lifetime,
+            delegation_policy: DelegationPolicy {
+                allowed: false,
+                max_depth: 0,
+            },
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            consumed_at: None,
+            status: GrantStatus::Active,
+        }
+    }
+
+    fn by_policy() -> GrantIssuer {
+        GrantIssuer::Policy {
+            rule_id: PolicyRuleId::generate(),
+        }
+    }
+
+    fn by_approval() -> GrantIssuer {
+        GrantIssuer::Approval {
+            approval_id: ApprovalRequestId::generate(),
+        }
+    }
+
+    fn later() -> Timestamp {
+        Timestamp::from_unix_nanos(10_000_000_000).unwrap()
+    }
+
+    // A grant past its time is EXPIRED, a time lease among them, before
+    // anything else is asked of it.
+    #[test]
+    fn a_grant_past_its_time_is_expired_whatever_else_holds() {
+        for lifetime in [
+            GrantLifetime::TimeLease,
+            GrantLifetime::Task,
+            GrantLifetime::Session,
+            GrantLifetime::PersistentPolicyDerived,
+        ] {
+            let mut grant = swept(lifetime, by_policy());
+            grant.expires_at = Some(Timestamp::from_unix_nanos(1).unwrap());
+            assert_eq!(
+                sweep_grant(
+                    &grant,
+                    later(),
+                    Some(GrantStatus::Revoked),
+                    GrantBound::Ended
+                ),
+                Some(GrantSweep::Expire),
+                "{lifetime:?}"
+            );
+            grant.expires_at = Some(later());
+            assert_eq!(
+                sweep_grant(
+                    &grant,
+                    Timestamp::from_unix_nanos(1).unwrap(),
+                    None,
+                    GrantBound::Live
+                ),
+                None,
+                "{lifetime:?}: not yet"
+            );
+        }
+    }
+
+    // Only an ACTIVE grant moves.
+    #[test]
+    fn a_grant_already_ended_or_spent_is_left() {
+        for status in [
+            GrantStatus::Revoked,
+            GrantStatus::Consumed,
+            GrantStatus::Expired,
+            GrantStatus::Invalid,
+        ] {
+            let mut grant = swept(GrantLifetime::Turn, by_policy());
+            grant.status = status;
+            grant.expires_at = Some(Timestamp::from_unix_nanos(1).unwrap());
+            assert_eq!(
+                sweep_grant(
+                    &grant,
+                    later(),
+                    Some(GrantStatus::Revoked),
+                    GrantBound::Ended
+                ),
+                None
+            );
+        }
+    }
+
+    // A grant derived from one no longer active is INVALID. The design lists no
+    // spent parent, and none can occur.
+    #[test]
+    fn a_grant_whose_parent_is_no_longer_active_is_invalid() {
+        let grant = swept(GrantLifetime::Session, by_policy());
+        for parent in [
+            GrantStatus::Revoked,
+            GrantStatus::Expired,
+            GrantStatus::Invalid,
+        ] {
+            assert!(matches!(
+                sweep_grant(&grant, later(), Some(parent), GrantBound::Live),
+                Some(GrantSweep::Invalidate(_))
+            ));
+        }
+        for parent in [GrantStatus::Active, GrantStatus::Consumed] {
+            assert_eq!(
+                sweep_grant(&grant, later(), Some(parent), GrantBound::Live),
+                None
+            );
+        }
+    }
+
+    // A task's, a session's and an operation's grant end with their bound, and
+    // only when it has ended; an interrupted task has not, so its grants and an
+    // unspent answer stay.
+    #[test]
+    fn a_bound_grant_is_invalid_once_its_bound_has_ended_and_not_before() {
+        for (lifetime, issued_by) in [
+            (GrantLifetime::Task, by_approval()),
+            (GrantLifetime::Session, by_policy()),
+            (GrantLifetime::Operation, by_policy()),
+            (GrantLifetime::OneUse, by_approval()),
+        ] {
+            let grant = swept(lifetime, issued_by);
+            assert!(
+                matches!(
+                    sweep_grant(&grant, later(), None, GrantBound::Ended),
+                    Some(GrantSweep::Invalidate(_))
+                ),
+                "{lifetime:?}"
+            );
+            assert_eq!(
+                sweep_grant(&grant, later(), None, GrantBound::Live),
+                None,
+                "{lifetime:?}"
+            );
+            assert_eq!(
+                sweep_grant(&grant, later(), None, GrantBound::Unbound),
+                None,
+                "{lifetime:?}: nothing found, nothing invented"
+            );
+        }
+        // A one-use grant no approval minted is bounded by nothing the sweep
+        // can read.
+        assert_eq!(
+            sweep_grant(
+                &swept(GrantLifetime::OneUse, by_policy()),
+                later(),
+                None,
+                GrantBound::Ended
+            ),
+            None
+        );
+    }
+
+    // No build mints a turn's grant, and the check at use refuses one; the
+    // sweep marks any it finds.
+    #[test]
+    fn a_turns_grant_is_invalid_on_sight_and_a_lease_ends_only_by_its_time() {
+        assert!(matches!(
+            sweep_grant(
+                &swept(GrantLifetime::Turn, by_policy()),
+                later(),
+                None,
+                GrantBound::Unbound
+            ),
+            Some(GrantSweep::Invalidate(_))
+        ));
+        for lifetime in [
+            GrantLifetime::TimeLease,
+            GrantLifetime::PersistentPolicyDerived,
+        ] {
+            assert_eq!(
+                sweep_grant(
+                    &swept(lifetime, by_policy()),
+                    later(),
+                    None,
+                    GrantBound::Ended
+                ),
+                None
+            );
+        }
+    }
 
     #[test]
     fn capability_round_trips_through_its_textual_form() {

@@ -947,3 +947,256 @@ fn a_task_left_running_by_its_turn_is_not_failed_by_recovery() {
     assert_ne!(status, TaskStatus::Failed);
     assert_ne!(status, TaskStatus::Cancelled);
 }
+
+impl Lab {
+    /// A grant of `lifetime` held by `session`'s root, recorded as issuance
+    /// records one.
+    fn grant(
+        &self,
+        session: &Session,
+        lifetime: oath_core::capability::GrantLifetime,
+        issued_by: oath_core::capability::GrantIssuer,
+        parent: Option<oath_core::ids::GrantId>,
+        expires_at: Option<Timestamp>,
+    ) -> oath_core::ids::GrantId {
+        let grant = oath_core::capability::CapabilityGrant {
+            id: self.writer.ids().next(),
+            principal_id: session.principal,
+            subject: oath_core::capability::GrantSubject::Agent(session.agent),
+            capability: "filesystem.read".parse().unwrap(),
+            resource_scope: oath_core::capability::ResourceScope::Nothing,
+            constraints: oath_core::capability::GrantConstraints::default(),
+            issued_by,
+            reason: "a test".to_owned(),
+            parent_grant_id: parent,
+            lifetime,
+            delegation_policy: oath_core::capability::DelegationPolicy {
+                allowed: false,
+                max_depth: 0,
+            },
+            created_at: self.clock.now(),
+            expires_at,
+            consumed_at: None,
+            status: oath_core::capability::GrantStatus::Active,
+        };
+        let id = grant.id;
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::capability(id),
+                    self.clock.now(),
+                    DomainEvent::CapabilityGrantIssued(
+                        oath_core::event::CapabilityGrantIssued::from(&grant),
+                    ),
+                )
+                .principal(session.principal)
+                .build(),
+                vec![StateMutation::InsertCapabilityGrant(Box::new(grant))],
+            )
+            .unwrap();
+        id
+    }
+
+    fn grant_status(&self, grant: oath_core::ids::GrantId) -> oath_core::capability::GrantStatus {
+        oath_store::repository::grant::get(&self.db.reader().unwrap(), grant)
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// End `task` as its own completion would.
+    fn end_task(&self, session: &Session, task_id: TaskId) {
+        let state = task::get_state(&self.db.reader().unwrap(), task_id)
+            .unwrap()
+            .unwrap();
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(task_id),
+                    self.clock.now(),
+                    DomainEvent::TaskStateUpdated(oath_core::event::TaskStateUpdated {
+                        task_id,
+                        status: TaskStatus::Completed,
+                        version: state.version + 1,
+                        changed: vec![oath_core::task::TaskStateField::Status],
+                    }),
+                )
+                .principal(session.principal)
+                .session(session.id)
+                .task(task_id)
+                .build(),
+                vec![StateMutation::SetTaskStatus {
+                    task_id,
+                    status: TaskStatus::Completed,
+                    expected_version: state.version,
+                }],
+            )
+            .unwrap();
+    }
+}
+
+// The recovery hardening acceptance (as restated): a host started over a store
+// holding a task's grants, a one-use approval and time-bound grants marks those
+// whose time or bound has passed, each by an event of its own on the grant's
+// stream with no principal, and keeps an interrupted task's, since that task
+// resumes.
+#[test]
+fn grants_past_their_time_or_bound_are_marked_at_start_and_an_interrupted_tasks_are_kept() {
+    use oath_core::capability::{ApprovalResolution, GrantIssuer, GrantLifetime as L, GrantStatus};
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let runtime = lab.scripted(&[
+        serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                        "arguments": serde_json::json!({ "path": "src/lib.rs" }).to_string() }]
+        }),
+        text("it returns 42"),
+    ]);
+    let session_id = block_on(runtime.create_session("read the answer")).unwrap();
+    let waited =
+        block_on(runtime.prompt(session_id, "what does lib.rs return?", Cancellation::new()))
+            .unwrap();
+    let row = session::get(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap();
+    let session = Session {
+        id: session_id,
+        principal: row.principal_id,
+        agent: row.root_agent_id.unwrap(),
+        task: row.current_task_id.unwrap(),
+        workspace: lab
+            .events(&EventQuery::for_session(session_id))
+            .iter()
+            .find_map(|e| e.workspace_id)
+            .unwrap(),
+        last: lab
+            .events(&EventQuery::for_session(session_id))
+            .last()
+            .unwrap()
+            .id,
+    };
+    // The person answers, the turn resumes, and its host stops before the
+    // answer is spent: the one-use grant is unspent and its task live.
+    let question = oath_store::repository::approval::list_pending(&lab.db.reader().unwrap())
+        .unwrap()
+        .pop()
+        .unwrap();
+    oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn Clock>,
+    )
+    .resolve(
+        question.id,
+        ApprovalResolution::AllowedOnce,
+        oath_core::principal::LOCAL_USER,
+    )
+    .unwrap();
+    let answer = oath_store::repository::grant::list_active(&lab.db.reader().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|g| matches!(g.issued_by, GrantIssuer::Approval { .. }))
+        .expect("the answer's grant")
+        .id;
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(waited.turn_id),
+                lab.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed {
+                    turn_id: waited.turn_id,
+                }),
+            )
+            .session(session_id)
+            .build(),
+            vec![StateMutation::ResumeTurn {
+                turn_id: waited.turn_id,
+            }],
+        )
+        .unwrap();
+
+    let past = lab.clock.now();
+    let future = Timestamp::from_unix_nanos(past.unix_nanos() + 3_600_000_000_000).unwrap();
+    let delegation = |parent| GrantIssuer::Delegation {
+        parent_grant_id: parent,
+    };
+    let policy = GrantIssuer::Policy {
+        rule_id: oath_core::capability::HOST_CONFIGURATION_RULE,
+    };
+    let lapsed = lab.grant(&session, L::TimeLease, policy, None, Some(past));
+    let leased = lab.grant(&session, L::TimeLease, policy, None, Some(future));
+    let derived = lab.grant(&session, L::Session, delegation(lapsed), Some(lapsed), None);
+    let turns = lab.grant(&session, L::Turn, policy, None, None);
+    let tasks = lab.grant(&session, L::Task, delegation(leased), Some(leased), None);
+
+    let (_, recovered) = lab.start(HostKind::Embedded);
+
+    assert_eq!(lab.outcome(waited.turn_id), LoopOutcome::Interrupted);
+    assert_eq!(lab.grant_status(lapsed), GrantStatus::Expired);
+    assert_eq!(
+        lab.grant_status(derived),
+        GrantStatus::Invalid,
+        "derived from a grant the same sweep expired"
+    );
+    assert_eq!(lab.grant_status(turns), GrantStatus::Invalid);
+    for kept in [leased, tasks, answer] {
+        assert_eq!(
+            lab.grant_status(kept),
+            GrantStatus::Active,
+            "{kept}: its time and its task are still running"
+        );
+    }
+    assert_eq!(recovered.counts.grants_expired, 1);
+    assert_eq!(recovered.counts.grants_invalidated, 2);
+    let marked = lab
+        .events(&EventQuery::for_stream(StreamRef::capability(derived)))
+        .pop()
+        .unwrap();
+    assert_eq!(marked.event_type.as_str(), "capability.grant.invalidated");
+    assert_eq!(
+        marked.principal_id, None,
+        "no principal at start"
+    );
+    assert_eq!(marked.causation_id, lab.recovery_started().last().copied());
+    match marked.payload {
+        DomainEvent::CapabilityGrantInvalidated(invalid) => {
+            assert!(invalid.reason.contains("parent"), "{}", invalid.reason);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The task ends; the next start marks what was bound to it.
+    lab.end_task(&session, session.task);
+    let (_, after) = lab.start(HostKind::Embedded);
+    assert_eq!(lab.grant_status(tasks), GrantStatus::Invalid);
+    assert_eq!(lab.grant_status(answer), GrantStatus::Invalid);
+    assert_eq!(lab.grant_status(leased), GrantStatus::Active);
+    assert_eq!(after.counts.grants_invalidated, 2);
+}
+
+// A session's grant ends with its session.
+#[test]
+fn a_sessions_grant_is_invalid_once_its_session_has_closed() {
+    use oath_core::capability::{GrantIssuer, GrantLifetime, GrantStatus};
+    let lab = Lab::new();
+    let session = lab.session();
+    let runtime = lab.runtime();
+    block_on(runtime.close(
+        oath_core::principal::LOCAL_USER,
+        session.id,
+        Cancellation::new(),
+    ))
+    .unwrap();
+    let outlived = lab.grant(
+        &session,
+        GrantLifetime::Session,
+        GrantIssuer::Policy {
+            rule_id: oath_core::capability::HOST_CONFIGURATION_RULE,
+        },
+        None,
+        None,
+    );
+    lab.start(HostKind::Embedded);
+    assert_eq!(lab.grant_status(outlived), GrantStatus::Invalid);
+}
