@@ -28,8 +28,8 @@ use oath_core::event::{
 use oath_core::ids::OperationId;
 use oath_core::inference::{InferenceRequirements, Modality, ReasoningIntensity};
 use oath_core::operation::{
-    IdempotencyKey, Operation, OperationResolution, OperationStatus, RecoveryAction,
-    RecoveryStrategy,
+    Evidence, IdempotencyKey, Operation, OperationResolution, OperationStatus, RecoveryStrategy,
+    Settlement, settle_at_start,
 };
 use oath_core::task::TaskStatus;
 use oath_store::repository::{agent, operation, task};
@@ -1010,8 +1010,14 @@ fn an_operation_round_trips_with_its_idempotency_key_and_recovery_strategy() {
     assert_eq!(read_back.finished_at, written.finished_at);
     assert_eq!(read_back.error, written.error);
     assert_eq!(
-        read_back.recovery_strategy.action_for(read_back.status),
-        RecoveryAction::NoAction,
+        settle_at_start(
+            read_back.status,
+            read_back.dispatched_at.is_some(),
+            read_back.recovery_strategy,
+            false,
+            Evidence::Nothing,
+        ),
+        Settlement::Leave,
         "a settled outcome read back from storage needs no recovery"
     );
 }
@@ -1182,9 +1188,15 @@ fn an_operation_left_unknown_is_not_stamped_with_a_finish_time() {
         "the reason the outcome is unknown is what the reconciler has to work from"
     );
     assert_eq!(
-        stored.recovery_strategy.action_for(stored.status),
-        RecoveryAction::RequireReconciliation,
-        "an ambiguous non-idempotent effect is never retried"
+        settle_at_start(
+            stored.status,
+            stored.dispatched_at.is_some(),
+            stored.recovery_strategy,
+            false,
+            Evidence::Nothing,
+        ),
+        Settlement::Leave,
+        "an ambiguous non-idempotent effect is never retried; only a person settles it"
     );
     assert!(
         operation::list_unsettled(&reader)

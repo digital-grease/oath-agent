@@ -132,6 +132,7 @@ pub mod policy_files;
 pub mod probe;
 pub mod python;
 pub mod recall;
+pub mod recovery;
 pub mod session;
 pub mod situation;
 pub mod skills;

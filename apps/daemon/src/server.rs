@@ -240,29 +240,16 @@ impl Daemon {
             Arc::clone(&db),
             Arc::clone(&clock),
         )?);
-        // Before any session runs: a publish this host was in the middle of
-        // when it stopped is finished or undone first.
-        oath_runtime::workspaces::recover_workspaces(
+        // Before any session runs, in the order a host recovers: a daemon
+        // records its recovery at every start, before it serves.
+        let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+            oath_runtime::recovery::HostKind::Daemon,
             Arc::clone(&db),
             Arc::clone(&writer),
             artifacts.clone(),
             Arc::clone(&clock),
-            &config.data_dir,
         )?;
-        // And a process a predecessor left running is LOST: nothing supervised
-        // it once its host stopped.
-        oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())?;
-        // And a route lease it held ends: what held it stopped with it.
-        oath_runtime::leases::recover_leases(&db, &writer, clock.as_ref())?;
-        // And memory's work a predecessor left part done: a decision's
-        // records, and the purges a forget asked for.
-        oath_runtime::memory::MemoryHost::new(
-            Arc::clone(&db),
-            Arc::clone(&writer),
-            artifacts.clone(),
-            Arc::clone(&clock),
-        )
-        .recover()?;
+        recovery.before_runtime(&config.data_dir, &artifacts)?;
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -270,10 +257,8 @@ impl Daemon {
             Arc::clone(&clock),
             config.runtime.clone(),
         )?;
-        // And a child a predecessor left in flight is LOST, so the parent
-        // that waits on it resumes with a structured failure. Before the
-        // resumptions `resume_what_waited` starts.
-        runtime.recover_children()?;
+        // Before the resumptions `resume_what_waited` starts.
+        recovery.finish(&runtime)?;
         let mut authority =
             HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
                 config.runtime.workspace_root.clone(),
@@ -1361,21 +1346,14 @@ impl Daemon {
         }
     }
 
-    /// At start: expire every question past its time, then resume every
-    /// waiting turn none of whose questions is still pending. An answer given
-    /// while no daemon ran, or an expiry, would otherwise strand the turn until
-    /// someone thought to resume it.
+    /// At start: resume every waiting turn none of whose questions is still
+    /// pending. An answer given while no daemon ran, or an expiry, which the
+    /// host's recovery recorded before it served, would otherwise strand the
+    /// turn until someone thought to resume it.
     ///
     /// In the background, each through its session's worker. A failure is
     /// logged and the turn left waiting: `session.resume` can try again.
     fn resume_what_waited(self: &Arc<Self>) {
-        match self.runtime.expire_lapsed_approvals() {
-            Ok(expired) if !expired.is_empty() => {
-                tracing::info!(count = expired.len(), "expired approvals past their time");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "could not expire lapsed approvals"),
-        }
         let sessions = match self.runtime.resumable_sessions() {
             Ok(sessions) => sessions,
             Err(error) => {

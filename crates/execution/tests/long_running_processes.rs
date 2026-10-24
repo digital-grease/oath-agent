@@ -500,6 +500,7 @@ fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
         &lab.world.db,
         &lab.world.writer,
         lab.world.clock.as_ref(),
+        &oath_store::DeferredCause::none(),
     )
     .unwrap();
     assert_eq!(lost, vec![id]);

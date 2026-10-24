@@ -709,7 +709,10 @@ async fn a_child_whose_turn_ended_before_its_host_stopped_is_not_lost() {
         )
         .unwrap();
     assert!(
-        lab.host(&[]).recover_children().unwrap().is_empty(),
+        lab.host(&[])
+            .recover_children(&oath_store::DeferredCause::none())
+            .unwrap()
+            .is_empty(),
         "none lost"
     );
     lab.assert_ended(child.id, AgentResultStatus::Failed, TaskStatus::Failed);

@@ -1947,12 +1947,28 @@ impl AgentHost {
     /// # Errors
     ///
     /// Returns the store's error.
-    #[allow(clippy::too_many_lines)]
     pub fn end_child(
         &self,
         child_id: AgentId,
         how: ChildEnd,
         failure: Option<&str>,
+    ) -> crate::error::RuntimeResult<oath_core::agent::AgentResult> {
+        self.end_child_caused(child_id, how, failure, None)
+    }
+
+    /// As [`Self::end_child`], its end caused by `caused_by`: a host's
+    /// recovery ending a child its predecessor left.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    #[allow(clippy::too_many_lines)]
+    pub fn end_child_caused(
+        &self,
+        child_id: AgentId,
+        how: ChildEnd,
+        failure: Option<&str>,
+        caused_by: Option<oath_core::ids::EventId>,
     ) -> crate::error::RuntimeResult<oath_core::agent::AgentResult> {
         use oath_core::agent::{
             AgentResult, AgentResultStatus, AgentUsage, EpistemicType, Finding,
@@ -2196,7 +2212,7 @@ impl AgentHost {
                         version: state.version + 1,
                         changed: vec![TaskStateField::Status],
                     }),
-                    None,
+                    caused_by,
                 )
                 .build(),
                 Vec::new(),
@@ -2211,7 +2227,7 @@ impl AgentHost {
                         agent_id: child_id,
                         status,
                     }),
-                    None,
+                    caused_by,
                 )
                 .id(ended_id)
                 .build(),
@@ -2287,24 +2303,29 @@ impl AgentHost {
         }
         self.writer.commit_all(batch)?;
 
-        self.expire_notes(&child)?;
-        self.discard_view(&child);
+        self.expire_notes(&child, caused_by)?;
+        self.discard_view(&child, caused_by);
         Ok(result)
     }
 
     /// Expire an ended child's working memory and purge its notes' words: after
-    /// its end commits, and again at host start for one a host stopped before
-    /// finishing. Idempotent.
+    /// its end commits, caused by it, and again at host start for one a host
+    /// stopped before finishing, caused by the host's recovery. Idempotent.
     ///
     /// # Errors
     ///
     /// Returns the store's error.
-    pub fn expire_notes(&self, child: &AgentInstance) -> crate::error::RuntimeResult<usize> {
+    pub fn expire_notes(
+        &self,
+        child: &AgentInstance,
+        caused_by: Option<oath_core::ids::EventId>,
+    ) -> crate::error::RuntimeResult<usize> {
         crate::working_memory::expire_all(
             &self.db,
             &self.writer,
             self.artifacts.as_ref(),
             self.clock.now(),
+            caused_by,
             crate::working_memory::NoteOwner {
                 principal_id: child.principal_id,
                 session_id: child.session_id,
@@ -2314,16 +2335,23 @@ impl AgentHost {
         )
     }
 
-    /// Discard an ended child's view, if it is still live: after its end
-    /// commits, and again at host start for one a host stopped before
-    /// discarding. A failure is logged and left for the next start, since the
-    /// view holds nothing the child's result needs.
-    pub fn discard_view(&self, child: &AgentInstance) {
+    /// Whether an ended child still has notes to expire or a view to
+    /// discard: what a host that stopped part way through its end left.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn left_unfinished(&self, child: &AgentInstance) -> crate::error::RuntimeResult<bool> {
+        let notes =
+            !crate::working_memory::active_notes(&self.db, child.id, child.task_id)?.is_empty();
+        Ok(notes || self.live_view(child))
+    }
+
+    fn live_view(&self, child: &AgentInstance) -> bool {
         let Some(view) = child.workspace_id else {
-            return;
+            return false;
         };
-        let live = self
-            .db
+        self.db
             .reader()
             .ok()
             .and_then(|reader| workspace_repo::get(&reader, view).ok().flatten())
@@ -2334,8 +2362,19 @@ impl AgentHost {
                         | oath_core::workspace::WorkspaceStatus::Ready
                         | oath_core::workspace::WorkspaceStatus::Active
                 )
-            });
-        if !live {
+            })
+    }
+
+    /// Discard an ended child's view, if it is still live: after its end
+    /// commits, and again at host start for one a host stopped before
+    /// discarding, caused by what ended it or by the host's recovery. A failure
+    /// is logged and left for the next start, since the view holds nothing the
+    /// child's result needs.
+    pub fn discard_view(&self, child: &AgentInstance, caused_by: Option<oath_core::ids::EventId>) {
+        let Some(view) = child.workspace_id else {
+            return;
+        };
+        if !self.live_view(child) {
             return;
         }
         let by = Attribution {
@@ -2344,7 +2383,10 @@ impl AgentHost {
             task_id: Some(child.task_id),
             agent_id: Some(child.id),
         };
-        if let Err(error) = self.workspaces.discard(view, "its agent ended", &by) {
+        if let Err(error) = self
+            .workspaces
+            .discard_caused(view, "its agent ended", &by, caused_by)
+        {
             tracing::warn!(%error, %view, "a child's view could not be discarded");
         }
     }

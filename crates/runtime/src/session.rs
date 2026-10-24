@@ -49,7 +49,7 @@ use oath_inference::contract::ProviderAdapter;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator};
 use oath_store::artifact::ArtifactStore;
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
-use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation};
+use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMutation};
 
 use crate::config::RuntimeConfig;
 
@@ -1124,7 +1124,13 @@ impl InProcessSessionRuntime {
     ) -> RuntimeResult<TurnOutcome> {
         tracing::error!(child = %child_id, %error, "a child's host failed; the child is ended");
         let outcome = self
-            .end_running_turns(identity, child_id, TurnStatus::Failed, LoopOutcome::Failed)?
+            .end_running_turns(
+                identity,
+                child_id,
+                TurnStatus::Failed,
+                LoopOutcome::Failed,
+                None,
+            )?
             .unwrap_or_else(|| TurnOutcome {
                 turn_id: oath_core::ids::TurnId::generate(),
                 outcome: LoopOutcome::Failed,
@@ -1312,6 +1318,7 @@ impl InProcessSessionRuntime {
                 child_id,
                 TurnStatus::Cancelled,
                 LoopOutcome::Cancelled,
+                None,
             )?
             .unwrap_or_else(|| TurnOutcome {
                 turn_id: oath_core::ids::TurnId::generate(),
@@ -1350,6 +1357,7 @@ impl InProcessSessionRuntime {
         agent: AgentId,
         status: TurnStatus,
         outcome: LoopOutcome,
+        caused_by: Option<oath_core::ids::EventId>,
     ) -> RuntimeResult<Option<TurnOutcome>> {
         let reader = self.db.reader()?;
         let running: Vec<oath_core::session::Turn> =
@@ -1374,6 +1382,9 @@ impl InProcessSessionRuntime {
             .agent(agent);
             if let Some(task_id) = turn.task_id {
                 event = event.task(task_id);
+            }
+            if let Some(cause) = caused_by {
+                event = event.caused_by(cause);
             }
             self.writer.commit(
                 event.build(),
@@ -1447,11 +1458,12 @@ impl InProcessSessionRuntime {
     }
 
     /// At host start: every child its predecessor left in flight, or admitted
-    /// and never begun, is `LOST`, its turn ended and its result recorded, so a
-    /// parent waiting on it resumes with a structured failure. A child waiting
-    /// on an approval or on its parent's answer is not lost: its wait is in the
-    /// records, and it resumes as a root turn does. And an ended child whose
-    /// view its host stopped before discarding has it discarded now.
+    /// and never begun, is `LOST`, its turn ended `INTERRUPTED` and its result
+    /// recorded, so a parent waiting on it resumes with a structured failure. A
+    /// child waiting on an approval or on its parent's answer is not lost: its
+    /// wait is in the records, and it resumes as a root turn does. And an ended
+    /// child whose view its host stopped before discarding has it discarded
+    /// now. Each change is caused by `cause`, the host's recovery (item 17).
     ///
     /// Run before any session does, as the other recoveries are; a host
     /// running a session's children is the only one that may.
@@ -1459,7 +1471,7 @@ impl InProcessSessionRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::Store`] if the store fails.
-    pub fn recover_children(&self) -> RuntimeResult<Vec<AgentId>> {
+    pub fn recover_children(&self, cause: &DeferredCause) -> RuntimeResult<Vec<AgentId>> {
         let Some(host) = self.agent_host() else {
             return Ok(Vec::new());
         };
@@ -1467,8 +1479,14 @@ impl InProcessSessionRuntime {
         let mut lost = Vec::new();
         for child in children {
             if child.status.is_terminal() {
-                host.expire_notes(&child)?;
-                host.discard_view(&child);
+                // Only a child its host left part ended is recovery's change.
+                let caused_by = if host.left_unfinished(&child)? {
+                    cause.id()?
+                } else {
+                    None
+                };
+                host.expire_notes(&child, caused_by)?;
+                host.discard_view(&child, caused_by);
                 continue;
             }
             let identity = self.identity(child.session_id)?;
@@ -1491,7 +1509,7 @@ impl InProcessSessionRuntime {
                     )
                 })
             {
-                host.end_child(child.id, crate::agents::ChildEnd::Ran, None)?;
+                host.end_child_caused(child.id, crate::agents::ChildEnd::Ran, None, cause.id()?)?;
                 continue;
             }
             // Its task already ended, as an implementer's does when its
@@ -1500,12 +1518,19 @@ impl InProcessSessionRuntime {
             // It is ended by what its task says, not lost.
             let task_ended = task_repo::get_state(&self.db.reader()?, child.task_id)?
                 .is_some_and(|state| state.status.is_terminal());
-            self.end_running_turns(&identity, child.id, TurnStatus::Failed, LoopOutcome::Failed)?;
+            let caused_by = cause.id()?;
+            self.end_running_turns(
+                &identity,
+                child.id,
+                TurnStatus::Failed,
+                LoopOutcome::Interrupted,
+                caused_by,
+            )?;
             if task_ended {
-                host.end_child(child.id, crate::agents::ChildEnd::Ran, None)?;
+                host.end_child_caused(child.id, crate::agents::ChildEnd::Ran, None, caused_by)?;
                 continue;
             }
-            host.end_child(child.id, crate::agents::ChildEnd::Lost, None)?;
+            host.end_child_caused(child.id, crate::agents::ChildEnd::Lost, None, caused_by)?;
             tracing::warn!(child = %child.id, "a child its host stopped running is LOST");
             lost.push(child.id);
         }
@@ -2806,7 +2831,7 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn expire_lapsed_approvals(&self) -> RuntimeResult<Vec<oath_core::ids::ApprovalRequestId>> {
         self.approval_desk()
-            .expire_lapsed()
+            .expire_lapsed(&DeferredCause::none())
             .map_err(|error| match error {
                 oath_execution::ApprovalError::Store(error) => RuntimeError::Store(error),
                 other => RuntimeError::Refused(other.to_string()),
@@ -3240,7 +3265,7 @@ impl InProcessSessionRuntime {
         Ok(false)
     }
 
-    fn approval_desk(&self) -> oath_execution::ApprovalDesk {
+    pub(crate) fn approval_desk(&self) -> oath_execution::ApprovalDesk {
         oath_execution::ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),

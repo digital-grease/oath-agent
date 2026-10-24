@@ -25,7 +25,7 @@ use oath_core::process::ProcessStatus;
 use oath_core::time::Clock;
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::process::{self as process_repo, ProcessEnd};
-use oath_store::{Database, EventWriter, StateMutation, StoreResult};
+use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreResult};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::capability::CapabilityContext;
@@ -618,7 +618,8 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
 
 /// Record that every process a predecessor left running is `LOST`: no
 /// supervisor survived to confirm it. Run when a host starts, before it
-/// launches anything. Returns the processes recorded.
+/// launches anything, each end caused by `cause`, the host's recovery. Returns
+/// the processes recorded.
 ///
 /// # Errors
 ///
@@ -627,6 +628,7 @@ pub fn recover_processes(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
+    cause: &DeferredCause,
 ) -> StoreResult<Vec<ProcessId>> {
     let mut lost = Vec::new();
     for process in process_repo::list_unended(&db.reader()?)? {
@@ -649,7 +651,11 @@ pub fn recover_processes(
         )
         .task(process.task_id)
         .agent(process.owner_agent_id)
-        .workspace(process.workspace_id)
+        .workspace(process.workspace_id);
+        let event = match cause.id()? {
+            Some(cause) => event.caused_by(cause),
+            None => event,
+        }
         .build();
         match writer.commit(
             event,

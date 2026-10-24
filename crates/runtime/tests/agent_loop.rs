@@ -2006,12 +2006,17 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
     );
     assert!(unsettled[0].status.is_ambiguous());
     assert!(!unsettled[0].status.is_settled());
-    // And it is never blindly retried.
+    // And it is never blindly retried: a host that finds it at start leaves it
+    // for a person.
     assert_eq!(
-        unsettled[0]
-            .recovery_strategy
-            .action_for(unsettled[0].status),
-        oath_core::operation::RecoveryAction::RequireReconciliation
+        oath_core::operation::settle_at_start(
+            unsettled[0].status,
+            unsettled[0].dispatched_at.is_some(),
+            unsettled[0].recovery_strategy,
+            false,
+            oath_core::operation::Evidence::Nothing,
+        ),
+        oath_core::operation::Settlement::Leave
     );
 
     // The turn still ends properly: an ambiguous tool result is fed back, not

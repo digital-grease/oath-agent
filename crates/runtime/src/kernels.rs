@@ -34,7 +34,7 @@ use oath_execution::supervisor::Launch;
 use oath_execution::{CapabilityContext, ProcessSupervisor, WorkspaceAccess};
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::kernel as kernel_repo;
-use oath_store::{Database, EventWriter, StateMutation};
+use oath_store::{Database, DeferredCause, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
 
@@ -645,7 +645,8 @@ fn short(name: &str) -> String {
 
 /// Record every kernel a predecessor left running as ended `HOST_LOST`: a
 /// kernel does not outlive its host. Run when a host starts, before its
-/// processes are recorded `LOST`.
+/// processes are recorded `LOST`, each end caused by `cause`, the host's
+/// recovery.
 ///
 /// # Errors
 ///
@@ -654,22 +655,27 @@ pub fn recover_kernels(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
+    cause: &DeferredCause,
 ) -> RuntimeResult<usize> {
     let running = kernel_repo::list_running(&db.reader()?)?;
     let mut recorded = 0;
     for kernel in running {
+        let event = NewEvent::builder(
+            StreamRef::session(kernel.session_id),
+            clock.now(),
+            DomainEvent::KernelEnded(KernelEnded {
+                kernel_id: kernel.id,
+                reason: KernelEndReason::HostLost,
+            }),
+        )
+        .session(kernel.session_id)
+        .agent(kernel.agent_id)
+        .workspace(kernel.workspace_id);
         let committed = writer.commit(
-            NewEvent::builder(
-                StreamRef::session(kernel.session_id),
-                clock.now(),
-                DomainEvent::KernelEnded(KernelEnded {
-                    kernel_id: kernel.id,
-                    reason: KernelEndReason::HostLost,
-                }),
-            )
-            .session(kernel.session_id)
-            .agent(kernel.agent_id)
-            .workspace(kernel.workspace_id)
+            match cause.id()? {
+                Some(cause) => event.caused_by(cause),
+                None => event,
+            }
             .build(),
             vec![StateMutation::EndKernel {
                 kernel_id: kernel.id,

@@ -534,6 +534,29 @@ pub fn list_open_journals(connection: &Connection) -> StoreResult<Vec<PublishJou
         .collect()
 }
 
+/// The journal an operation opened, if it opened one: what settles a
+/// publish its host's death interrupted (item 14). One operation opens at most
+/// one.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn journal_for_operation(
+    connection: &Connection,
+    operation_id: OperationId,
+) -> StoreResult<Option<PublishJournal>> {
+    let mut statement = connection.prepare(&format!(
+        "{JOURNAL_SELECT} WHERE operation_id = ?1 ORDER BY started_at, id LIMIT 1"
+    ))?;
+    let mut rows = statement.query([operation_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let journal = journal_from_row(row)?;
+    drop(rows);
+    Ok(Some(with_backups(connection, journal)?))
+}
+
 const JOURNAL_SELECT: &str = "SELECT id, changeset_id, target_workspace_id, operation_id, \
                               status, started_at, ended_at FROM publish_journals";
 

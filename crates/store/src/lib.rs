@@ -49,5 +49,6 @@ pub mod repository;
 pub use db::{Database, DatabaseConfig, SynchronousMode};
 pub use error::{StoreError, StoreResult};
 pub use event::{
-    CommittedEvent, EventQuery, EventStore, EventWriter, SqliteEventStore, StateMutation,
+    CommittedEvent, DeferredCause, EventQuery, EventStore, EventWriter, SqliteEventStore,
+    StateMutation,
 };

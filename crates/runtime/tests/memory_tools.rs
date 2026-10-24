@@ -266,6 +266,20 @@ async fn an_agents_proposal_stays_shadow_and_is_cited_to_the_persons_message() {
             .iter()
             .all(|e| e.event_type.as_str() != "memory.created")
     );
+    // The proposal is caused by the event its operation was authorized under,
+    // which is how a host that stopped before the call's outcome was recorded
+    // finds that it was made.
+    let events = lab.events();
+    let authorized_under = events.iter().find_map(|e| match &e.payload {
+        DomainEvent::OperationAuthorized(_) => e.causation_id,
+        _ => None,
+    });
+    let created = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "memory.proposal.created")
+        .unwrap();
+    assert!(authorized_under.is_some());
+    assert_eq!(created.causation_id, authorized_under);
 }
 
 #[tokio::test]

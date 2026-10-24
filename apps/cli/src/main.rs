@@ -2048,6 +2048,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 session_id: args.session,
                 task_id: None,
                 event_type: None,
+                caused_by: None,
                 limit: Some(args.limit),
             };
             for envelope in store.read(&query).map_err(CliError::Store)? {
@@ -2488,45 +2489,27 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         config = config.with_curator(curator);
     }
 
-    // Before any session runs, as the daemon does.
-    oath_runtime::workspaces::recover_workspaces(
-        Arc::clone(&db),
-        Arc::clone(&writer),
-        artifacts.clone(),
-        clock.clone(),
-        &data_dir,
-    )
-    .map_err(CliError::Runtime)?;
-    // A process a previous in-process host left running is LOST.
-    oath_runtime::workspaces::recover_processes(&db, &writer, clock.as_ref())
-        .map_err(CliError::Runtime)?;
-    // And a route lease it held ends with it.
-    oath_runtime::leases::recover_leases(&db, &writer, clock.as_ref())
-        .map_err(CliError::Runtime)?;
-    // And memory's work a previous host left part done.
-    oath_runtime::memory::MemoryHost::new(
+    // Before any session runs, as the daemon does, in the order a host
+    // recovers; a command records its recovery only when it changes something.
+    let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+        oath_runtime::recovery::HostKind::Embedded,
         Arc::clone(&db),
         Arc::clone(&writer),
         artifacts.clone(),
         clock.clone(),
     )
-    .recover()
     .map_err(CliError::Runtime)?;
+    recovery
+        .before_runtime(&data_dir, &artifacts)
+        .map_err(CliError::Runtime)?;
     let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
         .map_err(CliError::Runtime)?;
+    recovery.finish(&runtime).map_err(CliError::Runtime)?;
     // The person running the command is who can fix a misspelled key; the log
     // alone would hide it from them.
     for warning in runtime.policy_warnings() {
         eprintln!("oath: warning: {warning}");
     }
-    // A child a previous host left in flight is LOST, so the parent that
-    // waits on it can resume.
-    runtime.recover_children().map_err(CliError::Runtime)?;
-    // A host starting, as the daemon does: a question past its time is expired
-    // before anything acts on it.
-    runtime
-        .expire_lapsed_approvals()
-        .map_err(CliError::Runtime)?;
     Ok(runtime)
 }
 

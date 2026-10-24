@@ -63,7 +63,9 @@ use oath_core::event::{
 use oath_core::ids::{ApprovalRequestId, EventId, OperationId, PrincipalId};
 use oath_core::time::Clock;
 use oath_store::repository::approval;
-use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
+use oath_store::{
+    Database, DeferredCause, EventWriter, SqliteEventStore, StateMutation, StoreError,
+};
 
 use crate::broker::CapabilityRequest;
 use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
@@ -349,6 +351,14 @@ impl ApprovalDesk {
     ///
     /// As [`ApprovalDesk::resolve`], less the mint.
     pub fn expire(&self, approval_id: ApprovalRequestId) -> Result<(), ApprovalError> {
+        self.expire_caused(approval_id, None)
+    }
+
+    fn expire_caused(
+        &self,
+        approval_id: ApprovalRequestId,
+        caused_by: Option<EventId>,
+    ) -> Result<(), ApprovalError> {
         let request = self.pending(approval_id)?;
         self.writer
             .commit(
@@ -356,7 +366,7 @@ impl ApprovalDesk {
                     &request,
                     StreamRef::task(request.task_id),
                     DomainEvent::ApprovalExpired(ApprovalExpired { approval_id }),
-                    None,
+                    caused_by,
                 ),
                 vec![StateMutation::ExpireApprovalRequest { approval_id }],
             )
@@ -364,7 +374,8 @@ impl ApprovalDesk {
         Ok(())
     }
 
-    /// Expire every pending request whose time has passed, returning which.
+    /// Expire every pending request whose time has passed, returning which,
+    /// each expiry caused by `cause`: a host's recovery at start, or none.
     ///
     /// A request another caller ended first is skipped rather than reported
     /// as a failure: it is no longer pending either way.
@@ -372,11 +383,14 @@ impl ApprovalDesk {
     /// # Errors
     ///
     /// Returns [`ApprovalError::Store`] if the store fails.
-    pub fn expire_lapsed(&self) -> Result<Vec<ApprovalRequestId>, ApprovalError> {
+    pub fn expire_lapsed(
+        &self,
+        cause: &DeferredCause,
+    ) -> Result<Vec<ApprovalRequestId>, ApprovalError> {
         let now = self.clock.now();
         let mut expired = Vec::new();
         for request in approval::list_lapsed(&self.db.reader()?, now)? {
-            match self.expire(request.id) {
+            match self.expire_caused(request.id, cause.id()?) {
                 Ok(()) => expired.push(request.id),
                 Err(ApprovalError::NotPending { .. } | ApprovalError::NotFound(_)) => {}
                 Err(other) => return Err(other),
@@ -392,6 +406,20 @@ impl ApprovalDesk {
     ///
     /// As [`ApprovalDesk::resolve`], less the mint.
     pub fn cancel(&self, approval_id: ApprovalRequestId) -> Result<(), ApprovalError> {
+        self.cancel_caused(approval_id, None)
+    }
+
+    /// As [`Self::cancel`], caused by `caused_by`: a host's recovery
+    /// withdrawing the question of a turn it interrupted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cancel`].
+    pub fn cancel_caused(
+        &self,
+        approval_id: ApprovalRequestId,
+        caused_by: Option<EventId>,
+    ) -> Result<(), ApprovalError> {
         let request = self.pending(approval_id)?;
         self.writer
             .commit(
@@ -399,7 +427,7 @@ impl ApprovalDesk {
                     &request,
                     StreamRef::task(request.task_id),
                     DomainEvent::ApprovalCancelled(ApprovalCancelled { approval_id }),
-                    None,
+                    caused_by,
                 ),
                 vec![StateMutation::CancelApprovalRequest { approval_id }],
             )

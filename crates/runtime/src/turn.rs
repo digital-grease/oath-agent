@@ -586,6 +586,7 @@ impl TurnRunner<'_> {
                     self.writer,
                     self.artifacts.as_ref(),
                     self.clock.now(),
+                    None,
                     crate::working_memory::NoteOwner {
                         principal_id: handle.principal_id,
                         session_id: handle.session_id,

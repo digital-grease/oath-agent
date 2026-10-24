@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::event::RecallPath;
-use oath_core::ids::{MemoryId, OperationId};
+use oath_core::ids::{EventId, MemoryId, OperationId};
 use oath_core::memory::{
     Memory, MemoryRelationKind, MemoryScope, MemoryType, Proposer, ScopeBinding,
 };
@@ -321,7 +321,13 @@ impl MemoryHost {
             }
             MemoryToolRequest::AsOf(as_of) => self.tool_as_of(&origin, as_of),
             MemoryToolRequest::Why(MemoryRef { memory_id }) => self.tool_why(&origin, *memory_id),
-            MemoryToolRequest::Propose(propose) => self.tool_propose(&origin, propose),
+            // Caused by the call's request, so a host that stops before the
+            // call's outcome is recorded finds the proposal it made.
+            MemoryToolRequest::Propose(propose) => self.tool_propose(
+                &origin,
+                propose,
+                context.operation.map(|op| op.requested_by),
+            ),
         }
     }
 
@@ -482,6 +488,7 @@ impl MemoryHost {
         &self,
         origin: &Origin,
         propose: &ProposeRequest,
+        caused_by: Option<EventId>,
     ) -> Result<(String, serde_json::Value), CapabilityError> {
         let session = origin
             .session_id
@@ -555,7 +562,7 @@ impl MemoryHost {
                     scope: Some(scope),
                     source_events: sources,
                     supersedes: None,
-                    caused_by: None,
+                    caused_by,
                 },
             )
             .map_err(storage)?;

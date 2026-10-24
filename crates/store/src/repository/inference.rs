@@ -657,6 +657,26 @@ pub fn get_invocation(
     rows.next()?.map(invocation_from_row).transpose()
 }
 
+/// Every invocation still `STARTED`, oldest first: what a host that starts
+/// ends `UNKNOWN`, since the call that was waiting for it stopped with its
+/// predecessor.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_started_invocations(connection: &Connection) -> StoreResult<Vec<InferenceInvocation>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {INVOCATION_COLUMNS} FROM inference_invocations WHERE status = ?1
+         ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([enum_to_sql(&InvocationStatus::Started)?])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(invocation_from_row(row)?);
+    }
+    Ok(out)
+}
+
 fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocation> {
     let finish_reason = opt_text(row, 7)?
         .map(|raw| enum_from_sql(INVOCATION_TABLE, "finish_reason", &raw))

@@ -346,6 +346,36 @@ async fn a_childs_message_is_recorded_on_its_parents_stream_caused_by_the_call()
         })
         .unwrap();
     assert_eq!(event.causation_id, Some(requested.id), "caused by the call");
+    // Item 16: and by the event its operation was authorized under, which a
+    // host that stopped before the call's outcome was recorded reads to find
+    // that it was made. A delegation's admission likewise.
+    let authorized_under = |tool: &str| {
+        let requested = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
+                _ => None,
+            })
+            .unwrap();
+        events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::OperationAuthorized(a) if a.operation_id == requested => {
+                    e.causation_id
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(event.causation_id, Some(authorized_under("agents.message")));
+    let admitted = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::AgentAdmitted(_)))
+        .unwrap();
+    assert_eq!(
+        admitted.causation_id,
+        Some(authorized_under("agents.delegate"))
+    );
     assert!(
         lab.observation(session_id, named.child, "agents.message")
             .contains(&message.id.to_string()),

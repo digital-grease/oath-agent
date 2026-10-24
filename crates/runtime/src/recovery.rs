@@ -1,0 +1,785 @@
+//! A host's recovery at start.
+//!
+//! One sequence, which the daemon and every embedded command follow, after
+//! taking the host lock and opening the store and before they serve:
+//!
+//! 3. workspaces: publish journals completed or rolled back, views found
+//!    gone or corrupt ended, leftover directories and the artifact store's
+//!    temporaries removed;
+//! 4. kernels, then the supervisor's processes, ended lost;
+//! 5. route leases ended;
+//! 6. memory's unwritten records written and its purges finished;
+//! 7. children left in flight ended lost;
+//! 8. every turn still `RUNNING` ended `INTERRUPTED`;
+//! 9. every unsettled operation settled from what the earlier steps left;
+//! 10. every inference invocation still `STARTED` ended `UNKNOWN`;
+//! 11. grants, which of the milestone sweeps;
+//! 12. approvals past their time expired;
+//! 13. `recovery.completed`.
+//!
+//! Each step reads what the steps before it settled: an operation is settled
+//! after the journal, process or child that is its evidence, and after the
+//! turn that would have held it. A failure in any step stops the host, as a
+//! journal that can be neither completed nor undone always has.
+//!
+//! Every change is caused by `recovery.started`. A daemon writes it at every
+//! start, before the first step, and `recovery.completed` with what was done
+//! after the last, nothing included; an embedded command writes the pair only when a step
+//! changes something, so a start that finds nothing adds no rows. Both are on the system
+//! stream with no principal, and withheld from clients.
+//!
+//! Recovery never performs an effect again: it only leaves, closes or marks `UNKNOWN`, by
+//! [`oath_core::operation::settle_at_start`]. It is idempotent: a second run finds nothing
+//! unsettled and records nothing.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use oath_core::event::{
+    ContentRef, DomainEvent, EventEnvelope, InferenceInvocationCompleted, NewEvent,
+    OperationCancelled, OperationCompleted, OperationFailed, OperationUnknown, RecoveryCompleted,
+    RecoveryCounts, RecoveryStarted, StreamRef, TurnCompleted,
+};
+use oath_core::ids::{AgentId, EventId, OperationId};
+use oath_core::inference::{InvocationStatus, Usage};
+use oath_core::operation::{
+    Evidence, FilesFound, JournalFound, Operation, OperationStatus, RecoveryStrategy, Settlement,
+    settle_at_start,
+};
+use oath_core::session::{LoopOutcome, TurnStatus};
+use oath_core::time::Clock;
+use oath_core::workspace::PublishJournalStatus;
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::{
+    agent as agent_repo, approval as approval_repo, changeset as changeset_repo,
+    inference as inference_repo, operation as operation_repo, process as process_repo,
+    session as session_repo, workspace as workspace_repo,
+};
+use oath_store::{
+    Database, DeferredCause, EventQuery, EventStore as _, EventWriter, SqliteEventStore,
+    StateMutation,
+};
+
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::session::InProcessSessionRuntime;
+
+/// Which kind of host is recovering: it decides only whether recovery
+/// records itself when it finds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKind {
+    /// A daemon, which records its recovery at every start.
+    Daemon,
+    /// An embedded command, which records its recovery only when it changed
+    /// something.
+    Embedded,
+}
+
+/// What a host's recovery did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recovered {
+    /// What it did, by kind.
+    pub counts: RecoveryCounts,
+    /// `recovery.completed`, if it was written: always in a daemon, and in
+    /// an embedded command when anything changed. A turn the daemon resumes
+    /// after an interruption is triggered by it.
+    pub completed: Option<EventId>,
+}
+
+/// A host's recovery at start, run in two halves around the session
+/// runtime's construction: [`HostRecovery::before_runtime`] for what needs
+/// only the store, [`HostRecovery::finish`] for what needs the runtime.
+#[derive(Debug)]
+pub struct HostRecovery {
+    kind: HostKind,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<dyn Clock>,
+    cause: DeferredCause,
+    counts: RecoveryCounts,
+    /// Where the host keeps its views, once step 3 has run.
+    state_dir: Option<std::path::PathBuf>,
+}
+
+impl HostRecovery {
+    /// Begin a host's recovery: a daemon writes `recovery.started` now,
+    /// once its store is open and before the first step; an embedded command
+    /// when it first changes something.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if a daemon's `recovery.started` cannot be
+    /// committed.
+    pub fn begin(
+        kind: HostKind,
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        clock: Arc<dyn Clock>,
+    ) -> RuntimeResult<Self> {
+        let started = {
+            let clock = Arc::clone(&clock);
+            move || {
+                NewEvent::builder(
+                    StreamRef::system(),
+                    clock.now(),
+                    DomainEvent::RecoveryStarted(RecoveryStarted {}),
+                )
+                .build()
+            }
+        };
+        let cause = match kind {
+            HostKind::Daemon => DeferredCause::committed(Arc::clone(&writer), started)?,
+            HostKind::Embedded => DeferredCause::new(Arc::clone(&writer), started),
+        };
+        Ok(Self {
+            kind,
+            db,
+            writer,
+            artifacts,
+            clock,
+            cause,
+            counts: RecoveryCounts::default(),
+            state_dir: None,
+        })
+    }
+
+    /// Steps 3 to 6: workspaces, processes, leases and memory, which need
+    /// only the store, before the session runtime is built.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the step that could not finish; the host must
+    /// not serve.
+    pub fn before_runtime(
+        &mut self,
+        state_dir: &Path,
+        artifact_store: &LocalCasArtifactStore,
+    ) -> RuntimeResult<()> {
+        // 3. Workspaces, and the artifact store's temporaries beside them:
+        //    neither is canonical, so their removal is not a change recovery
+        //    records.
+        let report = crate::workspaces::recover_workspaces(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+            state_dir,
+            &self.cause,
+        )?;
+        self.counts.journals_completed = count(report.completed.len());
+        self.counts.journals_rolled_back = count(report.rolled_back.len());
+        self.counts.views_ended = count(report.lost.len() + report.corrupt.len());
+        self.state_dir = Some(state_dir.to_path_buf());
+        let temporaries = artifact_store.clean_temporaries()?;
+        if temporaries > 0 {
+            tracing::info!(
+                count = temporaries,
+                "removed artifact temporaries a previous host left"
+            );
+        }
+        // 4. Kernels, then processes.
+        self.counts.processes_lost = count(crate::workspaces::recover_processes(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &self.cause,
+        )?);
+        // 5. Route leases.
+        self.counts.leases_ended = count(crate::leases::recover_leases(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &self.cause,
+        )?);
+        // 6. Memory. Its records stay caused by the curation that implied
+        // them, as they would have been had the host not stopped, so a
+        // reader of the ledger finds them where it always has; they are
+        // still recovery's changes, and counted.
+        let (written, _purged) = crate::memory::MemoryHost::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+        )
+        .recover()?;
+        if written > 0 {
+            self.cause.id()?;
+        }
+        self.counts.memory_records_written = count(written);
+        Ok(())
+    }
+
+    /// Steps 7 to 13: children, turns, operations, invocations and
+    /// approvals, then `recovery.completed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the step that could not finish; the host must
+    /// not serve.
+    pub fn finish(mut self, runtime: &InProcessSessionRuntime) -> RuntimeResult<Recovered> {
+        // Every turn found running is interrupted, a child's in step 7 with
+        // its child and the rest in step 8, so the count is taken first.
+        let running =
+            session_repo::list_turns_with_status(&self.db.reader()?, TurnStatus::Running)?;
+        self.counts.turns_interrupted = count(running.len());
+        // 7. Children.
+        self.counts.children_lost = count(runtime.recover_children(&self.cause)?.len());
+        // 8. Turns.
+        self.interrupt_turns()?;
+        // 9. Operations.
+        self.settle_operations(runtime)?;
+        // 10. Inference invocations.
+        self.end_invocations()?;
+        // 12. Approvals past their time (a failure here stops the host, as
+        //     every step's does).
+        self.counts.approvals_expired = count(
+            runtime
+                .approval_desk()
+                .expire_lapsed(&self.cause)
+                .map_err(|error| match error {
+                    oath_execution::ApprovalError::Store(error) => RuntimeError::Store(error),
+                    other => RuntimeError::Refused(other.to_string()),
+                })?
+                .len(),
+        );
+        // 13.
+        let completed = match (self.kind, self.cause.committed_id()) {
+            (HostKind::Daemon, started) | (HostKind::Embedded, started @ Some(_)) => {
+                let mut event = NewEvent::builder(
+                    StreamRef::system(),
+                    self.clock.now(),
+                    DomainEvent::RecoveryCompleted(RecoveryCompleted {
+                        counts: self.counts,
+                    }),
+                );
+                if let Some(started) = started {
+                    event = event.caused_by(started);
+                }
+                Some(self.writer.commit(event.build(), Vec::new())?.id)
+            }
+            (HostKind::Embedded, None) => None,
+        };
+        if completed.is_some() && self.counts != RecoveryCounts::default() {
+            tracing::info!(counts = ?self.counts, "recovered what a previous host left");
+        }
+        Ok(Recovered {
+            counts: self.counts,
+            completed,
+        })
+    }
+
+    /// Step 8: end every turn still `RUNNING` `INTERRUPTED`, beside `FAILED`
+    /// (item 17). Its task is not ended: it continues in a new turn.
+    fn interrupt_turns(&self) -> RuntimeResult<()> {
+        let reader = self.db.reader()?;
+        let running = session_repo::list_turns_with_status(&reader, TurnStatus::Running)?;
+        for turn in running {
+            let session = session_repo::get(&reader, turn.session_id)?
+                .ok_or(RuntimeError::SessionNotFound(turn.session_id))?;
+            let mut event = NewEvent::builder(
+                StreamRef::turn(turn.id),
+                self.clock.now(),
+                DomainEvent::TurnCompleted(TurnCompleted {
+                    turn_id: turn.id,
+                    status: TurnStatus::Failed,
+                    outcome: LoopOutcome::Interrupted,
+                }),
+            )
+            .principal(session.principal_id)
+            .session(turn.session_id)
+            .agent(turn.agent_id.unwrap_or(turn.root_agent_id));
+            if let Some(task_id) = turn.task_id {
+                event = event.task(task_id);
+            }
+            if let Some(cause) = self.cause.id()? {
+                event = event.caused_by(cause);
+            }
+            self.writer.commit(
+                event.build(),
+                vec![StateMutation::CompleteTurn {
+                    turn_id: turn.id,
+                    status: TurnStatus::Failed,
+                }],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Step 9: settle every operation a stopped host left, by
+    /// [`settle_at_start`] over the evidence its strategy reads.
+    fn settle_operations(&mut self, runtime: &InProcessSessionRuntime) -> RuntimeResult<()> {
+        let events = SqliteEventStore::from_writer(&self.writer);
+        for operation in operation_repo::list_unsettled(&self.db.reader()?)? {
+            if operation.status == OperationStatus::Unknown {
+                continue;
+            }
+            let found = Found::read(&self.db, &events, &operation)?;
+            let held = match found.turn {
+                Some(turn) => session_repo::get_turn(&self.db.reader()?, turn)?
+                    .is_some_and(|turn| turn.status == TurnStatus::Waiting),
+                None => false,
+            };
+            let dispatched = operation.dispatched_at.is_some();
+            let evidence = if operation.status == OperationStatus::Started && dispatched {
+                self.evidence(&events, &operation, &found)?
+            } else {
+                Evidence::Nothing
+            };
+            let settlement = settle_at_start(
+                operation.status,
+                dispatched,
+                operation.recovery_strategy,
+                held,
+                evidence,
+            );
+            if settlement == Settlement::Leave {
+                continue;
+            }
+            // A question its call raised waits for a turn that is gone: it
+            // is withdrawn, and its grant, if one was answered and unspent,
+            // stays for the resumed turn's equivalent request (item 1).
+            if operation.status == OperationStatus::Requested {
+                self.withdraw_questions(runtime, operation.id)?;
+            }
+            self.record(
+                &operation,
+                &found,
+                settlement,
+                why(&operation, settlement, evidence),
+            )?;
+            match settlement {
+                Settlement::Completed => self.counts.operations_completed += 1,
+                Settlement::Failed => self.counts.operations_failed += 1,
+                Settlement::Cancelled => self.counts.operations_cancelled += 1,
+                Settlement::Unknown => self.counts.operations_unknown += 1,
+                Settlement::Leave => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// What its strategy reads, for an operation that was started and
+    /// marked dispatched.
+    fn evidence(
+        &self,
+        events: &SqliteEventStore,
+        operation: &Operation,
+        found: &Found,
+    ) -> RuntimeResult<Evidence> {
+        let reader = self.db.reader()?;
+        Ok(match operation.recovery_strategy {
+            RecoveryStrategy::JournalReconcile => {
+                match changeset_repo::journal_for_operation(&reader, operation.id)? {
+                    Some(journal) => match journal.status {
+                        PublishJournalStatus::Completed => {
+                            Evidence::Journal(JournalFound::Published)
+                        }
+                        PublishJournalStatus::RolledBack => {
+                            Evidence::Journal(JournalFound::RolledBack)
+                        }
+                        // Step 3 closes every journal or stops the host.
+                        PublishJournalStatus::Open => Evidence::Nothing,
+                    },
+                    // A publish is marked before its journal opens, and no
+                    // journal means no file changed.
+                    None if operation.kind == "changeset.publish" => {
+                        Evidence::Journal(JournalFound::Absent)
+                    }
+                    None => Evidence::Files(self.files(found)?),
+                }
+            }
+            RecoveryStrategy::ReconcileAgentRegistry => {
+                if operation.kind == "agents.cancel" {
+                    // Settled when the child has ended by any status, `LOST`
+                    // included: cancelling it again would change nothing.
+                    match found.argument("agent_id") {
+                        Some(child) => Evidence::Recorded(
+                            child
+                                .parse::<AgentId>()
+                                .ok()
+                                .map(|child| agent_repo::get_agent(&reader, child))
+                                .transpose()?
+                                .flatten()
+                                .is_some_and(|child| child.status.is_terminal()),
+                        ),
+                        None => Evidence::Nothing,
+                    }
+                } else {
+                    match (found.requested_by, recorded_by(&operation.kind)) {
+                        (Some(requested_by), Some(types)) => {
+                            let caused = events.read(&EventQuery {
+                                caused_by: Some(requested_by),
+                                ..EventQuery::default()
+                            })?;
+                            Evidence::Recorded(
+                                caused
+                                    .iter()
+                                    .any(|event| types.contains(&event.event_type.as_str())),
+                            )
+                        }
+                        _ => Evidence::Nothing,
+                    }
+                }
+            }
+            RecoveryStrategy::ReconcileSupervisor => Evidence::ProcessRecorded(
+                !process_repo::list_for_operation(&reader, operation.id)?.is_empty(),
+            ),
+            _ => Evidence::Nothing,
+        })
+    }
+
+    /// What a patch's files hold now, against the digests its mark carries. A
+    /// view that is gone, a path that no longer resolves inside its workspace,
+    /// or a mark with no files cannot be compared.
+    fn files(&self, found: &Found) -> RuntimeResult<FilesFound> {
+        let (Some(workspace_id), false) = (found.workspace, found.files.is_empty()) else {
+            return Ok(FilesFound::Otherwise);
+        };
+        let reader = self.db.reader()?;
+        let Some(workspace) = workspace_repo::get(&reader, workspace_id)? else {
+            return Ok(FilesFound::Otherwise);
+        };
+        if workspace.status.is_terminal() {
+            return Ok(FilesFound::Otherwise);
+        }
+        let Some(state_dir) = &self.state_dir else {
+            return Ok(FilesFound::Otherwise);
+        };
+        let directory = oath_execution::isolation::WorkspaceService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+            state_dir,
+        )
+        .map_err(oath_execution::isolation::WorkspaceError::from)?
+        .directory(&workspace);
+        let Ok(root) = oath_execution::WorkspaceRoot::open(&directory) else {
+            return Ok(FilesFound::Otherwise);
+        };
+        let mut after = true;
+        let mut before = true;
+        for file in &found.files {
+            let Ok(path) = root.resolve(&file.path) else {
+                return Ok(FilesFound::Otherwise);
+            };
+            let now = match std::fs::read(&path) {
+                Ok(bytes) => Some(oath_execution::capability::content_hash(&bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Ok(FilesFound::Otherwise),
+            };
+            after &= now == file.after;
+            before &= now == file.before;
+        }
+        Ok(match (after, before) {
+            (true, _) => FilesFound::AsAfter,
+            (false, true) => FilesFound::AsBefore,
+            (false, false) => FilesFound::Otherwise,
+        })
+    }
+
+    /// Withdraw the pending questions an operation's call raised.
+    fn withdraw_questions(
+        &self,
+        runtime: &InProcessSessionRuntime,
+        operation_id: OperationId,
+    ) -> RuntimeResult<()> {
+        let pending: Vec<_> = approval_repo::list_pending(&self.db.reader()?)?
+            .into_iter()
+            .filter(|request| request.operation_id == Some(operation_id))
+            .collect();
+        let desk = runtime.approval_desk();
+        for request in pending {
+            match desk.cancel_caused(request.id, self.cause.id()?) {
+                Ok(()) | Err(oath_execution::ApprovalError::NotPending { .. }) => {}
+                Err(oath_execution::ApprovalError::Store(error)) => return Err(error.into()),
+                Err(other) => return Err(RuntimeError::Refused(other.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a settlement with the operation's own event, caused by
+    /// `recovery.started`.
+    fn record(
+        &self,
+        operation: &Operation,
+        found: &Found,
+        settlement: Settlement,
+        why: String,
+    ) -> RuntimeResult<()> {
+        let Some(status) = settlement.status() else {
+            return Ok(());
+        };
+        let operation_id = operation.id;
+        let (payload, error) = match settlement {
+            Settlement::Completed => (
+                DomainEvent::OperationCompleted(OperationCompleted {
+                    operation_id,
+                    observation: ContentRef::inline(why)?,
+                    sources: Vec::new(),
+                }),
+                None,
+            ),
+            Settlement::Failed => (
+                DomainEvent::OperationFailed(OperationFailed {
+                    operation_id,
+                    status,
+                    error: why.clone(),
+                }),
+                Some(why),
+            ),
+            Settlement::Cancelled => (
+                DomainEvent::OperationCancelled(OperationCancelled {
+                    operation_id,
+                    reason: why.clone(),
+                }),
+                Some(why),
+            ),
+            Settlement::Unknown => (
+                DomainEvent::OperationUnknown(OperationUnknown {
+                    operation_id,
+                    reason: why.clone(),
+                }),
+                Some(why),
+            ),
+            Settlement::Leave => return Ok(()),
+        };
+        let mut event = NewEvent::builder(
+            StreamRef::operation(operation_id),
+            self.clock.now(),
+            payload,
+        )
+        .principal(operation.principal_id);
+        if let Some(session) = found.session {
+            event = event.session(session);
+        }
+        if let Some(turn) = found.turn {
+            event = event.turn(turn);
+        }
+        if let Some(task) = operation.task_id {
+            event = event.task(task);
+        }
+        if let Some(agent) = operation.agent_id {
+            event = event.agent(agent);
+        }
+        if let Some(workspace) = found.workspace {
+            event = event.workspace(workspace);
+        }
+        if let Some(cause) = self.cause.id()? {
+            event = event.caused_by(cause);
+        }
+        self.writer.commit(
+            event.build(),
+            vec![StateMutation::SetOperationStatus {
+                operation_id,
+                status,
+                error,
+            }],
+        )?;
+        Ok(())
+    }
+
+    /// Step 10: end every invocation still `STARTED` `UNKNOWN`, charging
+    /// nothing, since what it used is not known (rule). Whatever was waiting
+    /// for it asks again, as a new invocation.
+    fn end_invocations(&mut self) -> RuntimeResult<()> {
+        let events = SqliteEventStore::from_writer(&self.writer);
+        for invocation in inference_repo::list_started_invocations(&self.db.reader()?)? {
+            let started = events
+                .read(&EventQuery::for_stream(StreamRef::inference(invocation.id)).limit(1))?
+                .into_iter()
+                .next();
+            let usage = Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                cost_micros: None,
+                cost_source: None,
+                provider_reported: false,
+            };
+            let mut event = NewEvent::builder(
+                StreamRef::inference(invocation.id),
+                self.clock.now(),
+                DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                    invocation_id: invocation.id,
+                    // No answer was received, so no reason either: `ERROR`
+                    // would say the provider failed, which nobody knows. The
+                    // row's status is `UNKNOWN` and its finish reason absent.
+                    finish_reason: oath_core::inference::FinishReason::Unknown,
+                    usage,
+                    structured_output_mechanism: None,
+                }),
+            );
+            if let Some(started) = &started {
+                event = like(event, started);
+            }
+            if let Some(cause) = self.cause.id()? {
+                event = event.caused_by(cause);
+            }
+            self.writer.commit(
+                event.build(),
+                vec![StateMutation::CompleteInferenceInvocation {
+                    invocation_id: invocation.id,
+                    status: InvocationStatus::Unknown,
+                    usage,
+                    finish_reason: None,
+                    structured_output_mechanism: None,
+                    error_class: None,
+                }],
+            )?;
+            self.counts.invocations_unknown += 1;
+        }
+        Ok(())
+    }
+}
+
+/// What the ledger says of an operation beyond its row: the turn, session
+/// and workspace it ran in, the event its call's effects cite as their
+/// cause, its arguments, and the files its dispatch mark named.
+#[derive(Debug, Default)]
+struct Found {
+    turn: Option<oath_core::ids::TurnId>,
+    session: Option<oath_core::ids::SessionId>,
+    workspace: Option<oath_core::ids::WorkspaceId>,
+    /// What its call's effects are caused by: `operation.authorized`'s
+    /// cause, the binding the capability was given.
+    requested_by: Option<EventId>,
+    arguments: Option<serde_json::Value>,
+    files: Vec<oath_core::event::DispatchedFile>,
+}
+
+impl Found {
+    fn read(
+        db: &Database,
+        events: &SqliteEventStore,
+        operation: &Operation,
+    ) -> RuntimeResult<Self> {
+        let mut found = Self::default();
+        let own = events.read(&EventQuery::for_stream(StreamRef::operation(operation.id)))?;
+        let request = operation_repo::request_event(&db.reader()?, operation.id)?
+            .map(|id| events.read_one(id))
+            .transpose()?
+            .flatten();
+        for event in request.iter().chain(&own) {
+            found.turn = found.turn.or(event.turn_id);
+            found.session = found.session.or(event.session_id);
+            found.workspace = found.workspace.or(event.workspace_id);
+            match &event.payload {
+                DomainEvent::ToolCallRequested(requested) => {
+                    found.arguments = match &requested.arguments {
+                        ContentRef::Inline { text, .. } => serde_json::from_str(text).ok(),
+                        // Only `agents.cancel`'s arguments are read, and
+                        // they are always small enough to be inline.
+                        ContentRef::Artifact { .. } => None,
+                    };
+                }
+                DomainEvent::OperationAuthorized(_) => {
+                    found.requested_by = found.requested_by.or(event.causation_id);
+                }
+                DomainEvent::OperationDispatched(dispatched) => {
+                    found.files.clone_from(&dispatched.files);
+                }
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    fn argument(&self, name: &str) -> Option<&str> {
+        self.arguments.as_ref()?.get(name)?.as_str()
+    }
+}
+
+/// The events a store-local tool's call commits with its effect, by which a
+/// host that stopped before its outcome was recorded tells whether it took
+/// effect (item 16). Each is committed in the same transaction as the record it
+/// describes, and caused by the call's request.
+fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
+        "agents.delegate" => &["agent.admitted"],
+        "agents.message" => &["agent.message.sent"],
+        "memory.note" => &["working_memory.item.created"],
+        "memory.propose" => &["memory.proposal.created", "memory.proposal.refused"],
+        _ => return None,
+    })
+}
+
+/// Why recovery settled an operation as it did, in the words the resumed
+/// turn's model and a person read.
+fn why(operation: &Operation, settlement: Settlement, evidence: Evidence) -> String {
+    let tool = &operation.kind;
+    match (settlement, operation.status, evidence) {
+        (Settlement::Cancelled, OperationStatus::Requested | OperationStatus::Authorized, _) => {
+            format!("{tool} never ran: its host stopped before it started")
+        }
+        (Settlement::Cancelled, _, _) if operation.dispatched_at.is_none() => {
+            format!("{tool} never ran: its host stopped before it was sent")
+        }
+        (Settlement::Cancelled, _, Evidence::Nothing) => format!(
+            "{tool} changed nothing, and its result was lost when its host stopped; it was not run again"
+        ),
+        (Settlement::Cancelled, _, Evidence::Journal(_)) => {
+            format!("{tool} never ran: its host stopped before its publish began")
+        }
+        (Settlement::Cancelled, _, Evidence::Files(_)) => {
+            format!("{tool} never ran: its files are as they were before it")
+        }
+        (Settlement::Cancelled, _, Evidence::Recorded(_)) => {
+            format!("{tool} never ran: its host stopped before recording it")
+        }
+        (Settlement::Cancelled, _, Evidence::ProcessRecorded(_)) => {
+            format!("{tool} never ran: its host stopped before starting its process")
+        }
+        (Settlement::Completed, _, Evidence::Journal(_)) => {
+            format!("{tool} completed: its host finished the publish when it started again")
+        }
+        (Settlement::Completed, _, Evidence::Files(_)) => {
+            format!("{tool} completed: its files hold what it wrote")
+        }
+        (Settlement::Completed, _, _) => {
+            format!("{tool} completed: its host recorded it before stopping")
+        }
+        (Settlement::Failed, _, _) => {
+            format!("{tool} did not take effect: its host undid the publish when it started again")
+        }
+        (Settlement::Unknown, _, Evidence::ProcessRecorded(_)) => format!(
+            "{tool}: its host stopped while its process may have been running; whether it took \
+             effect cannot be told, and it was not retried"
+        ),
+        _ => format!(
+            "{tool}: its host stopped after sending it; whether it took effect cannot be told, \
+             and it was not retried"
+        ),
+    }
+}
+
+/// `event` with the envelope `like` was recorded under.
+fn like(
+    mut event: oath_core::event::NewEventBuilder,
+    like: &EventEnvelope,
+) -> oath_core::event::NewEventBuilder {
+    if let Some(principal) = like.principal_id {
+        event = event.principal(principal);
+    }
+    if let Some(session) = like.session_id {
+        event = event.session(session);
+    }
+    if let Some(turn) = like.turn_id {
+        event = event.turn(turn);
+    }
+    if let Some(task) = like.task_id {
+        event = event.task(task);
+    }
+    if let Some(agent) = like.agent_id {
+        event = event.agent(agent);
+    }
+    event
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}

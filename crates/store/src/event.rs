@@ -1352,6 +1352,101 @@ fn apply_mutation(
     Ok(())
 }
 
+/// An event committed only when the first change it causes is about to be.
+///
+/// What a host's recovery at start is: every change recovery makes is caused by
+/// `recovery.started`, and an embedded command writes that only when its
+/// recovery finds something to change, so a start that changes nothing adds no
+/// row. A daemon writes it at every start, which [`DeferredCause::committed`]
+/// does at once.
+///
+/// A step asks for [`DeferredCause::id`] immediately before it commits its
+/// own change, so the cause always precedes what it caused in the ledger.
+pub struct DeferredCause {
+    writer: Option<Arc<EventWriter>>,
+    event: Box<dyn Fn() -> NewEvent + Send + Sync>,
+    id: std::sync::Mutex<Option<EventId>>,
+}
+
+impl std::fmt::Debug for DeferredCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredCause")
+            .field("committed", &self.committed_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeferredCause {
+    /// A cause `event` builds, committed by `writer` when it is first asked
+    /// for.
+    pub fn new(
+        writer: Arc<EventWriter>,
+        event: impl Fn() -> NewEvent + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            writer: Some(writer),
+            event: Box::new(event),
+            id: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A cause committed now.
+    ///
+    /// # Errors
+    ///
+    /// As [`EventWriter::commit`].
+    pub fn committed(
+        writer: Arc<EventWriter>,
+        event: impl Fn() -> NewEvent + Send + Sync + 'static,
+    ) -> StoreResult<Self> {
+        let cause = Self::new(writer, event);
+        cause.id()?;
+        Ok(cause)
+    }
+
+    /// No cause: what a step run on its own, outside a host's recovery,
+    /// records its changes with.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            writer: None,
+            event: Box::new(|| unreachable!("a cause that is none is never built")),
+            id: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The cause's identity, committing it first if it has not been.
+    /// `None` for [`DeferredCause::none`].
+    ///
+    /// # Errors
+    ///
+    /// As [`EventWriter::commit`], when it is committed now.
+    pub fn id(&self) -> StoreResult<Option<EventId>> {
+        let Some(writer) = &self.writer else {
+            return Ok(None);
+        };
+        let mut id = self
+            .id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = *id {
+            return Ok(Some(id));
+        }
+        let committed = writer.commit((self.event)(), Vec::new())?.id;
+        *id = Some(committed);
+        Ok(Some(committed))
+    }
+
+    /// The cause's identity if it has been committed, without committing it.
+    #[must_use]
+    pub fn committed_id(&self) -> Option<EventId> {
+        *self
+            .id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// What slice of the ledger to read.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
@@ -1366,6 +1461,9 @@ pub struct EventQuery {
     pub task_id: Option<TaskId>,
     /// Only events of this type.
     pub event_type: Option<EventType>,
+    /// Only events caused by this one: what an operation's call recorded,
+    /// for a host settling it at start.
+    pub caused_by: Option<EventId>,
     /// At most this many events.
     pub limit: Option<u32>,
 }
@@ -1507,6 +1605,10 @@ impl EventStore for SqliteEventStore {
         if let Some(event_type) = &query.event_type {
             sql.push_str(" AND type = ?");
             binds.push(Box::new(event_type.as_str().to_owned()));
+        }
+        if let Some(cause) = query.caused_by {
+            sql.push_str(" AND causation_id = ?");
+            binds.push(Box::new(cause.to_string()));
         }
         sql.push_str(" ORDER BY global_seq");
         if let Some(limit) = query.limit {

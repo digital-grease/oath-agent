@@ -1128,11 +1128,23 @@ async fn a_stopped_hosts_leases_end_at_the_next_start() {
     drop(rt);
 
     assert_eq!(
-        oath_runtime::leases::recover_leases(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap(),
+        oath_runtime::leases::recover_leases(
+            &lab.db,
+            &lab.writer,
+            lab.clock.as_ref(),
+            &oath_store::DeferredCause::none(),
+        )
+        .unwrap(),
         1
     );
     assert_eq!(
-        oath_runtime::leases::recover_leases(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap(),
+        oath_runtime::leases::recover_leases(
+            &lab.db,
+            &lab.writer,
+            lab.clock.as_ref(),
+            &oath_store::DeferredCause::none(),
+        )
+        .unwrap(),
         0,
         "a lease ends once"
     );

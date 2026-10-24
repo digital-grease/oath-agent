@@ -416,7 +416,10 @@ fn a_crash_mid_publish_is_completed_on_recovery() {
     assert_eq!(lab.read("src/lib.rs"), "pub fn one() {}\n");
 
     // A fresh service, as a restarted host would build.
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.completed, vec![changeset.id]);
     assert_eq!(lab.read("src/lib.rs"), "pub fn two() {}\n");
     assert_eq!(lab.read("src/new/mod.rs"), "// new\n");
@@ -441,7 +444,10 @@ fn a_crash_mid_publish_that_meets_a_foreign_edit_is_undone() {
     );
     std::fs::write(lab.host.join("src/lib.rs"), "pub fn person() {}\n").unwrap();
 
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.rolled_back, vec![changeset.id]);
     assert_eq!(
         lab.read("README.md"),
@@ -655,7 +661,10 @@ fn recovery_removes_a_read_only_view_no_record_owns() {
     ] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
     }
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.removed_directories, 1);
     assert!(!orphan.exists());
 }
@@ -773,7 +782,10 @@ fn recovery_marks_a_vanished_view_lost_and_removes_what_no_view_owns() {
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::create_dir_all(lab.state.join("workspaces/.staging/half-made")).unwrap();
 
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.lost, vec![vanished.id]);
     assert_eq!(
         service.get(vanished.id).unwrap().status,
@@ -1208,7 +1220,10 @@ fn recovery_removes_the_registration_of_a_worktree_no_record_owns_or_whose_direc
     );
     assert_eq!(registrations(&lab.host).matches("worktree ").count(), 3);
 
-    let report = lab.service_for(None).recover().unwrap();
+    let report = lab
+        .service_for(None)
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.lost, vec![lost.id]);
     assert_eq!(report.removed_directories, 1);
     assert!(!orphan.exists());
@@ -1240,7 +1255,13 @@ fn a_change_set_may_turn_a_directory_into_a_file_and_a_file_into_a_directory() {
     assert_eq!(lab.read("src"), "now a file\n");
     assert_eq!(lab.read("notes.txt/a"), "now a directory\n");
     assert_eq!(open_journals(&lab), 0);
-    assert!(lab.service().recover().unwrap().completed.is_empty());
+    assert!(
+        lab.service()
+            .recover(&oath_store::DeferredCause::none())
+            .unwrap()
+            .completed
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1271,7 +1292,9 @@ fn a_directory_holding_someone_elses_file_is_a_conflict_not_a_wedge() {
     assert_eq!(lab.read("README.md"), "# project\n");
     assert_eq!(lab.read("src/person.rs"), "mine\n");
     assert_eq!(open_journals(&lab), 0);
-    lab.service().recover().unwrap();
+    lab.service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
 }
 
 #[test]
@@ -1306,7 +1329,10 @@ fn a_write_that_fails_mid_publish_is_undone_at_once_and_leaves_no_journal_open()
     assert_eq!(lab.read("src/lib.rs"), "pub fn one() {}\n");
     assert_eq!(status(&lab, changeset.id), ChangeSetStatus::Conflicted);
     assert_eq!(open_journals(&lab), 0);
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert!(report.completed.is_empty() && report.rolled_back.is_empty());
 }
 
@@ -1363,7 +1389,10 @@ fn a_rollback_restores_each_file_with_the_permissions_it_had() {
     assert_eq!(lab.read("run.sh"), "#!/bin/sh\necho changed\n");
     std::fs::write(lab.host.join("src/lib.rs"), "pub fn person() {}\n").unwrap();
 
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.rolled_back, vec![changeset.id]);
     assert_eq!(lab.read("run.sh"), "#!/bin/sh\n");
     assert_eq!(mode(&lab.host.join("run.sh")), 0o750);
@@ -1395,7 +1424,10 @@ fn a_crashed_publishs_temporary_files_are_removed_and_a_long_name_publishes() {
         std::fs::write(path, "half").unwrap();
     }
 
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.completed, vec![changeset.id]);
     assert_eq!(lab.read(&long), "long\n");
     assert_eq!(lab.read("src/lib.rs"), "pub fn two() {}\n");
@@ -1472,7 +1504,7 @@ fn recovery_marks_a_view_corrupt_only_for_a_manifest_that_is_gone_and_never_dele
     if !rustix::process::geteuid().is_root() {
         let before = mode(&artifacts);
         chmod(&artifacts, 0o000);
-        let report = lab.service().recover();
+        let report = lab.service().recover(&oath_store::DeferredCause::none());
         chmod(&artifacts, before);
         let report = report.unwrap();
         assert_eq!(report.unverified, vec![view.id]);
@@ -1485,14 +1517,19 @@ fn recovery_marks_a_view_corrupt_only_for_a_manifest_that_is_gone_and_never_dele
     }
 
     remove_files_under(&artifacts);
-    let report = lab.service().recover().unwrap();
+    let report = lab
+        .service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(report.corrupt, vec![view.id]);
     assert_eq!(
         service.get(view.id).unwrap().status,
         WorkspaceStatus::Corrupt
     );
     // Kept now, and at the next start.
-    lab.service().recover().unwrap();
+    lab.service()
+        .recover(&oath_store::DeferredCause::none())
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
         "pub fn unfinalized() {}\n"

@@ -9,7 +9,7 @@
 //! blindly retried**. This module never collapses it into either: it is stored
 //! as its own label and it is returned by [`list_unsettled`] alongside the
 //! in-flight states, so the caller has to decide with
-//! [`oath_core::operation::RecoveryStrategy::action_for`] rather than guess.
+//! [`oath_core::operation::settle_at_start`] rather than guess.
 //!
 //! Daemon startup inspects incomplete operations before accepting normal work.
 //! [`list_unsettled`] is that scan, and the partial index
@@ -392,6 +392,36 @@ pub fn find_by_idempotency_key(
     ))?;
     let mut rows = statement.query([idempotency_key.as_str()])?;
     rows.next()?.map(from_row).transpose()
+}
+
+/// The event that asked for an operation, `tool.call.requested`, if a
+/// model's or a Python execution's call asked for it; a person's own act has
+/// none. It names the turn the operation belongs to and the arguments it was
+/// given, by which a host settles it at start.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored identity cannot be
+/// decoded.
+pub fn request_event(
+    connection: &Connection,
+    operation_id: OperationId,
+) -> StoreResult<Option<oath_core::ids::EventId>> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM events
+             WHERE type = 'tool.call.requested'
+               AND json_extract(payload, '$.operation_id') = ?1
+             ORDER BY global_seq LIMIT 1",
+            [operation_id.to_string()],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    id.map(|id| id_from_sql("events", "id", &id)).transpose()
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Operation> {

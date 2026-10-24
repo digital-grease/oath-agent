@@ -15,7 +15,7 @@ use std::sync::Arc;
 use oath_core::time::Clock;
 use oath_execution::isolation::{RecoveryReport, WorkspaceService};
 use oath_store::artifact::ArtifactStore;
-use oath_store::{Database, EventWriter};
+use oath_store::{Database, DeferredCause, EventWriter};
 
 use crate::error::RuntimeResult;
 
@@ -34,15 +34,16 @@ pub fn recover_processes(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
+    cause: &DeferredCause,
 ) -> RuntimeResult<usize> {
-    let kernels = crate::kernels::recover_kernels(db, writer, clock)?;
+    let kernels = crate::kernels::recover_kernels(db, writer, clock, cause)?;
     if kernels > 0 {
         tracing::info!(
             count = kernels,
             "recorded kernels a previous host left as lost"
         );
     }
-    let lost = oath_execution::background::recover_processes(db, writer, clock)?;
+    let lost = oath_execution::background::recover_processes(db, writer, clock, cause)?;
     if !lost.is_empty() {
         tracing::info!(
             count = lost.len(),
@@ -65,10 +66,11 @@ pub fn recover_workspaces(
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
     state_dir: &Path,
+    cause: &DeferredCause,
 ) -> RuntimeResult<RecoveryReport> {
     let service = WorkspaceService::new(db, writer, artifacts, clock, state_dir)
         .map_err(oath_execution::isolation::WorkspaceError::from)?;
-    let report = service.recover()?;
+    let report = service.recover(cause)?;
     if report != RecoveryReport::default() {
         tracing::info!(
             completed = report.completed.len(),

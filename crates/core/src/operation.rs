@@ -4,9 +4,9 @@
 //! external side effects it cannot control transactionally.
 //!
 //! [`OperationStatus::Unknown`] represents an externally ambiguous outcome and **must not be
-//! blindly retried**. That rule is enforced in the type system here:
-//! [`RecoveryStrategy::action_for`] returns [`RecoveryAction::RequireReconciliation`] for an
-//! unknown non-idempotent operation, and there is no way to ask for a retry instead.
+//! blindly retried**. That rule is enforced in the type system here: [`settle_at_start`], what a
+//! host does with an operation its predecessor left, can only leave, close or mark one `UNKNOWN`;
+//! there is no answer that performs an effect again.
 
 use serde::{Deserialize, Serialize};
 
@@ -107,46 +107,7 @@ pub enum RecoveryStrategy {
     ReconcileSupervisor,
 }
 
-/// What recovery may do with an interrupted operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum RecoveryAction {
-    /// Nothing to do; the outcome is already settled.
-    NoAction,
-    /// Perform the operation again.
-    Retry,
-    /// Ask the external system or journal what happened before deciding.
-    Reconcile,
-    /// Neither retry nor assume; surface the ambiguity for explicit handling.
-    RequireReconciliation,
-}
-
 impl RecoveryStrategy {
-    /// What recovery may do, given how the operation was left.
-    ///
-    /// An ambiguous non-idempotent effect never yields
-    /// [`RecoveryAction::Retry`].
-    #[must_use]
-    pub const fn action_for(self, status: OperationStatus) -> RecoveryAction {
-        if status.is_settled() {
-            return RecoveryAction::NoAction;
-        }
-        match self {
-            Self::SafeRetry | Self::Recompute | Self::NewInvocation => RecoveryAction::Retry,
-            Self::IdempotentRetry => {
-                // Only safe because the idempotency key makes a duplicate
-                // request a no-op at the external system.
-                RecoveryAction::Retry
-            }
-            Self::JournalReconcile
-            | Self::QueryThenReconcile
-            | Self::ReconcileAgentRegistry
-            | Self::ReconcileSupervisor => RecoveryAction::Reconcile,
-            Self::NonIdempotentAmbiguous => RecoveryAction::RequireReconciliation,
-        }
-    }
-
     /// Whether an operation with this strategy is marked dispatched before
     /// its effect leaves the host.
     ///
@@ -157,6 +118,133 @@ impl RecoveryStrategy {
     #[must_use]
     pub const fn is_dispatch_marked(self) -> bool {
         !matches!(self, Self::SafeRetry | Self::Recompute)
+    }
+}
+
+/// What a host found, at start, of an unsettled operation's effect: the
+/// local evidence its strategy reads.
+///
+/// Gathered by the host and judged by [`settle_at_start`], so the rule is
+/// one function, the same at every start, and testable without a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// Nothing bears on it: its strategy alone decides.
+    Nothing,
+    /// A publish's journal, closed by the workspace recovery before
+    /// operations are settled.
+    Journal(JournalFound),
+    /// A patch's files, read against the digests its dispatch mark carries.
+    Files(FilesFound),
+    /// Whether the record its call commits, a child's admission, a message,
+    /// a note, a proposal, or a cancelled child's end, is in this host's
+    /// store (items 15 and 16).
+    Recorded(bool),
+    /// Whether the supervisor recorded the process it would have launched.
+    ProcessRecorded(bool),
+}
+
+/// What became of a publish's journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalFound {
+    /// None was opened: no file changed.
+    Absent,
+    /// It completed: the change set was published.
+    Published,
+    /// It was rolled back: nothing it wrote stayed.
+    RolledBack,
+}
+
+/// What a patch's files hold now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesFound {
+    /// Every file has the digest the patch would leave.
+    AsAfter,
+    /// Every file has the digest it had before.
+    AsBefore,
+    /// Some other content, a mix, a view that is gone, or nothing recorded
+    /// to compare against.
+    Otherwise,
+}
+
+/// What a host does with an operation its predecessor left.
+///
+/// There is no answer that performs the operation again: recovery never
+/// repeats an effect. A resumed turn's model may ask for it again, and that is
+/// a new operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settlement {
+    /// Leave it as it is: settled already, `UNKNOWN` (which only a person
+    /// settles), or held by a turn that waits and will resume it.
+    Leave,
+    /// Its effect never happened.
+    Cancelled,
+    /// Its effect happened, as the evidence shows.
+    Completed,
+    /// Its effect definitely did not stay: a publish rolled back.
+    Failed,
+    /// Whether its effect happened cannot be told.
+    Unknown,
+}
+
+impl Settlement {
+    /// The status it settles an operation to, or `None` for [`Self::Leave`].
+    #[must_use]
+    pub const fn status(self) -> Option<OperationStatus> {
+        match self {
+            Self::Leave => None,
+            Self::Cancelled => Some(OperationStatus::Cancelled),
+            Self::Completed => Some(OperationStatus::Completed),
+            Self::Failed => Some(OperationStatus::Failed),
+            Self::Unknown => Some(OperationStatus::Unknown),
+        }
+    }
+}
+
+/// How a host settles an operation it found unsettled at start
+/// (items 1, 3, 6, 14 to 16).
+///
+/// `held` says that the operation's turn waits durably, on an approval or a
+/// join, and will resume it. `dispatched` says that it was marked before its
+/// effect left; a ledger written before the mark existed had its started
+/// operations marked by the migration that added it.
+#[must_use]
+pub const fn settle_at_start(
+    status: OperationStatus,
+    dispatched: bool,
+    strategy: RecoveryStrategy,
+    held: bool,
+    evidence: Evidence,
+) -> Settlement {
+    use RecoveryStrategy as S;
+    match status {
+        OperationStatus::Completed
+        | OperationStatus::Failed
+        | OperationStatus::Cancelled
+        | OperationStatus::Unknown => Settlement::Leave,
+        OperationStatus::Requested if held => Settlement::Leave,
+        OperationStatus::Requested | OperationStatus::Authorized => Settlement::Cancelled,
+        // Started and never marked: it was definitely never sent.
+        OperationStatus::Started if !dispatched => Settlement::Cancelled,
+        OperationStatus::Started => match (strategy, evidence) {
+            (S::SafeRetry | S::Recompute, _) => Settlement::Cancelled,
+            (S::JournalReconcile, Evidence::Journal(JournalFound::Absent)) => Settlement::Cancelled,
+            (S::JournalReconcile, Evidence::Journal(JournalFound::Published)) => {
+                Settlement::Completed
+            }
+            (S::JournalReconcile, Evidence::Journal(JournalFound::RolledBack)) => {
+                Settlement::Failed
+            }
+            (S::JournalReconcile, Evidence::Files(FilesFound::AsAfter)) => Settlement::Completed,
+            (S::JournalReconcile, Evidence::Files(FilesFound::AsBefore)) => Settlement::Cancelled,
+            (S::ReconcileAgentRegistry, Evidence::Recorded(true)) => Settlement::Completed,
+            (S::ReconcileAgentRegistry, Evidence::Recorded(false)) => Settlement::Cancelled,
+            // A process may have started, and what it did is not known.
+            (S::ReconcileSupervisor, Evidence::ProcessRecorded(true)) => Settlement::Unknown,
+            (S::ReconcileSupervisor, Evidence::ProcessRecorded(false)) => Settlement::Cancelled,
+            // Everything else, including a reconciling strategy whose evidence
+            // could not be read: the conservative reading.
+            _ => Settlement::Unknown,
+        },
     }
 }
 
@@ -246,33 +334,200 @@ pub struct Operation {
 mod tests {
     use super::*;
 
+    const STRATEGIES: [RecoveryStrategy; 9] = [
+        RecoveryStrategy::SafeRetry,
+        RecoveryStrategy::Recompute,
+        RecoveryStrategy::JournalReconcile,
+        RecoveryStrategy::IdempotentRetry,
+        RecoveryStrategy::QueryThenReconcile,
+        RecoveryStrategy::NonIdempotentAmbiguous,
+        RecoveryStrategy::NewInvocation,
+        RecoveryStrategy::ReconcileAgentRegistry,
+        RecoveryStrategy::ReconcileSupervisor,
+    ];
+
+    const EVIDENCE: [Evidence; 11] = [
+        Evidence::Nothing,
+        Evidence::Journal(JournalFound::Absent),
+        Evidence::Journal(JournalFound::Published),
+        Evidence::Journal(JournalFound::RolledBack),
+        Evidence::Files(FilesFound::AsAfter),
+        Evidence::Files(FilesFound::AsBefore),
+        Evidence::Files(FilesFound::Otherwise),
+        Evidence::Recorded(true),
+        Evidence::Recorded(false),
+        Evidence::ProcessRecorded(true),
+        Evidence::ProcessRecorded(false),
+    ];
+
+    // There is no settlement that performs an effect again, and an ambiguous
+    // non-idempotent effect that may have left is UNKNOWN whatever else is
+    // found.
     #[test]
-    fn an_ambiguous_non_idempotent_effect_is_never_retried() {
-        assert_eq!(
-            RecoveryStrategy::NonIdempotentAmbiguous.action_for(OperationStatus::Unknown),
-            RecoveryAction::RequireReconciliation
-        );
-        assert_eq!(
-            RecoveryStrategy::NonIdempotentAmbiguous.action_for(OperationStatus::Started),
-            RecoveryAction::RequireReconciliation
-        );
+    fn an_ambiguous_non_idempotent_effect_that_may_have_left_is_unknown() {
+        for evidence in EVIDENCE {
+            assert_eq!(
+                settle_at_start(
+                    OperationStatus::Started,
+                    true,
+                    RecoveryStrategy::NonIdempotentAmbiguous,
+                    false,
+                    evidence
+                ),
+                Settlement::Unknown,
+                "{evidence:?}"
+            );
+        }
     }
 
+    // Only a person moves an operation out of UNKNOWN, and a settled one never
+    // moves again.
     #[test]
-    fn settled_operations_need_no_recovery() {
+    fn a_settled_or_unknown_operation_is_left_as_it_is() {
         for status in [
             OperationStatus::Completed,
             OperationStatus::Failed,
             OperationStatus::Cancelled,
+            OperationStatus::Unknown,
         ] {
-            assert!(status.is_settled());
-            for strategy in [
-                RecoveryStrategy::SafeRetry,
-                RecoveryStrategy::NonIdempotentAmbiguous,
-                RecoveryStrategy::QueryThenReconcile,
-            ] {
-                assert_eq!(strategy.action_for(status), RecoveryAction::NoAction);
+            for strategy in STRATEGIES {
+                for evidence in EVIDENCE {
+                    for dispatched in [false, true] {
+                        assert_eq!(
+                            settle_at_start(status, dispatched, strategy, false, evidence),
+                            Settlement::Leave,
+                            "{status:?} {strategy:?} {evidence:?}"
+                        );
+                    }
+                }
             }
+        }
+    }
+
+    // An operation never marked dispatched never left, so it is CANCELLED
+    // whatever its strategy; one held by a waiting turn is left for that turn.
+    #[test]
+    fn what_never_left_the_host_is_cancelled_unless_a_waiting_turn_holds_it() {
+        for strategy in STRATEGIES {
+            for evidence in EVIDENCE {
+                for status in [OperationStatus::Requested, OperationStatus::Authorized] {
+                    assert_eq!(
+                        settle_at_start(status, false, strategy, false, evidence),
+                        Settlement::Cancelled
+                    );
+                }
+                assert_eq!(
+                    settle_at_start(OperationStatus::Started, false, strategy, false, evidence),
+                    Settlement::Cancelled,
+                    "{strategy:?}: started and never marked"
+                );
+                assert_eq!(
+                    settle_at_start(OperationStatus::Requested, false, strategy, true, evidence),
+                    Settlement::Leave,
+                    "{strategy:?}: held by a turn that will resume it"
+                );
+            }
+        }
+    }
+
+    // A read or a computation is closed, never run again.
+    #[test]
+    fn a_read_or_a_computation_is_closed_rather_than_repeated() {
+        for strategy in [RecoveryStrategy::SafeRetry, RecoveryStrategy::Recompute] {
+            for evidence in EVIDENCE {
+                assert_eq!(
+                    settle_at_start(OperationStatus::Started, true, strategy, false, evidence),
+                    Settlement::Cancelled
+                );
+            }
+        }
+    }
+
+    // The design items 3 and 14: a publish by its journal, a patch by its
+    // files, and anything unreadable UNKNOWN.
+    #[test]
+    fn a_journaled_effect_is_settled_by_its_journal_or_its_files() {
+        let settle = |evidence| {
+            settle_at_start(
+                OperationStatus::Started,
+                true,
+                RecoveryStrategy::JournalReconcile,
+                false,
+                evidence,
+            )
+        };
+        assert_eq!(
+            settle(Evidence::Journal(JournalFound::Absent)),
+            Settlement::Cancelled
+        );
+        assert_eq!(
+            settle(Evidence::Journal(JournalFound::Published)),
+            Settlement::Completed
+        );
+        assert_eq!(
+            settle(Evidence::Journal(JournalFound::RolledBack)),
+            Settlement::Failed
+        );
+        assert_eq!(
+            settle(Evidence::Files(FilesFound::AsAfter)),
+            Settlement::Completed
+        );
+        assert_eq!(
+            settle(Evidence::Files(FilesFound::AsBefore)),
+            Settlement::Cancelled
+        );
+        assert_eq!(
+            settle(Evidence::Files(FilesFound::Otherwise)),
+            Settlement::Unknown
+        );
+        assert_eq!(settle(Evidence::Nothing), Settlement::Unknown);
+    }
+
+    // The design items 6, 15, 16: what the store records is read from the
+    // store; a process record means a process may have run.
+    #[test]
+    fn a_recorded_effect_is_settled_by_its_record_and_a_process_by_the_supervisor() {
+        let settle = |strategy, evidence| {
+            settle_at_start(OperationStatus::Started, true, strategy, false, evidence)
+        };
+        let registry = RecoveryStrategy::ReconcileAgentRegistry;
+        let supervisor = RecoveryStrategy::ReconcileSupervisor;
+        assert_eq!(
+            settle(registry, Evidence::Recorded(true)),
+            Settlement::Completed
+        );
+        assert_eq!(
+            settle(registry, Evidence::Recorded(false)),
+            Settlement::Cancelled
+        );
+        assert_eq!(
+            settle(supervisor, Evidence::ProcessRecorded(true)),
+            Settlement::Unknown
+        );
+        assert_eq!(
+            settle(supervisor, Evidence::ProcessRecorded(false)),
+            Settlement::Cancelled
+        );
+        assert_eq!(settle(registry, Evidence::Nothing), Settlement::Unknown);
+        for strategy in [
+            RecoveryStrategy::IdempotentRetry,
+            RecoveryStrategy::QueryThenReconcile,
+            RecoveryStrategy::NewInvocation,
+        ] {
+            assert_eq!(settle(strategy, Evidence::Nothing), Settlement::Unknown);
+        }
+    }
+
+    #[test]
+    fn a_settlement_names_the_status_it_settles_to() {
+        assert_eq!(Settlement::Leave.status(), None);
+        assert_eq!(Settlement::Unknown.status(), Some(OperationStatus::Unknown));
+        for settlement in [
+            Settlement::Cancelled,
+            Settlement::Completed,
+            Settlement::Failed,
+        ] {
+            assert!(settlement.status().is_some_and(OperationStatus::is_settled));
         }
     }
 
@@ -282,18 +537,6 @@ mod tests {
         assert!(OperationStatus::Unknown.is_ambiguous());
         assert!(!OperationStatus::Failed.is_ambiguous());
         assert!(!OperationStatus::Completed.is_ambiguous());
-    }
-
-    #[test]
-    fn only_reconcilable_strategies_reconcile() {
-        assert_eq!(
-            RecoveryStrategy::QueryThenReconcile.action_for(OperationStatus::Unknown),
-            RecoveryAction::Reconcile
-        );
-        assert_eq!(
-            RecoveryStrategy::SafeRetry.action_for(OperationStatus::Started),
-            RecoveryAction::Retry
-        );
     }
 
     // Only a read and a computation go unmarked.

@@ -105,7 +105,7 @@ use oath_core::workspace::{
 };
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::{changeset as changeset_repo, operation, workspace as workspace_repo};
-use oath_store::{Database, EventWriter, StateMutation, StoreError};
+use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreError};
 
 use crate::broker::CapabilityBroker;
 use crate::capability::{Authorization, CapabilityContext};
@@ -552,11 +552,27 @@ impl WorkspaceService {
         reason: &str,
         by: &Attribution,
     ) -> WorkspaceResult<()> {
+        self.discard_caused(view_id, reason, by, None)
+    }
+
+    /// As [`Self::discard`], its end caused by `caused_by`: a host's
+    /// recovery discarding a view its predecessor left.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::discard`].
+    pub fn discard_caused(
+        &self,
+        view_id: WorkspaceId,
+        reason: &str,
+        by: &Attribution,
+        caused_by: Option<EventId>,
+    ) -> WorkspaceResult<()> {
         let view = self.live(view_id)?;
         if view.is_root() {
             return Err(refused("a root is not discarded"));
         }
-        self.end(&view, WorkspaceStatus::Discarded, reason, Some(by))?;
+        self.end(&view, WorkspaceStatus::Discarded, reason, by, caused_by)?;
         let parent = self.root_of(&view)?;
         self.remove_view_dir(&self.directory(&view), view.backend, &parent);
         Ok(())
@@ -1201,19 +1217,21 @@ impl WorkspaceService {
                 // Undone here, where it failed, rather than left for a recovery
                 // that would meet the same failure.
                 tracing::warn!(%error, "a publish write failed; undoing the publish");
-                return self.undo(&changeset, &journal, &by, vec![change.path.clone()]);
+                return self.undo(&changeset, &journal, &by, vec![change.path.clone()], None);
             }
             written += 1;
         }
-        self.complete(&changeset, &journal, &by)?;
+        self.complete(&changeset, &journal, &by, None)?;
         Ok(PublishOutcome::Published)
     }
 
-    /// Finish or undo an interrupted publish.
+    /// Finish or undo an interrupted publish, its ending caused by `caused_by`,
+    /// the host's recovery.
     fn reconcile(
         &self,
         journal: &PublishJournal,
         by: &Attribution,
+        caused_by: Option<EventId>,
     ) -> WorkspaceResult<PublishOutcome> {
         let changeset = self.changeset(journal.changeset_id)?;
         let target = self.get(journal.target_workspace_id)?;
@@ -1244,13 +1262,13 @@ impl WorkspaceService {
             }
             match failed {
                 None => {
-                    self.complete(&changeset, journal, by)?;
+                    self.complete(&changeset, journal, by, caused_by)?;
                     return Ok(PublishOutcome::Published);
                 }
                 Some(path) => foreign.push(path),
             }
         }
-        self.undo(&changeset, journal, by, foreign)
+        self.undo(&changeset, journal, by, foreign, caused_by)
     }
 
     /// Restore what this publish wrote, and nothing else, then record the
@@ -1266,6 +1284,7 @@ impl WorkspaceService {
         journal: &PublishJournal,
         by: &Attribution,
         paths: Vec<String>,
+        caused_by: Option<EventId>,
     ) -> WorkspaceResult<PublishOutcome> {
         let target = self.get(journal.target_workspace_id)?;
         let dir = self.directory(&target);
@@ -1316,7 +1335,7 @@ impl WorkspaceService {
                     &paths,
                 )),
                 by,
-                None,
+                caused_by,
             )),
             vec![StateMutation::ConflictChangeSet {
                 changeset_id: changeset.id,
@@ -1331,6 +1350,7 @@ impl WorkspaceService {
         changeset: &WorkspaceChangeSet,
         journal: &PublishJournal,
         by: &Attribution,
+        caused_by: Option<EventId>,
     ) -> WorkspaceResult<()> {
         let publish = PublishTag::new(journal.id, journal.target_workspace_id);
         self.commit(
@@ -1341,7 +1361,7 @@ impl WorkspaceService {
                     journal_id: journal.id,
                 }),
                 by,
-                None,
+                caused_by,
             )),
             vec![StateMutation::CompletePublish {
                 changeset_id: changeset.id,
@@ -1428,7 +1448,8 @@ impl WorkspaceService {
     // ── Recovery ──────────────────────────────────────────────────────────
 
     /// Validate every view, reconcile every interrupted publish, and remove
-    /// directories no view owns. Run at host start.
+    /// directories no view owns. Run at host start, each change it records
+    /// caused by `cause`, the host's recovery.
     ///
     /// A view is ended `LOST` when its directory is gone, and `CORRUPT` only
     /// when its base manifest is definitely missing or does not decode; a
@@ -1440,7 +1461,7 @@ impl WorkspaceService {
     ///
     /// Returns the first error that stopped it. A journal that could be
     /// neither completed nor undone stays open for the next run.
-    pub fn recover(&self) -> WorkspaceResult<RecoveryReport> {
+    pub fn recover(&self, cause: &DeferredCause) -> WorkspaceResult<RecoveryReport> {
         let mut report = RecoveryReport::default();
         for journal in changeset_repo::list_open_journals(&self.db.reader()?)? {
             let principal_id = operation::get(&self.db.reader()?, journal.operation_id)?
@@ -1452,7 +1473,7 @@ impl WorkspaceService {
                 task_id: None,
                 agent_id: None,
             };
-            match self.reconcile(&journal, &by)? {
+            match self.reconcile(&journal, &by, cause.id()?)? {
                 PublishOutcome::Published => report.completed.push(journal.changeset_id),
                 _ => report.rolled_back.push(journal.changeset_id),
             }
@@ -1462,7 +1483,12 @@ impl WorkspaceService {
         for view in workspace_repo::list_live_views(&self.db.reader()?)? {
             let dir = self.directory(&view);
             if !dir.is_dir() {
-                self.end(&view, WorkspaceStatus::Lost, "its directory is gone", None)?;
+                self.end_recovered(
+                    &view,
+                    WorkspaceStatus::Lost,
+                    "its directory is gone",
+                    cause.id()?,
+                )?;
                 report.lost.push(view.id);
                 // Its registration names a directory that will never return.
                 self.forget_registration(&view, &dir);
@@ -1472,11 +1498,11 @@ impl WorkspaceService {
             match self.base_manifest(&view) {
                 Ok(_) => {}
                 Err(error) if definitely_unreadable(&error) => {
-                    self.end(
+                    self.end_recovered(
                         &view,
                         WorkspaceStatus::Corrupt,
                         "its base manifest is missing or does not decode",
-                        None,
+                        cause.id()?,
                     )?;
                     report.corrupt.push(view.id);
                 }
@@ -1552,19 +1578,45 @@ impl WorkspaceService {
         view: &Workspace,
         status: WorkspaceStatus,
         reason: &str,
-        by: Option<&Attribution>,
+        by: &Attribution,
+        caused_by: Option<EventId>,
     ) -> WorkspaceResult<()> {
         let payload = DomainEvent::WorkspaceEnded(WorkspaceEnded {
             workspace_id: view.id,
             status,
             reason: bounded(reason),
         });
-        let event = match by {
-            Some(by) => self.event(StreamRef::workspace(view.id), payload, by, None),
-            None => NewEvent::builder(StreamRef::workspace(view.id), self.clock.now(), payload)
-                .workspace(view.id)
-                .build(),
-        };
+        let event = self.event(StreamRef::workspace(view.id), payload, by, caused_by);
+        self.commit(
+            event,
+            vec![StateMutation::EndWorkspace {
+                workspace_id: view.id,
+                status,
+            }],
+        )?;
+        Ok(())
+    }
+
+    /// End a view a host found broken at start, with no principal, caused by
+    /// the host's recovery.
+    fn end_recovered(
+        &self,
+        view: &Workspace,
+        status: WorkspaceStatus,
+        reason: &str,
+        caused_by: Option<EventId>,
+    ) -> WorkspaceResult<()> {
+        let payload = DomainEvent::WorkspaceEnded(WorkspaceEnded {
+            workspace_id: view.id,
+            status,
+            reason: bounded(reason),
+        });
+        let mut event = NewEvent::builder(StreamRef::workspace(view.id), self.clock.now(), payload)
+            .workspace(view.id);
+        if let Some(cause) = caused_by {
+            event = event.caused_by(cause);
+        }
+        let event = event.build();
         self.commit(
             event,
             vec![StateMutation::EndWorkspace {

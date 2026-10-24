@@ -316,6 +316,20 @@ async fn a_note_is_held_apart_and_shown_to_its_agent_in_a_later_process_at_the_l
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].0.content, words);
     assert_eq!(items[0].1, *artifact_id);
+    // Item 16: the item is caused by the event its operation was authorized
+    // under, which is how a host that stopped before the call's outcome was
+    // recorded finds that it was made.
+    let events = lab.events();
+    let authorized_under = events.iter().find_map(|e| match &e.payload {
+        DomainEvent::OperationAuthorized(a) if a.operation_id == *operation_id => e.causation_id,
+        _ => None,
+    });
+    let created = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "working_memory.item.created")
+        .unwrap();
+    assert!(authorized_under.is_some());
+    assert_eq!(created.causation_id, authorized_under);
 
     // A later turn, in another process, shows it.
     let second = lab.host(&[answer("still thinking")]);
@@ -551,7 +565,12 @@ async fn a_child_sees_only_its_own_notes_and_a_lost_childs_notes_end_with_it() {
             vec![StateMutation::ResumeTurn { turn_id }],
         )
         .unwrap();
-    assert_eq!(lab.host(&[]).recover_children().unwrap(), vec![child.id]);
+    assert_eq!(
+        lab.host(&[])
+            .recover_children(&oath_store::DeferredCause::none())
+            .unwrap(),
+        vec![child.id]
+    );
 
     assert!(
         lab.items(child.id).is_empty(),

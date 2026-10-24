@@ -1,0 +1,949 @@
+//! A host's recovery at start settles what its predecessor left.
+//!
+//! A stopped host leaves what a turn had committed when it stopped. These
+//! tests write that state with the commits a turn makes, each stopped at a
+//! different point, and start a host over it: a real process killed at a
+//! named point is fault injection. That a real call's record is caused by the
+//! event its operation was authorized under, which recovery reads, is pinned by
+//! each store-local tool's own tests.
+
+use std::sync::Arc;
+
+use oath_core::event::{
+    ContentRef, DispatchedFile, DomainEvent, EventEnvelope, MemoryProposalRefused, NewEvent,
+    OperationAuthorized, OperationDispatched, OperationStarted, StreamRef, ToolCallRequested,
+    TurnStarted,
+};
+use oath_core::ids::{AgentId, EventId, OperationId, SessionId, TaskId, TurnId, WorkspaceId};
+use oath_core::inference::InvocationStatus;
+use oath_core::memory::Proposer;
+use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
+use oath_core::session::{LoopOutcome, Turn, TurnStatus};
+use oath_core::task::TaskStatus;
+use oath_core::time::{Clock, FixedClock, Timestamp};
+use oath_runtime::recovery::{HostKind, HostRecovery, Recovered};
+use oath_runtime::{
+    Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
+    tool_capabilities,
+};
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::{inference, operation, session, task};
+use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter, StateMutation};
+
+struct Lab {
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    cas: Arc<LocalCasArtifactStore>,
+    artifacts: Arc<dyn ArtifactStore>,
+    clock: Arc<FixedClock>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("src/lib.rs"),
+            "pub fn answer() -> u8 { 42 }\n",
+        )
+        .unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        let cas = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn ArtifactStore> = cas.clone();
+        Self {
+            dir,
+            db,
+            writer,
+            cas,
+            artifacts,
+            clock,
+        }
+    }
+
+    fn runtime(&self) -> InProcessSessionRuntime {
+        self.scripted(&[text("done")])
+    }
+
+    fn scripted(&self, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(self.dir.path());
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    /// Start a host over this lab's store, as `kind`: recovery, then the
+    /// runtime it serves with.
+    fn start(&self, kind: HostKind) -> (InProcessSessionRuntime, Recovered) {
+        let mut recovery = HostRecovery::begin(
+            kind,
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+        )
+        .unwrap();
+        recovery.before_runtime(self.dir.path(), &self.cas).unwrap();
+        let runtime = self.runtime();
+        let recovered = recovery.finish(&runtime).unwrap();
+        (runtime, recovered)
+    }
+
+    /// A session with one turn run to its end, so that it has a root agent,
+    /// a task and a workspace, as a host leaves one between turns.
+    fn session(&self) -> Session {
+        let runtime = self.runtime();
+        let session_id = block_on(runtime.create_session("look after the answer")).unwrap();
+        block_on(runtime.prompt(session_id, "hello", Cancellation::new())).unwrap();
+        let row = session::get(&self.db.reader().unwrap(), session_id)
+            .unwrap()
+            .unwrap();
+        let events = self.events(&EventQuery::for_session(session_id));
+        Session {
+            id: session_id,
+            principal: row.principal_id,
+            agent: row.root_agent_id.unwrap(),
+            task: row.current_task_id.unwrap(),
+            workspace: events.iter().find_map(|e| e.workspace_id).unwrap(),
+            last: events.last().unwrap().id,
+        }
+    }
+
+    /// A turn of `session` that its host was running when it stopped.
+    fn running_turn(&self, session: &Session) -> TurnId {
+        let turn_id: TurnId = self.writer.ids().next();
+        let started = self
+            .writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    self.clock.now(),
+                    DomainEvent::TurnStarted(TurnStarted {
+                        turn_id,
+                        trigger_event_id: session.last,
+                    }),
+                )
+                .principal(session.principal)
+                .session(session.id)
+                .turn(turn_id)
+                .task(session.task)
+                .agent(session.agent)
+                .build(),
+                vec![StateMutation::InsertTurn(Box::new(Turn {
+                    id: turn_id,
+                    session_id: session.id,
+                    task_id: Some(session.task),
+                    root_agent_id: session.agent,
+                    agent_id: Some(session.agent),
+                    status: TurnStatus::Running,
+                    started_at: self.clock.now(),
+                    completed_at: None,
+                    trigger_event_id: session.last,
+                }))],
+            )
+            .unwrap();
+        let _ = started;
+        turn_id
+    }
+
+    /// A call of `tool` in `turn`, journaled as far as `reached`, as the
+    /// turn's commits leave it. Returns the operation and the event its call's
+    /// effects would cite as their cause.
+    fn call(
+        &self,
+        session: &Session,
+        turn: TurnId,
+        tool: &str,
+        arguments: serde_json::Value,
+        strategy: RecoveryStrategy,
+        reached: Reached,
+    ) -> (OperationId, EventId) {
+        let operation_id: OperationId = self.writer.ids().next();
+        let envelope = |stream: StreamRef, payload: DomainEvent, cause: Option<EventId>| {
+            let mut event = NewEvent::builder(stream, self.clock.now(), payload)
+                .principal(session.principal)
+                .session(session.id)
+                .turn(turn)
+                .task(session.task)
+                .agent(session.agent)
+                .workspace(session.workspace);
+            if let Some(cause) = cause {
+                event = event.caused_by(cause);
+            }
+            event.build()
+        };
+        let requested = self
+            .writer
+            .commit(
+                envelope(
+                    StreamRef::turn(turn),
+                    DomainEvent::ToolCallRequested(ToolCallRequested {
+                        operation_id,
+                        tool_name: tool.to_owned(),
+                        arguments: ContentRef::inline(arguments.to_string()).unwrap(),
+                    }),
+                    None,
+                ),
+                vec![StateMutation::InsertOperation(Box::new(Operation {
+                    id: operation_id,
+                    kind: tool.to_owned(),
+                    principal_id: session.principal,
+                    agent_id: Some(session.agent),
+                    task_id: Some(session.task),
+                    status: OperationStatus::Requested,
+                    idempotency_key: None,
+                    recovery_strategy: strategy,
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: self.clock.now(),
+                    started_at: None,
+                    dispatched_at: None,
+                    finished_at: None,
+                    error: None,
+                    resolution: None,
+                    resolved_by: None,
+                    resolved_at: None,
+                }))],
+            )
+            .unwrap()
+            .id;
+        if reached == Reached::Requested {
+            return (operation_id, requested);
+        }
+        let authorized = self
+            .writer
+            .commit(
+                envelope(
+                    StreamRef::operation(operation_id),
+                    DomainEvent::OperationAuthorized(OperationAuthorized {
+                        operation_id,
+                        capabilities: Vec::new(),
+                        grant_ids: Vec::new(),
+                    }),
+                    Some(requested),
+                ),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Authorized,
+                    error: None,
+                }],
+            )
+            .unwrap()
+            .id;
+        if reached == Reached::Authorized {
+            return (operation_id, requested);
+        }
+        let started = self
+            .writer
+            .commit(
+                envelope(
+                    StreamRef::operation(operation_id),
+                    DomainEvent::OperationStarted(OperationStarted {
+                        operation_id,
+                        kind: tool.to_owned(),
+                        recovery_strategy: strategy,
+                    }),
+                    Some(authorized),
+                ),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Started,
+                    error: None,
+                }],
+            )
+            .unwrap()
+            .id;
+        let Reached::Dispatched(files) = reached else {
+            return (operation_id, requested);
+        };
+        self.writer
+            .commit(
+                envelope(
+                    StreamRef::operation(operation_id),
+                    DomainEvent::OperationDispatched(OperationDispatched {
+                        operation_id,
+                        files,
+                    }),
+                    Some(started),
+                ),
+                vec![StateMutation::DispatchOperation { operation_id }],
+            )
+            .unwrap();
+        (operation_id, requested)
+    }
+
+    fn events(&self, query: &EventQuery) -> Vec<EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(query)
+            .unwrap()
+    }
+
+    fn system_types(&self) -> Vec<String> {
+        self.events(&EventQuery::for_stream(StreamRef::system()))
+            .into_iter()
+            .map(|e| e.event_type.as_str().to_owned())
+            .filter(|t| t.starts_with("recovery."))
+            .collect()
+    }
+
+    fn recovery_started(&self) -> Vec<EventId> {
+        self.events(&EventQuery::for_stream(StreamRef::system()))
+            .into_iter()
+            .filter(|e| e.event_type.as_str() == "recovery.started")
+            .map(|e| e.id)
+            .collect()
+    }
+
+    fn operation(&self, operation_id: OperationId) -> Operation {
+        operation::get(&self.db.reader().unwrap(), operation_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The event that settled `operation_id`, its type and its cause.
+    fn settled_by(&self, operation_id: OperationId) -> EventEnvelope {
+        self.events(&EventQuery::for_stream(StreamRef::operation(operation_id)))
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.payload.operation_ending().is_some()
+                    || e.event_type.as_str() == "operation.completed"
+            })
+            .expect("the operation's settling event")
+    }
+
+    fn turn(&self, turn_id: TurnId) -> Turn {
+        session::get_turn(&self.db.reader().unwrap(), turn_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn outcome(&self, turn_id: TurnId) -> LoopOutcome {
+        self.events(&EventQuery::for_stream(StreamRef::turn(turn_id)))
+            .into_iter()
+            .find_map(|e| match e.payload {
+                DomainEvent::TurnCompleted(done) => Some(done.outcome),
+                _ => None,
+            })
+            .expect("the turn ended")
+    }
+
+    fn require_approval_to_read(&self) {
+        use oath_core::capability::{
+            GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+            ResourceMatch,
+        };
+        let rule = PolicyRule {
+            id: self.writer.ids().next(),
+            scope: PolicyScope::Global,
+            effect: PolicyEffect::RequireApproval,
+            matcher: PolicyMatcher::Capability {
+                capability: "filesystem.read".parse().unwrap(),
+                resource: ResourceMatch::Any,
+            },
+            constraints: GrantConstraints::default(),
+            source: PolicyLayer::User,
+            priority: 0,
+            trusted: true,
+            approved_by: None,
+            provenance: None,
+            created_at: self.clock.now(),
+            revoked_at: None,
+        };
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    self.clock.now(),
+                    DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(
+                        &rule,
+                    )),
+                )
+                .build(),
+                vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+            )
+            .unwrap();
+    }
+
+    fn workspace_file(&self, path: &str) -> std::path::PathBuf {
+        self.dir.path().join("workspace").join(path)
+    }
+}
+
+struct Session {
+    id: SessionId,
+    principal: oath_core::ids::PrincipalId,
+    agent: AgentId,
+    task: TaskId,
+    workspace: WorkspaceId,
+    last: EventId,
+}
+
+/// How far a call's journal got before its host stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reached {
+    Requested,
+    Authorized,
+    Started,
+    Dispatched(Vec<DispatchedFile>),
+}
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn text(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
+    })
+}
+
+fn digest(content: &str) -> String {
+    oath_execution::capability::content_hash(content.as_bytes())
+}
+
+// A daemon records its recovery at every start, before it serves, nothing found
+// included; an embedded command records nothing when it finds nothing, so a
+// start adds no rows.
+#[test]
+fn a_command_that_finds_nothing_records_nothing_and_a_daemon_records_every_start() {
+    let lab = Lab::new();
+    lab.session();
+    // The session's route lease is held for its task between turns, and a
+    // host that starts ends it: a change.
+    let (_, first) = lab.start(HostKind::Embedded);
+    assert_eq!(first.counts.leases_ended, 1);
+    assert!(first.completed.is_some());
+    let recorded = lab.system_types().len();
+
+    let (_, quiet) = lab.start(HostKind::Embedded);
+    assert_eq!(quiet.completed, None);
+    assert_eq!(quiet.counts, oath_core::event::RecoveryCounts::default());
+    assert_eq!(
+        lab.system_types().len(),
+        recorded,
+        "{:?}",
+        lab.system_types()
+    );
+
+    let (_, daemon) = lab.start(HostKind::Daemon);
+    assert_eq!(
+        lab.system_types()[recorded..],
+        ["recovery.started", "recovery.completed"]
+    );
+    let completed = lab
+        .events(&EventQuery::for_stream(StreamRef::system()))
+        .into_iter()
+        .find(|e| Some(e.id) == daemon.completed)
+        .expect("the completion is the one reported");
+    assert_eq!(
+        completed.causation_id,
+        lab.recovery_started().last().copied()
+    );
+    assert_eq!(
+        completed.principal_id, None,
+        "no principal at start"
+    );
+    match completed.payload {
+        DomainEvent::RecoveryCompleted(done) => {
+            assert_eq!(done.counts, oath_core::event::RecoveryCounts::default());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+// A turn its host was running ends `INTERRUPTED` beside `FAILED`, its task left
+// to continue; each call is settled by how far it got, and nothing is run
+// again. What never left the host is `CANCELLED`; an effect that may have left
+// is `UNKNOWN`.
+#[test]
+fn a_turn_its_host_stopped_is_interrupted_and_each_call_is_settled_by_how_far_it_got() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let exec = serde_json::json!({ "program": "touch", "args": ["sent"] });
+    let ambiguous = RecoveryStrategy::NonIdempotentAmbiguous;
+    let (requested, _) = lab.call(
+        &session,
+        turn,
+        "exec",
+        exec.clone(),
+        ambiguous,
+        Reached::Requested,
+    );
+    let (authorized, _) = lab.call(
+        &session,
+        turn,
+        "exec",
+        exec.clone(),
+        ambiguous,
+        Reached::Authorized,
+    );
+    let (started, _) = lab.call(
+        &session,
+        turn,
+        "exec",
+        exec.clone(),
+        ambiguous,
+        Reached::Started,
+    );
+    let (sent, _) = lab.call(
+        &session,
+        turn,
+        "exec",
+        exec,
+        ambiguous,
+        Reached::Dispatched(Vec::new()),
+    );
+    let (read, _) = lab.call(
+        &session,
+        turn,
+        "inspect.file",
+        serde_json::json!({ "path": "src/lib.rs" }),
+        RecoveryStrategy::SafeRetry,
+        Reached::Started,
+    );
+    let (never_launched, _) = lab.call(
+        &session,
+        turn,
+        "process.start",
+        serde_json::json!({ "program": "sleep", "args": ["60"] }),
+        RecoveryStrategy::ReconcileSupervisor,
+        Reached::Dispatched(Vec::new()),
+    );
+    let task_before = task::get_state(&lab.db.reader().unwrap(), session.task)
+        .unwrap()
+        .unwrap()
+        .status;
+
+    let (_, recovered) = lab.start(HostKind::Embedded);
+
+    assert_eq!(lab.turn(turn).status, TurnStatus::Failed);
+    assert_eq!(lab.outcome(turn), LoopOutcome::Interrupted);
+    assert_eq!(
+        task::get_state(&lab.db.reader().unwrap(), session.task)
+            .unwrap()
+            .unwrap()
+            .status,
+        task_before,
+        "its task is not ended: it continues in a new turn"
+    );
+    for (operation_id, status) in [
+        (requested, OperationStatus::Cancelled),
+        (authorized, OperationStatus::Cancelled),
+        (started, OperationStatus::Cancelled),
+        (sent, OperationStatus::Unknown),
+        (read, OperationStatus::Cancelled),
+        (never_launched, OperationStatus::Cancelled),
+    ] {
+        assert_eq!(lab.operation(operation_id).status, status, "{operation_id}");
+    }
+    let unknown = lab.settled_by(sent);
+    match &unknown.payload {
+        DomainEvent::OperationUnknown(unknown) => {
+            assert!(unknown.reason.contains("not retried"), "{}", unknown.reason);
+            assert!(unknown.reason.contains("exec"), "{}", unknown.reason);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(unknown.turn_id, Some(turn), "named by the turn it ran in");
+    let started_by = lab.recovery_started();
+    assert_eq!(
+        started_by.len(),
+        1,
+        "a command that changed something records it"
+    );
+    for operation_id in [requested, authorized, started, sent, read, never_launched] {
+        assert_eq!(
+            lab.settled_by(operation_id).causation_id,
+            Some(started_by[0]),
+            "every change is caused by recovery.started"
+        );
+    }
+    assert_eq!(recovered.counts.turns_interrupted, 1);
+    assert_eq!(recovered.counts.operations_cancelled, 5);
+    assert_eq!(recovered.counts.operations_unknown, 1);
+    assert!(recovered.completed.is_some());
+
+    // Idempotent. A second start finds nothing and records nothing.
+    let before = lab.events(&EventQuery::default()).len();
+    let (_, again) = lab.start(HostKind::Embedded);
+    assert_eq!(again.completed, None);
+    assert_eq!(lab.events(&EventQuery::default()).len(), before);
+    assert_eq!(lab.operation(sent).status, OperationStatus::Unknown);
+}
+
+// A patch's mark carries each file's digest before and after, and the files say
+// whether it landed.
+#[test]
+fn a_patch_its_host_stopped_is_settled_by_what_its_files_hold() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let before = "pub fn answer() -> u8 { 42 }\n";
+    let after = "pub fn answer() -> u8 { 43 }\n";
+    let patch = |path: &str, after: &str| {
+        lab.call(
+            &session,
+            turn,
+            "patch",
+            serde_json::json!({ "path": path }),
+            RecoveryStrategy::JournalReconcile,
+            Reached::Dispatched(vec![DispatchedFile {
+                path: path.to_owned(),
+                before: Some(digest(before)),
+                after: Some(digest(after)),
+            }]),
+        )
+        .0
+    };
+    std::fs::write(lab.workspace_file("src/landed.rs"), after).unwrap();
+    let landed = patch("src/landed.rs", after);
+    std::fs::write(lab.workspace_file("src/untouched.rs"), before).unwrap();
+    let untouched = patch("src/untouched.rs", after);
+    std::fs::write(lab.workspace_file("src/changed.rs"), "someone else's\n").unwrap();
+    let changed = patch("src/changed.rs", after);
+    // A file the patch would create, found created.
+    std::fs::write(lab.workspace_file("src/created.rs"), after).unwrap();
+    let (created, _) = lab.call(
+        &session,
+        turn,
+        "patch",
+        serde_json::json!({ "path": "src/created.rs" }),
+        RecoveryStrategy::JournalReconcile,
+        Reached::Dispatched(vec![DispatchedFile {
+            path: "src/created.rs".to_owned(),
+            before: None,
+            after: Some(digest(after)),
+        }]),
+    );
+    // A mark written had no files: nothing to compare.
+    let (unmarked, _) = lab.call(
+        &session,
+        turn,
+        "patch",
+        serde_json::json!({ "path": "src/lib.rs" }),
+        RecoveryStrategy::JournalReconcile,
+        Reached::Dispatched(Vec::new()),
+    );
+
+    let (_, recovered) = lab.start(HostKind::Embedded);
+
+    assert_eq!(lab.operation(landed).status, OperationStatus::Completed);
+    assert_eq!(lab.operation(untouched).status, OperationStatus::Cancelled);
+    assert_eq!(lab.operation(changed).status, OperationStatus::Unknown);
+    assert_eq!(lab.operation(created).status, OperationStatus::Completed);
+    assert_eq!(lab.operation(unmarked).status, OperationStatus::Unknown);
+    assert_eq!(recovered.counts.operations_completed, 2);
+    match lab.settled_by(landed).payload {
+        DomainEvent::OperationCompleted(done) => match done.observation {
+            ContentRef::Inline { text, .. } => {
+                assert!(text.contains("its files hold what it wrote"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+// The design items 15, 16: what this host's own store records is read from the
+// store, and a person is never asked what the store can answer.
+#[test]
+fn a_call_that_records_in_the_store_is_settled_by_whether_its_record_is_there() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let registry = RecoveryStrategy::ReconcileAgentRegistry;
+    let propose = serde_json::json!({ "type": "FACT", "content": "the answer is 42" });
+    let (recorded, requested_by) = lab.call(
+        &session,
+        turn,
+        "memory.propose",
+        propose.clone(),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+    // What the call committed before its host stopped, caused by its
+    // request as the call's own commit is.
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(session.id),
+                lab.clock.now(),
+                DomainEvent::MemoryProposalRefused(MemoryProposalRefused {
+                    proposed_by: Proposer::Agent,
+                    reason: "it names a secret".to_owned(),
+                }),
+            )
+            .principal(session.principal)
+            .session(session.id)
+            .caused_by(requested_by)
+            .build(),
+            Vec::new(),
+        )
+        .unwrap();
+    let (absent, _) = lab.call(
+        &session,
+        turn,
+        "memory.propose",
+        propose,
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+    // The root is not a child that has ended: its cancellation did not
+    // happen. An argument that names no agent says nothing.
+    let (not_ended, _) = lab.call(
+        &session,
+        turn,
+        "agents.cancel",
+        serde_json::json!({ "agent_id": session.agent.to_string() }),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+    let (unnamed, _) = lab.call(
+        &session,
+        turn,
+        "agents.cancel",
+        serde_json::json!({}),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+
+    lab.start(HostKind::Embedded);
+
+    assert_eq!(lab.operation(recorded).status, OperationStatus::Completed);
+    assert_eq!(lab.operation(absent).status, OperationStatus::Cancelled);
+    assert_eq!(lab.operation(not_ended).status, OperationStatus::Cancelled);
+    assert_eq!(lab.operation(unnamed).status, OperationStatus::Unknown);
+}
+
+// A publish is marked before its journal opens, and no journal means no file
+// changed.
+#[test]
+fn a_publish_its_host_stopped_before_its_journal_opened_never_ran() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let (publish, _) = lab.call(
+        &session,
+        turn,
+        "changeset.publish",
+        serde_json::json!({ "changeset_id": "changeset_none" }),
+        RecoveryStrategy::JournalReconcile,
+        Reached::Dispatched(Vec::new()),
+    );
+    lab.start(HostKind::Embedded);
+    let settled = lab.settled_by(publish);
+    match settled.payload {
+        DomainEvent::OperationCancelled(cancelled) => {
+            assert!(
+                cancelled.reason.contains("before its publish began"),
+                "{}",
+                cancelled.reason
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+// A call held by a turn that waits durably is left for that turn; the same call
+// of a turn its host was running is cancelled and its question withdrawn, since
+// no turn is left to resume with the answer.
+#[test]
+fn a_held_call_is_left_while_its_turn_waits_and_withdrawn_when_its_turn_was_interrupted() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let runtime = lab.scripted(&[
+        serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                        "arguments": serde_json::json!({ "path": "src/lib.rs" }).to_string() }]
+        }),
+        text("it returns 42"),
+    ]);
+    let session_id = block_on(runtime.create_session("read the answer")).unwrap();
+    let waited =
+        block_on(runtime.prompt(session_id, "what does lib.rs return?", Cancellation::new()))
+            .unwrap();
+    assert_eq!(waited.status, TurnStatus::Waiting);
+    let question = oath_store::repository::approval::list_pending(&lab.db.reader().unwrap())
+        .unwrap()
+        .pop()
+        .unwrap();
+    let held = question.operation_id.unwrap();
+    let turn = waited.turn_id;
+    let status = |lab: &Lab| {
+        oath_store::repository::approval::get(&lab.db.reader().unwrap(), question.id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    // Waiting: left, and its question with it.
+    lab.start(HostKind::Embedded);
+    assert_eq!(lab.turn(turn).status, TurnStatus::Waiting);
+    assert_eq!(lab.operation(held).status, OperationStatus::Requested);
+    assert_eq!(status(&lab), oath_core::capability::ApprovalStatus::Pending);
+
+    // Resumed, and stopped again while it ran.
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn),
+                lab.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id: turn }),
+            )
+            .session(session_id)
+            .build(),
+            vec![StateMutation::ResumeTurn { turn_id: turn }],
+        )
+        .unwrap();
+    lab.start(HostKind::Embedded);
+    assert_eq!(lab.outcome(turn), LoopOutcome::Interrupted);
+    assert_eq!(lab.operation(held).status, OperationStatus::Cancelled);
+    assert_eq!(
+        status(&lab),
+        oath_core::capability::ApprovalStatus::Cancelled,
+        "its question is withdrawn"
+    );
+    let withdrawn = lab
+        .events(&EventQuery::for_stream(StreamRef::task(question.task_id)))
+        .into_iter()
+        .find(|e| e.event_type.as_str() == "approval.cancelled")
+        .unwrap();
+    assert_eq!(
+        withdrawn.causation_id,
+        lab.recovery_started().last().copied()
+    );
+}
+
+// An invocation its host stopped is `UNKNOWN`, and charges nothing, since what
+// it used is not known.
+#[test]
+fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let earlier = lab
+        .events(&EventQuery::for_session(session.id))
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::InferenceInvocationStarted(started) => Some(started),
+            _ => None,
+        })
+        .unwrap();
+    let mut invocation =
+        inference::get_invocation(&lab.db.reader().unwrap(), earlier.invocation_id)
+            .unwrap()
+            .unwrap();
+    invocation.id = lab.writer.ids().next();
+    invocation.status = InvocationStatus::Started;
+    invocation.completed_at = None;
+    invocation.finish_reason = None;
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(invocation.id),
+                lab.clock.now(),
+                DomainEvent::InferenceInvocationStarted(
+                    oath_core::event::InferenceInvocationStarted {
+                        invocation_id: invocation.id,
+                        route_decision_id: invocation.route_decision_id,
+                        context_manifest_id: invocation.context_manifest_id,
+                        attempt_index: 1,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
+                    },
+                ),
+            )
+            .principal(session.principal)
+            .session(session.id)
+            .turn(turn)
+            .task(session.task)
+            .agent(session.agent)
+            .build(),
+            vec![StateMutation::InsertInferenceInvocation(Box::new(
+                invocation.clone(),
+            ))],
+        )
+        .unwrap();
+
+    let (_, recovered) = lab.start(HostKind::Embedded);
+
+    let ended = inference::get_invocation(&lab.db.reader().unwrap(), invocation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, InvocationStatus::Unknown);
+    assert_eq!(ended.usage.input_tokens, 0);
+    assert_eq!(ended.usage.output_tokens, 0);
+    assert_eq!(ended.usage.cost_micros, None);
+    assert_eq!(recovered.counts.invocations_unknown, 1);
+    let completion = lab
+        .events(&EventQuery::for_stream(StreamRef::inference(invocation.id)))
+        .pop()
+        .unwrap();
+    assert_eq!(
+        completion.event_type.as_str(),
+        "inference.invocation.completed"
+    );
+    assert_eq!(ended.finish_reason, None, "no answer, so no reason");
+    match &completion.payload {
+        DomainEvent::InferenceInvocationCompleted(done) => assert_eq!(
+            done.finish_reason,
+            oath_core::inference::FinishReason::Unknown,
+            "not ERROR: nobody knows that the provider failed"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        completion.turn_id,
+        Some(turn),
+        "recorded under the call's own turn"
+    );
+    assert_eq!(completion.causation_id, Some(lab.recovery_started()[0]));
+}
+
+// Interrupting a turn does not end its task, which continues in a new turn;
+// only a task's own end ends it.
+#[test]
+fn a_task_left_running_by_its_turn_is_not_failed_by_recovery() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.running_turn(&session);
+    lab.start(HostKind::Embedded);
+    let status = task::get_state(&lab.db.reader().unwrap(), session.task)
+        .unwrap()
+        .unwrap()
+        .status;
+    assert_ne!(status, TaskStatus::Failed);
+    assert_ne!(status, TaskStatus::Cancelled);
+}

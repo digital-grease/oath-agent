@@ -222,7 +222,13 @@ fn a_restarted_host_restores_the_namespace_into_a_new_kernel() {
     // Dropped without a shutdown, as a host that crashed is.
     drop(first);
 
-    oath_runtime::workspaces::recover_processes(&lab.db, &lab.writer, lab.clock.as_ref()).unwrap();
+    oath_runtime::workspaces::recover_processes(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &oath_store::DeferredCause::none(),
+    )
+    .unwrap();
     let ended: Vec<_> = lab
         .events(session_id)
         .into_iter()

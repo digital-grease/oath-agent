@@ -24,7 +24,9 @@ use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, Semant
 use oath_core::event::{
     DomainEvent, NewEvent, StreamRef, WorkingMemoryItemCreated, WorkingMemoryItemExpired,
 };
-use oath_core::ids::{AgentId, ArtifactId, PrincipalId, SessionId, TaskId, WorkingMemoryItemId};
+use oath_core::ids::{
+    AgentId, ArtifactId, EventId, PrincipalId, SessionId, TaskId, WorkingMemoryItemId,
+};
 use oath_core::memory::{
     MAX_NOTE_BYTES, UnitInterval, WorkingMemoryItem, WorkingMemoryKind, WorkingMemoryStatus,
 };
@@ -290,7 +292,7 @@ impl WorkingMemory {
             ));
         }
         self.writer.commit(
-            expiry_event(&owner, item_id, self.clock.now()),
+            expiry_event(&owner, item_id, self.clock.now(), None),
             vec![StateMutation::ExpireWorkingMemoryItem(item_id)],
         )?;
         if let Some(words) = words {
@@ -315,6 +317,7 @@ impl WorkingMemory {
             &self.writer,
             self.artifacts.as_ref(),
             self.clock.now(),
+            None,
             owner,
         )
     }
@@ -334,8 +337,9 @@ fn expiry_event(
     owner: &NoteOwner,
     item_id: WorkingMemoryItemId,
     now: oath_core::time::Timestamp,
+    caused_by: Option<EventId>,
 ) -> NewEvent {
-    NewEvent::builder(
+    let event = NewEvent::builder(
         StreamRef::agent(owner.agent_id),
         now,
         DomainEvent::WorkingMemoryItemExpired(WorkingMemoryItemExpired { item_id }),
@@ -343,7 +347,11 @@ fn expiry_event(
     .principal(owner.principal_id)
     .session(owner.session_id)
     .task(owner.task_id)
-    .agent(owner.agent_id)
+    .agent(owner.agent_id);
+    match caused_by {
+        Some(cause) => event.caused_by(cause),
+        None => event,
+    }
     .build()
 }
 
@@ -357,7 +365,9 @@ fn purge(artifacts: &dyn ArtifactStore, artifact: ArtifactId) {
 /// that ends an agent without a [`WorkingMemory`] of its own.
 ///
 /// Idempotent: an item already expired is left, and a purge already done is
-/// done again harmlessly, so a host that stopped part way finishes it.
+/// done again harmlessly, so a host that stopped part way finishes it. Each
+/// expiry is caused by `caused_by`, what ended the agent or the host's
+/// recovery, where there is one.
 ///
 /// # Errors
 ///
@@ -367,6 +377,7 @@ pub fn expire_all(
     writer: &EventWriter,
     artifacts: &dyn ArtifactStore,
     now: oath_core::time::Timestamp,
+    caused_by: Option<EventId>,
     owner: NoteOwner,
 ) -> RuntimeResult<usize> {
     let reader = db.reader()?;
@@ -379,7 +390,7 @@ pub fn expire_all(
                 .iter()
                 .map(|item| {
                     (
-                        expiry_event(&owner, item.id, now),
+                        expiry_event(&owner, item.id, now, caused_by),
                         vec![StateMutation::ExpireWorkingMemoryItem(item.id)],
                     )
                 })
@@ -390,6 +401,19 @@ pub fn expire_all(
         purge(artifacts, artifact);
     }
     Ok(active.len())
+}
+
+/// `agent`'s notes for `task` not yet expired.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn active_notes(
+    db: &Database,
+    agent: AgentId,
+    task: TaskId,
+) -> RuntimeResult<Vec<oath_core::memory::WorkingMemoryItem>> {
+    Ok(notes_repo::active_for_agent(&db.reader()?, agent, task)?)
 }
 
 /// The `WORKING_MEMORY` fragment of `agent`'s active notes for `task`.

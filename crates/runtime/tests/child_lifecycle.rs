@@ -536,7 +536,12 @@ async fn a_child_its_host_stopped_mid_turn_is_lost_and_its_parent_resumes_with_t
 
     // A host starting while the child waits on its question loses nothing.
     let restarted = lab.host(&[]);
-    assert!(restarted.recover_children().unwrap().is_empty());
+    assert!(
+        restarted
+            .recover_children(&oath_store::DeferredCause::none())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         lab.turns_of(session_id, child)[0].status,
         TurnStatus::Waiting
@@ -569,14 +574,33 @@ async fn a_child_its_host_stopped_mid_turn_is_lost_and_its_parent_resumes_with_t
         .unwrap();
 
     let next = lab.host(&[answer("the child was lost")]);
-    assert_eq!(next.recover_children().unwrap(), vec![child]);
+    assert_eq!(
+        next.recover_children(&oath_store::DeferredCause::none())
+            .unwrap(),
+        vec![child]
+    );
     lab.assert_ended(child, AgentResultStatus::Lost, TaskStatus::Failed);
     assert_eq!(
         lab.turns_of(session_id, child)[0].status,
         TurnStatus::Failed
     );
+    // Item 17: beside `FAILED`, the outcome says its host stopped, where wrote
+    // a plain `FAILED`.
+    let ended = oath_store::SqliteEventStore::from_writer(&lab.writer)
+        .read(&oath_store::EventQuery::for_stream(StreamRef::turn(
+            turn_id,
+        )))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::TurnCompleted(done) => Some(done.outcome),
+            _ => None,
+        });
+    assert_eq!(ended, Some(oath_core::session::LoopOutcome::Interrupted));
     assert!(
-        next.recover_children().unwrap().is_empty(),
+        next.recover_children(&oath_store::DeferredCause::none())
+            .unwrap()
+            .is_empty(),
         "and a second start finds nothing more"
     );
 
@@ -649,7 +673,9 @@ async fn a_child_whose_task_completed_before_its_host_stopped_is_ended_by_its_ta
 
     let next = lab.host(&[answer("the child finished")]);
     assert!(
-        next.recover_children().unwrap().is_empty(),
+        next.recover_children(&oath_store::DeferredCause::none())
+            .unwrap()
+            .is_empty(),
         "a child whose task completed is not lost"
     );
     lab.assert_ended(child, AgentResultStatus::Completed, TaskStatus::Completed);
@@ -788,7 +814,9 @@ async fn children_admitted_and_never_started_when_their_host_stopped_are_lost() 
     children.sort_by_key(|c| c.id);
 
     let next = lab.host(&[]);
-    let mut lost = next.recover_children().unwrap();
+    let mut lost = next
+        .recover_children(&oath_store::DeferredCause::none())
+        .unwrap();
     lost.sort();
     assert_eq!(lost, children.iter().map(|c| c.id).collect::<Vec<_>>());
     for child in &children {
@@ -842,7 +870,9 @@ async fn children_running_together_when_their_host_stopped_are_all_lost() {
     }
 
     let next = lab.host(&[answer("both were lost")]);
-    let mut lost = next.recover_children().unwrap();
+    let mut lost = next
+        .recover_children(&oath_store::DeferredCause::none())
+        .unwrap();
     lost.sort();
     let mut expected: Vec<AgentId> = children.iter().map(|c| c.id).collect();
     expected.sort();
@@ -921,7 +951,11 @@ async fn a_child_waiting_for_an_answer_survives_its_host_and_resumes_when_answer
 
     // A host starting now loses nothing.
     let next = lab.host(&then(child.id, child.task_id, question));
-    assert!(next.recover_children().unwrap().is_empty());
+    assert!(
+        next.recover_children(&oath_store::DeferredCause::none())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         lab.turns_of(session_id, child.id)[0].status,
         TurnStatus::Waiting

@@ -1126,10 +1126,14 @@ pub struct RecoveryCounts {
     pub journals_completed: u32,
     /// Publish journals rolled back.
     pub journals_rolled_back: u32,
+    /// Views found gone or corrupt and ended.
+    pub views_ended: u32,
     /// Processes and kernels found running and ended lost.
     pub processes_lost: u32,
     /// Route leases ended.
     pub leases_ended: u32,
+    /// Memory records a curation implied and a stopped host left unwritten.
+    pub memory_records_written: u32,
     /// Children ended lost.
     pub children_lost: u32,
     /// Turns found running and ended `INTERRUPTED`.

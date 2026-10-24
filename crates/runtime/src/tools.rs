@@ -2334,8 +2334,14 @@ mod tests {
             RecoveryStrategy::NonIdempotentAmbiguous
         );
         assert_eq!(
-            recovery_for("exec").action_for(OperationStatus::Unknown),
-            oath_core::operation::RecoveryAction::RequireReconciliation
+            oath_core::operation::settle_at_start(
+                OperationStatus::Started,
+                true,
+                recovery_for("exec"),
+                false,
+                oath_core::operation::Evidence::Nothing,
+            ),
+            oath_core::operation::Settlement::Unknown
         );
     }
 
@@ -2343,9 +2349,16 @@ mod tests {
     fn a_read_is_safe_to_retry_and_a_patch_reconciles() {
         assert_eq!(recovery_for("inspect.file"), RecoveryStrategy::SafeRetry);
         assert_eq!(recovery_for("patch"), RecoveryStrategy::JournalReconcile);
+        // A patch's files say whether it landed.
         assert_eq!(
-            recovery_for("patch").action_for(OperationStatus::Unknown),
-            oath_core::operation::RecoveryAction::Reconcile
+            oath_core::operation::settle_at_start(
+                OperationStatus::Started,
+                true,
+                recovery_for("patch"),
+                false,
+                oath_core::operation::Evidence::Files(oath_core::operation::FilesFound::AsAfter),
+            ),
+            oath_core::operation::Settlement::Completed
         );
     }
 
@@ -2384,10 +2397,15 @@ mod tests {
             recovery_for("process.start"),
             RecoveryStrategy::ReconcileSupervisor
         );
-        assert_ne!(
-            recovery_for("process.start")
-                .action_for(oath_core::operation::OperationStatus::Unknown),
-            oath_core::operation::RecoveryAction::Retry
+        assert_eq!(
+            oath_core::operation::settle_at_start(
+                OperationStatus::Started,
+                true,
+                recovery_for("process.start"),
+                false,
+                oath_core::operation::Evidence::ProcessRecorded(true),
+            ),
+            oath_core::operation::Settlement::Unknown
         );
         assert_eq!(recovery_for("process.read"), RecoveryStrategy::SafeRetry);
         assert_eq!(recovery_for("artifact.read"), RecoveryStrategy::SafeRetry);

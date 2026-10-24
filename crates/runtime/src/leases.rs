@@ -17,7 +17,7 @@ use oath_core::inference::{LeaseEndReason, RouteDecision, RouteLease, WorkloadCl
 use oath_core::time::{Clock, Timestamp};
 use oath_inference::routing::LeaseVerdict;
 use oath_store::repository::catalog;
-use oath_store::{Database, EventWriter, StateMutation};
+use oath_store::{Database, DeferredCause, EventWriter, StateMutation};
 
 use crate::error::RuntimeResult;
 
@@ -194,7 +194,8 @@ pub(crate) fn end_for_session(
 }
 
 /// End, as `HOST_RESTART`, every lease a stopped host left open. Run when a
-/// host starts, before any session does. Returns how many it ended.
+/// host starts, before any session does, the endings caused by `cause`, the
+/// host's recovery. Returns how many it ended.
 ///
 /// # Errors
 ///
@@ -203,15 +204,19 @@ pub fn recover_leases(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
+    cause: &DeferredCause,
 ) -> RuntimeResult<usize> {
     let open = catalog::open_leases(&db.reader()?)?;
+    if open.is_empty() {
+        return Ok(0);
+    }
     let ended = end_all(
         writer,
         clock.now(),
         None,
         &open,
         LeaseEndReason::HostRestart,
-        None,
+        cause.id()?,
     )?;
     if ended > 0 {
         tracing::info!(
