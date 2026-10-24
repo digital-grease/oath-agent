@@ -985,3 +985,249 @@ async fn a_child_waiting_for_an_answer_survives_its_host_and_resumes_when_answer
         TaskStatus::Completed,
     );
 }
+
+/// A session whose root delegated and then waited on its own question, its
+/// child admitted and never run, and a host started over it, which lost the
+/// child. Returns the session and the lost child.
+async fn a_lost_child(lab: &Lab) -> (SessionId, oath_core::agent::AgentInstance) {
+    let host = lab.host(&[explore(), read()]);
+    let session_id = host.create_session("understand add").await.unwrap();
+    let outcome = host
+        .prompt(session_id, "find add", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::Waiting, "{outcome:?}");
+    let child = lab.only_child(session_id);
+    lab.host(&[])
+        .recover_children(&oath_store::DeferredCause::none())
+        .unwrap();
+    let lost = agent::get_agent(&lab.db.reader().unwrap(), child.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lost.status, AgentStatus::Lost);
+    (session_id, lost)
+}
+
+/// Answer the root's own question, as the person would.
+fn answer_the_roots_question(lab: &Lab, session_id: SessionId) {
+    let question = approval::list_pending_for_session(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.requesting_agent_id == lab.root(session_id))
+        .expect("the root's question");
+    lab.desk()
+        .resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+        .unwrap();
+}
+
+// The design items 11 and 12: a parent restarts a child its host's death lost,
+// as a new instance with a new task that continues the lost one, the lost
+// task's delegation copied whole, a fresh view, and a budget no larger than the
+// lost one's; the lost task stays FAILED; and the same lost child is restarted
+// once.
+#[tokio::test]
+async fn a_parent_restarts_a_lost_child_as_a_new_task_that_continues_the_old() {
+    let lab = Lab::new();
+    let (session_id, lost) = a_lost_child(&lab).await;
+    answer_the_roots_question(&lab, session_id);
+    let restart = call(
+        "agents.restart",
+        serde_json::json!({ "agent_id": lost.id.to_string() }),
+    );
+    let host = lab.host(&[
+        restart.clone(),
+        answer("restarted it"),
+        answer("the restarted child gives up"),
+        answer("done"),
+        answer("done"),
+    ]);
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+
+    let reader = lab.db.reader().unwrap();
+    let children = agent::list_children(&reader, lab.root(session_id)).unwrap();
+    assert_eq!(children.len(), 2, "{children:?}");
+    let new = children.iter().find(|c| c.id != lost.id).unwrap();
+    assert_eq!(new.restart_of, Some(lost.id));
+    assert_eq!(
+        agent::restart_of(&reader, lost.id).unwrap().map(|a| a.id),
+        Some(new.id)
+    );
+    assert_eq!(new.profile_id, lost.profile_id, "the same profile version");
+    assert_ne!(new.workspace_id, lost.workspace_id, "a fresh view");
+    let old_task = task::get(&reader, lost.task_id).unwrap().unwrap();
+    let new_task = task::get(&reader, new.task_id).unwrap().unwrap();
+    assert_eq!(new_task.continues_task_id, Some(old_task.id));
+    assert_eq!(new_task.objective, old_task.objective);
+    assert_eq!(new_task.deliverable, old_task.deliverable);
+    assert_eq!(new_task.success_criteria, old_task.success_criteria);
+    assert_eq!(new_task.initial_constraints, old_task.initial_constraints);
+    assert_eq!(new_task.context_spec, old_task.context_spec);
+    assert_eq!(new_task.capability_request, old_task.capability_request);
+    assert_eq!(new_task.workspace_spec, old_task.workspace_spec);
+    assert_eq!(new_task.result_schema, old_task.result_schema);
+    assert_eq!(
+        task::get_state(&reader, old_task.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Failed,
+        "the lost task stays FAILED"
+    );
+    let budget = |id| {
+        oath_store::repository::budget::get(&reader, id)
+            .unwrap()
+            .unwrap()
+            .limits
+    };
+    let (old_limits, new_limits) = (
+        budget(lost.budget_id.unwrap()),
+        budget(new.budget_id.unwrap()),
+    );
+    assert!(
+        old_limits.permits_at_least(new_limits),
+        "{old_limits:?} vs {new_limits:?}"
+    );
+    drop(reader);
+
+    let events = lab.events(session_id);
+    let admitted = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::AgentAdmitted(a) if a.agent_id == new.id => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(admitted.restart_of, Some(lost.id));
+    let created = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::TaskCreated(t) if t.task_id == new.task_id => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(created.continues_task_id, Some(lost.task_id));
+    assert_eq!(
+        lab.operations(session_id, lab.root(session_id), "agents.restart"),
+        vec![OperationStatus::Completed]
+    );
+
+    // Once restarted, it is not restarted again; a child not lost is not
+    // restarted at all.
+    let again = lab.host(&[
+        restart,
+        call(
+            "agents.restart",
+            serde_json::json!({ "agent_id": new.id.to_string() }),
+        ),
+        answer("refused twice"),
+        answer("done"),
+    ]);
+    again
+        .prompt(session_id, "restart them", Cancellation::new())
+        .await
+        .unwrap();
+    let refusals = lab.operations(session_id, lab.root(session_id), "agents.restart");
+    assert_eq!(
+        refusals,
+        vec![
+            OperationStatus::Completed,
+            OperationStatus::Failed,
+            OperationStatus::Failed
+        ]
+    );
+    let said = lab.observation(session_id, lab.root(session_id), "agents.restart");
+    assert!(
+        said.contains("not LOST") || said.contains("already restarted"),
+        "{said}"
+    );
+}
+
+/// Answer every question of the session's still pending, as the person
+/// would.
+fn answer_every_question(lab: &Lab, session_id: SessionId) {
+    for question in
+        approval::list_pending_for_session(&lab.db.reader().unwrap(), session_id).unwrap()
+    {
+        lab.desk()
+            .resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+            .unwrap();
+    }
+}
+
+/// Lose `child` as a host's death in its turn loses it: its question
+/// answered, its turn resumed and running when the host stops, and a host
+/// started over it.
+fn lose_mid_turn(lab: &Lab, session_id: SessionId, child: AgentId) {
+    answer_every_question(lab, session_id);
+    let turn = lab
+        .turns_of(session_id, child)
+        .into_iter()
+        .find(|t| t.status == TurnStatus::Waiting)
+        .expect("the child waits on its question");
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn.id),
+                lab.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id: turn.id }),
+            )
+            .session(session_id)
+            .agent(child)
+            .build(),
+            vec![StateMutation::ResumeTurn { turn_id: turn.id }],
+        )
+        .unwrap();
+    lab.host(&[])
+        .recover_children(&oath_store::DeferredCause::none())
+        .unwrap();
+}
+
+// Item 12: a chain of losses is restarted at most twice, counted along the
+// links each restart's task keeps: a loss that recurs twice is not transient.
+#[tokio::test]
+async fn a_chain_of_lost_children_is_restarted_at_most_twice() {
+    let lab = Lab::new();
+    let (session_id, first) = a_lost_child(&lab).await;
+    let mut lost = first;
+    for restarts in 1..=oath_runtime::agents::RESTART_LIMIT {
+        answer_every_question(&lab, session_id);
+        // Restarted; whichever agent is asked next reads, and waits on the
+        // person, the restarted child among them.
+        let host = lab.host(&[
+            call(
+                "agents.restart",
+                serde_json::json!({ "agent_id": lost.id.to_string() }),
+            ),
+            read(),
+            read(),
+            read(),
+        ]);
+        let _ = host.resume(session_id, Cancellation::new()).await;
+        let restarted = agent::restart_of(&lab.db.reader().unwrap(), lost.id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("restart {restarts} was admitted"));
+        lose_mid_turn(&lab, session_id, restarted.id);
+        lost = agent::get_agent(&lab.db.reader().unwrap(), restarted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.status, AgentStatus::Lost, "restart {restarts}");
+    }
+
+    answer_every_question(&lab, session_id);
+    let host = lab.host(&[
+        call(
+            "agents.restart",
+            serde_json::json!({ "agent_id": lost.id.to_string() }),
+        ),
+        answer("it is not restarted again"),
+        answer("done"),
+    ]);
+    let _ = host.resume(session_id, Cancellation::new()).await;
+    assert!(
+        agent::restart_of(&lab.db.reader().unwrap(), lost.id)
+            .unwrap()
+            .is_none()
+    );
+    let said = lab.observation(session_id, lab.root(session_id), "agents.restart");
+    assert!(said.contains("restarted 2 times"), "{said}");
+}

@@ -346,6 +346,21 @@ pub fn result_schema(details: Option<&serde_json::Value>) -> serde_json::Value {
     })
 }
 
+/// How many restarts a chain of lost children may have: a lost child, its
+/// restart and that one's restart.
+///
+/// **Provisional.** A loss that recurs twice is not transient: a third would
+/// most likely be lost the same way, and spend its budget doing so.
+pub const RESTART_LIMIT: u32 = 2;
+
+/// What a restart is admitted from: the lost child's records.
+struct Restart {
+    lost: AgentInstance,
+    lost_task: Task,
+    profile: AgentProfile,
+    allocation: ResourceLimits,
+}
+
 /// What an admitted delegation returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admitted {
@@ -422,11 +437,134 @@ impl AgentHost {
     /// Returns [`CapabilityError::NotAuthorized`] without `agents.spawn`,
     /// [`CapabilityError::InvalidArguments`] naming the check that refused,
     /// and the store's or workspace's error otherwise.
-    #[allow(clippy::too_many_lines)]
     pub fn delegate(
         &self,
         authorization: &Authorization,
         request: &DelegateRequest,
+    ) -> Result<Admitted, CapabilityError> {
+        self.admit(authorization, request, None)
+    }
+
+    /// Restart a child its host's death lost, as a new task that continues
+    /// the lost one (items 11 to 13), or say why not.
+    ///
+    /// Admitted as a delegation is, under the same capability and the same
+    /// limits on children, from the lost task's delegation copied whole: its
+    /// contract with its `initial_constraints[]` as they were, its
+    /// `context_spec`, its `capability_request[]`, its `workspace_spec`, its
+    /// `result_schema` and its profile version, never words the model writes
+    /// again. It has a fresh view at the caller's workspace as it is now,
+    /// grants derived again from the caller's, and a budget the size of the
+    /// lost task's allocation capped by what the caller's turn has left. Its
+    /// working memory starts empty. The lost task stays `FAILED`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delegate`], and [`CapabilityError::InvalidArguments`] for
+    /// an agent that is not the caller's own child, a child that is not
+    /// `LOST`, a lost instance already restarted, and a chain of restarts at
+    /// [`RESTART_LIMIT`].
+    pub fn restart(
+        &self,
+        authorization: &Authorization,
+        lost_id: AgentId,
+    ) -> Result<Admitted, CapabilityError> {
+        require_spawn(authorization)?;
+        let context = authorization.context();
+        let reader = self.db.reader().map_err(CapabilityError::from)?;
+        let lost = agent_repo::get_agent(&reader, lost_id)?
+            .ok_or_else(|| refused(format!("there is no agent {lost_id}")))?;
+        if lost.lineage.parent_agent_id != Some(context.agent_id) {
+            return Err(refused(format!(
+                "agent {lost_id} is not one of this agent's children"
+            )));
+        }
+        if lost.status != AgentStatus::Lost {
+            return Err(refused(format!(
+                "child agent {lost_id} is {:?}, not LOST: only a child its host's death lost \
+                 is restarted",
+                lost.status
+            )));
+        }
+        if let Some(restart) = agent_repo::restart_of(&reader, lost_id)? {
+            return Err(refused(format!(
+                "child agent {lost_id} was already restarted as {}",
+                restart.id
+            )));
+        }
+        let lost_task = task_repo::get(&reader, lost.task_id)?
+            .ok_or_else(|| refused("the lost child's task is not recorded"))?;
+        // The restarts already along this chain, counted by the links each
+        // restart's task keeps to the one it continues; bounded by the limit,
+        // so a chain that loops cannot hang the count.
+        let mut restarts = 0;
+        let mut previous = lost_task.continues_task_id;
+        while let Some(task_id) = previous {
+            restarts += 1;
+            if restarts >= RESTART_LIMIT {
+                return Err(refused(format!(
+                    "child agent {lost_id}'s task has been restarted {RESTART_LIMIT} times; \
+                     a loss that recurs is not transient, so it is not restarted again"
+                )));
+            }
+            previous = task_repo::get(&reader, task_id)?.and_then(|t| t.continues_task_id);
+        }
+        let profile = agent_repo::get_profile(&reader, lost.profile_id)?
+            .ok_or_else(|| refused("the lost child's profile is not recorded"))?;
+        let allocation = match lost.budget_id {
+            Some(budget) => budget_repo::get(&reader, budget)?.map(|b| b.limits),
+            None => None,
+        }
+        .ok_or_else(|| refused("the lost child's allocation is not recorded"))?;
+        drop(reader);
+        // Asked for by name only if it named them: a delegation that asked for
+        // its profile's ceiling asked for what its parent could give.
+        let asked: Vec<Capability> = lost_task
+            .capability_request
+            .iter()
+            .map(|requested| requested.capability.clone())
+            .collect();
+        let capabilities = if asked == profile.capability_ceiling.allowed {
+            Vec::new()
+        } else {
+            asked.iter().map(ToString::to_string).collect()
+        };
+        let request = DelegateRequest {
+            profile: profile.name.clone(),
+            objective: lost_task.objective.clone(),
+            deliverable: lost_task.deliverable.clone(),
+            success_criteria: lost_task.success_criteria.clone(),
+            constraints: Vec::new(),
+            files: lost_task.context_spec.files.clone(),
+            artifacts: lost_task.context_spec.artifacts.clone(),
+            capabilities,
+            budget: BudgetRequest::default(),
+            result_schema: None,
+            inputs: lost_task.context_spec.inputs.clone(),
+            sibling_reasoning: Some(lost_task.context_spec.sibling_reasoning),
+        };
+        self.admit(
+            authorization,
+            &request,
+            Some(&Restart {
+                lost,
+                lost_task,
+                profile,
+                allocation,
+            }),
+        )
+    }
+
+    /// Admit a child for `request`, or, for `restart`, the lost child's
+    /// continuation, from its records rather than the request's where they
+    /// differ: the profile version, the constraints, the result schema and
+    /// the budget.
+    #[allow(clippy::too_many_lines)]
+    fn admit(
+        &self,
+        authorization: &Authorization,
+        request: &DelegateRequest,
+        restart: Option<&Restart>,
     ) -> Result<Admitted, CapabilityError> {
         require_spawn(authorization)?;
         let context = authorization.context();
@@ -452,12 +590,15 @@ impl AgentHost {
                     .join(", ")
             ))
         };
-        let version = builtin_version(&request.profile).ok_or_else(unknown)?;
-        let existing = agent_repo::get_profile_by_name(&reader, &request.profile, version)?;
-        let profile = match existing {
-            Some(profile) => profile,
-            None => builtin_profile(&request.profile, self.writer.ids().next(), now)
-                .ok_or_else(unknown)?,
+        let profile = if let Some(restart) = restart {
+            restart.profile.clone()
+        } else {
+            let version = builtin_version(&request.profile).ok_or_else(unknown)?;
+            match agent_repo::get_profile_by_name(&reader, &request.profile, version)? {
+                Some(profile) => profile,
+                None => builtin_profile(&request.profile, self.writer.ids().next(), now)
+                    .ok_or_else(unknown)?,
+            }
         };
         let mode = workspace_mode(profile.epistemic_role);
         let verifier = profile.epistemic_role == EpistemicRole::Verifier;
@@ -625,13 +766,23 @@ impl AgentHost {
 
         // The budget: carved from the caller's remaining.
         let remaining = self.remaining(&caller, caller_budget, authorization)?;
-        let limits = carve(&request.budget, remaining, slots)?;
+        let limits = match restart {
+            // The lost task's allocation, capped by what is left.
+            Some(restart) => {
+                let limits = restart.allocation.intersect(remaining);
+                if limits.max_calls == Some(0) {
+                    return Err(refused("no model calls remain to give a restarted child"));
+                }
+                limits
+            }
+            None => carve(&request.budget, remaining, slots)?,
+        };
 
         // A route that produces this child's result natively.
-        let schema = if verifier {
-            result_schema(Some(&verifier_details_schema()))
-        } else {
-            result_schema(request.result_schema.as_ref())
+        let schema = match restart.and_then(|r| r.lost_task.result_schema.clone()) {
+            Some(schema) => schema,
+            None if verifier => result_schema(Some(&verifier_details_schema())),
+            None => result_schema(request.result_schema.as_ref()),
         };
         if !self
             .adapters
@@ -652,7 +803,13 @@ impl AgentHost {
             caller_state.active_constraint_ids.iter().copied().collect();
         let mut inherited_ids = Vec::new();
         let mut inherited_words = caller_task.initial_constraints.clone();
-        for constraint in constraint_repo::list_for_task(&reader, caller_task.id)? {
+        // A restart's are the lost task's, as they were.
+        let constraints = if restart.is_some() {
+            Vec::new()
+        } else {
+            constraint_repo::list_for_task(&reader, caller_task.id)?
+        };
+        for constraint in constraints {
             let named = request.constraints.contains(&constraint.id);
             let refusal = constraint.kind == TaskConstraintKind::Prohibition;
             if active.contains(&constraint.id) && (named || refusal) {
@@ -667,6 +824,10 @@ impl AgentHost {
                 )));
             }
         }
+        if let Some(restart) = restart {
+            inherited_ids.clone_from(&restart.lost_task.context_spec.inherited_constraint_ids);
+            inherited_words.clone_from(&restart.lost_task.initial_constraints);
+        }
         let child_task_id: TaskId = self.writer.ids().next();
         let budget = Budget {
             id: self.writer.ids().next(),
@@ -676,6 +837,7 @@ impl AgentHost {
             created_at: now,
         };
         let task = Task {
+            continues_task_id: restart.map(|r| r.lost_task.id),
             id: child_task_id,
             session_id: context.session_id,
             parent_task_id: Some(caller_task.id),
@@ -737,6 +899,7 @@ impl AgentHost {
         };
 
         let child = AgentInstance {
+            restart_of: restart.map(|r| r.lost.id),
             id: child_id,
             profile_id: profile.id,
             principal_id: context.principal_id,
@@ -773,6 +936,7 @@ impl AgentHost {
                 event(
                     StreamRef::task(child_task_id),
                     DomainEvent::TaskCreated(TaskCreated {
+                        continues_task_id: restart.map(|r| r.lost_task.id),
                         task_id: child_task_id,
                         parent_task_id: Some(caller_task.id),
                         assigned_agent_id: Some(child_id),
@@ -802,6 +966,7 @@ impl AgentHost {
                 event(
                     StreamRef::agent(child_id),
                     DomainEvent::AgentAdmitted(AgentAdmitted {
+                        restart_of: restart.map(|r| r.lost.id),
                         agent_id: child_id,
                         profile_id: profile.id,
                         task_id: child_task_id,
@@ -1365,7 +1530,8 @@ pub struct JoinRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelRequest {
-    /// The child to cancel.
+    /// The child to cancel, or, for `agents.restart`, the lost child to
+    /// restart.
     pub agent_id: AgentId,
 }
 

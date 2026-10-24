@@ -253,6 +253,10 @@ pub struct TaskCreated {
     pub parent_task_id: Option<crate::ids::TaskId>,
     /// The agent responsible for it.
     pub assigned_agent_id: Option<crate::ids::AgentId>,
+    /// The task it continues, a lost child's its parent restarted. Absent
+    /// otherwise, and on every event written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_task_id: Option<crate::ids::TaskId>,
 }
 
 /// An agent instance was admitted.
@@ -278,6 +282,10 @@ pub struct AgentAdmitted {
     pub budget_id: Option<crate::ids::BudgetId>,
     /// The workspace or view it works against.
     pub workspace_id: Option<WorkspaceId>,
+    /// The lost instance it restarts. Absent otherwise, and on every event
+    /// written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_of: Option<crate::ids::AgentId>,
 }
 
 /// An agent's first turn began. On the agent's stream.
@@ -2977,11 +2985,13 @@ mod tests {
                 body_artifact_id: ArtifactId::generate(),
             }),
             DomainEvent::TaskCreated(TaskCreated {
+                continues_task_id: None,
                 task_id: crate::ids::TaskId::generate(),
                 parent_task_id: Some(crate::ids::TaskId::generate()),
                 assigned_agent_id: Some(crate::ids::AgentId::generate()),
             }),
             DomainEvent::AgentAdmitted(AgentAdmitted {
+                restart_of: None,
                 agent_id: crate::ids::AgentId::generate(),
                 profile_id: crate::ids::AgentProfileId::generate(),
                 task_id: crate::ids::TaskId::generate(),

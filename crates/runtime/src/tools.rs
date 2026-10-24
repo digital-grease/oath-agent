@@ -506,6 +506,22 @@ impl ToolCatalog {
                 }),
             },
             ToolDescriptor {
+                name: "agents.restart".into(),
+                description: "Restart one of your children that ended LOST, its host having \
+                          stopped while it worked, as a new child with the lost one's task \
+                          copied whole: the same profile, objective, constraints, files, \
+                          capabilities and result schema, a fresh view of your workspace as it \
+                          is now, and the lost child's budget if you have that much left. \
+                          Nothing the lost child noted carries over. A chain of losses is \
+                          restarted at most twice. Wait for the new child with agents.join."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["agent_id"], "additionalProperties": false,
+                    "properties": { "agent_id": { "type": "string",
+                                                  "description": "The LOST child to restart." } }
+                }),
+            },
+            ToolDescriptor {
                 name: "agents.join".into(),
                 description: "Wait for children to end and read their results: the named ones, or \
                           every child still running when none are named. The turn waits, \
@@ -1132,6 +1148,20 @@ impl ToolCatalog {
                         .to_owned(),
                 }),
             },
+            // Authorized as a delegation is: the same capability, and the
+            // same admission's checks when it runs.
+            "agents.restart" => match &self.agents {
+                Some((capability, _)) => parse::<crate::agents::CancelRequest>(&call.arguments)
+                    .and_then(|request| {
+                        Ok((
+                            capability.authorize_spawn(context)?,
+                            PreparedRequest::Restart(request.agent_id),
+                        ))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to restart".to_owned(),
+                }),
+            },
             "agents.cancel" => match &self.agents {
                 Some((capability, host)) => parse::<crate::agents::CancelRequest>(&call.arguments)
                     .and_then(|request| {
@@ -1676,6 +1706,25 @@ impl ToolCatalog {
                         .to_owned(),
                 }),
             },
+            PreparedRequest::Restart(lost) => match &self.agents {
+                Some((_, host)) => {
+                    mark.dispatched(Vec::new())?;
+                    let admitted = host.restart(&authorization, lost)?;
+                    Ok(Success::text(format!(
+                        "restarted lost child agent {lost} as {} for task {}, which continues \
+                         its task. Wait for it with agents.join.",
+                        admitted.agent_id, admitted.task_id
+                    ))
+                    .with_value(&serde_json::json!({
+                        "agent_id": admitted.agent_id,
+                        "task_id": admitted.task_id,
+                        "restart_of": lost,
+                    })))
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent has no children to restart".to_owned(),
+                }),
+            },
             PreparedRequest::CancelChild(child) => match &self.agents {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_cancel(&authorization)?;
@@ -1971,6 +2020,8 @@ enum PreparedRequest {
     },
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
+    /// `agents.restart`, of the caller's own lost child.
+    Restart(oath_core::ids::AgentId),
     /// `changeset.publish`, of a change set the caller's child made.
     Publish(oath_core::ids::ChangeSetId),
     /// `memory.note`, in the caller's own working memory.
@@ -2145,8 +2196,8 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         // note are settled the same way, by whether this host's own store
         // committed it (item 16): a person is not asked what the store can
         // answer.
-        "agents.cancel" | "agents.delegate" | "agents.message" | "memory.propose"
-        | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
+        "agents.cancel" | "agents.delegate" | "agents.restart" | "agents.message"
+        | "memory.propose" | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
         // The supervisor commits a process's record before it spawns it, so
         // a record says it may have started and its absence that it did not.
         "process.start" => RecoveryStrategy::ReconcileSupervisor,
@@ -2418,6 +2469,7 @@ mod tests {
     fn what_the_store_records_is_reconciled_from_the_store() {
         for tool in [
             "agents.delegate",
+            "agents.restart",
             "agents.message",
             "agents.cancel",
             "memory.propose",

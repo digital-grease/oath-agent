@@ -3847,6 +3847,7 @@ impl InProcessSessionRuntime {
             created_at: now,
         };
         let task = Task {
+            continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),
             workspace_spec: Default::default(),
@@ -3882,6 +3883,7 @@ impl InProcessSessionRuntime {
             created_at: now,
         };
         let agent = AgentInstance {
+            restart_of: None,
             id: agent_id,
             profile_id,
             principal_id,

@@ -108,6 +108,7 @@ impl World {
                     StreamRef::agent(id),
                     self.clock.now(),
                     DomainEvent::AgentAdmitted(oath_core::event::AgentAdmitted {
+                        restart_of: None,
                         agent_id: id,
                         profile_id: child.profile_id,
                         task_id: child.task_id,
@@ -190,6 +191,7 @@ impl World {
                 route_pin: None,
             })),
             StateMutation::InsertTask(Box::new(Task {
+                continues_task_id: None,
                 capability_request: Vec::new(),
                 context_spec: Default::default(),
                 workspace_spec: Default::default(),
@@ -220,6 +222,7 @@ impl World {
                 created_at: now,
             })),
             StateMutation::InsertAgent(Box::new(AgentInstance {
+                restart_of: None,
                 id: self.agent_id,
                 profile_id,
                 principal_id: self.principal_id,

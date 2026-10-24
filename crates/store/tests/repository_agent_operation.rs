@@ -119,6 +119,7 @@ fn root_agent(h: &Harness, b: Bootstrap) -> AgentInstance {
 /// built this way inherits the root it should and nothing else.
 fn child_agent(h: &Harness, b: Bootstrap, parent: &AgentInstance) -> AgentInstance {
     AgentInstance {
+        restart_of: None,
         id: h.world.next_id(),
         profile_id: b.profile_id,
         principal_id: b.principal_id,

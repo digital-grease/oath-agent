@@ -93,6 +93,7 @@ fn samples() -> Vec<DomainEvent> {
             body_artifact_id: oath_core::ids::ArtifactId::generate(),
         }),
         DomainEvent::AgentAdmitted(oath_core::event::AgentAdmitted {
+            restart_of: None,
             agent_id: oath_core::ids::AgentId::generate(),
             profile_id: oath_core::ids::AgentProfileId::generate(),
             task_id: oath_core::ids::TaskId::generate(),

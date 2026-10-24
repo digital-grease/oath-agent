@@ -81,6 +81,11 @@ pub struct Task {
     pub created_at: Timestamp,
     /// When the contract was last amended.
     pub amended_at: Option<Timestamp>,
+    /// The task this one continues: a lost child's, which its parent
+    /// restarted as this one. Absent on every task that continues none, and on every
+    /// one written.
+    #[serde(default)]
+    pub continues_task_id: Option<TaskId>,
 }
 
 /// What a delegation offers a child's context beyond its own task.
@@ -626,6 +631,7 @@ mod tests {
 
     fn contract() -> Task {
         Task {
+            continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),
             workspace_spec: Default::default(),

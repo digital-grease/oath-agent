@@ -170,14 +170,21 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "covered_through_event_id": created.covered_through_event_id,
         })),
         // That a child started and where it sits; its contract and budget are
-        // read through `agent.inspect`.
-        DomainEvent::AgentAdmitted(admitted) => Some(json!({
-            "agent_id": admitted.agent_id,
-            "task_id": admitted.task_id,
-            "parent_agent_id": admitted.parent_agent_id,
-            "root_agent_id": admitted.root_agent_id,
-            "depth": admitted.depth,
-        })),
+        // read through `agent.inspect`. A restart names the lost child it
+        // replaces, and only a restart carries it.
+        DomainEvent::AgentAdmitted(admitted) => {
+            let mut body = json!({
+                "agent_id": admitted.agent_id,
+                "task_id": admitted.task_id,
+                "parent_agent_id": admitted.parent_agent_id,
+                "root_agent_id": admitted.root_agent_id,
+                "depth": admitted.depth,
+            });
+            if let Some(lost) = admitted.restart_of {
+                body["restart_of"] = json!(lost);
+            }
+            Some(body)
+        }
         DomainEvent::AgentEnded(ended) => Some(json!({
             "agent_id": ended.agent_id,
             "status": crate::dto::AgentState::from(ended.status.agent_status()),

@@ -749,8 +749,56 @@ fn a_call_that_records_in_the_store_is_settled_by_whether_its_record_is_there() 
         Reached::Dispatched(Vec::new()),
     );
 
+    // A restart is settled by whether its new instance was admitted.
+    let (restarted, restart_requested) = lab.call(
+        &session,
+        turn,
+        "agents.restart",
+        serde_json::json!({ "agent_id": session.agent.to_string() }),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+    let new_agent: AgentId = lab.writer.ids().next();
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::agent(new_agent),
+                lab.clock.now(),
+                DomainEvent::AgentAdmitted(oath_core::event::AgentAdmitted {
+                    agent_id: new_agent,
+                    profile_id: lab.writer.ids().next(),
+                    task_id: session.task,
+                    parent_agent_id: Some(session.agent),
+                    root_agent_id: session.agent,
+                    depth: 1,
+                    budget_id: None,
+                    workspace_id: None,
+                    restart_of: Some(session.agent),
+                }),
+            )
+            .principal(session.principal)
+            .session(session.id)
+            .caused_by(restart_requested)
+            .build(),
+            Vec::new(),
+        )
+        .unwrap();
+    let (never_admitted, _) = lab.call(
+        &session,
+        turn,
+        "agents.restart",
+        serde_json::json!({ "agent_id": session.agent.to_string() }),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+
     lab.start(HostKind::Embedded);
 
+    assert_eq!(lab.operation(restarted).status, OperationStatus::Completed);
+    assert_eq!(
+        lab.operation(never_admitted).status,
+        OperationStatus::Cancelled
+    );
     assert_eq!(lab.operation(recorded).status, OperationStatus::Completed);
     assert_eq!(lab.operation(absent).status, OperationStatus::Cancelled);
     assert_eq!(lab.operation(not_ended).status, OperationStatus::Cancelled);

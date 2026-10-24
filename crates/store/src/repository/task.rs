@@ -28,7 +28,7 @@ const ENTITY: &str = "task";
 const COLUMNS: &str = "id, session_id, parent_task_id, assigned_agent_id, objective, \
                        deliverable, success_criteria, initial_constraints, budget_id, \
                        result_schema, contract_version, created_at, amended_at, \
-                       context_spec, capability_request, workspace_spec";
+                       context_spec, capability_request, workspace_spec, continues_task_id";
 
 // --------------------------------------------------------------------------------
 // The contract
@@ -45,8 +45,10 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &Task) -> StoreResult<()> {
         "INSERT INTO tasks (id, session_id, parent_task_id, assigned_agent_id, objective,
                             deliverable, success_criteria, initial_constraints, budget_id,
                             result_schema, contract_version, created_at, amended_at,
-                            context_spec, capability_request, workspace_spec)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                            context_spec, capability_request, workspace_spec,
+                            continues_task_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 ?17)",
         params![
             task.id.to_string(),
             task.session_id.to_string(),
@@ -68,6 +70,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &Task) -> StoreResult<()> {
             json_to_sql(TABLE, "context_spec", &task.context_spec)?,
             json_to_sql(TABLE, "capability_request", &task.capability_request)?,
             json_to_sql(TABLE, "workspace_spec", &task.workspace_spec)?,
+            task.continues_task_id.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -231,6 +234,11 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Task> {
         contract_version: u64_from_sql(TABLE, "contract_version", column::<i64>(row, 10)?)?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 11)?)?,
         amended_at: opt_timestamp_from_sql(TABLE, "amended_at", opt_text(row, 12)?)?,
+        continues_task_id: opt_id_from_sql::<TaskId>(
+            TABLE,
+            "continues_task_id",
+            opt_text(row, 16)?,
+        )?,
     })
 }
 

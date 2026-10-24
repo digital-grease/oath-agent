@@ -184,7 +184,7 @@ const AGENT_ENTITY: &str = "agent";
 
 const AGENT_COLUMNS: &str = "id, profile_id, principal_id, session_id, task_id, root_agent_id, \
                              parent_agent_id, depth, status, budget_id, \
-                             workspace_id, created_at, completed_at";
+                             workspace_id, created_at, completed_at, restart_of";
 
 /// Insert a new agent instance.
 ///
@@ -196,8 +196,8 @@ pub(crate) fn insert_agent(tx: &Transaction<'_>, agent: &AgentInstance) -> Store
     let result = tx.execute(
         "INSERT INTO agents (id, profile_id, principal_id, session_id, task_id, root_agent_id,
                              parent_agent_id, depth, status, budget_id,
-                             workspace_id, created_at, completed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                             workspace_id, created_at, completed_at, restart_of)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             agent.id.to_string(),
             agent.profile_id.to_string(),
@@ -216,6 +216,7 @@ pub(crate) fn insert_agent(tx: &Transaction<'_>, agent: &AgentInstance) -> Store
             agent.workspace_id.map(|id| id.to_string()),
             agent.created_at.to_rfc3339(),
             agent.completed_at.map(|at| at.to_rfc3339()),
+            agent.restart_of.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -298,6 +299,20 @@ const fn status_word(status: AgentStatus) -> &'static str {
         AgentStatus::Cancelled => "CANCELLED",
         AgentStatus::Lost => "LOST",
     }
+}
+
+/// The instance that restarts `lost`, if one does: at most one, since
+/// `restart_of` is unique.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn restart_of(connection: &Connection, lost: AgentId) -> StoreResult<Option<AgentInstance>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {AGENT_COLUMNS} FROM agents WHERE restart_of = ?1"
+    ))?;
+    let mut rows = statement.query([lost.to_string()])?;
+    rows.next()?.map(agent_from_row).transpose()
 }
 
 /// Read one agent instance.
@@ -423,6 +438,7 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentInstance> {
         )?,
         created_at: timestamp_from_sql(AGENT_TABLE, "created_at", &column::<String>(row, 11)?)?,
         completed_at: opt_timestamp_from_sql(AGENT_TABLE, "completed_at", opt_text(row, 12)?)?,
+        restart_of: opt_id_from_sql::<AgentId>(AGENT_TABLE, "restart_of", opt_text(row, 13)?)?,
     })
 }
 

@@ -141,6 +141,7 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),
             workspace_spec: Default::default(),

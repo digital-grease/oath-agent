@@ -720,7 +720,7 @@ impl Found {
 /// describes, and caused by the call's request.
 fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
-        "agents.delegate" => &["agent.admitted"],
+        "agents.delegate" | "agents.restart" => &["agent.admitted"],
         "agents.message" => &["agent.message.sent"],
         "memory.note" => &["working_memory.item.created"],
         "memory.propose" => &["memory.proposal.created", "memory.proposal.refused"],

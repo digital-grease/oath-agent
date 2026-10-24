@@ -43,6 +43,7 @@ fn child(h: &Harness, b: Bootstrap) -> AgentInstance {
     let reader = h.db.reader().unwrap();
     let root = agent::get_agent(&reader, b.agent_id).unwrap().unwrap();
     AgentInstance {
+        restart_of: None,
         id: h.world.next_id(),
         profile_id: b.profile_id,
         principal_id: b.principal_id,
@@ -291,6 +292,7 @@ fn a_delegated_tasks_contract_fields_survive_storage() {
 
     let constraint: TaskConstraintId = h.world.next_id();
     let delegated = Task {
+        continues_task_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,
         parent_task_id: Some(b.task_id),

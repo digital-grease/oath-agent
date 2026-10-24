@@ -142,6 +142,7 @@ fn insert_turn(h: &Harness, turn: &Turn) -> Result<(), StoreError> {
 /// reached lives in [`TaskState`].
 fn plain_task(h: &Harness, session_id: SessionId, objective: &str) -> Task {
     Task {
+        continues_task_id: None,
         capability_request: Vec::new(),
         context_spec: Default::default(),
         workspace_spec: Default::default(),
@@ -1098,6 +1099,7 @@ fn a_task_contract_round_trips_every_field() {
     let amended_at = h.now();
 
     let task = Task {
+        continues_task_id: None,
         capability_request: Vec::new(),
         context_spec: Default::default(),
         workspace_spec: Default::default(),

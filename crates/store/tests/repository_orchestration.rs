@@ -123,6 +123,7 @@ fn stored_changeset(h: &Harness) -> WorkspaceChangeSet {
 /// A child of the session's root, stored, with a completed result.
 fn verifier(h: &Harness, b: Bootstrap) -> (AgentInstance, AgentResult) {
     let instance = AgentInstance {
+        restart_of: None,
         id: h.world.next_id(),
         profile_id: b.profile_id,
         principal_id: b.principal_id,

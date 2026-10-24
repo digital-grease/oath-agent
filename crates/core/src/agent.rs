@@ -226,6 +226,11 @@ pub struct AgentInstance {
     pub created_at: Timestamp,
     /// When it finished, if it has.
     pub completed_at: Option<Timestamp>,
+    /// The lost instance this one restarts. Unique: a lost instance has at most
+    /// one restart. Absent on every instance that restarts nothing, and on
+    /// every one written.
+    #[serde(default)]
+    pub restart_of: Option<AgentId>,
 }
 
 /// How a child agent ended, as its result records it. Closed.
