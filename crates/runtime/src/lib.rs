@@ -112,6 +112,7 @@ pub mod budget;
 pub mod checkpoint;
 pub mod config;
 pub mod curator;
+pub mod doctor;
 pub mod error;
 pub mod eval;
 pub mod extensions;

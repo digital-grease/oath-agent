@@ -1,0 +1,890 @@
+//! What `oath doctor` checks of the store (items 9 and 20).
+//!
+//! The checks read the store as a stopped host left it, under the host
+//! lock, so nothing they see is in flight: the database's own integrity,
+//! the ledger's positions, the artifacts' content, the publish journals, and
+//! every turn, model call, process and kernel a host left running; memory's
+//! evidence and its derived indexes; and every agent's lineage. Each is a
+//! [`Finding`] with its kind, its subject, what is wrong, and what
+//! `--repair` would do about it, if anything.
+//!
+//! What the runtime's recovery would settle, the operations and the grants,
+//! is judged by the runtime beside these, by the rules recovery itself uses.
+//!
+//! Nothing here records an event. The one write is
+//! [`rebuild_memory_index`], `--repair`'s rebuild of derived state, which
+//! invents no canonical fact.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use oath_core::artifact::{ArtifactContentState, Compression, ContentDigest, DigestAlgorithm};
+use oath_core::ids::ArtifactId;
+use rusqlite::Connection;
+
+use crate::artifact::{catalog, local_cas};
+use crate::db::Database;
+use crate::error::{StoreError, StoreResult};
+use crate::repository::{
+    changeset as changeset_repo, column, inference as inference_repo, kernel as kernel_repo,
+    process as process_repo, session as session_repo,
+};
+
+/// Whether a finding fails the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Weight {
+    /// Something is wrong: `doctor` exits 1.
+    Defect,
+    /// A healthy store's ordinary state, listed for a person to see.
+    Information,
+}
+
+impl Weight {
+    /// How the report names it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Defect => "defect",
+            Self::Information => "information",
+        }
+    }
+}
+
+/// What a finding is about. Each kind has one [`Weight`], except an
+/// unresolved `UNKNOWN`, which `--strict` counts as a defect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FindingKind {
+    /// `PRAGMA integrity_check` reported a problem.
+    DatabaseIntegrity,
+    /// `PRAGMA foreign_key_check` found a reference to nothing.
+    ForeignKey,
+    /// `global_seq` skips a position.
+    LedgerGap,
+    /// A stream's `stream_seq` skips a position.
+    StreamGap,
+    /// A row the checks needed could not be read.
+    UnreadableRow,
+    /// An `AVAILABLE` artifact whose content is not there.
+    ArtifactMissing,
+    /// An artifact whose content does not match its digest or size.
+    ArtifactCorrupt,
+    /// Content no available artifact names.
+    ArtifactOrphan,
+    /// A temporary an interrupted artifact write left.
+    ArtifactTemporary,
+    /// A temporary an interrupted publish left.
+    PublishTemporary,
+    /// A publish journal still `OPEN`: a partial publish.
+    JournalOpen,
+    /// A turn still `RUNNING` with no host to run it.
+    TurnRunning,
+    /// An operation a stopped host left unsettled.
+    OperationUnsettled,
+    /// An operation a waiting turn holds, which its turn resumes.
+    OperationHeld,
+    /// An operation whose outcome is `UNKNOWN` and no person has resolved.
+    OperationUnknown,
+    /// A model call still `STARTED` with no host to receive its answer.
+    InvocationStarted,
+    /// A process never ended.
+    ProcessUnended,
+    /// A kernel never ended.
+    KernelUnended,
+    /// A grant the sweep would mark `EXPIRED` or `INVALID`.
+    GrantToSweep,
+    /// A memory's evidence, a proposal's source or a relation's event that
+    /// resolves to nothing.
+    EvidenceUnresolved,
+    /// A derived index row whose record is gone, forgotten or no longer
+    /// indexed.
+    IndexStale,
+    /// A record the derived text index should hold and does not.
+    IndexMissing,
+    /// An agent whose parent, depth or root does not agree with its
+    /// parent's.
+    LineageBroken,
+}
+
+impl FindingKind {
+    /// How the report names it: stable, for a reader of `--json`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DatabaseIntegrity => "database_integrity",
+            Self::ForeignKey => "foreign_key",
+            Self::LedgerGap => "ledger_gap",
+            Self::StreamGap => "stream_gap",
+            Self::UnreadableRow => "unreadable_row",
+            Self::ArtifactMissing => "artifact_missing",
+            Self::ArtifactCorrupt => "artifact_corrupt",
+            Self::ArtifactOrphan => "artifact_orphan",
+            Self::ArtifactTemporary => "artifact_temporary",
+            Self::PublishTemporary => "publish_temporary",
+            Self::JournalOpen => "journal_open",
+            Self::TurnRunning => "turn_running",
+            Self::OperationUnsettled => "operation_unsettled",
+            Self::OperationHeld => "operation_held",
+            Self::OperationUnknown => "operation_unknown",
+            Self::InvocationStarted => "invocation_started",
+            Self::ProcessUnended => "process_unended",
+            Self::KernelUnended => "kernel_unended",
+            Self::GrantToSweep => "grant_to_sweep",
+            Self::EvidenceUnresolved => "evidence_unresolved",
+            Self::IndexStale => "index_stale",
+            Self::IndexMissing => "index_missing",
+            Self::LineageBroken => "lineage_broken",
+        }
+    }
+
+    /// Whether it fails the check, with `--strict` or without.
+    ///
+    /// Content no available artifact names is information: a host that
+    /// stopped between a blob's rename and its row's commit leaves exactly
+    /// that, nothing canonical names it, and the next write of the same
+    /// content uses it.
+    #[must_use]
+    pub const fn weight(self, strict: bool) -> Weight {
+        match self {
+            Self::OperationUnknown if strict => Weight::Defect,
+            Self::OperationHeld
+            | Self::OperationUnknown
+            | Self::ArtifactOrphan
+            | Self::ArtifactTemporary
+            | Self::PublishTemporary => Weight::Information,
+            _ => Weight::Defect,
+        }
+    }
+}
+
+/// What `--repair` does about a finding (item 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repair {
+    /// Removes the temporary.
+    RemoveTemporary,
+    /// Rebuilds the derived index from its records.
+    RebuildIndex,
+    /// The ordinary recovery at a host's start settles it, recording what it
+    /// does as any start does.
+    Recover,
+}
+
+impl Repair {
+    /// How the report names it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RemoveTemporary => "remove",
+            Self::RebuildIndex => "rebuild",
+            Self::Recover => "recover",
+        }
+    }
+}
+
+/// One thing a check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// What it is about.
+    pub kind: FindingKind,
+    /// What it was found in: a row, a stream, a path.
+    pub subject: String,
+    /// What is wrong, or what is so.
+    pub detail: String,
+    /// What `--repair` would do, if anything: a missing artifact, a
+    /// mismatched digest and a gap in the ledger are never repaired, since
+    /// repairing them would invent a canonical fact.
+    pub repair: Option<Repair>,
+}
+
+impl Finding {
+    /// A finding.
+    #[must_use]
+    pub fn new(
+        kind: FindingKind,
+        subject: impl Into<String>,
+        detail: impl Into<String>,
+        repair: Option<Repair>,
+    ) -> Self {
+        Self {
+            kind,
+            subject: subject.into(),
+            detail: detail.into(),
+            repair,
+        }
+    }
+}
+
+/// The most findings of one kind listed one by one; the rest are counted in
+/// one more.
+///
+/// **Provisional.** A store broken in one way tends to be broken in that way
+/// many times, and a person needs the first of them and the count, not a
+/// million lines. Large enough that an ordinary store's leftovers are all
+/// listed.
+pub const LISTED_PER_KIND: usize = 200;
+
+/// Findings as they are gathered, at most [`LISTED_PER_KIND`] of a kind
+/// listed and the rest counted.
+#[derive(Debug, Default)]
+pub struct Findings {
+    listed: Vec<Finding>,
+    counted: BTreeMap<FindingKind, (usize, Option<Repair>)>,
+}
+
+impl Findings {
+    /// Add one.
+    pub fn push(&mut self, finding: Finding) {
+        let (count, repair) = self
+            .counted
+            .entry(finding.kind)
+            .or_insert((0, finding.repair));
+        *count += 1;
+        if *count <= LISTED_PER_KIND {
+            self.listed.push(finding);
+        } else if repair.is_none() {
+            *repair = finding.repair;
+        }
+    }
+
+    /// Everything found, in the order found, with one more of each kind that
+    /// had more than were listed, saying how many more.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<Finding> {
+        let mut out = self.listed;
+        for (kind, (count, repair)) in self.counted {
+            if count > LISTED_PER_KIND {
+                out.push(Finding::new(
+                    kind,
+                    "more",
+                    format!("and {} more of this kind", count - LISTED_PER_KIND),
+                    repair,
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// How far the artifacts check goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtifactDepth {
+    /// Every artifact's content read and its digest computed again, by the
+    /// algorithm its digest is tagged.
+    #[default]
+    Rehash,
+    /// Only each uncompressed blob's size against its row's, and every
+    /// blob's presence: `--quick`.
+    Sizes,
+}
+
+/// Run every store check, in the order a reader takes them: the database,
+/// the ledger, the artifacts and their temporaries, the journals, what a
+/// host left running, memory, and agents.
+///
+/// # Errors
+///
+/// Returns the store's error when a check could not look: `doctor` exits 2.
+pub fn examine(
+    db: &Database,
+    artifact_root: &Path,
+    depth: ArtifactDepth,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    let reader = db.reader()?;
+    database(&reader, findings)?;
+    ledger(&reader, findings)?;
+    artifacts(&reader, artifact_root, depth, findings)?;
+    journals(&reader, findings)?;
+    left_running(&reader, findings)?;
+    evidence(&reader, findings)?;
+    index(&reader, findings)?;
+    lineage(&reader, findings)?;
+    Ok(())
+}
+
+fn database(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let mut statement = reader.prepare("PRAGMA integrity_check")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let line: String = column(row, 0)?;
+        if line != "ok" {
+            findings.push(Finding::new(
+                FindingKind::DatabaseIntegrity,
+                "database",
+                line,
+                None,
+            ));
+        }
+    }
+    let mut statement = reader.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let table: String = column(row, 0)?;
+        let rowid: Option<i64> = column(row, 1)?;
+        let parent: String = column(row, 2)?;
+        findings.push(Finding::new(
+            FindingKind::ForeignKey,
+            match rowid {
+                Some(rowid) => format!("{table} row {rowid}"),
+                None => table,
+            },
+            format!("references a row of {parent} that does not exist"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Every position the ledger skips. No build deletes an event yet
+/// (permits it only with the history that references it), so any gap is a
+/// finding.
+fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let mut statement = reader.prepare(
+        "SELECT previous, global_seq FROM (
+             SELECT global_seq, LAG(global_seq, 1, 0) OVER (ORDER BY global_seq) AS previous
+             FROM events)
+         WHERE global_seq <> previous + 1",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let previous: i64 = column(row, 0)?;
+        let next: i64 = column(row, 1)?;
+        findings.push(Finding::new(
+            FindingKind::LedgerGap,
+            format!("global_seq {} to {}", previous + 1, next - 1),
+            "events are missing from the ledger",
+            None,
+        ));
+    }
+    // Positions past the last event that the ledger once assigned.
+    let highest: Option<i64> =
+        reader.query_row("SELECT MAX(global_seq) FROM events", [], |row| row.get(0))?;
+    let assigned: Option<i64> = reader
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+            [],
+            |row| row.get(0),
+        )
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let highest = highest.unwrap_or(0);
+    if let Some(assigned) = assigned
+        && assigned > highest
+    {
+        findings.push(Finding::new(
+            FindingKind::LedgerGap,
+            format!("global_seq {} to {assigned}", highest + 1),
+            "the latest events are missing from the ledger",
+            None,
+        ));
+    }
+    let mut statement = reader.prepare(
+        "SELECT stream_kind, stream_id, previous, stream_seq FROM (
+             SELECT stream_kind, stream_id, stream_seq,
+                    LAG(stream_seq, 1, 0) OVER (
+                        PARTITION BY stream_kind, stream_id ORDER BY stream_seq) AS previous
+             FROM events)
+         WHERE stream_seq <> previous + 1",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = column(row, 0)?;
+        let id: String = column(row, 1)?;
+        let previous: i64 = column(row, 2)?;
+        let next: i64 = column(row, 3)?;
+        findings.push(Finding::new(
+            FindingKind::StreamGap,
+            format!("{kind}:{id}"),
+            format!(
+                "stream_seq {} to {} are missing from the stream",
+                previous + 1,
+                next - 1
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn artifacts(
+    reader: &Connection,
+    root: &Path,
+    depth: ArtifactDepth,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    let ids: Vec<String> = {
+        let mut statement = reader.prepare("SELECT id FROM artifacts ORDER BY created_at, id")?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    // Each blob is read once however many rows share it, and judged
+    // against each row.
+    let mut blobs: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    for raw in ids {
+        let artifact = match raw
+            .parse::<ArtifactId>()
+            .map_err(|e| StoreError::corrupt("artifacts", "id", e))
+            .and_then(|id| catalog::get_with(reader, id))
+        {
+            Ok(Some(artifact)) => artifact,
+            Ok(None) => continue,
+            Err(error) => {
+                findings.push(Finding::new(
+                    FindingKind::UnreadableRow,
+                    format!("artifact {raw}"),
+                    error.to_string(),
+                    None,
+                ));
+                continue;
+            }
+        };
+        // A purged row keeps its record and owns no content.
+        if artifact.content_state == ArtifactContentState::Purged {
+            continue;
+        }
+        named.insert(artifact.storage_key.clone());
+        let subject = format!("artifact {}", artifact.id);
+        let path = local_cas::blob_path(root, &artifact.storage_key);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) | Err(_) => {
+                findings.push(Finding::new(
+                    FindingKind::ArtifactMissing,
+                    subject,
+                    format!("its content is not at {}", path.display()),
+                    None,
+                ));
+                continue;
+            }
+        };
+        match depth {
+            ArtifactDepth::Sizes => {
+                // A compressed blob's length says nothing of its content's,
+                // and zstd's stream encoder records no content size, so
+                // only its presence is checked.
+                if artifact.compression == Compression::None && metadata.len() != artifact.size {
+                    findings.push(Finding::new(
+                        FindingKind::ArtifactCorrupt,
+                        subject,
+                        format!(
+                            "its content is {} bytes and its record says {}",
+                            metadata.len(),
+                            artifact.size
+                        ),
+                        None,
+                    ));
+                }
+            }
+            ArtifactDepth::Rehash => {
+                let content = blobs
+                    .entry(artifact.storage_key.clone())
+                    .or_insert_with(|| content_of(&path, artifact.compression));
+                let wrong = match content {
+                    None => Some("its content cannot be read or decompressed".to_owned()),
+                    Some(bytes) if bytes.len() as u64 != artifact.size => Some(format!(
+                        "its content is {} bytes and its record says {}",
+                        bytes.len(),
+                        artifact.size
+                    )),
+                    Some(bytes) => match digest_of(artifact.digest.algorithm(), bytes) {
+                        Some(found) if found == artifact.digest => None,
+                        Some(found) => Some(format!(
+                            "its content's digest is {found} and its record says {}",
+                            artifact.digest
+                        )),
+                        None => Some(format!(
+                            "its digest's algorithm, {}, is not one this build computes",
+                            artifact.digest.algorithm().label()
+                        )),
+                    },
+                };
+                if let Some(wrong) = wrong {
+                    findings.push(Finding::new(
+                        FindingKind::ArtifactCorrupt,
+                        subject,
+                        wrong,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    // Content nothing available names.
+    let blobs_dir = root.join("blobs");
+    for key in stored_keys(&blobs_dir)? {
+        if !named.contains(&key) {
+            findings.push(Finding::new(
+                FindingKind::ArtifactOrphan,
+                format!("blob {key}"),
+                "no available artifact names this content",
+                None,
+            ));
+        }
+    }
+    let temporaries = local_cas::temporaries_dir(root);
+    match std::fs::read_dir(&temporaries) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| StoreError::io(temporaries.display(), e))?;
+                if entry.path().is_file() {
+                    findings.push(Finding::new(
+                        FindingKind::ArtifactTemporary,
+                        entry.path().display().to_string(),
+                        "an interrupted artifact write left it",
+                        Some(Repair::RemoveTemporary),
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StoreError::io(temporaries.display(), error)),
+    }
+    Ok(())
+}
+
+/// A blob's decompressed content, or `None` if it cannot be read.
+fn content_of(path: &Path, compression: Compression) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    match compression {
+        Compression::None => Some(raw),
+        Compression::Zstd => zstd::stream::decode_all(raw.as_slice()).ok(),
+    }
+}
+
+/// `bytes`' digest by `algorithm`, or `None` for one this build does not
+/// compute (the check uses the algorithm a digest is tagged with and decides
+/// nothing about which).
+fn digest_of(algorithm: DigestAlgorithm, bytes: &[u8]) -> Option<ContentDigest> {
+    match algorithm {
+        DigestAlgorithm::Blake3 => Some(local_cas::content_digest(bytes)),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Every blob's storage key under `blobs`: `<two hex digits>/<name>`.
+fn stored_keys(blobs: &Path) -> StoreResult<Vec<String>> {
+    let mut keys = Vec::new();
+    let shards = match std::fs::read_dir(blobs) {
+        Ok(shards) => shards,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+        Err(error) => return Err(StoreError::io(blobs.display(), error)),
+    };
+    for shard in shards {
+        let shard = shard.map_err(|e| StoreError::io(blobs.display(), e))?;
+        if !shard.path().is_dir() {
+            continue;
+        }
+        let prefix = shard.file_name().to_string_lossy().into_owned();
+        for blob in std::fs::read_dir(shard.path())
+            .map_err(|e| StoreError::io(shard.path().display(), e))?
+        {
+            let blob = blob.map_err(|e| StoreError::io(shard.path().display(), e))?;
+            if blob.path().is_file() {
+                keys.push(format!("{prefix}/{}", blob.file_name().to_string_lossy()));
+            }
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+fn journals(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    for journal in changeset_repo::list_open_journals(reader)? {
+        findings.push(Finding::new(
+            FindingKind::JournalOpen,
+            format!("publish journal {}", journal.id),
+            format!(
+                "change set {}'s publish to workspace {} was interrupted; recovery finishes or \
+                 undoes it",
+                journal.changeset_id, journal.target_workspace_id
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    Ok(())
+}
+
+/// What a stopped host left running: under the host lock no host runs it.
+fn left_running(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    for turn in
+        session_repo::list_turns_with_status(reader, oath_core::session::TurnStatus::Running)?
+    {
+        findings.push(Finding::new(
+            FindingKind::TurnRunning,
+            format!("turn {}", turn.id),
+            format!(
+                "session {}'s turn was running when its host stopped; recovery ends it \
+                 interrupted, and its task continues",
+                turn.session_id
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    for invocation in inference_repo::list_started_invocations(reader)? {
+        findings.push(Finding::new(
+            FindingKind::InvocationStarted,
+            format!("model call {}", invocation.id),
+            "no answer was recorded before its host stopped; recovery ends it unknown, charging \
+             nothing",
+            Some(Repair::Recover),
+        ));
+    }
+    for kernel in kernel_repo::list_running(reader)? {
+        findings.push(Finding::new(
+            FindingKind::KernelUnended,
+            format!("kernel {}", kernel.id),
+            format!(
+                "session {}'s kernel was never ended; recovery ends it lost",
+                kernel.session_id
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    for process in process_repo::list_unended(reader)? {
+        findings.push(Finding::new(
+            FindingKind::ProcessUnended,
+            format!("process {}", process.id),
+            format!(
+                "{} was never ended; recovery ends it lost",
+                process.command.program
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    Ok(())
+}
+
+/// Every reference memory keeps to what supports it resolves.
+fn evidence(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let checks: [(&str, &str); 3] = [
+        (
+            "SELECT 'memory ' || e.memory_id, e.evidence_kind, e.evidence_id
+             FROM memory_evidence e
+             WHERE (e.evidence_kind = 'EVENT'
+                    AND NOT EXISTS (SELECT 1 FROM events v WHERE v.id = e.evidence_id))
+                OR (e.evidence_kind = 'ARTIFACT'
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id = e.evidence_id))
+                OR (e.evidence_kind = 'MEMORY'
+                    AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = e.evidence_id))
+             ORDER BY e.memory_id",
+            "its evidence",
+        ),
+        (
+            "SELECT 'memory proposal ' || s.proposal_id, 'EVENT', s.event_id
+             FROM memory_proposal_sources s
+             WHERE NOT EXISTS (SELECT 1 FROM events v WHERE v.id = s.event_id)
+             ORDER BY s.proposal_id, s.position",
+            "its source",
+        ),
+        (
+            "SELECT 'memory ' || r.source_memory_id, 'EVENT', r.source_event_id
+             FROM memory_relations r
+             WHERE NOT EXISTS (SELECT 1 FROM events v WHERE v.id = r.source_event_id)
+             ORDER BY r.source_memory_id",
+            "the event recording its relation",
+        ),
+    ];
+    for (query, what) in checks {
+        let mut statement = reader.prepare(query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let subject: String = column(row, 0)?;
+            let kind: String = column(row, 1)?;
+            let id: String = column(row, 2)?;
+            findings.push(Finding::new(
+                FindingKind::EvidenceUnresolved,
+                subject,
+                format!("{what}, {} {id}, does not exist", kind.to_ascii_lowercase()),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The text index's rows that should be there: every memory not forgotten
+/// and every proposal not forgotten that is still proposed or kept as a
+/// shadow, each with its words.
+const INDEXED: &str = "SELECT 'MEMORY', id, content FROM memories
+                       WHERE forgotten_at IS NULL AND content <> ''
+                       UNION ALL
+                       SELECT 'PROPOSAL', id, proposed_content FROM memory_proposals
+                       WHERE forgotten_at IS NULL AND status IN ('PROPOSED', 'SHADOW')
+                         AND proposed_content <> ''";
+
+/// Every derived index row resolves to its record, and every record the
+/// text index should hold is in it. Vectors are written after the fact and may
+/// be absent; only one whose record is gone is a finding.
+fn index(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let expected: BTreeSet<(String, String)> = {
+        let mut statement = reader.prepare(INDEXED)?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut held: BTreeMap<(String, String), usize> = BTreeMap::new();
+    {
+        let mut statement = reader.prepare("SELECT owner_kind, owner_id FROM memory_fts")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            *held.entry((column(row, 0)?, column(row, 1)?)).or_default() += 1;
+        }
+    }
+    for ((kind, id), count) in &held {
+        let owner = owner(kind, id);
+        if !expected.contains(&(kind.clone(), id.clone())) {
+            findings.push(Finding::new(
+                FindingKind::IndexStale,
+                format!("text index row of {owner}"),
+                "its record is gone, forgotten or no longer recalled",
+                Some(Repair::RebuildIndex),
+            ));
+        } else if *count > 1 {
+            findings.push(Finding::new(
+                FindingKind::IndexStale,
+                format!("text index rows of {owner}"),
+                format!("it is indexed {count} times"),
+                Some(Repair::RebuildIndex),
+            ));
+        }
+    }
+    for (kind, id) in &expected {
+        if !held.contains_key(&(kind.clone(), id.clone())) {
+            findings.push(Finding::new(
+                FindingKind::IndexMissing,
+                owner(kind, id),
+                "it is not in the text index, so recall cannot find it by its words",
+                Some(Repair::RebuildIndex),
+            ));
+        }
+    }
+    let mut statement = reader.prepare(
+        "SELECT v.owner_kind, v.owner_id, v.space_id FROM memory_vectors v
+         WHERE (v.owner_kind = 'MEMORY' AND NOT EXISTS (
+                    SELECT 1 FROM memories m WHERE m.id = v.owner_id AND m.forgotten_at IS NULL))
+            OR (v.owner_kind = 'PROPOSAL' AND NOT EXISTS (
+                    SELECT 1 FROM memory_proposals p
+                    WHERE p.id = v.owner_id AND p.forgotten_at IS NULL
+                      AND p.status IN ('PROPOSED', 'SHADOW')))
+         ORDER BY v.owner_kind, v.owner_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = column(row, 0)?;
+        let id: String = column(row, 1)?;
+        let space: String = column(row, 2)?;
+        findings.push(Finding::new(
+            FindingKind::IndexStale,
+            format!("vector of {} in space {space}", owner(&kind, &id)),
+            "its record is gone, forgotten or no longer recalled",
+            Some(Repair::RebuildIndex),
+        ));
+    }
+    Ok(())
+}
+
+fn owner(kind: &str, id: &str) -> String {
+    match kind {
+        "MEMORY" => format!("memory {id}"),
+        "PROPOSAL" => format!("memory proposal {id}"),
+        other => format!("{} {id}", other.to_ascii_lowercase()),
+    }
+}
+
+/// What `--repair`'s rebuild of memory's derived indexes did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rebuilt {
+    /// Text index rows written.
+    pub text_rows: u64,
+    /// Vectors removed whose record was gone, forgotten or no longer
+    /// recalled. The rest are kept: writing one needs a model (`oath memory
+    /// reindex`).
+    pub vectors_removed: u64,
+}
+
+/// Rebuild memory's text index from its records, in one transaction, and
+/// remove every vector whose record no longer has one. Derived state only:
+/// nothing canonical changes and no event is recorded.
+///
+/// # Errors
+///
+/// Returns the store's error; the transaction then changes nothing.
+pub fn rebuild_memory_index(db: &Database) -> StoreResult<Rebuilt> {
+    let mut writer = db.writer();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM memory_fts", [])?;
+    let text_rows = tx.execute(
+        &format!("INSERT INTO memory_fts (owner_kind, owner_id, content) {INDEXED}"),
+        [],
+    )? as u64;
+    let vectors_removed = tx.execute(
+        "DELETE FROM memory_vectors
+         WHERE (owner_kind = 'MEMORY' AND NOT EXISTS (
+                    SELECT 1 FROM memories m WHERE m.id = owner_id AND m.forgotten_at IS NULL))
+            OR (owner_kind = 'PROPOSAL' AND NOT EXISTS (
+                    SELECT 1 FROM memory_proposals p
+                    WHERE p.id = owner_id AND p.forgotten_at IS NULL
+                      AND p.status IN ('PROPOSED', 'SHADOW')))",
+        [],
+    )? as u64;
+    tx.commit()?;
+    Ok(Rebuilt {
+        text_rows,
+        vectors_removed,
+    })
+}
+
+/// Every agent's parent exists, its depth is its parent's plus one, and
+/// its root is its parent's root; a root is its own, at depth zero.
+fn lineage(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let mut statement = reader.prepare(
+        "SELECT c.id, c.parent_agent_id, c.depth, c.root_agent_id,
+                p.id, p.depth, p.root_agent_id
+         FROM agents c LEFT JOIN agents p ON p.id = c.parent_agent_id
+         ORDER BY c.created_at, c.id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = column(row, 0)?;
+        let parent: Option<String> = column(row, 1)?;
+        let depth: i64 = column(row, 2)?;
+        let root: String = column(row, 3)?;
+        let found: Option<String> = column(row, 4)?;
+        let parent_depth: Option<i64> = column(row, 5)?;
+        let parent_root: Option<String> = column(row, 6)?;
+        let wrong = match (&parent, &found) {
+            (None, _) if depth != 0 => Some(format!("it has no parent and its depth is {depth}")),
+            (None, _) if root != id => Some(format!("it has no parent and its root is {root}")),
+            (None, _) => None,
+            (Some(parent), None) => Some(format!("its parent, {parent}, does not exist")),
+            (Some(parent), Some(_)) => {
+                let parent_depth = parent_depth.unwrap_or_default();
+                let parent_root = parent_root.unwrap_or_default();
+                if depth != parent_depth + 1 {
+                    Some(format!(
+                        "its depth is {depth} and its parent {parent}'s is {parent_depth}"
+                    ))
+                } else if root != parent_root {
+                    Some(format!(
+                        "its root is {root} and its parent {parent}'s is {parent_root}"
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(wrong) = wrong {
+            findings.push(Finding::new(
+                FindingKind::LineageBroken,
+                format!("agent {id}"),
+                wrong,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}

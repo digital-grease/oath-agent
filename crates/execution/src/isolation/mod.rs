@@ -282,10 +282,7 @@ impl WorkspaceService {
     /// Where a workspace's files are.
     #[must_use]
     pub fn directory(&self, workspace: &Workspace) -> PathBuf {
-        workspace
-            .host_path
-            .as_ref()
-            .map_or_else(|| self.views.join(workspace.id.to_string()), PathBuf::from)
+        directory_in(&self.views, workspace)
     }
 
     // ── Roots ─────────────────────────────────────────────────────────────
@@ -1710,6 +1707,37 @@ impl WorkspaceService {
     fn commit(&self, event: NewEvent, mutations: Vec<StateMutation>) -> WorkspaceResult<EventId> {
         Ok(self.writer.commit(event, mutations)?.id)
     }
+}
+
+/// Where a host whose state directory is `state_dir` keeps `workspace`'s
+/// files: its own directory for a project, its view under the state
+/// directory otherwise. What [`WorkspaceService::directory`] answers, for a
+/// reader that builds no service, `oath doctor`, which must create nothing.
+#[must_use]
+pub fn workspace_directory(state_dir: &Path, workspace: &Workspace) -> PathBuf {
+    directory_in(&state_dir.join("workspaces"), workspace)
+}
+
+fn directory_in(views: &Path, workspace: &Workspace) -> PathBuf {
+    workspace
+        .host_path
+        .as_ref()
+        .map_or_else(|| views.join(workspace.id.to_string()), PathBuf::from)
+}
+
+/// The temporary files an interrupted publish into the workspace at `dir`
+/// left beside the paths its change set writes, by their paths under `dir`,
+/// changing nothing. Recovery removes them when it finishes or undoes the
+/// publish.
+///
+/// # Errors
+///
+/// Returns the error opening `dir`.
+pub fn publish_temporaries<'p>(
+    dir: &Path,
+    paths: impl Iterator<Item = &'p str>,
+) -> std::io::Result<Vec<String>> {
+    Ok(handles::Tree::open(dir)?.temporaries(paths))
 }
 
 /// Write `content` to `relative` within the project at `root`, through

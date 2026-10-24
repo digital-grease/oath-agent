@@ -317,29 +317,21 @@ impl HostRecovery {
     /// [`settle_at_start`] over the evidence its strategy reads.
     fn settle_operations(&mut self, runtime: &InProcessSessionRuntime) -> RuntimeResult<()> {
         let events = SqliteEventStore::from_writer(&self.writer);
+        let reads = Reads {
+            db: &self.db,
+            events: &events,
+            artifacts: self.artifacts.as_ref(),
+            state_dir: self.state_dir.as_deref(),
+        };
         for operation in operation_repo::list_unsettled(&self.db.reader()?)? {
             if operation.status == OperationStatus::Unknown {
                 continue;
             }
-            let found = Found::read(&self.db, &events, self.artifacts.as_ref(), &operation)?;
-            let held = match found.turn {
-                Some(turn) => session_repo::get_turn(&self.db.reader()?, turn)?
-                    .is_some_and(|turn| turn.status == TurnStatus::Waiting),
-                None => false,
-            };
-            let dispatched = operation.dispatched_at.is_some();
-            let evidence = if operation.status == OperationStatus::Started && dispatched {
-                self.evidence(&events, &operation, &found)?
-            } else {
-                Evidence::Nothing
-            };
-            let settlement = settle_at_start(
-                operation.status,
-                dispatched,
-                operation.recovery_strategy,
-                held,
+            let Assessed {
+                found,
                 evidence,
-            );
+                settlement,
+            } = assess(&reads, &operation)?;
             if settlement == Settlement::Leave {
                 continue;
             }
@@ -373,126 +365,6 @@ impl HostRecovery {
             }
         }
         Ok(())
-    }
-
-    /// What its strategy reads, for an operation that was started and
-    /// marked dispatched.
-    fn evidence(
-        &self,
-        events: &SqliteEventStore,
-        operation: &Operation,
-        found: &Found,
-    ) -> RuntimeResult<Evidence> {
-        let reader = self.db.reader()?;
-        Ok(match operation.recovery_strategy {
-            RecoveryStrategy::JournalReconcile => {
-                match changeset_repo::journal_for_operation(&reader, operation.id)? {
-                    Some(journal) => match journal.status {
-                        PublishJournalStatus::Completed => {
-                            Evidence::Journal(JournalFound::Published)
-                        }
-                        PublishJournalStatus::RolledBack => {
-                            Evidence::Journal(JournalFound::RolledBack)
-                        }
-                        // Step 3 closes every journal or stops the host.
-                        PublishJournalStatus::Open => Evidence::Nothing,
-                    },
-                    // A publish is marked before its journal opens, and no
-                    // journal means no file changed.
-                    None if operation.kind == "changeset.publish" => {
-                        Evidence::Journal(JournalFound::Absent)
-                    }
-                    None => Evidence::Files(self.files(found)?),
-                }
-            }
-            RecoveryStrategy::ReconcileAgentRegistry => {
-                if operation.kind == "agents.cancel" {
-                    // Settled when the child has ended by any status, `LOST`
-                    // included: cancelling it again would change nothing.
-                    match found.argument("agent_id") {
-                        Some(child) => Evidence::Recorded(
-                            child
-                                .parse::<AgentId>()
-                                .ok()
-                                .map(|child| agent_repo::get_agent(&reader, child))
-                                .transpose()?
-                                .flatten()
-                                .is_some_and(|child| child.status.is_terminal()),
-                        ),
-                        None => Evidence::Nothing,
-                    }
-                } else {
-                    match (found.requested_by, recorded_by(&operation.kind)) {
-                        (Some(requested_by), Some(types)) => {
-                            let caused = events.read(&EventQuery {
-                                caused_by: Some(requested_by),
-                                ..EventQuery::default()
-                            })?;
-                            Evidence::Recorded(
-                                caused
-                                    .iter()
-                                    .any(|event| types.contains(&event.event_type.as_str())),
-                            )
-                        }
-                        _ => Evidence::Nothing,
-                    }
-                }
-            }
-            RecoveryStrategy::ReconcileSupervisor => Evidence::ProcessRecorded(
-                !process_repo::list_for_operation(&reader, operation.id)?.is_empty(),
-            ),
-            _ => Evidence::Nothing,
-        })
-    }
-
-    /// What a patch's files hold now, against the digests its mark carries. A
-    /// view that is gone, a path that no longer resolves inside its workspace,
-    /// or a mark with no files cannot be compared.
-    fn files(&self, found: &Found) -> RuntimeResult<FilesFound> {
-        let (Some(workspace_id), false) = (found.workspace, found.files.is_empty()) else {
-            return Ok(FilesFound::Otherwise);
-        };
-        let reader = self.db.reader()?;
-        let Some(workspace) = workspace_repo::get(&reader, workspace_id)? else {
-            return Ok(FilesFound::Otherwise);
-        };
-        if workspace.status.is_terminal() {
-            return Ok(FilesFound::Otherwise);
-        }
-        let Some(state_dir) = &self.state_dir else {
-            return Ok(FilesFound::Otherwise);
-        };
-        let directory = oath_execution::isolation::WorkspaceService::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.artifacts),
-            Arc::clone(&self.clock),
-            state_dir,
-        )
-        .map_err(oath_execution::isolation::WorkspaceError::from)?
-        .directory(&workspace);
-        let Ok(root) = oath_execution::WorkspaceRoot::open(&directory) else {
-            return Ok(FilesFound::Otherwise);
-        };
-        let mut after = true;
-        let mut before = true;
-        for file in &found.files {
-            let Ok(path) = root.resolve(&file.path) else {
-                return Ok(FilesFound::Otherwise);
-            };
-            let now = match std::fs::read(&path) {
-                Ok(bytes) => Some(oath_execution::capability::content_hash(&bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return Ok(FilesFound::Otherwise),
-            };
-            after &= now == file.after;
-            before &= now == file.before;
-        }
-        Ok(match (after, before) {
-            (true, _) => FilesFound::AsAfter,
-            (false, true) => FilesFound::AsBefore,
-            (false, false) => FilesFound::Otherwise,
-        })
     }
 
     /// Withdraw the pending questions an operation's call raised.
@@ -651,6 +523,242 @@ impl HostRecovery {
         }
         Ok(())
     }
+}
+
+/// How a host's recovery would settle an operation a stopped host left,
+/// foreseen from the store as it stands, for `oath doctor`.
+#[derive(Debug, Clone)]
+pub struct Foreseen {
+    /// The operation.
+    pub operation: Operation,
+    /// What recovery would settle it as; [`Settlement::Leave`] for one a
+    /// waiting turn holds, which its turn resumes.
+    pub settlement: Settlement,
+    /// Its publish's journal is still open: recovery first finishes or
+    /// undoes the publish, and settles it `COMPLETED` or `FAILED` by which.
+    pub journal_open: bool,
+    /// The call as a reader recognises it: its tool and its target.
+    pub described: String,
+    /// Why, in the words recovery would record.
+    pub why: String,
+}
+
+/// What a host's recovery would settle each operation a stopped host left
+/// unsettled as, `UNKNOWN` ones aside, by the rules and the evidence
+/// recovery itself uses; nothing is written.
+///
+/// Foreseen from the store as it stands, before recovery's earlier steps:
+/// an `agents.cancel` of a child still in flight, which recovery ends lost
+/// before settling the call and so settles `COMPLETED`, is foreseen as the
+/// child stands, and a patch in a view of such a child is compared with the
+/// view's files, which recovery will have ended.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn foresee(
+    db: &Arc<Database>,
+    artifacts: &dyn ArtifactStore,
+    state_dir: &Path,
+) -> RuntimeResult<Vec<Foreseen>> {
+    let events = SqliteEventStore::new(
+        Arc::clone(db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let reads = Reads {
+        db,
+        events: &events,
+        artifacts,
+        state_dir: Some(state_dir),
+    };
+    let mut out = Vec::new();
+    for operation in operation_repo::list_unsettled(&db.reader()?)? {
+        if operation.status == OperationStatus::Unknown {
+            continue;
+        }
+        let Assessed {
+            found,
+            evidence,
+            settlement,
+        } = assess(&reads, &operation)?;
+        let journal_open = operation.recovery_strategy == RecoveryStrategy::JournalReconcile
+            && changeset_repo::journal_for_operation(&db.reader()?, operation.id)?
+                .is_some_and(|journal| journal.status == PublishJournalStatus::Open);
+        let target = found
+            .arguments
+            .as_ref()
+            .and_then(crate::interruption::target_of);
+        let described = crate::interruption::described(&operation.kind, target.as_deref());
+        let why = if journal_open {
+            format!(
+                "{described} was publishing when its host stopped; recovery finishes or undoes \
+                 the publish, and settles it by which"
+            )
+        } else if settlement == Settlement::Leave {
+            format!("{described} waits for its turn, which resumes it")
+        } else {
+            why(&operation, target.as_deref(), settlement, evidence)
+        };
+        out.push(Foreseen {
+            operation,
+            settlement,
+            journal_open,
+            described,
+            why,
+        });
+    }
+    Ok(out)
+}
+
+/// What recovery reads to settle an operation, which `doctor` reads too
+/// to foresee it.
+struct Reads<'a> {
+    db: &'a Database,
+    events: &'a SqliteEventStore,
+    artifacts: &'a dyn ArtifactStore,
+    /// Where the host keeps its views; without it, a patch's files cannot
+    /// be compared.
+    state_dir: Option<&'a Path>,
+}
+
+/// How recovery settles one operation, and what it read to decide.
+struct Assessed {
+    found: Found,
+    evidence: Evidence,
+    settlement: Settlement,
+}
+
+/// How recovery settles `operation`, by [`settle_at_start`] over the
+/// evidence its strategy reads. Reads only.
+fn assess(reads: &Reads<'_>, operation: &Operation) -> RuntimeResult<Assessed> {
+    let found = Found::read(reads.db, reads.events, reads.artifacts, operation)?;
+    let held = match found.turn {
+        Some(turn) => session_repo::get_turn(&reads.db.reader()?, turn)?
+            .is_some_and(|turn| turn.status == TurnStatus::Waiting),
+        None => false,
+    };
+    let dispatched = operation.dispatched_at.is_some();
+    let evidence = if operation.status == OperationStatus::Started && dispatched {
+        evidence(reads, operation, &found)?
+    } else {
+        Evidence::Nothing
+    };
+    let settlement = settle_at_start(
+        operation.status,
+        dispatched,
+        operation.recovery_strategy,
+        held,
+        evidence,
+    );
+    Ok(Assessed {
+        found,
+        evidence,
+        settlement,
+    })
+}
+
+/// What its strategy reads, for an operation that was started and
+/// marked dispatched.
+fn evidence(reads: &Reads<'_>, operation: &Operation, found: &Found) -> RuntimeResult<Evidence> {
+    let reader = reads.db.reader()?;
+    let events = reads.events;
+    Ok(match operation.recovery_strategy {
+        RecoveryStrategy::JournalReconcile => {
+            match changeset_repo::journal_for_operation(&reader, operation.id)? {
+                Some(journal) => match journal.status {
+                    PublishJournalStatus::Completed => Evidence::Journal(JournalFound::Published),
+                    PublishJournalStatus::RolledBack => Evidence::Journal(JournalFound::RolledBack),
+                    // Step 3 closes every journal or stops the host.
+                    PublishJournalStatus::Open => Evidence::Nothing,
+                },
+                // A publish is marked before its journal opens, and no
+                // journal means no file changed.
+                None if operation.kind == "changeset.publish" => {
+                    Evidence::Journal(JournalFound::Absent)
+                }
+                None => Evidence::Files(files(reads, found)?),
+            }
+        }
+        RecoveryStrategy::ReconcileAgentRegistry => {
+            if operation.kind == "agents.cancel" {
+                // Settled when the child has ended by any status, `LOST`
+                // included: cancelling it again would change nothing.
+                match found.argument("agent_id") {
+                    Some(child) => Evidence::Recorded(
+                        child
+                            .parse::<AgentId>()
+                            .ok()
+                            .map(|child| agent_repo::get_agent(&reader, child))
+                            .transpose()?
+                            .flatten()
+                            .is_some_and(|child| child.status.is_terminal()),
+                    ),
+                    None => Evidence::Nothing,
+                }
+            } else {
+                match (found.requested_by, recorded_by(&operation.kind)) {
+                    (Some(requested_by), Some(types)) => {
+                        let caused = events.read(&EventQuery {
+                            caused_by: Some(requested_by),
+                            ..EventQuery::default()
+                        })?;
+                        Evidence::Recorded(
+                            caused
+                                .iter()
+                                .any(|event| types.contains(&event.event_type.as_str())),
+                        )
+                    }
+                    _ => Evidence::Nothing,
+                }
+            }
+        }
+        RecoveryStrategy::ReconcileSupervisor => Evidence::ProcessRecorded(
+            !process_repo::list_for_operation(&reader, operation.id)?.is_empty(),
+        ),
+        _ => Evidence::Nothing,
+    })
+}
+
+/// What a patch's files hold now, against the digests its mark carries. A view
+/// that is gone, a path that no longer resolves inside its workspace, or a mark
+/// with no files cannot be compared.
+fn files(reads: &Reads<'_>, found: &Found) -> RuntimeResult<FilesFound> {
+    let (Some(workspace_id), false) = (found.workspace, found.files.is_empty()) else {
+        return Ok(FilesFound::Otherwise);
+    };
+    let reader = reads.db.reader()?;
+    let Some(workspace) = workspace_repo::get(&reader, workspace_id)? else {
+        return Ok(FilesFound::Otherwise);
+    };
+    if workspace.status.is_terminal() {
+        return Ok(FilesFound::Otherwise);
+    }
+    let Some(state_dir) = reads.state_dir else {
+        return Ok(FilesFound::Otherwise);
+    };
+    let directory = oath_execution::isolation::workspace_directory(state_dir, &workspace);
+    let Ok(root) = oath_execution::WorkspaceRoot::open(&directory) else {
+        return Ok(FilesFound::Otherwise);
+    };
+    let mut after = true;
+    let mut before = true;
+    for file in &found.files {
+        let Ok(path) = root.resolve(&file.path) else {
+            return Ok(FilesFound::Otherwise);
+        };
+        let now = match std::fs::read(&path) {
+            Ok(bytes) => Some(oath_execution::capability::content_hash(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Ok(FilesFound::Otherwise),
+        };
+        after &= now == file.after;
+        before &= now == file.before;
+    }
+    Ok(match (after, before) {
+        (true, _) => FilesFound::AsAfter,
+        (false, true) => FilesFound::AsBefore,
+        (false, false) => FilesFound::Otherwise,
+    })
 }
 
 /// What the ledger says of an operation beyond its row: the turn, session

@@ -14,8 +14,8 @@
 //! are separate types: resolving later changes how bytes are addressed without
 //! invalidating a single stored reference.
 
-mod catalog;
-mod local_cas;
+pub(crate) mod catalog;
+pub(crate) mod local_cas;
 
 pub use catalog::{ArtifactCatalog, GcCandidate, SqliteArtifactCatalog};
 pub use local_cas::{

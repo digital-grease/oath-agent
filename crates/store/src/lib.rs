@@ -3,8 +3,9 @@
 //! # Ownership
 //!
 //! This crate owns SQLite, the event ledger, current-state repositories, the
-//! artifact catalog and store, and migrations. It depends on `oath-core` and
-//! nothing else in the workspace.
+//! artifact catalog and store, and migrations, and the checks `oath doctor`
+//! makes of them ([`doctor`]). It depends on `oath-core` and nothing else in the
+//! workspace.
 //!
 //! # The shape of the thing
 //!
@@ -40,6 +41,7 @@
 
 pub mod artifact;
 pub mod db;
+pub mod doctor;
 pub mod error;
 pub mod event;
 pub mod migration;

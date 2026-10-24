@@ -224,6 +224,36 @@ impl Tree {
     /// holding `paths`. Only regular files with this module's prefix are
     /// removed, and a failure is only logged.
     pub(crate) fn remove_temporaries<'p>(&self, paths: impl Iterator<Item = &'p str>) {
+        self.each_temporary(paths, |dir, name, _| {
+            if let Err(error) = rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+                tracing::warn!(%error, "a publish's temporary file could not be removed");
+            }
+        });
+    }
+
+    /// The temporary files a crashed write left in the directories holding
+    /// `paths`, each by its path under the root, changing nothing.
+    pub(crate) fn temporaries<'p>(&self, paths: impl Iterator<Item = &'p str>) -> Vec<String> {
+        let mut found = Vec::new();
+        self.each_temporary(paths, |_, name, parent| {
+            found.push(if parent.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent}/{name}")
+            });
+        });
+        found
+    }
+
+    /// Call `each` with every regular file with this module's prefix in the
+    /// directories holding `paths`, once a directory, reached through
+    /// handles as any other path is: its directory, its name, and its
+    /// directory's path under the root.
+    fn each_temporary<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p str>,
+        mut each: impl FnMut(&OwnedFd, &str, &str),
+    ) {
         let mut seen = std::collections::BTreeSet::new();
         for path in paths {
             let parent = path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
@@ -253,10 +283,8 @@ impl Tree {
                 }
                 let regular = rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                     .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::RegularFile);
-                if regular
-                    && let Err(error) = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty())
-                {
-                    tracing::warn!(%error, "a publish's temporary file could not be removed");
+                if regular {
+                    each(&dir, &name, parent);
                 }
             }
         }

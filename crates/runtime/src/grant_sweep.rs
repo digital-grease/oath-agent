@@ -24,7 +24,7 @@ use oath_core::event::{
 use oath_core::ids::{GrantId, OperationId, SessionId, TaskId};
 use oath_core::operation::OperationStatus;
 use oath_core::session::SessionStatus;
-use oath_core::time::Clock;
+use oath_core::time::{Clock, Timestamp};
 use oath_store::repository::{
     agent as agent_repo, approval as approval_repo, grant as grant_repo,
     operation as operation_repo, process as process_repo, session as session_repo,
@@ -43,27 +43,29 @@ pub struct Swept {
     pub invalidated: u32,
 }
 
-/// Sweep every active grant once, each change caused by `cause`: a host's
-/// recovery at start, or none for a daemon's periodic sweep.
+/// A grant the sweep would change, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged {
+    /// The grant, `ACTIVE`.
+    pub grant: CapabilityGrant,
+    /// Whether it expires or is invalidated, and why.
+    pub verdict: GrantSweep,
+}
+
+/// Judge every active grant as the sweep does, at `now`, writing nothing:
+/// what the sweep would mark, which `doctor` reports.
 ///
 /// Oldest first, so a parent is judged before what was derived from it, and
-/// a grant whose parent this sweep marked is marked in the same sweep. A
-/// grant something else ended meanwhile, a revocation racing a daemon's
-/// sweep, is left to what ended it.
+/// a grant whose parent the sweep would mark is judged by the status it
+/// would be given.
 ///
 /// # Errors
 ///
 /// Returns the store's error.
-pub fn sweep(
-    db: &Database,
-    writer: &EventWriter,
-    clock: &dyn Clock,
-    cause: &DeferredCause,
-) -> RuntimeResult<Swept> {
-    let now = clock.now();
-    let mut swept = Swept::default();
-    // What this sweep has marked, so a child is judged by its parent's
-    // status after this sweep rather than before.
+pub fn judge(db: &Database, now: Timestamp) -> RuntimeResult<Vec<Judged>> {
+    let mut judged = Vec::new();
+    // What the sweep would mark, so a child is judged by its parent's
+    // status after the sweep rather than before.
     let mut marked: BTreeMap<GrantId, GrantStatus> = BTreeMap::new();
     for grant in grant_repo::list_active(&db.reader()?)? {
         let parent = match grant.parent_grant_id {
@@ -76,11 +78,41 @@ pub fn sweep(
         let Some(verdict) = sweep_grant(&grant, now, parent, bound(db, &grant)?) else {
             continue;
         };
-        let (payload, mutation, status) = match verdict {
+        marked.insert(
+            grant.id,
+            match verdict {
+                GrantSweep::Expire => GrantStatus::Expired,
+                GrantSweep::Invalidate(_) => GrantStatus::Invalid,
+            },
+        );
+        judged.push(Judged { grant, verdict });
+    }
+    Ok(judged)
+}
+
+/// Sweep every active grant once, each change caused by `cause`: a host's
+/// recovery at start, or none for a daemon's periodic sweep.
+///
+/// Each is marked as [`judge`] finds it. A grant something else ended
+/// meanwhile, a revocation racing a daemon's sweep, is left to what ended
+/// it; one derived from it is still marked, since its parent no longer
+/// stands either way.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn sweep(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    cause: &DeferredCause,
+) -> RuntimeResult<Swept> {
+    let mut swept = Swept::default();
+    for Judged { grant, verdict } in judge(db, clock.now())? {
+        let (payload, mutation) = match verdict {
             GrantSweep::Expire => (
                 DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired { grant_id: grant.id }),
                 StateMutation::ExpireCapabilityGrant { grant_id: grant.id },
-                GrantStatus::Expired,
             ),
             GrantSweep::Invalidate(reason) => (
                 DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
@@ -88,7 +120,6 @@ pub fn sweep(
                     reason: reason.to_owned(),
                 }),
                 StateMutation::InvalidateCapabilityGrant { grant_id: grant.id },
-                GrantStatus::Invalid,
             ),
         };
         let mut event = NewEvent::builder(StreamRef::capability(grant.id), clock.now(), payload);
@@ -100,10 +131,9 @@ pub fn sweep(
             Err(StoreError::InvalidTransition { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
-        marked.insert(grant.id, status);
-        match status {
-            GrantStatus::Expired => swept.expired += 1,
-            _ => swept.invalidated += 1,
+        match verdict {
+            GrantSweep::Expire => swept.expired += 1,
+            GrantSweep::Invalidate(_) => swept.invalidated += 1,
         }
     }
     Ok(swept)

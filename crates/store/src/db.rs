@@ -125,6 +125,39 @@ impl Database {
         })
     }
 
+    /// Open a database that already exists, at the schema this build
+    /// migrates to, without creating or migrating it: for a reader that
+    /// must see a store as it was left, `oath doctor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if there is no database at the path,
+    /// [`StoreError::SchemaMismatch`] if it is at another schema version, and
+    /// [`StoreError::Sqlite`] if it cannot be opened or configured.
+    pub fn open_existing(config: DatabaseConfig) -> StoreResult<Self> {
+        if !config.path.is_file() {
+            return Err(StoreError::NotFound {
+                entity: "database",
+                id: config.path.display().to_string(),
+            });
+        }
+        let connection = Connection::open_with_flags(
+            &config.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure(&connection, &config, true)?;
+        let found = migration::current_version(&connection)?;
+        let expected = migration::target_version();
+        if found != expected {
+            return Err(StoreError::SchemaMismatch { found, expected });
+        }
+        Ok(Self {
+            path: config.path.clone(),
+            config,
+            writer: Mutex::new(connection),
+        })
+    }
+
     /// The database file's path.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -299,6 +332,38 @@ mod tests {
         let second = Database::open(DatabaseConfig::new(&path)).unwrap();
         assert_eq!(second.schema_version().unwrap(), version);
         second.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn opening_an_existing_database_creates_and_migrates_nothing() {
+        // `doctor` sees a store as it was left.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        assert!(matches!(
+            Database::open_existing(DatabaseConfig::new(&path)),
+            Err(StoreError::NotFound { .. })
+        ));
+        assert!(!path.exists(), "nothing is created");
+
+        drop(Database::open(DatabaseConfig::new(&path)).unwrap());
+        let existing = Database::open_existing(DatabaseConfig::new(&path)).unwrap();
+        assert_eq!(
+            existing.schema_version().unwrap(),
+            migration::target_version()
+        );
+        existing
+            .writer()
+            .execute(
+                "DELETE FROM schema_migrations WHERE version = ?1",
+                [migration::target_version()],
+            )
+            .unwrap();
+        drop(existing);
+        assert!(matches!(
+            Database::open_existing(DatabaseConfig::new(&path)),
+            Err(StoreError::SchemaMismatch { found, expected })
+                if found == expected - 1
+        ));
     }
 
     #[test]

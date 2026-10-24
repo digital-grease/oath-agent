@@ -58,6 +58,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod descriptors;
+mod doctor;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -201,6 +202,16 @@ enum Command {
     /// Probe the deployments `models.toml` declares.
     #[command(subcommand)]
     Model(ModelCommand),
+
+    /// Check the state a stopped host left, and say what is wrong.
+    ///
+    /// Takes the data directory's lock, so it is refused while a daemon or
+    /// another command works there, and runs no recovery: it sees the store
+    /// exactly as its last host left it. Exits 0 when it finds no defect, 1
+    /// when it finds one, and 2 when it could not look. An operation whose
+    /// outcome is unknown, one a waiting turn holds, and a leftover
+    /// temporary are listed for information and fail nothing.
+    Doctor(doctor::DoctorArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1037,6 +1048,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     oath_telemetry::init_tracing(&cli.log);
 
+    // Its own exit codes: 1 is a defect found, not a failure to look.
+    if let Command::Doctor(args) = &cli.command {
+        return ExitCode::from(doctor::run(&cli, args));
+    }
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -2143,6 +2158,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        // `main` runs it, for its own exit codes; reached only if it did not.
+        Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
+
         Command::Store(StoreCommand::Info) => {
             let db = open_database(cli)?;
             println!("database {}", db.path().display());
@@ -2535,6 +2553,14 @@ fn open_database(cli: &Cli) -> Result<Database, CliError> {
 static HOST_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, CliError> {
+    Ok(build_host(cli, run)?.0)
+}
+
+/// [`build_runtime`], with what the host's recovery at start did.
+fn build_host(
+    cli: &Cli,
+    run: &RunArgs,
+) -> Result<(InProcessSessionRuntime, oath_runtime::recovery::Recovered), CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
     if HOST_LOCK.get().is_none() {
         let lock = oath_daemon::hold_host_lock(&data_dir).map_err(CliError::Daemon)?;
@@ -2585,13 +2611,13 @@ fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, Cl
         .map_err(CliError::Runtime)?;
     let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
         .map_err(CliError::Runtime)?;
-    recovery.finish(&runtime).map_err(CliError::Runtime)?;
+    let recovered = recovery.finish(&runtime).map_err(CliError::Runtime)?;
     // The person running the command is who can fix a misspelled key; the log
     // alone would hide it from them.
     for warning in runtime.policy_warnings() {
         eprintln!("oath: warning: {warning}");
     }
-    Ok(runtime)
+    Ok((runtime, recovered))
 }
 
 /// Run a turn, then end what the in-process host holds, recording each end,
@@ -3647,6 +3673,12 @@ enum CliError {
          the operator's to declare, not this program's to assume"
     )]
     LimitsRequired,
+
+    #[error(
+        "the store is at schema version {found} and this build's is {expected}; a host's start \
+         migrates it, as `oath doctor --repair` does"
+    )]
+    DoctorSchemaBehind { found: i64, expected: i64 },
 
     #[error("unknown reasoning level {0:?}; use off, low, medium or high")]
     UnknownReasoning(String),

@@ -264,7 +264,7 @@ impl LocalCasArtifactStore {
     ///
     /// Returns [`crate::StoreError::Io`] if the temporary directory cannot be read.
     pub fn clean_temporaries(&self) -> StoreResult<usize> {
-        let tmp = self.root.join("tmp");
+        let tmp = temporaries_dir(&self.root);
         let entries = std::fs::read_dir(&tmp).map_err(|e| StoreError::io(tmp.display(), e))?;
         let mut removed = 0;
         for entry in entries {
@@ -279,7 +279,7 @@ impl LocalCasArtifactStore {
     }
 
     fn blob_path(&self, storage_key: &str) -> PathBuf {
-        self.root.join("blobs").join(storage_key)
+        blob_path(&self.root, storage_key)
     }
 
     fn load_metadata(&self, artifact_id: ArtifactId) -> StoreResult<Artifact> {
@@ -333,6 +333,17 @@ impl LocalCasArtifactStore {
         let bytes = self.read_content(&artifact)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// Where the store rooted at `root` keeps the blob `storage_key` names.
+pub(crate) fn blob_path(root: &Path, storage_key: &str) -> PathBuf {
+    root.join("blobs").join(storage_key)
+}
+
+/// The directory a store rooted at `root` writes its temporaries in, which
+/// recovery empties.
+pub(crate) fn temporaries_dir(root: &Path) -> PathBuf {
+    root.join("tmp")
 }
 
 /// The zstd level used for compressible artifacts.
