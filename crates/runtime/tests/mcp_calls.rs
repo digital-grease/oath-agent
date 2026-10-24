@@ -528,8 +528,9 @@ async fn a_tool_is_called_only_selected_and_with_arguments_its_schema_accepts() 
             "operation.completed"
         ]
     );
-    // Selecting a tool is recorded in this host's store, and is marked as
-    // every effect is that is not a read.
+    // Selecting a tool is recorded in this host's store with its outcome,
+    // so it is safe to do again and, as a read, is not marked: one its host
+    // stopped is settled `CANCELLED` either way.
     let used = lab
         .events(session_id)
         .iter()
@@ -545,7 +546,7 @@ async fn a_tool_is_called_only_selected_and_with_arguments_its_schema_accepts() 
             .unwrap()
             .unwrap()
             .dispatched_at
-            .is_some()
+            .is_none()
     );
 }
 

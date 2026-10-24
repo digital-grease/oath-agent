@@ -924,7 +924,10 @@ pub enum FinishReason {
     Cancelled,
     /// The provider failed.
     Error,
-    /// The provider reported a reason this build does not recognise.
+    /// The provider reported a reason this build does not recognise, or no
+    /// reason was received: a call its host stopped before an answer
+    /// arrived, ended `UNKNOWN` by recovery, whose row's status is
+    /// `UNKNOWN` and its finish reason absent.
     ///
     /// Required so a newly introduced provider value cannot make historical
     /// rows impossible to deserialize.

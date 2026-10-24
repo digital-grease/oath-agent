@@ -2188,8 +2188,12 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "history.event"
         | "integrations.search_tools" => RecoveryStrategy::SafeRetry,
         // Taking up a skill records its activation once: done again, it
-        // finds the activation and records nothing.
-        "skills.activate" => RecoveryStrategy::SafeRetry,
+        // finds the activation and records nothing. Selecting an integration's
+        // tool records the selection with the call's outcome, in one commit, so
+        // one found unsettled never took effect, and selecting it again only
+        // refreshes it. The call of the selected tool is an MCP tool's, which
+        // its classification decides.
+        "skills.activate" | "integrations.use" => RecoveryStrategy::SafeRetry,
         // Ending a child is settled by reading the agent registry: a child
         // with a result has ended, and cancelling it again changes nothing.
         // Admitting one, sending a message, and a memory's proposal or a
@@ -2460,6 +2464,26 @@ mod tests {
         );
         assert_eq!(recovery_for("process.read"), RecoveryStrategy::SafeRetry);
         assert_eq!(recovery_for("artifact.read"), RecoveryStrategy::SafeRetry);
+    }
+
+    // A selection commits with its outcome, so an unsettled one never happened,
+    // and a person is not asked about it.
+    #[test]
+    fn selecting_an_integrations_tool_is_settled_cancelled_never_unknown() {
+        assert_eq!(
+            recovery_for("integrations.use"),
+            RecoveryStrategy::SafeRetry
+        );
+        assert_eq!(
+            oath_core::operation::settle_at_start(
+                OperationStatus::Started,
+                true,
+                recovery_for("integrations.use"),
+                false,
+                oath_core::operation::Evidence::Nothing,
+            ),
+            oath_core::operation::Settlement::Cancelled
+        );
     }
 
     // Item 16: what this host's own store records is reconciled from it, so a
