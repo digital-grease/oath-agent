@@ -321,7 +321,7 @@ impl HostRecovery {
             if operation.status == OperationStatus::Unknown {
                 continue;
             }
-            let found = Found::read(&self.db, &events, &operation)?;
+            let found = Found::read(&self.db, &events, self.artifacts.as_ref(), &operation)?;
             let held = match found.turn {
                 Some(turn) => session_repo::get_turn(&self.db.reader()?, turn)?
                     .is_some_and(|turn| turn.status == TurnStatus::Waiting),
@@ -353,7 +353,16 @@ impl HostRecovery {
                 &operation,
                 &found,
                 settlement,
-                why(&operation, settlement, evidence),
+                why(
+                    &operation,
+                    found
+                        .arguments
+                        .as_ref()
+                        .and_then(crate::interruption::target_of)
+                        .as_deref(),
+                    settlement,
+                    evidence,
+                ),
             )?;
             match settlement {
                 Settlement::Completed => self.counts.operations_completed += 1,
@@ -663,6 +672,7 @@ impl Found {
     fn read(
         db: &Database,
         events: &SqliteEventStore,
+        artifacts: &dyn ArtifactStore,
         operation: &Operation,
     ) -> RuntimeResult<Self> {
         let mut found = Self::default();
@@ -677,11 +687,14 @@ impl Found {
             found.workspace = found.workspace.or(event.workspace_id);
             match &event.payload {
                 DomainEvent::ToolCallRequested(requested) => {
+                    // An argument too large to be inline is read from its
+                    // artifact; one that cannot be read names no target.
                     found.arguments = match &requested.arguments {
                         ContentRef::Inline { text, .. } => serde_json::from_str(text).ok(),
-                        // Only `agents.cancel`'s arguments are read, and
-                        // they are always small enough to be inline.
-                        ContentRef::Artifact { .. } => None,
+                        ContentRef::Artifact { artifact_id, .. } => artifacts
+                            .get(*artifact_id)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
                     };
                 }
                 DomainEvent::OperationAuthorized(_) => {
@@ -716,9 +729,16 @@ fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Why recovery settled an operation as it did, in the words the resumed
-/// turn's model and a person read.
-fn why(operation: &Operation, settlement: Settlement, evidence: Evidence) -> String {
-    let tool = &operation.kind;
+/// turn's model and a person read: the call named by its tool and its target,
+/// and an uncertain one words, that the host could not confirm the result and
+/// so did not retry it.
+fn why(
+    operation: &Operation,
+    target: Option<&str>,
+    settlement: Settlement,
+    evidence: Evidence,
+) -> String {
+    let tool = &crate::interruption::described(&operation.kind, target);
     match (settlement, operation.status, evidence) {
         (Settlement::Cancelled, OperationStatus::Requested | OperationStatus::Authorized, _) => {
             format!("{tool} never ran: its host stopped before it started")
@@ -754,12 +774,12 @@ fn why(operation: &Operation, settlement: Settlement, evidence: Evidence) -> Str
             format!("{tool} did not take effect: its host undid the publish when it started again")
         }
         (Settlement::Unknown, _, Evidence::ProcessRecorded(_)) => format!(
-            "{tool}: its host stopped while its process may have been running; whether it took \
-             effect cannot be told, and it was not retried"
+            "{tool} may have started its process before its host stopped. The host could not \
+             confirm the result, so it did not retry it."
         ),
         _ => format!(
-            "{tool}: its host stopped after sending it; whether it took effect cannot be told, \
-             and it was not retried"
+            "{tool} may have taken effect before its host stopped. The host could not confirm \
+             the result, so it did not retry it."
         ),
     }
 }

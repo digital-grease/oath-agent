@@ -286,6 +286,10 @@ struct TurnProgress {
     /// checkpoint covering all before a quarter-length tail, kept for the rest
     /// of the turn, since what did not fit once would not fit again.
     compacted: bool,
+    /// The host's notice, for a turn that continues a task its host's death
+    /// interrupted: what stopped and what each call came. In every compilation
+    /// of the turn.
+    notice: Option<FragmentSource>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -456,8 +460,10 @@ impl TurnRunner<'_> {
             recalled: Vec::new(),
             recall_query: None,
             compacted: false,
+            notice: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
+        progress.notice = self.interruption_notice(&progress.task)?;
 
         // "The runtime should prefer deterministic updates where semantics are
         // obvious." A turn beginning work on a task is that case, and leaving the
@@ -1150,6 +1156,7 @@ impl TurnRunner<'_> {
             recalled: Vec::new(),
             recall_query: None,
             compacted: false,
+            notice: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for result in &history.observations {
@@ -1385,6 +1392,9 @@ impl TurnRunner<'_> {
             observations.extend(offered.iter().cloned());
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
+            }
+            if let Some(notice) = &progress.notice {
+                observations.insert(0, notice.clone());
             }
             observations.extend(self.recall_for(handle, progress, instruction));
             observations.extend(
@@ -3894,6 +3904,17 @@ impl TurnRunner<'_> {
                 result.fragments(standing, stale.as_ref())
             })
             .collect()
+    }
+
+    /// The notice a turn begins with when its task's turns before it ended
+    /// `INTERRUPTED`, whether the turn continues them by itself or a person
+    /// prompted it first.
+    fn interruption_notice(&self, task: &Task) -> RuntimeResult<Option<FragmentSource>> {
+        let events = self
+            .events
+            .read(&EventQuery::for_session(task.session_id))?;
+        let run = crate::interruption::interrupted_run(&events, task.id);
+        crate::interruption::notice(self.writer.database(), &events, task.id, &run)
     }
 
     fn build_situation<'s>(

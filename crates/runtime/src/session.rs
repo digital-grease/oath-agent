@@ -51,6 +51,8 @@ use oath_store::artifact::ArtifactStore;
 use oath_store::repository::{agent as agent_repo, session as session_repo, task as task_repo};
 use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMutation};
 
+use crate::interruption::Interruption;
+
 use crate::config::RuntimeConfig;
 
 /// The label shown for the principal a host acts for.
@@ -396,6 +398,18 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`RuntimeError::Store`] if the store fails.
     fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>>;
+
+    /// The sessions whose task a host's death interrupted and which a daemon
+    /// continues by itself when it starts: every one, whichever host's
+    /// recovery interrupted it, below three interruptions in a row.
+    /// [`SessionRuntime::resume`] continues one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store fails.
+    fn continuable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {
+        Ok(Vec::new())
+    }
 }
 
 /// What became of a person's publish.
@@ -569,17 +583,42 @@ impl InProcessSessionRuntime {
             )?;
         }
 
+        self.run_root_turn(
+            &identity,
+            task,
+            state,
+            instruction,
+            trigger.id,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Run the root's turn of `identity`'s session over `task`, triggered by
+    /// `trigger`: a person's message, or the recovery that interrupted the
+    /// task's last turn. Then its children, if it stopped to join them, and the
+    /// curation after it.
+    async fn run_root_turn(
+        &self,
+        identity: &SessionIdentity,
+        task: Task,
+        state: TaskState,
+        instruction: &str,
+        trigger: oath_core::ids::EventId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        let session_id = identity.session_id;
         let handle = SessionHandle {
             session_id,
             principal_id: identity.principal_id,
             agent_id: identity.agent_id,
             root_agent_id: identity.agent_id,
             workspace_id: identity.workspace_id,
-            trigger_event: trigger.id,
+            trigger_event: trigger,
         };
 
         let estimator = self.estimator();
-        let catalog = self.catalog_for(&identity)?;
+        let catalog = self.catalog_for(identity)?;
         let approvals = self.approval_desk();
         // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
@@ -603,7 +642,7 @@ impl InProcessSessionRuntime {
             pause: None,
         };
         let outcome = runner
-            .run(&handle, task, state, instruction, trigger.id)
+            .run(&handle, task, state, instruction, trigger)
             .await?;
         // A turn that stopped to join its children: run them, then resume it.
         // What the person sees is the root's last word.
@@ -617,6 +656,94 @@ impl InProcessSessionRuntime {
         };
         self.curate_after_turn(session_id, &after).await;
         Ok(outcome)
+    }
+
+    /// The interruption a session's task waits to be continued from, if its
+    /// latest turn was ended `INTERRUPTED` by a host's recovery and nothing
+    /// since has moved it: the session active, its task not ended, and no turn
+    /// of it running or waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn interruption(&self, session_id: SessionId) -> RuntimeResult<Option<Interruption>> {
+        let reader = self.db.reader()?;
+        let Some(session) = session_repo::get(&reader, session_id)? else {
+            return Ok(None);
+        };
+        if session.status != oath_core::session::SessionStatus::Active {
+            return Ok(None);
+        }
+        let Some(task_id) = session.current_task_id else {
+            return Ok(None);
+        };
+        if task_repo::get_state(&reader, task_id)?.is_none_or(|state| state.status.is_terminal()) {
+            return Ok(None);
+        }
+        if session_repo::list_turns(&reader, session_id)?
+            .iter()
+            .any(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting))
+        {
+            return Ok(None);
+        }
+        drop(reader);
+        use oath_store::EventStore as _;
+        let events = self
+            .events
+            .read(&oath_store::EventQuery::for_session(session_id))?;
+        let run = crate::interruption::interrupted_run(&events, task_id);
+        let Some(last) = run.last() else {
+            return Ok(None);
+        };
+        // What the interrupted turns were answering: the person's latest
+        // message, or the task's objective if none was ever sent.
+        let instruction = match events.iter().rev().find_map(|event| match &event.payload {
+            DomainEvent::UserMessageReceived(message) => Some(&message.content),
+            _ => None,
+        }) {
+            Some(content) => self.content_text(content)?,
+            None => {
+                task_repo::get(&self.db.reader()?, task_id)?
+                    .ok_or(RuntimeError::TaskNotFound(task_id))?
+                    .objective
+            }
+        };
+        Ok(Some(Interruption {
+            in_a_row: u32::try_from(run.len()).unwrap_or(u32::MAX),
+            trigger: crate::interruption::trigger(&self.events, last)?,
+            instruction,
+        }))
+    }
+
+    /// Continue a task its host's death interrupted, in a new turn of the
+    /// root's triggered by the recovery that interrupted it, told what
+    /// stopped.
+    async fn continue_interrupted(
+        &self,
+        session_id: SessionId,
+        interruption: Interruption,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<TurnOutcome> {
+        let identity = self.identity(session_id)?;
+        let reader = self.db.reader()?;
+        let session = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let task_id = session
+            .current_task_id
+            .ok_or(RuntimeError::NoCurrentTask(session_id))?;
+        let task = task_repo::get(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
+        let state =
+            task_repo::get_state(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
+        drop(reader);
+        self.run_root_turn(
+            &identity,
+            task,
+            state,
+            &interruption.instruction,
+            interruption.trigger,
+            cancellation,
+        )
+        .await
     }
 
     /// The catalogue an agent's tools run in, rooted at `root`: the session's
@@ -2806,7 +2933,16 @@ impl SessionRuntime for InProcessSessionRuntime {
         let after = cancellation.clone();
         // Every agent's waiting turn whose wait is over moves, children
         // before the parent that waits on them.
-        let (outcome, refusal) = self.advance(session_id, cancellation).await?;
+        let (outcome, refusal) = self.advance(session_id, cancellation.clone()).await?;
+        if outcome.is_none()
+            && let Some(interruption) = self.interruption(session_id)?
+        {
+            // A task its host's death interrupted continues in a new turn,
+            // at a person's asking however often it was interrupted.
+            return self
+                .continue_interrupted(session_id, interruption, cancellation)
+                .await;
+        }
         self.curate_after_turn(session_id, &after).await;
         match outcome {
             Some(outcome) => Ok(outcome),
@@ -2945,6 +3081,28 @@ impl SessionRuntime for InProcessSessionRuntime {
         })?;
         let result = host.end_child(agent_id, crate::agents::ChildEnd::Cancelled, None)?;
         Ok(AgentCancellation::Cancelled(result.status))
+    }
+
+    fn continuable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {
+        let reader = self.db.reader()?;
+        let mut sessions: Vec<SessionId> =
+            session_repo::list_turns_with_status(&reader, TurnStatus::Failed)?
+                .into_iter()
+                .map(|turn| turn.session_id)
+                .collect();
+        drop(reader);
+        sessions.sort();
+        sessions.dedup();
+        let mut out = Vec::new();
+        for session_id in sessions {
+            if self
+                .interruption(session_id)?
+                .is_some_and(|interruption| interruption.continues_by_itself())
+            {
+                out.push(session_id);
+            }
+        }
+        Ok(out)
     }
 
     fn resumable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {

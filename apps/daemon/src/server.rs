@@ -1410,14 +1410,30 @@ impl Daemon {
     ///
     /// In the background, each through its session's worker. A failure is
     /// logged and the turn left waiting: `session.resume` can try again.
+    ///
+    /// And every task a host's death interrupted, whichever host's recovery
+    /// interrupted it, below three interruptions in a row, continues in a
+    /// new turn.
     fn resume_what_waited(self: &Arc<Self>) {
-        let sessions = match self.runtime.resumable_sessions() {
+        let mut sessions = match self.runtime.resumable_sessions() {
             Ok(sessions) => sessions,
             Err(error) => {
                 tracing::warn!(%error, "could not find waiting turns to resume");
-                return;
+                Vec::new()
             }
         };
+        match self.runtime.continuable_sessions() {
+            Ok(interrupted) => {
+                if !interrupted.is_empty() {
+                    tracing::info!(
+                        count = interrupted.len(),
+                        "continuing tasks a previous host's stop interrupted"
+                    );
+                }
+                sessions.extend(interrupted);
+            }
+            Err(error) => tracing::warn!(%error, "could not find interrupted tasks to continue"),
+        }
         for session_id in sessions {
             self.resume_in_background(session_id);
         }

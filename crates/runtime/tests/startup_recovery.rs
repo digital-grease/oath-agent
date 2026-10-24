@@ -570,8 +570,19 @@ fn a_turn_its_host_stopped_is_interrupted_and_each_call_is_settled_by_how_far_it
     let unknown = lab.settled_by(sent);
     match &unknown.payload {
         DomainEvent::OperationUnknown(unknown) => {
-            assert!(unknown.reason.contains("not retried"), "{}", unknown.reason);
-            assert!(unknown.reason.contains("exec"), "{}", unknown.reason);
+            // Words, naming the call by its tool and target.
+            assert!(
+                unknown
+                    .reason
+                    .contains("could not confirm the result, so it did not retry it"),
+                "{}",
+                unknown.reason
+            );
+            assert!(
+                unknown.reason.contains("exec (touch sent)"),
+                "{}",
+                unknown.reason
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1199,4 +1210,209 @@ fn a_sessions_grant_is_invalid_once_its_session_has_closed() {
     );
     lab.start(HostKind::Embedded);
     assert_eq!(lab.grant_status(outlived), GrantStatus::Invalid);
+}
+
+impl Lab {
+    /// A session whose person has spoken `turns` times, each answered.
+    fn talked(
+        &self,
+        turns: usize,
+        then: &[serde_json::Value],
+    ) -> (InProcessSessionRuntime, Session) {
+        let mut script: Vec<serde_json::Value> =
+            (0..turns).map(|i| text(&format!("answer {i}"))).collect();
+        script.extend(then.iter().cloned());
+        let runtime = self.scripted(&script);
+        let session_id = block_on(runtime.create_session("look after the answer")).unwrap();
+        for i in 0..turns {
+            block_on(runtime.prompt(
+                session_id,
+                &format!("request {i}: check item {i} of the answer"),
+                Cancellation::new(),
+            ))
+            .unwrap();
+        }
+        let row = session::get(&self.db.reader().unwrap(), session_id)
+            .unwrap()
+            .unwrap();
+        let events = self.events(&EventQuery::for_session(session_id));
+        let session = Session {
+            id: session_id,
+            principal: row.principal_id,
+            agent: row.root_agent_id.unwrap(),
+            task: row.current_task_id.unwrap(),
+            workspace: events.iter().find_map(|e| e.workspace_id).unwrap(),
+            last: events.last().unwrap().id,
+        };
+        (runtime, session)
+    }
+
+    /// A root turn its host was running when it stopped, with an exec sent
+    /// and a read never started, then a host started over it.
+    fn interrupt(&self, session: &Session) -> TurnId {
+        let turn = self.running_turn(session);
+        self.call(
+            session,
+            turn,
+            "exec",
+            serde_json::json!({ "program": "touch", "args": ["sent"] }),
+            RecoveryStrategy::NonIdempotentAmbiguous,
+            Reached::Dispatched(Vec::new()),
+        );
+        self.call(
+            session,
+            turn,
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+            RecoveryStrategy::SafeRetry,
+            Reached::Requested,
+        );
+        self.start(HostKind::Embedded);
+        turn
+    }
+}
+
+// Critical-context test: a task its host's death interrupted continues in a new
+// turn, triggered by the recovery that interrupted it and told, by a notice the
+// host writes at P2, what stopped and what each call came to; the notice is in
+// every compilation of that turn and survives its compaction.
+#[test]
+fn an_interrupted_task_continues_in_a_new_turn_told_what_stopped_through_compaction() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(16, &[]);
+    let interrupted = lab.interrupt(&session);
+
+    let runtime = lab.scripted(&[text("continued, and checked the sent file")]);
+    assert_eq!(
+        runtime.continuable_sessions().unwrap(),
+        vec![session.id],
+        "an embedded command leaves it, and a daemon would continue it"
+    );
+    let outcome = block_on(runtime.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_ne!(outcome.turn_id, interrupted);
+
+    let completed = lab
+        .events(&EventQuery::for_stream(StreamRef::system()))
+        .into_iter()
+        .rfind(|e| e.event_type.as_str() == "recovery.completed")
+        .unwrap();
+    assert_eq!(
+        lab.turn(outcome.turn_id).trigger_event_id,
+        completed.id,
+        "triggered by the recovery that interrupted the task"
+    );
+
+    let manifests =
+        inference::list_manifests_for_turn(&lab.db.reader().unwrap(), outcome.turn_id).unwrap();
+    assert!(!manifests.is_empty());
+    let source = format!("task:{}/interruption", session.task);
+    for manifest in &manifests {
+        let notice = manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.source_ref == source)
+            .expect("the notice is in every compilation of the turn");
+        assert_eq!(
+            notice.priority,
+            Some(oath_core::context::ContextPriority::Anchors)
+        );
+        assert!(
+            notice.priority.unwrap().is_mandatory(),
+            "no budget drops it"
+        );
+    }
+    assert!(
+        manifests.iter().any(|m| m
+            .selected_fragments
+            .iter()
+            .any(|f| f.kind == oath_core::context::FragmentKind::Checkpoint)),
+        "the turn's context was compacted, and the notice survived it"
+    );
+
+    // What the notice says, built from the records.
+    let events = lab.events(&EventQuery::for_session(session.id));
+    let run = oath_runtime::interruption::interrupted_run(&events, session.task);
+    assert!(
+        run.is_empty(),
+        "the continuing turn ended, so the run is over"
+    );
+    let before: Vec<_> = events
+        .iter()
+        .take_while(|e| e.turn_id != Some(outcome.turn_id))
+        .cloned()
+        .collect();
+    let run = oath_runtime::interruption::interrupted_run(&before, session.task);
+    let notice = oath_runtime::interruption::notice(&lab.db, &before, session.task, &run)
+        .unwrap()
+        .unwrap();
+    let words = &notice.renderings[0].text;
+    assert!(
+        words.contains("Your previous turn on this task was interrupted"),
+        "{words}"
+    );
+    assert!(words.contains("exec (touch sent): UNKNOWN"), "{words}");
+    assert!(
+        words.contains("could not confirm the result, so it did not retry it"),
+        "{words}"
+    );
+    assert!(
+        words.contains("inspect.file (src/lib.rs): CANCELLED"),
+        "{words}"
+    );
+
+    // Once continued, it is not continued again.
+    assert!(runtime.continuable_sessions().unwrap().is_empty());
+}
+
+// A task whose turns have been interrupted three times in a row is not
+// continued by a daemon again, so a turn that kills its host cannot make every
+// start kill it again; a person's `session resume` continues it.
+#[test]
+fn a_task_interrupted_three_times_in_a_row_waits_for_a_person() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    for in_a_row in 1..=3 {
+        lab.interrupt(&session);
+        let runtime = lab.runtime();
+        let interruption = runtime.interruption(session.id).unwrap().unwrap();
+        assert_eq!(interruption.in_a_row, in_a_row);
+        assert_eq!(
+            runtime.continuable_sessions().unwrap().is_empty(),
+            in_a_row >= oath_runtime::interruption::AUTOMATIC_LIMIT,
+            "after {in_a_row}"
+        );
+    }
+    let runtime = lab.scripted(&[text("continued at the person's asking")]);
+    let outcome = block_on(runtime.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("continued at the person's asking")
+    );
+    assert!(runtime.interruption(session.id).unwrap().is_none());
+}
+
+// A person who speaks before the task is continued starts a turn that is told
+// too, since nothing else would tell it.
+#[test]
+fn a_turn_a_person_starts_after_an_interruption_is_told_what_stopped() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    lab.interrupt(&session);
+    let runtime = lab.scripted(&[text("noted")]);
+    let outcome =
+        block_on(runtime.prompt(session.id, "where were we?", Cancellation::new())).unwrap();
+    let source = format!("task:{}/interruption", session.task);
+    let manifests =
+        inference::list_manifests_for_turn(&lab.db.reader().unwrap(), outcome.turn_id).unwrap();
+    assert!(
+        manifests[0]
+            .selected_fragments
+            .iter()
+            .any(|f| f.source_ref == source)
+    );
+    assert!(
+        runtime.interruption(session.id).unwrap().is_none(),
+        "and once that turn ends, nothing is left to continue"
+    );
 }

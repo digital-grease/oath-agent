@@ -121,6 +121,7 @@ pub mod grants;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
+pub mod interruption;
 pub mod kernels;
 pub mod leases;
 pub mod memory;
