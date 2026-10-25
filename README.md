@@ -36,7 +36,12 @@ bounded catalog and selecting only what it needs, each server and executable
 skill in a sandbox of its own with no more authority than its caller's. It
 routes each call among the models and deployments a person has configured,
 local or in the cloud, under policy that can keep it on this host's network,
-and falls back when a route fails without losing the session.
+and falls back when a route fails without losing the session. A host killed at
+any point starts again from what it recorded: it settles everything its
+predecessor left by what the store, the files and the journals show, never
+sending an effect twice, says plainly when an outcome cannot be known, and
+continues the interrupted task without asking a person again what they had
+already answered.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -150,6 +155,26 @@ What works today:
   than its implementer's. A person pins a session to a model or a provider with
   `oath session pin`, and `oath model probe` runs the provider contract suite
   against a deployment and records what it found;
+- recovery hardening: every effect is marked dispatched in a commit of its
+  own just before it leaves the host, and a store durable at every commit.
+  At every start, before it serves, a host ends a turn it finds running
+  `INTERRUPTED` and settles each operation that turn left by how far it got:
+  never marked, `CANCELLED`; marked, by what its strategy can read, a patch's
+  files, a publish's journal, a record in the store, a process's record, and
+  otherwise `UNKNOWN`, never retried. A person sees each `UNKNOWN` named by
+  its tool and target and alone settles it, with `oath operation list` and
+  `resolve`. The interrupted task continues in a new turn, by a daemon on its
+  own below three interruptions in a row or at a person's `session resume`,
+  its model told what stopped and what each call came to. Stored grants are
+  swept at start and while a daemon serves, a clean ending ends its own, and
+  an answer given once is held for its call, spent when that call is sent and
+  kept for the continuing turn when a host's death stopped the call first. A
+  parent restarts a lost child with `agents.restart`, as a new task that
+  continues the lost one. `oath doctor` looks at a store as its last host left
+  it, without recovering or migrating, reports each defect and what recovery
+  would do, and with `--repair` runs that recovery and rebuilds memory's
+  index. The fault injection matrix kills the real binary at named points,
+  compiled in only for tests, and checks every row's declared outcome;
 - working memory: each agent keeps tentative, private notes with
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
@@ -177,14 +202,18 @@ What works today:
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
-  `context`, `agent`, `changeset`, `model`, `python` and `extension`
-  subcommands,
+  `context`, `agent`, `changeset`, `model`, `operation`, `doctor`, `python`
+  and `extension` subcommands,
   running each session either in process or through the daemon.
 
 What deliberately does not exist yet: project instructions, and skills and MCP
 tools for child agents; MCP resources, prompts and OAuth; credential pools and
 quotas, providers beyond the three, streaming on the wire, a local inference
-server the harness manages, and learned routing..
+server the harness manages, and learned routing; workers in processes of
+their own with heartbeats, processes that outlive their host, a tool a person
+declares safe to query or retry, resuming from a runtime checkpoint, pausing
+and archiving a session, and a file system shim for store faults; and runtime
+plugins, ACP and A2A, which are..
 
 ## Building
 
@@ -208,10 +237,21 @@ $ cargo test --workspace
 $ cargo run -p oath-cli -- version
 ```
 
+The fault injection matrix needs the named failpoints compiled in, which only
+a test build asks for, so `cargo test --workspace` skips it:
+
+```console
+$ cargo test -p oath-cli --features fault-injection --test fault_matrix
+```
+
 `just check` runs everything CI runs.
 
 ## Milestone records
 
+- Recovery hardening: the dispatch mark, recovery at start, `UNKNOWN` in front
+  of a person, the grant sweep and answers held for their calls, continuing an
+  interrupted task, a lost child's restart, `oath doctor`, the fault injection
+  matrix, and what its sweep found.
 - Multi-provider routing: the recorded catalog, the router, leases, health and
   fallback, compaction before a model switch, the second and third adapters,
   placement by connection, pins, the contract suite and `oath model probe`, and
