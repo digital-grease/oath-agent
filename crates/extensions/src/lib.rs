@@ -47,7 +47,9 @@
 //!   project's, installed as an executable skill is and enabled at its
 //!   installed digest;
 //! - [`plugin_rpc`]: the host's end of a plugin's JSON-RPC connection, its
-//!   interfaces agreed at `initialize`, and each request's deadline.
+//!   interfaces agreed at `initialize`, `export` and each request's deadline;
+//! - [`destination`]: where a telemetry exporter's output is sent, read from
+//!   the system's and the person's `plugins.toml`.
 //!
 //! Nothing here grants authority. A skill's text, a manifest's ceiling and a
 //! server's annotations are what an extension says about itself; what it may do
@@ -57,8 +59,10 @@
 
 pub mod catalog;
 pub mod credentials;
+pub mod destination;
 pub mod discovery;
 pub mod enablement;
+pub mod encoding;
 pub mod frontmatter;
 pub mod install;
 pub mod integration;

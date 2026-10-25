@@ -12,11 +12,16 @@
 //! [credentials.anthropic]
 //! deployment = "sonnet"                                # or the deployment it is for
 //! environment = "ANTHROPIC_API_KEY"
+//!
+//! [credentials.otel]
+//! plugin = "otel"                                      # or a telemetry exporter's
+//! environment = "OTEL_COLLECTOR_TOKEN"                 # destination (plugins.toml)
 //! ```
 //!
-//! A binding is for one integration or one deployment, never both, and is recorded so
-//! that neither can be handed the other's: a deployment's names
-//! [`deployment_binding_target`] as what it is for.
+//! A binding is for one integration, one deployment or one exporter's
+//! destination, never two, and never both, and is recorded so that neither can be
+//! handed the other's: a deployment's names [`deployment_binding_target`] as what it
+//! is for.
 //!
 //! A binding names where its material is read from and never holds it: a key that
 //! could carry a secret, `token`, `value`, `secret`, `password` or anything else
@@ -43,6 +48,9 @@ pub enum BindingTarget {
     Integration(String),
     /// A deployment, by its configured name in `models.toml`.
     Deployment(String),
+    /// A telemetry exporter's destination, by its plugin's name in
+    /// `plugins.toml`.
+    Plugin(String),
 }
 
 impl BindingTarget {
@@ -52,6 +60,7 @@ impl BindingTarget {
         match self {
             Self::Integration(name) => name.clone(),
             Self::Deployment(name) => deployment_binding_target(name),
+            Self::Plugin(name) => oath_core::plugin::plugin_binding_target(name),
         }
     }
 }
@@ -135,23 +144,34 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     if entry.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "integration" | "deployment" | "type" | "keyring" | "environment"
+            "integration" | "deployment" | "plugin" | "type" | "keyring" | "environment"
         )
     }) {
         return Err(refuse(
-            "a binding names `integration` or `deployment`, `type`, `keyring` and \
+            "a binding names `integration`, `deployment` or `plugin`, `type`, `keyring` and \
              `environment` only, never the material",
         ));
     }
-    let target = match (entry.get("integration"), entry.get("deployment")) {
-        (Some(integration), None) => BindingTarget::Integration(
+    let target = match (
+        entry.get("integration"),
+        entry.get("deployment"),
+        entry.get("plugin"),
+    ) {
+        (None, None, Some(plugin)) => BindingTarget::Plugin(
+            plugin
+                .as_str()
+                .filter(|p| oath_core::extension::valid_skill_name(p))
+                .ok_or_else(|| refuse("a binding names the `plugin` it is for"))?
+                .to_owned(),
+        ),
+        (Some(integration), None, None) => BindingTarget::Integration(
             integration
                 .as_str()
                 .filter(|i| crate::integration::valid_name(i))
                 .ok_or_else(|| refuse("a binding names the `integration` it is for"))?
                 .to_owned(),
         ),
-        (None, Some(deployment)) => BindingTarget::Deployment(
+        (None, Some(deployment), None) => BindingTarget::Deployment(
             deployment
                 .as_str()
                 .filter(|d| oath_core::inference::valid_catalog_name(d))
@@ -160,7 +180,7 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         ),
         _ => {
             return Err(refuse(
-                "a binding names the one `integration` or `deployment` it is for",
+                "a binding names the one `integration`, `deployment` or `plugin` it is for",
             ));
         }
     };
@@ -291,6 +311,19 @@ mod tests {
         assert_eq!(read(none).unwrap().refused.len(), 1);
         let oauth = format!("{FILE}type = \"OAUTH\"\n");
         assert_eq!(read(&oauth).unwrap().refused.len(), 1);
+    }
+
+    // An exporter's destination's binding names its plugin, is recorded in a
+    // form no integration's or deployment's takes, and names one thing it is
+    // for.
+    #[test]
+    fn a_binding_for_an_exporters_destination_is_recorded_apart() {
+        let text = "schema_version = 1\n[credentials.otel]\nplugin = \"otel\"\nenvironment = \"OTEL_TOKEN\"\n";
+        let binding = &read(text).unwrap().bindings[0];
+        assert_eq!(binding.target, BindingTarget::Plugin("otel".into()));
+        assert_eq!(binding.target.recorded(), "plugin:otel");
+        let both = "schema_version = 1\n[credentials.otel]\nplugin = \"otel\"\nintegration = \"otel\"\nenvironment = \"OTEL_TOKEN\"\n";
+        assert_eq!(read(both).unwrap().refused.len(), 1);
     }
 
     // A provider's binding names its deployment, and is recorded in a form no

@@ -212,14 +212,10 @@ fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
             if config.header.is_some() && config.credential.is_none() {
                 return Err(refuse("`header` says where a `credential` goes"));
             }
-            if let Some(header) = &config.header {
-                let token = !header.is_empty()
-                    && header
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
-                if !token || RESERVED_HEADERS.contains(&header.to_ascii_lowercase().as_str()) {
-                    return Err(refuse("`header` is a header a credential may be sent in"));
-                }
+            if let Some(header) = &config.header
+                && !credential_header(header)
+            {
+                return Err(refuse("`header` is a header a credential may be sent in"));
             }
         }
     }
@@ -235,9 +231,19 @@ fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether `header` is one a credential may be sent in: a token, and none
+/// the transport sets itself.
+pub(crate) fn credential_header(header: &str) -> bool {
+    let token = !header.is_empty()
+        && header
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
+    token && !RESERVED_HEADERS.contains(&header.to_ascii_lowercase().as_str())
+}
+
 /// `https`, or `http` to a loopback address only, with a host, and no
 /// credentials in the URL itself.
-fn check_url(url: &str) -> Result<(), Refusal> {
+pub(crate) fn check_url(url: &str) -> Result<(), Refusal> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| refuse("`url` is an absolute http(s) URL"))?;

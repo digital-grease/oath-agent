@@ -63,6 +63,7 @@ use oath_store::repository::{
 use oath_store::{Database, DeferredCause, EventWriter, StateMutation};
 
 use crate::error::RuntimeResult;
+use crate::plugin_delivery::{Deliverer, Delivery, DeliveryPacing, Tick};
 
 /// How a plugin host paces a run.
 ///
@@ -89,6 +90,8 @@ pub struct Pacing {
     /// How long it has to answer each request: the client's own
     /// provisional deadlines ([`oath_extensions::plugin_rpc`]).
     pub deadlines: Deadlines,
+    /// How its telemetry is delivered.
+    pub delivery: DeliveryPacing,
 }
 
 impl Default for Pacing {
@@ -100,6 +103,7 @@ impl Default for Pacing {
             steady_after: Duration::from_secs(60),
             exit_grace: Duration::from_secs(5),
             deadlines: Deadlines::default(),
+            delivery: DeliveryPacing::default(),
         }
     }
 }
@@ -117,6 +121,7 @@ pub struct PluginHost {
     supervisor: Arc<ProcessSupervisor>,
     data_dir: PathBuf,
     pacing: Pacing,
+    delivery: Option<Delivery>,
     runs: tokio::sync::Mutex<HashMap<ExtensionId, Running>>,
 }
 
@@ -138,6 +143,22 @@ struct Prepared {
     python_runtime: Option<PathBuf>,
 }
 
+/// What makes a running process's run `UNHEALTHY` without failing it: the
+/// plugin's own word, its destination refusing sends, or no rule letting it
+/// read the trace. Any one does; it is `RUNNING` again once none does.
+#[derive(Debug, Default)]
+struct Ailments {
+    plugin: bool,
+    destination: bool,
+    withheld: bool,
+}
+
+impl Ailments {
+    fn any(&self) -> bool {
+        self.plugin || self.destination || self.withheld
+    }
+}
+
 /// How one launched process of a run went.
 enum Outcome {
     /// A stop was asked for, and done.
@@ -150,7 +171,8 @@ enum Outcome {
 
 impl PluginHost {
     /// A host running plugins through `supervisor`, from the packages
-    /// installed under `data_dir`.
+    /// installed under `data_dir`, delivering their telemetry with
+    /// `delivery`, or none.
     #[must_use]
     pub fn new(
         db: Arc<Database>,
@@ -158,8 +180,17 @@ impl PluginHost {
         clock: Arc<dyn Clock>,
         supervisor: Arc<ProcessSupervisor>,
         data_dir: PathBuf,
+        delivery: Option<Delivery>,
     ) -> Arc<Self> {
-        Self::with_pacing(db, writer, clock, supervisor, data_dir, Pacing::default())
+        Self::with_pacing(
+            db,
+            writer,
+            clock,
+            supervisor,
+            data_dir,
+            delivery,
+            Pacing::default(),
+        )
     }
 
     /// As [`Self::new`], paced by `pacing`.
@@ -170,6 +201,7 @@ impl PluginHost {
         clock: Arc<dyn Clock>,
         supervisor: Arc<ProcessSupervisor>,
         data_dir: PathBuf,
+        delivery: Option<Delivery>,
         pacing: Pacing,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -179,6 +211,7 @@ impl PluginHost {
             supervisor,
             data_dir,
             pacing,
+            delivery,
             runs: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -517,6 +550,19 @@ impl PluginHost {
         instance.interfaces = client.agreed().to_vec();
         instance.status = PluginInstanceStatus::Running;
         self.record_health(instance, "it agreed its interfaces");
+        let mut ill = Ailments::default();
+        let mut deliverer = self
+            .delivery
+            .as_ref()
+            .map(|delivery| Deliverer::new(&prepared.extension, delivery, self.pacing.delivery))
+            .filter(Deliverer::has_destination);
+        let every = |period: Duration| {
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            timer
+        };
+        let mut health_timer = every(self.pacing.health_interval);
+        let mut delivery_timer = every(self.pacing.delivery.interval);
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -532,24 +578,17 @@ impl PluginHost {
                 ending = control.ended() => {
                     return Outcome::Failed(exited(ending));
                 }
-                () = tokio::time::sleep(self.pacing.health_interval) => {
+                _ = health_timer.tick() => {
                     match client.health().await {
                         Ok(health) => {
-                            let status = if health.healthy {
-                                PluginInstanceStatus::Running
+                            let (now, reason) = if health.healthy {
+                                (false, "it says it is well again")
                             } else {
-                                PluginInstanceStatus::Unhealthy
+                                (true, "it says it is unwell")
                             };
-                            if status != instance.status {
-                                instance.status = status;
-                                let reason = if health.healthy {
-                                    "it says it is well again".to_owned()
-                                } else {
-                                    let said = "it says it is unwell".to_owned();
-                                    instance.failure = Some(cut(&said));
-                                    said
-                                };
-                                self.record_health(instance, &reason);
+                            if now != ill.plugin {
+                                ill.plugin = now;
+                                self.reconsider(instance, &ill, reason);
                             }
                         }
                         Err(error) => {
@@ -559,7 +598,76 @@ impl PluginHost {
                         }
                     }
                 }
+                _ = delivery_timer.tick(), if deliverer.is_some() => {
+                    let (Some(delivery), Some(deliverer)) = (&self.delivery, deliverer.as_mut())
+                    else {
+                        continue;
+                    };
+                    // A plugin that says it is unwell is not asked to render;
+                    // a batch it has rendered is still sent.
+                    let tick = deliverer
+                        .tick(&self.db, &self.writer, delivery, instance.id, &client, !ill.plugin)
+                        .await;
+                    // Any answer but a withholding was given under a grant
+                    // that allows it.
+                    if !matches!(tick, Tick::Withheld) && ill.withheld {
+                        ill.withheld = false;
+                        self.reconsider(instance, &ill, "a rule lets it read its trace again");
+                    }
+                    match tick {
+                        Tick::Idle => {}
+                        Tick::Delivered => {
+                            if ill.destination {
+                                ill.destination = false;
+                                self.reconsider(
+                                    instance,
+                                    &ill,
+                                    "its destination accepts its sends again",
+                                );
+                            }
+                        }
+                        Tick::Withheld => {
+                            if !ill.withheld {
+                                ill.withheld = true;
+                                self.reconsider(instance, &ill, "no rule lets it read its trace now");
+                            }
+                        }
+                        Tick::SendFailed { failures, error } => {
+                            if failures >= self.pacing.delivery.failures_before_unhealthy
+                                && !ill.destination
+                            {
+                                ill.destination = true;
+                                let reason = format!(
+                                    "its destination did not accept {failures} sends in a row: {error}"
+                                );
+                                self.reconsider(instance, &ill, &reason);
+                            }
+                        }
+                        Tick::PluginFailed(error) => {
+                            drop(client);
+                            end_process(&control, self.after(&error)).await;
+                            return Outcome::Failed(failure_of(&error, control.ending()));
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// Record `instance`'s status once what ails it changes it, with
+    /// `reason`.
+    fn reconsider(&self, instance: &mut PluginInstance, ill: &Ailments, reason: &str) {
+        let status = if ill.any() {
+            PluginInstanceStatus::Unhealthy
+        } else {
+            PluginInstanceStatus::Running
+        };
+        if status == PluginInstanceStatus::Unhealthy {
+            instance.failure = Some(cut(reason));
+        }
+        if status != instance.status {
+            instance.status = status;
+            self.record_health(instance, reason);
         }
     }
 

@@ -94,6 +94,14 @@ pub struct PluginInstance {
     pub failure: Option<String>,
 }
 
+/// What a credential binding for the telemetry exporter `plugin`'s
+/// destination records as what it is for, so that no integration or
+/// deployment, whose names hold no colon, can be handed it.
+#[must_use]
+pub fn plugin_binding_target(plugin: &str) -> String {
+    format!("plugin:{plugin}")
+}
+
 /// How much of the trace a telemetry exporter may.
 ///
 /// Closed, and ordered least to most: a plugin is never given `FULL`, which

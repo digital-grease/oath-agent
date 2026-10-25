@@ -90,6 +90,11 @@ pub enum FindingKind {
     ProcessUnended,
     /// A kernel never ended.
     KernelUnended,
+    /// A runtime plugin's run never stopped.
+    PluginRunLive,
+    /// A projection's watermark past the ledger's head: it claims to have
+    /// consumed events the ledger does not hold.
+    WatermarkAhead,
     /// A grant the sweep would mark `INVALID`: after a clean ending ends
     /// its own, only a host's death leaves one.
     GrantToSweep,
@@ -132,6 +137,8 @@ impl FindingKind {
             Self::InvocationStarted => "invocation_started",
             Self::ProcessUnended => "process_unended",
             Self::KernelUnended => "kernel_unended",
+            Self::PluginRunLive => "plugin_run_live",
+            Self::WatermarkAhead => "watermark_ahead",
             Self::GrantToSweep => "grant_to_sweep",
             Self::GrantLapsed => "grant_lapsed",
             Self::EvidenceUnresolved => "evidence_unresolved",
@@ -422,6 +429,27 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
             None,
         ));
     }
+    // A watermark is bookkeeping and safe to reset, but one past the head
+    // claims events the ledger lacks, which is the ledger's problem to explain,
+    // not the projection's: reported, never repaired.
+    let head: Option<i64> =
+        reader.query_row("SELECT MAX(global_seq) FROM events", [], |row| row.get(0))?;
+    for offset in crate::repository::projection::list_offsets(reader)? {
+        let ahead = head.is_none_or(|head| {
+            u64::try_from(head).is_ok_and(|head| offset.last_global_seq.get() > head)
+        });
+        if ahead && offset.last_global_seq.get() > 0 {
+            findings.push(Finding::new(
+                FindingKind::WatermarkAhead,
+                format!("projection {}", offset.projector),
+                format!(
+                    "its watermark is at {}, past the ledger's last event",
+                    offset.last_global_seq.get()
+                ),
+                None,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -676,6 +704,17 @@ fn left_running(reader: &Connection, findings: &mut Findings) -> StoreResult<()>
             format!(
                 "session {}'s kernel was never ended; recovery ends it lost",
                 kernel.session_id
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    for run in crate::repository::plugin::list_live(reader)? {
+        findings.push(Finding::new(
+            FindingKind::PluginRunLive,
+            format!("plugin run {}", run.id),
+            format!(
+                "{}'s run was never stopped; recovery stops it and revokes its grants",
+                run.identity.qualified()
             ),
             Some(Repair::Recover),
         ));

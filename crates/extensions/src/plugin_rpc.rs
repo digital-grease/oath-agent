@@ -13,8 +13,9 @@
 //! interface the manifest does not declare is a malformed answer: the
 //! manifest is what a person reviewed and enabled.
 //!
-//! `TELEMETRY_EXPORTER` 1 adds `export`, with the trace projection its
-//! delivery builds, and has `health` and `shutdown`. Every request has a
+//! `TELEMETRY_EXPORTER` 1 has `export`, which is given a batch of the trace
+//! projection and answers the body to send and its media type, the body
+//! base64; `health`; and `shutdown`. Every request has a
 //! deadline; a plugin that misses it, answers wrongly or closes its output
 //! has failed, and the host's answer to a failure is the plugin host's
 //! (`oath_runtime::plugins`), never this client's.
@@ -44,6 +45,22 @@ pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// a plugin that does not answer in time is stopped anyway.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a plugin has to render one batch. **Provisional**: a batch is a
+/// few hundred records, which an encoder renders in milliseconds; thirty
+/// seconds allows a slow interpreter without letting a stuck one hold the
+/// delivery back for long.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest body a plugin may answer `export` with, decoded.
+/// **Provisional**: a batch of a few hundred records renders to tens of
+/// kilobytes in OTLP; a mebibyte is room for a verbose format, and a body
+/// past it is a failure rather than a send.
+pub const MAX_EXPORT_BODY_BYTES: usize = 1024 * 1024;
+
+/// The longest media type a body may name. **Provisional**: RFC 6838 bounds
+/// each name at 127 characters.
+pub const MAX_MEDIA_TYPE_CHARS: usize = 127;
+
 /// How long a plugin has to answer each request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadlines {
@@ -53,6 +70,8 @@ pub struct Deadlines {
     pub health: Duration,
     /// For `shutdown`.
     pub shutdown: Duration,
+    /// For `export`.
+    pub export: Duration,
 }
 
 impl Default for Deadlines {
@@ -61,6 +80,7 @@ impl Default for Deadlines {
             initialize: INITIALIZE_TIMEOUT,
             health: HEALTH_TIMEOUT,
             shutdown: SHUTDOWN_TIMEOUT,
+            export: EXPORT_TIMEOUT,
         }
     }
 }
@@ -135,6 +155,16 @@ pub struct Health {
     pub healthy: bool,
     /// Why not, or anything it adds, cut.
     pub detail: Option<String>,
+}
+
+/// What a plugin answered `export` with: the body the host sends, and what
+/// it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportBody {
+    /// Its media type, sent as the request's `Content-Type`.
+    pub media_type: String,
+    /// The body, decoded.
+    pub body: Vec<u8>,
 }
 
 /// A connection to one plugin, initialized.
@@ -253,6 +283,52 @@ impl<T: Transport> PluginClient<T> {
         Ok(Health { healthy, detail })
     }
 
+    /// Have it render `batch`, the trace projection, for its destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::NoInterface`] when it agreed no
+    /// `TELEMETRY_EXPORTER`, [`PluginError::TooLarge`] for a body past
+    /// [`MAX_EXPORT_BODY_BYTES`], and another [`PluginError`] when it does
+    /// not answer in time or answers wrongly: a media type that is not one,
+    /// or a body that is not base64.
+    pub async fn export<B: serde::Serialize + Sync>(
+        &self,
+        batch: &B,
+    ) -> Result<ExportBody, PluginError> {
+        if self
+            .version_of(PluginInterface::TelemetryExporter)
+            .is_none()
+        {
+            return Err(PluginError::NoInterface);
+        }
+        let params = serde_json::to_value(batch)
+            .map_err(|e| PluginError::Protocol(format!("a batch that is not JSON: {e}")))?;
+        let answer = self.call("export", params, self.deadlines.export).await?;
+        let media_type = answer
+            .get("media_type")
+            .and_then(Value::as_str)
+            .filter(|m| media_type(m))
+            .ok_or_else(|| {
+                PluginError::Protocol("an export answer without a valid `media_type`".into())
+            })?
+            .to_owned();
+        let encoded = answer
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PluginError::Protocol("an export answer without `body`".into()))?;
+        // Bounded before it is decoded: four characters carry three bytes.
+        if encoded.len() > MAX_EXPORT_BODY_BYTES.div_ceil(3) * 4 + 4 {
+            return Err(PluginError::TooLarge("its body"));
+        }
+        let body = crate::encoding::decode_base64(encoded)
+            .ok_or_else(|| PluginError::Protocol("a body that is not base64".into()))?;
+        if body.len() > MAX_EXPORT_BODY_BYTES {
+            return Err(PluginError::TooLarge("its body"));
+        }
+        Ok(ExportBody { media_type, body })
+    }
+
     /// Ask it to stop. It answers, then exits once its input closes; the
     /// caller closes it, and stops the process if it does not exit.
     ///
@@ -365,6 +441,23 @@ fn agree(
         return Err(PluginError::NoInterface);
     }
     Ok(agreed)
+}
+
+/// Whether `text` is a media type a request may carry: `type/subtype`, each
+/// an RFC 9110 token, then parameters, printable ASCII throughout, so it can
+/// end no header and start no other.
+fn media_type(text: &str) -> bool {
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+    };
+    let essence = text.split(';').next().unwrap_or("").trim();
+    text.len() <= MAX_MEDIA_TYPE_CHARS
+        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control())
+        && essence
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
 }
 
 fn cut(text: &str) -> String {
@@ -582,6 +675,77 @@ mod tests {
             client.health().await,
             Err(PluginError::Protocol(_))
         ));
+    }
+
+    fn exporting(answer: Value) -> impl Fn(&Value) -> Option<Value> + Send {
+        move |m: &Value| match m["method"].as_str() {
+            Some("initialize") => Some(result(
+                m,
+                json!({"interfaces": [{"name": "TELEMETRY_EXPORTER", "versions": [1]}]}),
+            )),
+            Some("export") => Some(result(m, answer.clone())),
+            _ => None,
+        }
+    }
+
+    // The plugin answers the body and its media type, which the host sends; it
+    // is given the batch as its parameters.
+    #[tokio::test]
+    async fn an_export_answers_a_body_and_its_media_type() {
+        let (transport, plugin) = scripted(exporting(
+            json!({"media_type": "application/json", "body": "eyJvayI6dHJ1ZX0="}),
+        ));
+        let client = PluginClient::connect(transport, &exporter(&[1]))
+            .await
+            .unwrap();
+        let body = client.export(&json!({"records": [1, 2]})).await.unwrap();
+        assert_eq!(body.media_type, "application/json");
+        assert_eq!(body.body, b"{\"ok\":true}");
+        drop(client);
+        let seen = plugin.await.unwrap();
+        assert_eq!(seen[2]["method"], "export");
+        assert_eq!(seen[2]["params"], json!({"records": [1, 2]}));
+    }
+
+    // A body over the bound, a body that is not base64 and a media type that
+    // could rewrite a request are each a failure, and nothing of them is sent.
+    #[tokio::test]
+    async fn an_export_that_is_too_large_or_malformed_is_a_failure() {
+        let huge = "A".repeat((MAX_EXPORT_BODY_BYTES / 3 + 2) * 4);
+        let cases = [
+            (
+                json!({"media_type": "application/json", "body": huge}),
+                true,
+            ),
+            (
+                json!({"media_type": "application/json", "body": "not base64!"}),
+                false,
+            ),
+            (json!({"media_type": "application/json"}), false),
+            (json!({"media_type": "json", "body": ""}), false),
+            (
+                json!({"media_type": "text/plain\r\nX-Injected: yes", "body": ""}),
+                false,
+            ),
+            (json!({"body": ""}), false),
+        ];
+        for (answer, too_large) in cases {
+            let (transport, _plugin) = scripted(exporting(answer.clone()));
+            let client = PluginClient::connect(transport, &exporter(&[1]))
+                .await
+                .unwrap();
+            let error = client.export(&json!({})).await.unwrap_err();
+            if too_large {
+                assert_eq!(error, PluginError::TooLarge("its body"), "{answer}");
+            } else {
+                assert!(
+                    matches!(error, PluginError::Protocol(_)),
+                    "{answer}: {error:?}"
+                );
+            }
+        }
+        assert!(media_type("application/x-protobuf"));
+        assert!(media_type("application/json; charset=utf-8"));
     }
 
     #[tokio::test]

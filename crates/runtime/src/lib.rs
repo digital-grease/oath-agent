@@ -108,7 +108,9 @@
 //! rule its enabling created, its interfaces agreed over JSON-RPC; a crash, a hang
 //! or a malformed answer marks it unhealthy and launches a new process after a
 //! growing delay, and a stop, a disable or recovery at a later start ends it with
-//! its grants.
+//! its grants. [`plugin_delivery`] gives a telemetry exporter the trace from a
+//! watermark over the ledger, at the visibility its grant allows before each batch,
+//! and sends what it renders to the destination `plugins.toml` names, at least once.
 //!
 //! # What is deliberately absent
 //!
@@ -155,6 +157,7 @@ pub mod messages;
 pub mod models;
 pub mod observation;
 mod pause;
+pub mod plugin_delivery;
 pub mod plugins;
 pub mod policy_files;
 pub mod probe;

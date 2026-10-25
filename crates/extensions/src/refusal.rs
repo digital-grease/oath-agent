@@ -37,4 +37,7 @@ pub enum Refusal {
     /// A credential binding's declaration is wrong.
     #[error("{0}")]
     Credential(String),
+    /// A telemetry exporter's destination in `plugins.toml` is wrong.
+    #[error("{0}")]
+    Destination(String),
 }

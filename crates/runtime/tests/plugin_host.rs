@@ -19,11 +19,12 @@ use oath_core::plugin::{
 };
 use oath_core::principal::LOCAL_USER;
 use oath_core::process::ProcessStatus;
-use oath_core::time::{FixedClock, Timestamp};
+use oath_core::time::{Clock as _, FixedClock, Timestamp};
 use oath_execution::{BubblewrapBackend, ProcessSupervisor};
 use oath_extensions::ExtensionDirectories;
 use oath_extensions::install::{InstallHost, install};
 use oath_extensions::plugin_rpc::Deadlines;
+use oath_runtime::plugin_delivery::{Delivery, DeliveryPacing, projector_of};
 use oath_runtime::plugins::{Pacing, PluginHost, recover_plugins, trace_visibility};
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::repository::{grant, plugin, process};
@@ -44,9 +45,14 @@ use serde_json::Value;
 /// - `moody`: says it is unwell at its first `health`, well after.
 /// - `future`: serves only version 2 of the interface.
 /// - `stubborn`: answers `shutdown`, then ignores its input closing.
+///
+/// Every mode answers `export` with the batch it was given, as JSON, so a
+/// collector receives what the plugin saw; while its installed package holds
+/// a file named `crash`, it exits with code 4 instead.
 const EXPORTER: &str = r#"#!/usr/bin/python3
-import json, os, socket, sys, time
+import base64, json, os, socket, sys, time
 mode = sys.argv[1]
+package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def log(*parts):
     sys.stderr.write(" ".join(str(p) for p in parts) + "\n")
@@ -111,6 +117,11 @@ while True:
             result(message, {"ok": True})
             continue
         result(message, {"healthy": not (mode == "moody" and healths == 1)})
+    elif method == "export":
+        if os.path.exists(os.path.join(package, "crash")):
+            os._exit(4)
+        body = base64.b64encode(json.dumps(message["params"]).encode()).decode()
+        result(message, {"media_type": "application/json", "body": body})
     elif method == "shutdown":
         result(message, {})
         log("shutdown")
@@ -134,6 +145,8 @@ struct Lab {
     /// A port on the host's loopback that answers, for a plugin to fail to
     /// reach.
     listener: std::net::TcpListener,
+    /// Where packages are installed, when not the lab's own.
+    data: Option<PathBuf>,
 }
 
 impl Lab {
@@ -167,11 +180,12 @@ impl Lab {
             clock,
             supervisor,
             listener: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            data: None,
         }
     }
 
     fn data_dir(&self) -> PathBuf {
-        self.root.join("data")
+        self.data.clone().unwrap_or_else(|| self.root.join("data"))
     }
 
     fn directories(&self) -> ExtensionDirectories {
@@ -258,6 +272,7 @@ impl Lab {
             self.clock.clone(),
             Arc::clone(&self.supervisor),
             self.data_dir(),
+            None,
             pacing,
         )
     }
@@ -345,6 +360,14 @@ fn quick() -> Pacing {
             initialize: Duration::from_secs(10),
             health: Duration::from_millis(500),
             shutdown: Duration::from_millis(500),
+            export: Duration::from_secs(5),
+        },
+        delivery: DeliveryPacing {
+            interval: Duration::from_millis(50),
+            batch_events: 256,
+            first_send_delay: Duration::from_millis(50),
+            max_send_delay: Duration::from_millis(200),
+            failures_before_unhealthy: 3,
         },
     }
 }
@@ -902,6 +925,25 @@ fn recovery_stops_a_run_its_host_left_live() {
         Some(ExportVisibility::Metadata)
     );
 
+    // `oath doctor` sees the run a stopped host left, before any recovery,
+    // and says recovery stops it.
+    let mut findings = oath_store::doctor::Findings::default();
+    oath_store::doctor::examine(
+        &lab.db,
+        &lab.root.join("artifacts"),
+        oath_store::doctor::ArtifactDepth::Sizes,
+        &mut findings,
+    )
+    .unwrap();
+    let findings = findings.into_vec();
+    let live: Vec<_> = findings
+        .iter()
+        .filter(|f| f.kind == oath_store::doctor::FindingKind::PluginRunLive)
+        .collect();
+    assert_eq!(live.len(), 1, "{findings:#?}");
+    assert_eq!(live[0].subject, format!("plugin run {}", run.id));
+    assert_eq!(live[0].repair, Some(oath_store::doctor::Repair::Recover));
+
     let cause = DeferredCause::none();
     oath_execution::background::recover_processes(&lab.db, &lab.writer, lab.clock.as_ref(), &cause)
         .unwrap();
@@ -929,5 +971,709 @@ fn recovery_stops_a_run_its_host_left_live() {
             .unwrap()
             .is_empty(),
         "a second recovery finds nothing"
+    );
+}
+
+// ── Delivery ───────────────────────
+
+/// What a collector was sent.
+#[derive(Debug, Clone)]
+struct Received {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// A telemetry collector on a loopback port. It answers `200` while
+/// accepting and `503` otherwise, keeping only what it accepted.
+#[derive(Debug, Clone)]
+struct Collector {
+    port: u16,
+    accepted: Arc<std::sync::Mutex<Vec<Received>>>,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
+    accepting: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Collector {
+    async fn start() -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector = Self {
+            port: listener.local_addr().unwrap().port(),
+            accepted: Arc::default(),
+            refused: Arc::default(),
+            accepting: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let shared = collector.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = vec![0_u8; 64 * 1024];
+                    let (head, body) = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..n]);
+                        let Some(split) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..split]).into_owned();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buffer.len() >= split + 4 + length {
+                            break (head, buffer[split + 4..split + 4 + length].to_vec());
+                        }
+                    };
+                    let headers = head
+                        .lines()
+                        .skip(1)
+                        .filter_map(|l| l.split_once(':'))
+                        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                        .collect();
+                    let status = if shared.accepting.load(std::sync::atomic::Ordering::SeqCst) {
+                        shared
+                            .accepted
+                            .lock()
+                            .unwrap()
+                            .push(Received { headers, body });
+                        "200 OK"
+                    } else {
+                        shared
+                            .refused
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        "503 Service Unavailable"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        collector
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1/traces", self.port)
+    }
+
+    fn accept(&self, accepting: bool) {
+        self.accepting
+            .store(accepting, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Every batch accepted, as the exporter echoed it.
+    fn batches(&self) -> Vec<Value> {
+        self.accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    /// Every position a record was accepted for.
+    fn delivered(&self) -> BTreeSet<u64> {
+        self.batches()
+            .iter()
+            .flat_map(|b| b["records"].as_array().unwrap().clone())
+            .map(|r| r["global_seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// The accepted record of the event at `seq`.
+    fn record(&self, seq: u64) -> Option<Value> {
+        self.batches()
+            .iter()
+            .flat_map(|b| b["records"].as_array().unwrap().clone())
+            .find(|r| r["global_seq"].as_u64() == Some(seq))
+    }
+}
+
+/// Resolves every binding to one test secret.
+#[derive(Debug)]
+struct TestSecret;
+
+impl oath_core::secret::CredentialResolver for TestSecret {
+    fn resolve(
+        &self,
+        _: &str,
+        _: &[oath_core::inference::CredentialSource],
+    ) -> Result<oath_core::secret::Secret, oath_core::secret::CredentialError> {
+        Ok(oath_core::secret::Secret::new(
+            "sk-test-destination".to_owned(),
+        ))
+    }
+}
+
+impl Lab {
+    /// The person's `plugins.toml`, as `body` after its schema version.
+    fn plugins_toml(&self, body: &str) {
+        std::fs::create_dir_all(self.root.join("config")).unwrap();
+        std::fs::write(
+            self.root.join("config/plugins.toml"),
+            format!("schema_version = 1\n{body}"),
+        )
+        .unwrap();
+    }
+
+    fn delivering(&self, pacing: Pacing) -> Arc<PluginHost> {
+        PluginHost::with_pacing(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            self.clock.clone(),
+            Arc::clone(&self.supervisor),
+            self.data_dir(),
+            Some(Delivery {
+                directories: self.directories(),
+                resolver: Arc::new(TestSecret),
+                http: Some(Arc::new(
+                    oath_extensions::mcp::hyper_client::HyperClient::new().unwrap(),
+                )),
+            }),
+            pacing,
+        )
+    }
+
+    /// Record an event of the host's own, for there to be something to
+    /// deliver; returns its position.
+    fn record(&self, payload: DomainEvent) -> u64 {
+        self.writer
+            .commit(
+                oath_core::event::NewEvent::builder(StreamRef::system(), self.clock.now(), payload)
+                    .build(),
+                Vec::new(),
+            )
+            .unwrap()
+            .global_seq
+            .get()
+    }
+
+    fn tool_call(&self, tool: &str, arguments: &str) -> u64 {
+        self.record(DomainEvent::ToolCallRequested(
+            oath_core::event::ToolCallRequested {
+                operation_id: oath_core::ids::OperationId::generate(),
+                tool_name: tool.to_owned(),
+                arguments: oath_core::event::ContentRef::inline(arguments).unwrap(),
+            },
+        ))
+    }
+
+    /// Where `plugin`'s delivery has reached.
+    fn watermark(&self, plugin_id: ExtensionId) -> Option<u64> {
+        oath_store::repository::projection::get_offset(
+            &self.db.reader().unwrap(),
+            &projector_of(plugin_id),
+        )
+        .unwrap()
+        .map(|o| o.last_global_seq.get())
+    }
+
+    /// The position of `plugin`'s first enabling.
+    fn enabled_at(&self, plugin_id: ExtensionId) -> u64 {
+        self.events()
+            .iter()
+            .find(|e| {
+                e.stream == StreamRef::extension(plugin_id)
+                    && matches!(e.payload, DomainEvent::ExtensionEnabled(_))
+            })
+            .unwrap()
+            .global_seq
+            .get()
+    }
+
+    /// Put a `crash` file in `plugin`'s installed package, or take it away.
+    fn crash_on_export(&self, plugin_id: ExtensionId, crash: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let record = oath_store::repository::extension::get(&self.db.reader().unwrap(), plugin_id)
+            .unwrap()
+            .unwrap();
+        let dir = oath_extensions::install::package_dir(
+            &self.data_dir(),
+            &record.installed_identity.unwrap().digest,
+        );
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o200)).unwrap();
+        if crash {
+            std::fs::write(dir.join("crash"), "").unwrap();
+        } else {
+            std::fs::remove_file(dir.join("crash")).unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// Every position after `from` through `to` that `delivered` lacks.
+fn gaps(delivered: &BTreeSet<u64>, from: u64, to: u64) -> Vec<u64> {
+    (from + 1..=to).filter(|s| !delivered.contains(s)).collect()
+}
+
+// Delivery starts at the plugin's first enabling, gives every event after it at
+// least once, moves the watermark only past what was accepted, and writes
+// nothing to the ledger for a batch; at METADATA a record carries no named
+// field and no body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_event_from_its_first_enabling_is_delivered_at_metadata() {
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let before = lab.tool_call("fs.read", "{\"path\": \"before.txt\"}");
+    let id = lab.plugin("echo", "well", &[], ExportVisibility::Metadata);
+    let enabled = lab.enabled_at(id);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let call = lab.tool_call("fs.read", "{\"path\": \"plans.txt\"}");
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    host.stop_all().await;
+
+    let delivered = collector.delivered();
+    assert!(
+        !delivered.contains(&before),
+        "nothing before its first enabling"
+    );
+    assert!(delivered.iter().all(|s| *s > enabled));
+    let watermark = lab.watermark(id).unwrap();
+    assert_eq!(gaps(&delivered, enabled, watermark), Vec::<u64>::new());
+    assert!(delivered.iter().all(|s| *s <= watermark));
+    for batch in collector.batches() {
+        assert_eq!(batch["visibility"], "METADATA");
+        assert_eq!(batch["format_version"], 1);
+        for record in batch["records"].as_array().unwrap() {
+            assert!(record.get("attributes").is_none(), "{record}");
+        }
+    }
+    let bodies: String = collector
+        .accepted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(!bodies.contains("fs.read") && !bodies.contains("plans.txt"));
+    let record = collector.record(call).unwrap();
+    assert_eq!(record["event_type"], "tool.call.requested");
+    // A delivery is not an event: no event names a batch.
+    assert!(
+        lab.events()
+            .iter()
+            .all(|e| !e.event_type.to_string().contains("export"))
+    );
+}
+
+// At SAFE a record adds its named fields and still no body; the host sends the
+// credential to the destination in the header its configuration names, and the
+// plugin never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_adds_named_fields_and_the_credential_goes_only_to_the_destination() {
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    std::fs::create_dir_all(lab.root.join("config")).unwrap();
+    std::fs::write(
+        lab.root.join("config/credentials.toml"),
+        "schema_version = 1\n[credentials.collector]\nplugin = \"safe\"\nenvironment = \"OATH_TEST_COLLECTOR\"\n",
+    )
+    .unwrap();
+    lab.plugins_toml(&format!(
+        "[exporters.safe]\nurl = \"{}\"\ncredential = \"collector\"\nheader = \"X-Api-Key\"\n",
+        collector.url()
+    ));
+    let id = lab.plugin("safe", "well", &[], ExportVisibility::Safe);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let call = lab.tool_call("fs.read", "{\"path\": \"plans.txt\"}");
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    host.stop_all().await;
+
+    let record = collector.record(call).unwrap();
+    assert_eq!(record["attributes"]["tool_name"], "fs.read");
+    for received in collector.accepted.lock().unwrap().iter() {
+        let body = String::from_utf8_lossy(&received.body);
+        assert!(!body.contains("plans.txt"), "a body is never exported");
+        assert!(
+            !body.contains("sk-test-destination"),
+            "the plugin never sees it"
+        );
+        assert!(
+            received
+                .headers
+                .contains(&("x-api-key".to_owned(), "sk-test-destination".to_owned()))
+        );
+        assert!(
+            received
+                .headers
+                .contains(&("content-type".to_owned(), "application/json".to_owned()))
+        );
+    }
+    assert!(
+        collector
+            .batches()
+            .iter()
+            .all(|b| b["visibility"] == "SAFE")
+    );
+    let _ = id;
+}
+
+// A destination that refuses is tried again with a growing delay; a run of
+// refusals marks the run unhealthy, the plugin is not relaunched for it, and
+// once the destination accepts, every event is delivered and the run is running
+// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusing_destination_marks_the_run_unhealthy_and_nothing_is_lost() {
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    collector.accept(false);
+    lab.plugins_toml(&format!(
+        "[exporters.echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let id = lab.plugin("echo", "well", &[], ExportVisibility::Metadata);
+    let enabled = lab.enabled_at(id);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let call = lab.tool_call("fs.read", "{}");
+    until("it is unhealthy", || {
+        lab.runs(id).first().is_some_and(|r| {
+            lab.health(r.id).iter().any(|(s, reason)| {
+                *s == PluginInstanceStatus::Unhealthy
+                    && reason.starts_with("its destination did not accept 3 sends in a row")
+            })
+        })
+    })
+    .await;
+    assert!(collector.delivered().is_empty());
+    assert_eq!(lab.watermark(id), None, "nothing accepted, nothing marked");
+
+    collector.accept(true);
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    until("it is running again", || {
+        lab.health(lab.run(id).id)
+            .iter()
+            .any(|(_, reason)| reason == "its destination accepts its sends again")
+    })
+    .await;
+    host.stop_all().await;
+    let run = lab.run(id);
+    assert_eq!(
+        lab.processes(run.id).len(),
+        1,
+        "the plugin was never at fault"
+    );
+    let watermark = lab.watermark(id).unwrap();
+    assert_eq!(
+        gaps(&collector.delivered(), enabled, watermark),
+        Vec::<u64>::new()
+    );
+    assert!(collector.refused.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+}
+
+// A plugin that crashes while it renders a batch is launched again, and the
+// batch it never rendered is rendered and sent then; nothing is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_that_crashes_mid_export_loses_no_batch() {
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let id = lab.plugin("echo", "well", &[], ExportVisibility::Metadata);
+    let enabled = lab.enabled_at(id);
+    // A copy that does not read back as installed never starts a run, so the
+    // plugin is made to fail once its run is up, as a plugin that fails on some
+    // batch would.
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    until("it runs", || {
+        lab.runs(id)
+            .first()
+            .is_some_and(|r| r.status == PluginInstanceStatus::Running)
+    })
+    .await;
+    let batches = collector.batches().len();
+    lab.crash_on_export(id, true);
+    let missed = lab.tool_call("fs.read", "{}");
+    until("it crashed on an export", || {
+        lab.runs(id).first().is_some_and(|r| {
+            lab.health(r.id).contains(&(
+                PluginInstanceStatus::Unhealthy,
+                "it exited with code 4".into(),
+            ))
+        })
+    })
+    .await;
+    assert!(!collector.delivered().contains(&missed));
+    assert_eq!(
+        collector.batches().len(),
+        batches,
+        "nothing sent while it crashed"
+    );
+    lab.crash_on_export(id, false);
+    let call = lab.tool_call("fs.read", "{}");
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    assert!(
+        collector.delivered().contains(&missed),
+        "the batch it crashed on is sent"
+    );
+    host.stop_all().await;
+    assert!(lab.processes(lab.run(id).id).len() >= 2);
+    let watermark = lab.watermark(id).unwrap();
+    assert_eq!(
+        gaps(&collector.delivered(), enabled, watermark),
+        Vec::<u64>::new()
+    );
+}
+
+// The grant is asked before every batch, so a rule that comes to deny the
+// plugin its trace stops the next batch, and one that lets it again resumes it
+// from where it stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_denies_the_trace_stops_delivery_until_one_allows_it() {
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+        ResourceMatch,
+    };
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let id = lab.plugin("echo", "well", &[], ExportVisibility::Metadata);
+    let enabled = lab.enabled_at(id);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let first = lab.tool_call("fs.read", "{}");
+    until("the first is delivered", || {
+        collector.delivered().contains(&first)
+    })
+    .await;
+
+    let deny = PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Deny,
+        matcher: PolicyMatcher::Capability {
+            capability: "history.read".parse().unwrap(),
+            resource: ResourceMatch::Scope {
+                resource_scope: ResourceScope::Trace {
+                    plugin_id: id,
+                    visibility: ExportVisibility::Metadata,
+                },
+            },
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&deny)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(
+                deny.clone(),
+            ))],
+        )
+        .unwrap();
+    until("delivery is withheld", || {
+        lab.health(lab.run(id).id).contains(&(
+            PluginInstanceStatus::Unhealthy,
+            "no rule lets it read its trace now".into(),
+        ))
+    })
+    .await;
+    let withheld = lab.tool_call("fs.read", "{}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!collector.delivered().contains(&withheld));
+
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleRevoked(oath_core::event::PolicyRuleRevoked {
+                    rule_id: deny.id,
+                    reason: "the test lets it again".into(),
+                }),
+            )
+            .build(),
+            vec![oath_store::StateMutation::RevokePolicyRule { rule_id: deny.id }],
+        )
+        .unwrap();
+    until("the withheld one is delivered", || {
+        collector.delivered().contains(&withheld)
+    })
+    .await;
+    host.stop_all().await;
+    assert!(
+        lab.health(lab.run(id).id)
+            .iter()
+            .any(|(_, reason)| reason == "a rule lets it read its trace again")
+    );
+    let watermark = lab.watermark(id).unwrap();
+    assert_eq!(
+        gaps(&collector.delivered(), enabled, watermark),
+        Vec::<u64>::new()
+    );
+}
+
+// A host's restart resumes delivery from the watermark, so what happened while
+// no host ran is delivered and nothing is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_resumes_from_its_watermark_after_the_host_restarts() {
+    let lab = Lab::new();
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let id = lab.plugin("echo", "well", &[], ExportVisibility::Metadata);
+    let enabled = lab.enabled_at(id);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let first = lab.tool_call("fs.read", "{}");
+    until("the first is delivered", || {
+        collector.delivered().contains(&first)
+    })
+    .await;
+    host.stop_all().await;
+    drop(host);
+
+    let while_down = lab.tool_call("fs.read", "{}");
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    until("what happened while down is delivered", || {
+        collector.delivered().contains(&while_down)
+    })
+    .await;
+    host.stop_all().await;
+    let watermark = lab.watermark(id).unwrap();
+    assert_eq!(
+        gaps(&collector.delivered(), enabled, watermark),
+        Vec::<u64>::new()
+    );
+    assert_eq!(lab.runs(id).len(), 2);
+}
+
+/// A plugin written on the SDK, `oath.plugin`, which echoes its batch and
+/// prints as it does, to show a print never reaches the channel.
+const SDK_EXPORTER: &str = r#"import json
+from oath.plugin import TelemetryExporter, serve
+
+class Echo(TelemetryExporter):
+    def export(self, batch):
+        print("rendering", len(batch["records"]), "records")
+        return "application/json", json.dumps(batch).encode()
+
+serve(Echo())
+"#;
+
+// A Python plugin runs on the managed runtime in an environment of its own,
+// served by the SDK, and the host sends what it renders. Needs `uv` and the
+// managed runtime, as the executable skill tests do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_python_plugin_on_the_sdk_exports_through_the_host() {
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&data)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    let mut lab = Lab::new();
+    lab.data = Some(data);
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.sdk-echo]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let dir = lab.root.join("config/plugins/sdk-echo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        "schema_version = 1\nname = \"sdk-echo\"\nversion = \"1.0.0\"\n\
+         description = \"An exporter on the SDK.\"\n\n[launch]\npython = \"exporter.py\"\n\n\
+         [[interfaces]]\nname = \"TELEMETRY_EXPORTER\"\nversions = [1]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("requirements.txt"),
+        "# the standard library only\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("exporter.py"), SDK_EXPORTER).unwrap();
+    let supported: BTreeSet<Capability> = BTreeSet::new();
+    let directories = lab.directories();
+    let installed = install(
+        InstallHost {
+            db: &lab.db,
+            writer: &lab.writer,
+            clock: lab.clock.as_ref(),
+            data_dir: &lab.data_dir(),
+            directories: &directories,
+            project: None,
+            supported: &supported,
+        },
+        &dir,
+        LOCAL_USER,
+    )
+    .unwrap();
+    assert!(
+        installed.environment.is_some(),
+        "a Python plugin's environment is made"
+    );
+    let id = installed.extension.id;
+    lab.enable(id, ExportVisibility::Metadata);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let call = lab.tool_call("fs.read", "{}");
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    host.stop_all().await;
+    let run = lab.run(id);
+    assert_eq!(run.interfaces, vec![EXPORTER_1]);
+    let process = lab.processes(run.id).remove(0);
+    until("its process ends", || {
+        process::get(&lab.db.reader().unwrap(), process.id)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_some()
+    })
+    .await;
+    assert!(
+        lab.stderr(process.id).contains("rendering"),
+        "a print goes to standard error"
     );
 }

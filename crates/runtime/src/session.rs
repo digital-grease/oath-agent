@@ -2390,12 +2390,28 @@ impl InProcessSessionRuntime {
     #[must_use]
     pub fn plugin_host(&self) -> Option<Arc<crate::plugins::PluginHost>> {
         let data_dir = self.config.python_data_dir.clone()?;
+        // Destinations are reached over HTTPS through the host's own
+        // client, and their credentials resolved by the resolver every
+        // deployment uses. A host whose certificate store cannot be read sends
+        // nothing.
+        let http = match oath_extensions::mcp::hyper_client::HyperClient::new() {
+            Ok(client) => Some(Arc::new(client) as Arc<dyn oath_extensions::mcp::http::HttpClient>),
+            Err(error) => {
+                tracing::warn!(%error, "no telemetry destination can be reached");
+                None
+            }
+        };
         Some(crate::plugins::PluginHost::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
             Arc::clone(&self.supervisor),
             data_dir,
+            Some(crate::plugin_delivery::Delivery {
+                directories: self.config.extension_directories.clone(),
+                resolver: Arc::clone(&self.resolver),
+                http,
+            }),
         ))
     }
 

@@ -8,6 +8,12 @@ The Python side is thin. Convenience lives in Python; authority lives in Rust.
 | `kernel/`      | `oath_kernel`, the managed persistent interpreter, and its locked packages |
 | `skill-sdk/`   | the invocation-scoped SDK for executable skills |
 
+`runtime-sdk/` also holds `oath.plugin`, the protocol a runtime plugin
+written in Python serves: a telemetry exporter subclasses `TelemetryExporter`,
+implements `export`, and calls `serve`. It runs on the plugin's own
+environment's interpreter, in a sandbox with no network, and the host sends
+what it renders.
+
 Nothing here is installed from this directory. The host embeds these sources
 in its binary and writes them out when it provisions the managed runtime with
 `uv`, beside a pinned CPython and the packages `kernel/requirements.lock`

@@ -20,11 +20,18 @@
 //! store, running a case and writing an export directory are host work, and
 //! live in `oath_runtime::eval`, which can reach the store and this crate
 //! cannot.
+//!
+//! # Export
+//!
+//! [`export`] is the trace projection a runtime plugin's telemetry exporter
+//! is given: one record per ledger event, spans derived from lifecycle events,
+//! at `METADATA` or `SAFE` and never `FULL`.
 
 #![forbid(unsafe_code)]
 
 pub mod compare;
 pub mod eval;
+pub mod export;
 pub mod redaction;
 pub mod subscriber;
 pub mod trace;

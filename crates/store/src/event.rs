@@ -759,6 +759,37 @@ impl EventWriter {
         Ok(removed)
     }
 
+    /// Move one projector's watermark to `last_global_seq`.
+    ///
+    /// Not a [`StateMutation`], for the reason [`Self::reset_projection`]
+    /// gives: a watermark is bookkeeping about a projection, so it moves
+    /// without an event. A telemetry exporter's delivery is recorded only by
+    /// its watermark, never by a row in the ledger for every batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if the position exceeds SQLite's
+    /// integer range, and [`StoreError::Sqlite`] if the write fails.
+    pub fn advance_projection(
+        &self,
+        projector: &str,
+        last_global_seq: GlobalSeq,
+    ) -> StoreResult<()> {
+        let now = self.clock.now();
+        let mut connection = self.db.writer();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        repository::projection::set_offset(
+            &tx,
+            &repository::projection::ProjectionOffset {
+                projector: projector.to_owned(),
+                last_global_seq,
+                updated_at: now,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Append one event and apply its current-state changes atomically.
     ///
     /// # Errors

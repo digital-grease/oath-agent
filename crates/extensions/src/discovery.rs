@@ -413,7 +413,7 @@ fn entries(
 }
 
 /// A file read whole up to `limit`, a project's never through a link.
-fn read_file(path: &Path, limit: u64, project: bool) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn read_file(path: &Path, limit: u64, project: bool) -> Result<Vec<u8>, Refusal> {
     if project {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_file() => {}

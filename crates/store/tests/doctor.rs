@@ -175,6 +175,34 @@ fn a_gap_in_the_ledger_or_a_stream_is_a_defect_never_repaired() {
     );
 }
 
+// A watermark is bookkeeping, but one past the ledger's head claims events the
+// ledger lacks, a defect reported and never repaired; one at the head, or
+// behind it, is a projection's ordinary state.
+#[test]
+fn a_watermark_past_the_ledgers_head_is_a_defect_never_repaired() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let last = message(&h, &b, "one").global_seq;
+    h.writer.advance_projection("caught-up", last).unwrap();
+    h.writer
+        .advance_projection("behind", oath_core::event::GlobalSeq::new(1))
+        .unwrap();
+    assert!(!kinds(&found(&h, ArtifactDepth::Rehash)).contains(&FindingKind::WatermarkAhead));
+
+    h.writer
+        .advance_projection("ahead", oath_core::event::GlobalSeq::new(last.get() + 5))
+        .unwrap();
+    let findings = found(&h, ArtifactDepth::Rehash);
+    let ahead: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::WatermarkAhead)
+        .collect();
+    assert_eq!(ahead.len(), 1, "{findings:#?}");
+    assert_eq!(ahead[0].subject, "projection ahead");
+    assert_eq!(ahead[0].repair, None);
+    assert_eq!(FindingKind::WatermarkAhead.weight(false), Weight::Defect);
+}
+
 // A row with no content is missing, content that does not match is corrupt, and
 // neither is repaired; a purged row is not missing; content no row names and a
 // temporary are information.
