@@ -150,7 +150,10 @@ fn grants(db: &Database, now: Timestamp, findings: &mut Findings) -> RuntimeResu
     for judged in crate::grant_sweep::judge(db, now)? {
         let grant = &judged.grant;
         findings.push(Finding::new(
-            FindingKind::GrantToSweep,
+            match judged.verdict {
+                GrantSweep::Expire => FindingKind::GrantLapsed,
+                GrantSweep::Invalidate(_) => FindingKind::GrantToSweep,
+            },
             format!("grant {} {}", grant.id, grant.capability),
             match judged.verdict {
                 GrantSweep::Expire => "its time has passed; the sweep marks it EXPIRED".to_owned(),

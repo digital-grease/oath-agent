@@ -631,3 +631,220 @@ fn a_cancellation_interrupted_after_withdrawing_is_finished_not_resumed() {
     );
     assert_eq!(lab.count(session_id, "turn.completed"), 1);
 }
+
+// ── An answer held for its call ───────────────────
+
+impl Lab {
+    /// The question the session's task waits on now.
+    fn waiting_question(&self, session_id: SessionId) -> oath_core::capability::ApprovalRequest {
+        self.questions(session_id)
+            .into_iter()
+            .find(|question| question.status == ApprovalStatus::Pending)
+            .expect("a question waits")
+    }
+
+    /// The grant an answer to `question` minted.
+    fn minted_for(
+        &self,
+        question: oath_core::ids::ApprovalRequestId,
+    ) -> oath_core::capability::CapabilityGrant {
+        let minted = self
+            .events()
+            .into_iter()
+            .find_map(|e| match e.payload {
+                DomainEvent::CapabilityGrantIssued(issued)
+                    if issued.issued_by
+                        == (oath_core::capability::GrantIssuer::Approval {
+                            approval_id: question,
+                        }) =>
+                {
+                    Some(issued.grant_id)
+                }
+                _ => None,
+            })
+            .expect("the answer minted a grant");
+        oath_store::repository::grant::get(&self.db.reader().unwrap(), minted)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn events(&self) -> Vec<oath_core::event::EventEnvelope> {
+        oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::default())
+            .unwrap()
+    }
+
+    /// The event that ended `grant`'s use, and the event it names as its cause.
+    fn ending_of(
+        &self,
+        grant: oath_core::ids::GrantId,
+    ) -> (
+        oath_core::event::EventEnvelope,
+        oath_core::event::EventEnvelope,
+    ) {
+        let events = self.events();
+        let ending = events
+            .iter()
+            .find(|e| {
+                matches!(&e.payload,
+                    DomainEvent::CapabilityGrantConsumed(c) if c.grant_id == grant)
+                    || matches!(&e.payload,
+                    DomainEvent::CapabilityGrantInvalidated(i) if i.grant_id == grant)
+            })
+            .expect("the grant's use ended")
+            .clone();
+        let cause = events
+            .iter()
+            .find(|e| Some(e.id) == ending.causation_id)
+            .expect("its ending names its cause")
+            .clone();
+        (ending, cause)
+    }
+
+    fn require_approval_to_write(&self) {
+        let rule = PolicyRule {
+            id: self.writer.ids().next(),
+            scope: PolicyScope::Global,
+            effect: PolicyEffect::RequireApproval,
+            matcher: PolicyMatcher::Capability {
+                capability: "filesystem.write".parse().unwrap(),
+                resource: ResourceMatch::Any,
+            },
+            constraints: GrantConstraints::default(),
+            source: PolicyLayer::User,
+            priority: 0,
+            trusted: true,
+            approved_by: None,
+            provenance: None,
+            created_at: self.clock.now(),
+            revoked_at: None,
+        };
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    self.clock.now(),
+                    DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
+                )
+                .build(),
+                vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+            )
+            .unwrap();
+    }
+}
+
+fn patch_call() -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "2", "name": "patch",
+                    "arguments": serde_json::json!({
+                        "path": "src/lib.rs",
+                        "operations": [{ "op": "REPLACE_RANGE", "first_line": 1,
+                                         "last_line": 1,
+                                         "content": "pub fn answer() -> u8 { 43 }\n" }]
+                    }).to_string() }]
+    })
+}
+
+// An answer given once is held for its call, and spent in the commit that marks
+// that call dispatched, so "spent" and "sent" are one fact.
+#[test]
+fn an_answer_given_once_is_spent_with_its_calls_dispatch() {
+    let lab = Lab::new();
+    lab.require_approval_to_write();
+    let runtime = lab.runtime(&[read_call(), patch_call(), text("changed it")]);
+    let session_id = block_on(runtime.create_session("change the answer")).unwrap();
+    block_on(runtime.prompt(session_id, "make it 43", Cancellation::new())).unwrap();
+    lab.answer(session_id, ApprovalResolution::AllowedTask);
+    let waited = block_on(runtime.resume(session_id, Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "the patch asks");
+    let question = lab.waiting_question(session_id);
+    lab.desk()
+        .resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+        .unwrap();
+    let grant = lab.minted_for(question.id);
+    assert_eq!(grant.held_for_operation_id, question.operation_id);
+
+    let done = block_on(runtime.resume(session_id, Cancellation::new())).unwrap();
+    assert_eq!(done.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        lab.operation(question.operation_id.unwrap()),
+        OperationStatus::Completed
+    );
+    let (ending, cause) = lab.ending_of(grant.id);
+    assert!(matches!(
+        ending.payload,
+        DomainEvent::CapabilityGrantConsumed(_)
+    ));
+    assert!(
+        matches!(&cause.payload, DomainEvent::OperationDispatched(d)
+            if Some(d.operation_id) == question.operation_id),
+        "spent by its dispatch: {:?}",
+        cause.payload
+    );
+    assert_eq!(
+        ending.global_seq.get(),
+        cause.global_seq.get() + 1,
+        "in the dispatch's own commit"
+    );
+}
+
+// A read is never marked dispatched, so an answer given once for one is spent
+// with the read's outcome.
+#[test]
+fn an_answer_given_once_for_a_read_is_spent_with_its_outcome() {
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[read_call(), text("it returns 42")]);
+    let session_id = block_on(runtime.create_session("read")).unwrap();
+    block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
+    let question = lab.waiting_question(session_id);
+    lab.answer(session_id, ApprovalResolution::AllowedOnce);
+    let grant = lab.minted_for(question.id);
+    block_on(runtime.resume(session_id, Cancellation::new())).unwrap();
+
+    let (ending, cause) = lab.ending_of(grant.id);
+    assert!(matches!(
+        ending.payload,
+        DomainEvent::CapabilityGrantConsumed(_)
+    ));
+    assert!(
+        matches!(&cause.payload, DomainEvent::OperationCompleted(c)
+            if Some(c.operation_id) == question.operation_id),
+        "{:?}",
+        cause.payload
+    );
+}
+
+// An answer given once ends with the call it was given for when that call is
+// settled unsent. A person who answers and then cancels the waiting turn leaves
+// no answer for the next equivalent call to spend: it asks again.
+#[test]
+fn an_answer_given_once_ends_with_a_call_cancelled_before_it_ran() {
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[read_call(), read_call(), text("asked again")]);
+    let session_id = block_on(runtime.create_session("read")).unwrap();
+    block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
+    let question = lab.waiting_question(session_id);
+    lab.answer(session_id, ApprovalResolution::AllowedOnce);
+    let grant = lab.minted_for(question.id);
+    block_on(runtime.cancel_waiting(session_id)).unwrap();
+
+    let ended = oath_store::repository::grant::get(&lab.db.reader().unwrap(), grant.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, oath_core::capability::GrantStatus::Invalid);
+    let (ending, cause) = lab.ending_of(grant.id);
+    assert!(matches!(
+        ending.payload,
+        DomainEvent::CapabilityGrantInvalidated(_)
+    ));
+    assert!(
+        matches!(&cause.payload, DomainEvent::OperationCancelled(c)
+            if Some(c.operation_id) == question.operation_id),
+        "ended with its call: {:?}",
+        cause.payload
+    );
+
+    let next = block_on(runtime.prompt(session_id, "read it again", Cancellation::new())).unwrap();
+    assert_eq!(next.outcome, LoopOutcome::Waiting, "the next read asks");
+}

@@ -326,6 +326,13 @@ impl ApprovalDesk {
             created_at: self.clock.now(),
             expires_at: None,
             consumed_at: None,
+            // An answer given once is held for the call its question was
+            // raised for, and answers no other: spent when that call is
+            // sent, ended when it is settled unsent. A question raised for no
+            // operation mints one held for none.
+            held_for_operation_id: (lifetime == oath_core::capability::GrantLifetime::OneUse)
+                .then_some(request.operation_id)
+                .flatten(),
             status: GrantStatus::Active,
         };
         self.writer.commit(

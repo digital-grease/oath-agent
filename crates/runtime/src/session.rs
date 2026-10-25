@@ -2346,6 +2346,15 @@ impl InProcessSessionRuntime {
             }
         }
         self.writer.commit_all(batch)?;
+        // The grants the session bounded end with it, not at the next
+        // start.
+        crate::grant_sweep::sweep_session(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            session_id,
+            Some(closed),
+        )?;
         Ok(consolidation)
     }
 
@@ -2688,19 +2697,31 @@ impl InProcessSessionRuntime {
                 }],
             )?
             .id;
-        let dispatched = self
-            .writer
-            .commit(
-                attributed(
-                    DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
-                        operation_id,
-                        files: Vec::new(),
-                    }),
-                    started,
-                ),
-                vec![StateMutation::DispatchOperation { operation_id }],
-            )?
-            .id;
+        // The person's answer, held for this operation, is spent with its
+        // dispatch.
+        let dispatched = crate::grants::commit_with_held(
+            &self.writer,
+            attributed(
+                DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
+                    operation_id,
+                    files: Vec::new(),
+                }),
+                started,
+            ),
+            vec![StateMutation::DispatchOperation { operation_id }],
+            operation_id,
+            crate::grants::Held::Spent,
+            self.clock.now(),
+            |builder| {
+                builder
+                    .principal(by)
+                    .session(session_id)
+                    .task(task_id)
+                    .agent(identity.agent_id)
+                    .workspace(target)
+            },
+        )?
+        .id;
         let outcome = workspaces.publish_verified(authorization, changeset_id, dispatched);
         let (ended, publication) = match outcome {
             Ok(PublishOutcome::Published) => (
@@ -3264,12 +3285,25 @@ impl InProcessSessionRuntime {
                 .filter(|a| {
                     // Pending ones are withdrawn now; ones a cancellation that
                     // stopped part way withdrew already still need their call
-                    // recorded cancelled.
-                    matches!(
-                        a.status,
-                        oath_core::capability::ApprovalStatus::Pending
-                            | oath_core::capability::ApprovalStatus::Cancelled
-                    ) && a.operation_id.is_some_and(|op| requested.contains(&op))
+                    // recorded cancelled; and one answered whose turn is
+                    // cancelled before it resumed leaves its call to end
+                    // here too, with the answer held for it, rather than
+                    // unsettled for the next start to mistake for a host's
+                    // death.
+                    let call_waits = a.operation_id.is_some_and(|op| {
+                        requested.contains(&op)
+                            && oath_store::repository::operation::get(&reader, op)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|op| op.status == OperationStatus::Requested)
+                    });
+                    call_waits
+                        && matches!(
+                            a.status,
+                            oath_core::capability::ApprovalStatus::Pending
+                                | oath_core::capability::ApprovalStatus::Cancelled
+                                | oath_core::capability::ApprovalStatus::Resolved
+                        )
                 })
                 .collect(),
             None => Vec::new(),
@@ -3308,17 +3342,32 @@ impl InProcessSessionRuntime {
             if let Some(task_id) = task_id {
                 event = event.task(task_id);
             }
-            last = self
-                .writer
-                .commit(
-                    event.build(),
-                    vec![StateMutation::SetOperationStatus {
-                        operation_id,
-                        status: OperationStatus::Cancelled,
-                        error: Some(why.to_owned()),
-                    }],
-                )?
-                .id;
+            // An answer held for the call ends with it.
+            last = crate::grants::commit_with_held(
+                &self.writer,
+                event.build(),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Cancelled,
+                    error: Some(why.to_owned()),
+                }],
+                operation_id,
+                crate::grants::Held::EndedUnsent,
+                self.clock.now(),
+                |builder| {
+                    let builder = builder
+                        .principal(identity.principal_id)
+                        .session(identity.session_id)
+                        .turn(turn.id)
+                        .agent(agent_id)
+                        .workspace(identity.workspace_id);
+                    match task_id {
+                        Some(task_id) => builder.task(task_id),
+                        None => builder,
+                    }
+                },
+            )?
+            .id;
         }
         // A join it held for children ends with it: the children were cancelled
         // first, and their results wait unread.
@@ -3347,17 +3396,32 @@ impl InProcessSessionRuntime {
             if let Some(task_id) = task_id {
                 event = event.task(task_id);
             }
-            last = self
-                .writer
-                .commit(
-                    event.build(),
-                    vec![StateMutation::SetOperationStatus {
-                        operation_id,
-                        status: OperationStatus::Cancelled,
-                        error: Some(why.to_owned()),
-                    }],
-                )?
-                .id;
+            // An answer held for the call ends with it.
+            last = crate::grants::commit_with_held(
+                &self.writer,
+                event.build(),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Cancelled,
+                    error: Some(why.to_owned()),
+                }],
+                operation_id,
+                crate::grants::Held::EndedUnsent,
+                self.clock.now(),
+                |builder| {
+                    let builder = builder
+                        .principal(identity.principal_id)
+                        .session(identity.session_id)
+                        .turn(turn.id)
+                        .agent(agent_id)
+                        .workspace(identity.workspace_id);
+                    match task_id {
+                        Some(task_id) => builder.task(task_id),
+                        None => builder,
+                    }
+                },
+            )?
+            .id;
         }
 
         let mut event = NewEvent::builder(

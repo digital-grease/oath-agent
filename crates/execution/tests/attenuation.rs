@@ -150,6 +150,7 @@ impl Universe {
             created_at: at(0),
             expires_at: (!rng.chance(2)).then(|| at(1_000 + rng.below(1_000))),
             consumed_at: None,
+            held_for_operation_id: None,
             status: if rng.chance(10) {
                 GrantStatus::Revoked
             } else {

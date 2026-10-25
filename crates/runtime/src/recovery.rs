@@ -434,37 +434,53 @@ impl HostRecovery {
             ),
             Settlement::Leave => return Ok(()),
         };
-        let mut event = NewEvent::builder(
+        let attribute = |mut event: oath_core::event::NewEventBuilder| {
+            event = event.principal(operation.principal_id);
+            if let Some(session) = found.session {
+                event = event.session(session);
+            }
+            if let Some(turn) = found.turn {
+                event = event.turn(turn);
+            }
+            if let Some(task) = operation.task_id {
+                event = event.task(task);
+            }
+            if let Some(agent) = operation.agent_id {
+                event = event.agent(agent);
+            }
+            if let Some(workspace) = found.workspace {
+                event = event.workspace(workspace);
+            }
+            event
+        };
+        let mut event = attribute(NewEvent::builder(
             StreamRef::operation(operation_id),
             self.clock.now(),
             payload,
-        )
-        .principal(operation.principal_id);
-        if let Some(session) = found.session {
-            event = event.session(session);
-        }
-        if let Some(turn) = found.turn {
-            event = event.turn(turn);
-        }
-        if let Some(task) = operation.task_id {
-            event = event.task(task);
-        }
-        if let Some(agent) = operation.agent_id {
-            event = event.agent(agent);
-        }
-        if let Some(workspace) = found.workspace {
-            event = event.workspace(workspace);
-        }
+        ));
         if let Some(cause) = self.cause.id()? {
             event = event.caused_by(cause);
         }
-        self.writer.commit(
+        // A call its host's death left unsent passes the answer held for it
+        // to the continuing turn; one that was sent spent it at its dispatch,
+        // and any still held is ended with it.
+        let held = match settlement {
+            Settlement::Cancelled => crate::grants::Held::Released,
+            _ if operation.dispatched_at.is_some() => crate::grants::Held::Spent,
+            _ => crate::grants::Held::EndedUnsent,
+        };
+        crate::grants::commit_with_held(
+            &self.writer,
             event.build(),
             vec![StateMutation::SetOperationStatus {
                 operation_id,
                 status,
                 error,
             }],
+            operation_id,
+            held,
+            self.clock.now(),
+            attribute,
         )?;
         Ok(())
     }

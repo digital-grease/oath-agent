@@ -1,24 +1,26 @@
 //! The capability broker: grants and policy, decided together.
 //!
-//! The design gives the broker one job, to evaluate a request "against current grants and
-//! policy", answers with exactly one of four outcomes. [`PolicyBroker`] is that broker.
+//! The design gives the broker one job, to evaluate a request "against current
+//! grants and policy", answers with exactly one of four outcomes.
+//! [`PolicyBroker`] is that broker.
 //!
 //! # The order of the questions
 //!
 //! 1. **Can this build enforce the capability at all?** If not, the answer is
-//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which capabilities
-//!    count is [`SupportedCapabilities`].
+//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which
+//!    capabilities count is [`SupportedCapabilities`].
 //! 2. **What does policy say?** The restrictive merge of every stored rule for
 //!    the capability ([`crate::policy::evaluate`]).
 //! 3. **Which grants may answer, given that?**
 //!    * `DENY`: none. The answer is `DENIED`, naming the decisive rule, and a
-//!      grant already held does not survive it: "Authority is checked against current policy
-//!      at use time".
+//!      grant already held does not survive it: "Authority is checked against
+//!      current policy at use time".
 //!    * `REQUIRE_APPROVAL`: only a grant an approval minted. Anything else
 //!      would let authority obtained without asking satisfy a rule that says
 //!      ask. With none, the answer is `APPROVAL_REQUIRED`.
 //!    * `ALLOW`: any grant; with none, the broker mints one under the
-//!      decisive rule ("future matching requests can then mint ordinary runtime grants").
+//!      decisive rule ("future matching requests can then mint ordinary runtime
+//!      grants").
 //!    * no applicable rule: any grant except one policy minted, since the
 //!      rule that justified it no longer says so. With none, `DENIED`.
 //!
@@ -26,19 +28,27 @@
 //!
 //! # Effects are committed by the broker
 //!
-//! Minting a grant and spending a one-use grant are both committed here, with their events,
-//! before the broker answers `AUTHORIZED`. Spending is a conditional update (`oath_store`
-//! refuses to spend a grant twice), so two requests racing for one one-use grant cannot both
-//! be authorized by it: the loser moves on to the next candidate. If the effect the grant
-//! paid for then fails, the grant stays spent. That is at most one use, which is the
-//! direction a failure to fall.
+//! Minting a grant is committed here, with its event, before the broker answers
+//! `AUTHORIZED`.
+//!
+//! A one-use grant is not spent here: it is held for one operation, an
+//! approval's for the call its question was raised for, and answers that
+//! operation alone; it is spent in the commit that marks the operation
+//! dispatched, or a read's outcome, and ended when the operation is settled
+//! unsent. One held for none is held here, by a conditional update
+//! (`oath_store` refuses to hold a grant another operation holds), so two
+//! requests racing for one answer cannot both be authorized by it: the loser
+//! moves on to the next candidate. A request made for no operation has no
+//! dispatch to spend at, and spends a one-use grant here, conditionally, as
+//! before.
 //!
 //! # Host grants
 //!
-//! The grants the host configures for a session are held in memory, held them, and are not
-//! stored. They stay that way until policy has a configuration source, at which point they
-//! become rules. They take part in every decision exactly as a stored grant does, except that
-//! one cannot be spent, so a one-use host grant is refused rather than honoured forever.
+//! The grants the host configures for a session are held in memory, held them,
+//! and are not stored. They stay that way until policy has a configuration
+//! source, at which point they become rules. They take part in every decision
+//! exactly as a stored grant does, except that one cannot be spent, so a
+//! one-use host grant is refused rather than honoured forever.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -50,8 +60,8 @@ use oath_core::capability::{
     PolicyTarget,
 };
 use oath_core::event::{
-    CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantIssued,
-    DomainEvent, NewEvent, StreamRef,
+    CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
+    CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef,
 };
 use oath_core::ids::{ApprovalRequestId, EventId, GrantId, PolicyRuleId};
 use oath_core::time::Clock;
@@ -354,12 +364,20 @@ impl PolicyBroker {
             // An approval's one-use grant answers the request it was raised
             // for or the equivalent next execution, so only in the task that
             // asked, and only while that task is live: an approval answered
-            // after its task ended does not carry into another one.
+            // after its task ended does not carry into another one. It answers
+            // the operation it is held for and no other, and one held for none
+            // is held for this request's operation; it is spent when that
+            // operation is dispatched, not here.
             GrantLifetime::OneUse if candidate.stored => {
                 if matches!(grant.issued_by, GrantIssuer::Approval { .. }) {
                     self.task_grant_is_live(grant, request)?;
                 }
-                self.spend(grant, request)
+                match held_use(grant, request) {
+                    HeldUse::Held => Ok(grant.id),
+                    HeldUse::Hold(operation_id) => self.hold(grant, request, operation_id),
+                    HeldUse::SpendNow => self.spend(grant, request),
+                    HeldUse::Elsewhere => Err(Refusal::NotApplicable),
+                }
             }
             // A one-use grant held only in memory cannot be spent durably, so
             // honouring it would honour it forever. An operation or turn grant
@@ -453,6 +471,42 @@ impl PolicyBroker {
         }
     }
 
+    /// Hold a stored one-use grant held for none for `operation_id`, or
+    /// learn that another request held it first.
+    fn hold(
+        &self,
+        grant: &CapabilityGrant,
+        request: &CapabilityRequest,
+        operation_id: oath_core::ids::OperationId,
+    ) -> Result<GrantId, Refusal> {
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::capability(grant.id),
+                self.clock.now(),
+                DomainEvent::CapabilityGrantHeld(CapabilityGrantHeld {
+                    grant_id: grant.id,
+                    operation_id,
+                }),
+            ),
+            request,
+        );
+        match self.writer.commit(
+            event,
+            vec![StateMutation::HoldCapabilityGrant {
+                grant_id: grant.id,
+                operation_id,
+            }],
+        ) {
+            Ok(_) => Ok(grant.id),
+            // Lost the race: another request holds it now. Not this one's
+            // authority, and not a failure of the store.
+            Err(StoreError::InvalidTransition { .. } | StoreError::NotFound { .. }) => {
+                Err(Refusal::NotApplicable)
+            }
+            Err(_) => Err(Refusal::Store),
+        }
+    }
+
     /// Spend a stored one-use grant, or learn that someone else already did.
     fn spend(
         &self,
@@ -509,6 +563,7 @@ impl PolicyBroker {
             created_at: self.clock.now(),
             expires_at: None,
             consumed_at: None,
+            held_for_operation_id: None,
             status: GrantStatus::Active,
         };
         // A bound the rule set carries and this build cannot enforce would make
@@ -534,6 +589,32 @@ impl PolicyBroker {
         Ok(AuthorizationDecision::Authorized {
             grant_id: minted.id,
         })
+    }
+}
+
+/// How a one-use grant answers a request, by the operation it is held for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldUse {
+    /// Held for this request's operation: it answers, and is spent when the
+    /// operation is dispatched.
+    Held,
+    /// Held for none: this request's operation holds it, by a conditional
+    /// update another request may win.
+    Hold(oath_core::ids::OperationId),
+    /// Held for none, and the request is made for no operation, which has no
+    /// dispatch to spend it at: spent now, as every build before did.
+    SpendNow,
+    /// Held for another operation: it answers nothing else.
+    Elsewhere,
+}
+
+fn held_use(grant: &CapabilityGrant, request: &CapabilityRequest) -> HeldUse {
+    let asking = request.operation.map(|binding| binding.operation_id);
+    match (grant.held_for_operation_id, asking) {
+        (Some(held), Some(asking)) if held == asking => HeldUse::Held,
+        (Some(_), _) => HeldUse::Elsewhere,
+        (None, Some(asking)) => HeldUse::Hold(asking),
+        (None, None) => HeldUse::SpendNow,
     }
 }
 
@@ -779,8 +860,9 @@ impl PolicyBroker {
                 | GrantLifetime::PersistentPolicyDerived => true,
                 GrantLifetime::Task => self.task_grant_is_live(grant, request).is_ok(),
                 GrantLifetime::OneUse if is_stored => {
-                    !matches!(grant.issued_by, GrantIssuer::Approval { .. })
-                        || self.task_grant_is_live(grant, request).is_ok()
+                    (!matches!(grant.issued_by, GrantIssuer::Approval { .. })
+                        || self.task_grant_is_live(grant, request).is_ok())
+                        && held_use(grant, request) != HeldUse::Elsewhere
                 }
                 _ => false,
             };

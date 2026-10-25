@@ -91,6 +91,158 @@ fn allow_once_authorizes_exactly_one_request() {
     );
 }
 
+/// A call journaled as a turn journals one, `REQUESTED`, and the binding a
+/// request made for it carries.
+fn an_operation(w: &World) -> oath_execution::OperationBinding {
+    let operation_id: oath_core::ids::OperationId = w.ids.next_id();
+    let requested = w
+        .writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                StreamRef::operation(operation_id),
+                w.now(),
+                DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+                    operation_id,
+                    tool_name: "patch".into(),
+                    arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                }),
+            )
+            .principal(w.principal_id)
+            .build(),
+            vec![oath_store::StateMutation::InsertOperation(Box::new(
+                oath_core::operation::Operation {
+                    id: operation_id,
+                    kind: "patch".into(),
+                    principal_id: w.principal_id,
+                    agent_id: Some(w.agent_id),
+                    task_id: Some(w.task_id),
+                    status: oath_core::operation::OperationStatus::Requested,
+                    idempotency_key: None,
+                    recovery_strategy: oath_core::operation::RecoveryStrategy::JournalReconcile,
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: w.now(),
+                    started_at: None,
+                    dispatched_at: None,
+                    finished_at: None,
+                    error: None,
+                    resolution: None,
+                    resolved_by: None,
+                    resolved_at: None,
+                },
+            ))],
+        )
+        .unwrap();
+    oath_execution::OperationBinding {
+        operation_id,
+        requested_by: requested.id,
+    }
+}
+
+fn for_operation(
+    w: &World,
+    binding: oath_execution::OperationBinding,
+) -> oath_execution::CapabilityRequest {
+    oath_execution::CapabilityRequest {
+        operation: Some(binding),
+        ..w.request("filesystem.write")
+    }
+}
+
+// An answer given once is held for the call its question was raised for and
+// answers no other, so two calls cannot share one answer; it answers that call
+// as often as the call asks, and is not spent by being asked, since it is spent
+// when the call is dispatched.
+#[test]
+fn allow_once_is_held_for_the_call_that_asked_and_answers_no_other() {
+    let w = World::new();
+    w.rule(
+        "filesystem.write",
+        PolicyLayer::User,
+        PolicyEffect::RequireApproval,
+        true,
+    );
+    let broker = w.broker(Vec::new());
+    let (asking, other) = (an_operation(&w), an_operation(&w));
+    let raised = desk(&w)
+        .raise(
+            &for_operation(&w, asking),
+            Some(asking.operation_id),
+            "patch wants to write src/lib.rs",
+            ApprovalRisk::Medium,
+        )
+        .unwrap();
+    let ApprovalOutcome::Granted { grant } = desk(&w)
+        .resolve(raised.id, ApprovalResolution::AllowedOnce, w.principal_id)
+        .unwrap()
+    else {
+        panic!("a grant");
+    };
+    assert_eq!(grant.held_for_operation_id, Some(asking.operation_id));
+
+    assert_eq!(
+        broker.authorize(&for_operation(&w, other)),
+        AuthorizationDecision::ApprovalRequired,
+        "another call is asked, not answered by this one's answer"
+    );
+    assert_eq!(broker.preview(&for_operation(&w, other)), Some(false));
+    assert_eq!(
+        broker.authorize(&w.request("filesystem.write")),
+        AuthorizationDecision::ApprovalRequired,
+        "nor a request made for no call"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            authorized(&broker.authorize(&for_operation(&w, asking))),
+            grant.id
+        );
+    }
+    assert_eq!(
+        w.stored_grant(grant.id).status,
+        oath_core::capability::GrantStatus::Active,
+        "authorized, not spent: its dispatch spends it"
+    );
+}
+
+// An answer held for none, as one a question raised for no call mints, is held
+// by the first call that uses it, recorded with `capability.grant.held`, and
+// answers no second call.
+#[test]
+fn an_answer_held_for_none_is_held_by_the_first_call_that_uses_it() {
+    let w = World::new();
+    let (broker, desk, id) = asked(&w);
+    let ApprovalOutcome::Granted { grant } = desk
+        .resolve(id, ApprovalResolution::AllowedOnce, w.principal_id)
+        .unwrap()
+    else {
+        panic!("a grant");
+    };
+    assert_eq!(grant.held_for_operation_id, None);
+    let (first, second) = (an_operation(&w), an_operation(&w));
+
+    assert_eq!(
+        authorized(&broker.authorize(&for_operation(&w, first))),
+        grant.id
+    );
+    assert_eq!(
+        w.stored_grant(grant.id).held_for_operation_id,
+        Some(first.operation_id)
+    );
+    assert!(
+        SqliteEventStore::from_writer(&w.writer)
+            .read(&EventQuery::for_stream(StreamRef::capability(grant.id)))
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.payload,
+                DomainEvent::CapabilityGrantHeld(held)
+                    if held.operation_id == first.operation_id))
+    );
+    assert_eq!(
+        broker.authorize(&for_operation(&w, second)),
+        AuthorizationDecision::ApprovalRequired
+    );
+}
+
 #[test]
 fn a_minted_grant_and_its_issuance_event_share_one_instant() {
     // `capability.grant.issued` omits `created_at` because the event's own

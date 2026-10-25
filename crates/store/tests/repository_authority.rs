@@ -19,13 +19,14 @@ use oath_core::capability::{
 };
 use oath_core::event::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
-    CapabilityGrantConsumed, CapabilityGrantExpired, CapabilityGrantInvalidated,
-    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleCreated,
-    StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    CapabilityGrantConsumed, CapabilityGrantExpired, CapabilityGrantHeld,
+    CapabilityGrantInvalidated, CapabilityGrantIssued, CapabilityGrantReleased,
+    CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
+    WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, GrantId, PolicyRuleId, ProcessId, SessionId, TaskId, WorkspaceId,
-    WorkspaceTrustId,
+    AgentId, ApprovalRequestId, GrantId, OperationId, PolicyRuleId, ProcessId, SessionId, TaskId,
+    WorkspaceId, WorkspaceTrustId,
 };
 use oath_core::workspace::{WorkspaceTrust, WorkspaceTrustSubject};
 use oath_store::repository::{approval, grant, policy, trust};
@@ -51,6 +52,7 @@ fn a_grant(h: &Harness, b: &Bootstrap, lifetime: GrantLifetime) -> CapabilityGra
         created_at: h.now(),
         expires_at: None,
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     }
 }
@@ -305,6 +307,7 @@ fn a_grant_survives_a_storage_round_trip_field_for_field() {
         created_at: h.now(),
         expires_at: Some(h.now()),
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     };
     issue(&h, &child).unwrap();
@@ -352,6 +355,113 @@ fn a_one_use_grant_can_be_spent_exactly_once() {
         event_count(&h),
         before,
         "the refused spend left no event behind"
+    );
+}
+
+fn hold_or_release(
+    h: &Harness,
+    grant_id: GrantId,
+    operation_id: OperationId,
+    hold: bool,
+) -> Result<(), StoreError> {
+    let (payload, mutation) = if hold {
+        (
+            DomainEvent::CapabilityGrantHeld(CapabilityGrantHeld {
+                grant_id,
+                operation_id,
+            }),
+            StateMutation::HoldCapabilityGrant {
+                grant_id,
+                operation_id,
+            },
+        )
+    } else {
+        (
+            DomainEvent::CapabilityGrantReleased(CapabilityGrantReleased {
+                grant_id,
+                operation_id,
+            }),
+            StateMutation::ReleaseCapabilityGrant {
+                grant_id,
+                operation_id,
+            },
+        )
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(StreamRef::capability(grant_id), h.now(), payload)
+                .id(h.world.next_id())
+                .build(),
+            vec![mutation],
+        )
+        .map(|_| ())
+}
+
+// "two calls, one answer" is a fact storage refuses. A one-use grant held for
+// none is held by the first operation that asks, and a second is refused with
+// its event; only the operation holding it releases it; and what it is held for
+// survives the round trip.
+#[test]
+fn a_one_use_grant_is_held_by_one_operation_and_released_only_by_it() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let once = a_grant(&h, &b, GrantLifetime::OneUse);
+    issue(&h, &once).unwrap();
+    let (first, second): (OperationId, OperationId) = (h.world.next_id(), h.world.next_id());
+
+    hold_or_release(&h, once.id, first, true).unwrap();
+    let held = grant::get(&h.db.reader().unwrap(), once.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.held_for_operation_id, Some(first));
+    assert_eq!(held.status, GrantStatus::Active, "held, not spent");
+    assert_eq!(
+        grant::list_held_for(&h.db.reader().unwrap(), first).unwrap(),
+        vec![held]
+    );
+
+    let before = event_count(&h);
+    let err = hold_or_release(&h, once.id, second, true).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidTransition { target: "HELD", .. }),
+        "{err:?}"
+    );
+    let err = hold_or_release(&h, once.id, second, false).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::InvalidTransition {
+                target: "RELEASED",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(event_count(&h), before, "neither refusal left an event");
+
+    hold_or_release(&h, once.id, first, false).unwrap();
+    hold_or_release(&h, once.id, second, true).unwrap();
+    assert_eq!(
+        grant::get(&h.db.reader().unwrap(), once.id)
+            .unwrap()
+            .unwrap()
+            .held_for_operation_id,
+        Some(second),
+        "released, it is the next operation's to hold"
+    );
+
+    // A grant for longer is never held: it answers every request it covers.
+    let standing = a_grant(&h, &b, GrantLifetime::Session);
+    issue(&h, &standing).unwrap();
+    assert!(hold_or_release(&h, standing.id, first, true).is_err());
+
+    // Minted held, as an answer given once is, and read back so.
+    let mut minted = a_grant(&h, &b, GrantLifetime::OneUse);
+    minted.held_for_operation_id = Some(first);
+    issue(&h, &minted).unwrap();
+    assert_eq!(
+        grant::get(&h.db.reader().unwrap(), minted.id).unwrap(),
+        Some(minted)
     );
 }
 

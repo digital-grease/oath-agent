@@ -1038,6 +1038,10 @@ pub struct CapabilityGrantIssued {
     pub delegation_policy: DelegationPolicy,
     /// When it lapses, for a time lease.
     pub expires_at: Option<Timestamp>,
+    /// The operation a one-use grant is held for, if any. Absent when none, and
+    /// on every grant issued before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_for_operation_id: Option<OperationId>,
 }
 
 impl From<&CapabilityGrant> for CapabilityGrantIssued {
@@ -1055,6 +1059,7 @@ impl From<&CapabilityGrant> for CapabilityGrantIssued {
             lifetime: grant.lifetime,
             delegation_policy: grant.delegation_policy,
             expires_at: grant.expires_at,
+            held_for_operation_id: grant.held_for_operation_id,
         }
     }
 }
@@ -1107,6 +1112,30 @@ pub struct CapabilityGrantInvalidated {
     pub grant_id: GrantId,
     /// Why, in the sweep's words. Audit only, as a revocation's is.
     pub reason: String,
+}
+
+/// A one-use grant held for none was held for an operation, by the broker's
+/// conditional update as the operation's request used it: it is that
+/// operation's to spend, and answers no other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantHeld {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// The operation it is now held for.
+    pub operation_id: OperationId,
+}
+
+/// Recovery released a one-use grant from the call its host's death left
+/// unsent, which it settled `CANCELLED`: it is held for none and stays
+/// `ACTIVE`, for the equivalent request of the turn that continues the task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CapabilityGrantReleased {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// The operation it was held for.
+    pub operation_id: OperationId,
 }
 
 /// A host's recovery at start began.
@@ -2034,6 +2063,12 @@ pub enum DomainEvent {
     /// See [`CapabilityGrantInvalidated`].
     #[serde(rename = "capability.grant.invalidated")]
     CapabilityGrantInvalidated(CapabilityGrantInvalidated),
+    /// See [`CapabilityGrantHeld`].
+    #[serde(rename = "capability.grant.held")]
+    CapabilityGrantHeld(CapabilityGrantHeld),
+    /// See [`CapabilityGrantReleased`].
+    #[serde(rename = "capability.grant.released")]
+    CapabilityGrantReleased(CapabilityGrantReleased),
     /// See [`RecoveryStarted`].
     #[serde(rename = "recovery.started")]
     RecoveryStarted(RecoveryStarted),
@@ -2367,6 +2402,8 @@ impl DomainEvent {
             Self::OperationResolved(_) => "operation.resolved",
             Self::CapabilityGrantExpired(_) => "capability.grant.expired",
             Self::CapabilityGrantInvalidated(_) => "capability.grant.invalidated",
+            Self::CapabilityGrantHeld(_) => "capability.grant.held",
+            Self::CapabilityGrantReleased(_) => "capability.grant.released",
             Self::RecoveryStarted(_) => "recovery.started",
             Self::RecoveryCompleted(_) => "recovery.completed",
             Self::TaskStateUpdated(_) => "task.state.updated",
@@ -2639,6 +2676,7 @@ mod tests {
                 lifetime: GrantLifetime::OneUse,
                 delegation_policy: DelegationPolicy::default(),
                 expires_at: None,
+                held_for_operation_id: Some(OperationId::generate()),
             }),
             DomainEvent::CapabilityGrantConsumed(CapabilityGrantConsumed {
                 grant_id: GrantId::generate(),
@@ -3171,6 +3209,14 @@ mod tests {
                 grant_id: GrantId::generate(),
                 reason: "its task has ended".into(),
             }),
+            DomainEvent::CapabilityGrantHeld(CapabilityGrantHeld {
+                grant_id: GrantId::generate(),
+                operation_id: OperationId::generate(),
+            }),
+            DomainEvent::CapabilityGrantReleased(CapabilityGrantReleased {
+                grant_id: GrantId::generate(),
+                operation_id: OperationId::generate(),
+            }),
             DomainEvent::RecoveryStarted(RecoveryStarted {}),
             DomainEvent::RecoveryCompleted(RecoveryCompleted {
                 counts: RecoveryCounts {
@@ -3408,11 +3454,13 @@ mod tests {
                 DomainEvent::CapabilityGrantInvalidated(_) => 106,
                 DomainEvent::RecoveryStarted(_) => 107,
                 DomainEvent::RecoveryCompleted(_) => 108,
+                DomainEvent::CapabilityGrantHeld(_) => 109,
+                DomainEvent::CapabilityGrantReleased(_) => 110,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 109);
+        assert_eq!(listed.len(), 111);
     }
 
     #[test]
@@ -3463,8 +3511,9 @@ mod tests {
         // checkpoint, nine child-agent rows, verdict and two message rows, six
         // extension rows and two credential-binding rows, seven routing rows,
         // two pin rows and a verification's withdrawal, four operation rows,
-        // two grant-sweep rows and two recovery rows.
-        assert_eq!(all_variants().len(), 109);
+        // two grant-sweep rows, two recovery rows, and an answer's hold and
+        // release.
+        assert_eq!(all_variants().len(), 111);
     }
 
     #[test]
@@ -3513,8 +3562,10 @@ mod tests {
                 "capability.denied",
                 "capability.grant.consumed",
                 "capability.grant.expired",
+                "capability.grant.held",
                 "capability.grant.invalidated",
                 "capability.grant.issued",
+                "capability.grant.released",
                 "capability.grant.revoked",
                 "changeset.conflicted",
                 "changeset.created",

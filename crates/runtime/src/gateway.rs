@@ -651,6 +651,7 @@ impl McpGateway {
                         created_at: self.clock.now(),
                         expires_at: parent.expires_at,
                         consumed_at: None,
+                        held_for_operation_id: None,
                         status: GrantStatus::Active,
                     };
                     grants.push(grant.id);
@@ -815,6 +816,7 @@ impl McpGateway {
             created_at: self.clock.now(),
             expires_at: None,
             consumed_at: None,
+            held_for_operation_id: None,
             status: GrantStatus::Active,
         };
         self.writer.commit(

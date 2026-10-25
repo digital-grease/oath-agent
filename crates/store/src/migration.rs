@@ -178,6 +178,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0024_restart_links.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 25,
+        name: "held_grants",
+        sql: include_str!("migrations/0025_held_grants.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

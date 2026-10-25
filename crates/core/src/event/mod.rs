@@ -39,9 +39,9 @@ pub use payload::{
     WorkspaceTrustRevoked,
 };
 pub use payload::{
-    CapabilityGrantExpired, CapabilityGrantInvalidated, DispatchedFile, OperationCancelled,
-    OperationDispatched, OperationResolved, OperationUnknown, RecoveryCompleted, RecoveryCounts,
-    RecoveryStarted,
+    CapabilityGrantExpired, CapabilityGrantHeld, CapabilityGrantInvalidated,
+    CapabilityGrantReleased, DispatchedFile, OperationCancelled, OperationDispatched,
+    OperationResolved, OperationUnknown, RecoveryCompleted, RecoveryCounts, RecoveryStarted,
 };
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,

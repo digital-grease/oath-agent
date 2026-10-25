@@ -383,6 +383,24 @@ pub enum StateMutation {
         /// Which grant.
         grant_id: oath_core::ids::GrantId,
     },
+    /// Hold an active one-use grant held for none for an operation. Commits
+    /// with `capability.grant.held`, and refused with
+    /// [`StoreError::InvalidTransition`] unless it is held for none, so two
+    /// requests cannot both hold one answer.
+    HoldCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+        /// The operation it is held for.
+        operation_id: oath_core::ids::OperationId,
+    },
+    /// Release an active one-use grant from the operation holding it.
+    /// Commits with `capability.grant.released`.
+    ReleaseCapabilityGrant {
+        /// Which grant.
+        grant_id: oath_core::ids::GrantId,
+        /// The operation that held it.
+        operation_id: oath_core::ids::OperationId,
+    },
     /// Record a policy rule. Commits with `policy.rule.created`.
     InsertPolicyRule(Box<oath_core::capability::PolicyRule>),
     /// Record a request raised to a principal. Commits with `approval.requested`.
@@ -1131,6 +1149,14 @@ fn apply_mutation(
         StateMutation::InvalidateCapabilityGrant { grant_id } => {
             grant::invalidate(tx, *grant_id)?;
         }
+        StateMutation::HoldCapabilityGrant {
+            grant_id,
+            operation_id,
+        } => grant::hold(tx, *grant_id, *operation_id)?,
+        StateMutation::ReleaseCapabilityGrant {
+            grant_id,
+            operation_id,
+        } => grant::release(tx, *grant_id, *operation_id)?,
         StateMutation::InsertPolicyRule(r) => policy::insert(tx, r)?,
         StateMutation::InsertApprovalRequest(a) => approval::insert(tx, a)?,
         StateMutation::ResolveApprovalRequest {

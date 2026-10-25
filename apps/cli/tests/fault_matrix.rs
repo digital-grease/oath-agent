@@ -1722,37 +1722,42 @@ fn an_answer_given_once_survives_a_host_killed_before_using_it() {
     assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
 }
 
-// A one-use grant is spent as its call is authorized, in a commit before
-// `operation.authorized`. Killed after that spend and before the dispatch,
-// the call never ran and is `CANCELLED`, and the answer is spent with it:
-// the resumed turn's equivalent request asks the person again. It fails
-// closed, nothing runs without an answer or twice; whether the spend
-// should move into the dispatch's commit, so that this window keeps the
-// answer too, is put to the maintainer.
+// An answer given once is spent when its call is sent, not when it is
+// authorized. Killed after the authorization and before the dispatch, the call
+// never ran and is `CANCELLED`, and the answer, never spent, passes to the turn
+// that continues the task, which makes the call with it without asking again.
+// Found the window the other way; this row proves it closed.
 #[test]
-fn an_answer_spent_by_a_call_killed_before_dispatch_is_asked_again() {
+fn an_answer_whose_call_was_killed_before_dispatch_is_kept_and_not_asked_again() {
     use oath_core::capability::GrantStatus;
     let tracker = Tracker::start();
     let lab = Lab::new();
     let session = waiting_to_close_an_issue(&lab, &tracker);
     lab.resume_crashing(session, &[answer("closed")], "turn.operation_authorized");
+    assert_eq!(
+        answers(&lab)[0].status,
+        GrantStatus::Active,
+        "authorized, not spent"
+    );
     lab.start_a_host();
     assert_eq!(
         lab.operation("mcp.tracker.close_issue").status,
         OperationStatus::Cancelled
     );
-    assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
-    let output = lab.prompt(
+    let kept = answers(&lab);
+    assert_eq!(kept[0].status, GrantStatus::Active, "kept");
+    assert_eq!(kept[0].held_for_operation_id, None, "released by recovery");
+
+    let resumed = lab.resume(
         session,
-        &[call("mcp.tracker.close_issue", json!({ "id": 7 }))],
-        None,
+        &[
+            call("mcp.tracker.close_issue", json!({ "id": 7 })),
+            answer("closed it without asking again"),
+        ],
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert_eq!(tracker.calls(), 0, "never sent without an answer");
+    assert!(!resumed.contains("waiting   approval"), "{resumed}");
+    assert_eq!(tracker.calls(), 1, "sent once, by the continuing turn");
+    assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
 }
 
 fn lapsed_grant(writer: &oath_store::EventWriter) -> oath_core::ids::GrantId {
@@ -1784,6 +1789,7 @@ fn lapsed_grant(writer: &oath_store::EventWriter) -> oath_core::ids::GrantId {
             oath_core::time::Timestamp::from_unix_nanos(now.unix_nanos() - 1_000_000_000).unwrap(),
         ),
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     };
     let id = grant.id;

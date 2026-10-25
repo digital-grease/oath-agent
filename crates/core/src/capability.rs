@@ -584,6 +584,13 @@ pub struct CapabilityGrant {
     pub expires_at: Option<Timestamp>,
     /// When a one-use grant was spent.
     pub consumed_at: Option<Timestamp>,
+    /// The operation a one-use grant may be spent by, if one holds it: an
+    /// answer given once is held for the call its question was raised for,
+    /// spent when that call is dispatched and `INVALID` once it is settled
+    /// unsent. One held for none is held by the first request that uses it.
+    /// Absent on every other lifetime, and on a grant stored before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_for_operation_id: Option<OperationId>,
     /// Lifecycle state.
     pub status: GrantStatus,
 }
@@ -594,7 +601,8 @@ pub struct CapabilityGrant {
 /// Found by the host, since no grant names a task, an operation or a
 /// session: a task through the approval that minted the grant or its holder
 /// agent's task, an operation through a skill invocation's subject, a
-/// session through its holder.
+/// session through its holder. A one-use grant held for an operation is
+/// bound to that operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantBound {
     /// It is still under way.
@@ -624,11 +632,14 @@ pub enum GrantSweep {
 /// `EXPIRED` or `INVALID` is `INVALID`, as the check at use already treats it;
 /// a spent one-use grant is never a parent, since none may be delegated from. A
 /// turn's grant names no turn and is `INVALID` on sight. A task's, a session's
-/// and an operation's are `INVALID` once their bound has ended, and so is an
-/// approval's one-use grant once its task has: a task interrupted by its host's
-/// death has not ended, so its grants, and an answer not yet spent, stay for
-/// the turn that resumes it. A time lease and a grant derived from a standing
-/// rule end only by their time.
+/// and an operation's are `INVALID` once their bound has ended. A one-use grant
+/// held for an operation is `INVALID` once that operation is settled, which
+/// every ending commits with it and this repeats for one a host's death cut
+/// short; an approval's held for none, which recovery released or no operation
+/// asked for, once its task has ended. A task interrupted by its host's death
+/// has not ended, so its grants, and an answer recovery released, stay for the
+/// turn that resumes it. A time lease and a grant derived from a standing rule
+/// end only by their time.
 #[must_use]
 pub fn sweep_grant(
     grant: &CapabilityGrant,
@@ -656,6 +667,9 @@ pub fn sweep_grant(
             "a turn's grant names no turn to be bounded by",
         )),
         GrantLifetime::Task if ended => Some(GrantSweep::Invalidate("its task has ended")),
+        GrantLifetime::OneUse if ended && grant.held_for_operation_id.is_some() => Some(
+            GrantSweep::Invalidate("the call it was held for ended without being sent"),
+        ),
         GrantLifetime::OneUse
             if ended && matches!(grant.issued_by, GrantIssuer::Approval { .. }) =>
         {
@@ -1352,6 +1366,7 @@ mod tests {
             created_at: Timestamp::UNIX_EPOCH,
             expires_at: None,
             consumed_at: None,
+            held_for_operation_id: None,
             status: GrantStatus::Active,
         }
     }

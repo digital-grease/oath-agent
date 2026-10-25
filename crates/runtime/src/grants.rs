@@ -18,6 +18,14 @@
 //! delegable one level down so are every filesystem mutation and `process.exec`,
 //! but only over a child's own view, which the derivation itself enforces
 //! (`oath_execution::delegation::VIEW_ONLY`). Nothing else is.
+//!
+//! # An answer held for its call
+//!
+//! A one-use grant is held for the operation that may spend it, and moves
+//! with that operation: [`held_changes`] builds what the operation's own commit
+//! carries for each one held for it, spent beside its dispatch or a read's
+//! outcome, ended beside any other ending, released beside recovery's
+//! cancellation.
 
 use std::collections::BTreeSet;
 
@@ -26,9 +34,12 @@ use oath_core::capability::{
     GrantStatus, GrantSubject, HOST_CONFIGURATION_RULE, ResourceScope,
 };
 use oath_core::event::{
-    CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef,
+    CapabilityGrantConsumed, CapabilityGrantInvalidated, CapabilityGrantIssued,
+    CapabilityGrantReleased, CapabilityGrantRevoked, DomainEvent, NewEvent, NewEventBuilder,
+    StreamRef,
 };
-use oath_core::ids::{AgentId, PrincipalId, SessionId, WorkspaceId};
+use oath_core::ids::{AgentId, OperationId, PrincipalId, SessionId, WorkspaceId};
+use oath_core::operation::{OperationStatus, RecoveryStrategy};
 use oath_core::time::Timestamp;
 use oath_store::repository::grant as grant_repo;
 use oath_store::{Database, EventWriter, StateMutation};
@@ -104,6 +115,7 @@ fn host_grant(
         created_at: now,
         expires_at: None,
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     }
 }
@@ -206,4 +218,133 @@ pub fn reconcile(
         writer.commit_all(batch)?;
     }
     Ok(kept)
+}
+
+/// What becomes of the one-use grants held for an operation as it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Its call was sent, or a read ran: spent.
+    Spent,
+    /// Its call ended without being sent: `INVALID`, the answer ending with
+    /// the call it was given for.
+    EndedUnsent,
+    /// Recovery cancelled its call, which its host's death left unsent:
+    /// held for none and still `ACTIVE`, for the continuing turn.
+    Released,
+}
+
+impl Held {
+    /// What an operation's ending does to the answers still held for it:
+    /// spent if it ran unmarked, a read or a computation, and has an
+    /// outcome, since such a call is never marked dispatched; ended otherwise,
+    /// since a marked call's answer was spent at its dispatch and one still
+    /// held was never sent.
+    #[must_use]
+    pub const fn at_ending(
+        strategy: RecoveryStrategy,
+        started: bool,
+        ending: OperationStatus,
+    ) -> Self {
+        if started
+            && !strategy.is_dispatch_marked()
+            && matches!(ending, OperationStatus::Completed | OperationStatus::Failed)
+        {
+            Self::Spent
+        } else {
+            Self::EndedUnsent
+        }
+    }
+}
+
+/// What moves each `ACTIVE` one-use grant held for `operation_id`, `held`'s
+/// way: an event on the grant's stream and its mutation, attributed by
+/// `attribute` as the operation's own event is, for the caller to commit in
+/// the same transaction as that event.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn held_changes(
+    db: &Database,
+    operation_id: OperationId,
+    held: Held,
+    now: Timestamp,
+    attribute: impl Fn(NewEventBuilder) -> NewEventBuilder,
+) -> RuntimeResult<Vec<(NewEvent, Vec<StateMutation>)>> {
+    let grants = grant_repo::list_held_for(&db.reader()?, operation_id)?;
+    Ok(grants
+        .into_iter()
+        .map(|grant| {
+            let (event, mutation) = match held {
+                Held::Spent => (
+                    DomainEvent::CapabilityGrantConsumed(CapabilityGrantConsumed {
+                        grant_id: grant.id,
+                    }),
+                    StateMutation::ConsumeCapabilityGrant { grant_id: grant.id },
+                ),
+                Held::EndedUnsent => (
+                    DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
+                        grant_id: grant.id,
+                        reason: "the call it was held for ended without being sent".to_owned(),
+                    }),
+                    StateMutation::InvalidateCapabilityGrant { grant_id: grant.id },
+                ),
+                Held::Released => (
+                    DomainEvent::CapabilityGrantReleased(CapabilityGrantReleased {
+                        grant_id: grant.id,
+                        operation_id,
+                    }),
+                    StateMutation::ReleaseCapabilityGrant {
+                        grant_id: grant.id,
+                        operation_id,
+                    },
+                ),
+            };
+            (
+                attribute(NewEvent::builder(
+                    StreamRef::capability(grant.id),
+                    now,
+                    event,
+                ))
+                .build(),
+                vec![mutation],
+            )
+        })
+        .collect())
+}
+
+/// Commit `event`, an operation's, with what it does to the answers held
+/// for the operation, `held`'s way, in one transaction: each grant's event
+/// caused by `event` and attributed by `attribute` as `event` is. Returns
+/// `event`'s envelope.
+///
+/// # Errors
+///
+/// Returns the store's error, and commits nothing then.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_with_held(
+    writer: &EventWriter,
+    event: NewEvent,
+    mutations: Vec<StateMutation>,
+    operation_id: OperationId,
+    held: Held,
+    now: Timestamp,
+    attribute: impl Fn(NewEventBuilder) -> NewEventBuilder,
+) -> RuntimeResult<oath_core::event::EventEnvelope> {
+    // Its identity is given here, so the grants' events can name it as
+    // their cause before the writer commits it.
+    let mut event = event;
+    if event.id == NewEvent::UNASSIGNED {
+        event.id = writer.ids().next();
+    }
+    let caused_by = event.id;
+    let mut batch = vec![(event, mutations)];
+    batch.extend(held_changes(
+        writer.database(),
+        operation_id,
+        held,
+        now,
+        |builder| attribute(builder).caused_by(caused_by),
+    )?);
+    Ok(writer.commit_all(batch)?.remove(0))
 }

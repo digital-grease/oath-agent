@@ -302,6 +302,7 @@ impl World {
             created_at: self.now(),
             expires_at: None,
             consumed_at: None,
+            held_for_operation_id: None,
             status: GrantStatus::Active,
         }
     }

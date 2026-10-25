@@ -208,6 +208,7 @@ pub fn derive_child_grant(
         created_at: now,
         expires_at,
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     })
 }

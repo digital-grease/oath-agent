@@ -567,6 +567,16 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::CompleteTurn { turn_id, status }],
             )?;
+            // The grants a task bounded end with it, not at the next start.
+            if progress.state.status.is_terminal() {
+                crate::grant_sweep::sweep_session(
+                    self.writer.database(),
+                    self.writer,
+                    self.clock,
+                    handle.session_id,
+                    Some(completed.id),
+                )?;
+            }
             // And its lease: a task that has ended holds no route.
             if progress.state.status.is_terminal() {
                 crate::leases::end_for_task(
@@ -1023,35 +1033,51 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
     ) -> RuntimeResult<()> {
         // A join held for children the turn no longer waits for ends with it.
-        for (operation_id, _) in std::mem::take(&mut progress.held_joins) {
-            let why = "the turn ended before the children it waited for did".to_owned();
-            progress.last_event = self
-                .commit(
-                    NewEvent::builder(
-                        StreamRef::operation(operation_id),
-                        self.clock.now(),
-                        DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
-                            operation_id,
-                            reason: why.clone(),
-                        }),
-                    )
-                    .principal(handle.principal_id)
-                    .session(handle.session_id)
-                    .turn(turn_id)
-                    .task(progress.task.id)
-                    .agent(handle.agent_id)
-                    .workspace(handle.workspace_id)
-                    .caused_by(progress.last_event),
-                    vec![StateMutation::SetOperationStatus {
+        let task_id = progress.task.id;
+        let attribute = |builder: oath_core::event::NewEventBuilder| {
+            builder
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(task_id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+        };
+        // Each call ends unsent, and an answer held for it ends with it in
+        // the same commit.
+        let cancel = |progress: &mut TurnProgress,
+                      operation_id: OperationId,
+                      why: String|
+         -> RuntimeResult<()> {
+            progress.last_event = self.commit_with_held(
+                attribute(NewEvent::builder(
+                    StreamRef::operation(operation_id),
+                    self.clock.now(),
+                    DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
                         operation_id,
-                        status: OperationStatus::Cancelled,
-                        error: Some(why),
-                    }],
-                )?
-                .id;
+                        reason: why.clone(),
+                    }),
+                ))
+                .caused_by(progress.last_event),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Cancelled,
+                    error: Some(why),
+                }],
+                operation_id,
+                crate::grants::Held::EndedUnsent,
+                attribute,
+            )?;
+            Ok(())
+        };
+        for (operation_id, _) in std::mem::take(&mut progress.held_joins) {
+            cancel(
+                progress,
+                operation_id,
+                "the turn ended before the children it waited for did".to_owned(),
+            )?;
         }
         for (approval_id, operation_id) in std::mem::take(&mut progress.held) {
-            self.revoke_unspent_answer(handle, progress, approval_id)?;
             match self.approvals.cancel(approval_id) {
                 // Answered, expired or withdrawn by someone else meanwhile:
                 // either way it no longer waits.
@@ -1059,30 +1085,14 @@ impl TurnRunner<'_> {
                 Err(oath_execution::ApprovalError::Store(error)) => return Err(error.into()),
                 Err(other) => return Err(RuntimeError::Refused(other.to_string())),
             }
-            progress.last_event = self
-                .commit(
-                    NewEvent::builder(
-                        StreamRef::operation(operation_id),
-                        self.clock.now(),
-                        DomainEvent::OperationCancelled(oath_core::event::OperationCancelled {
-                            operation_id,
-                            reason: "the turn ended before its approval was answered".to_owned(),
-                        }),
-                    )
-                    .principal(handle.principal_id)
-                    .session(handle.session_id)
-                    .turn(turn_id)
-                    .task(progress.task.id)
-                    .agent(handle.agent_id)
-                    .workspace(handle.workspace_id)
-                    .caused_by(progress.last_event),
-                    vec![StateMutation::SetOperationStatus {
-                        operation_id,
-                        status: OperationStatus::Cancelled,
-                        error: Some("the turn ended before its approval was answered".to_owned()),
-                    }],
-                )?
-                .id;
+            cancel(
+                progress,
+                operation_id,
+                "the turn ended before its approval was answered".to_owned(),
+            )?;
+            // Anything its answer minted that nothing held: a grant for once
+            // raised for no operation, or one for longer.
+            self.revoke_unspent_answer(handle, progress, approval_id)?;
         }
         Ok(())
     }
@@ -2713,26 +2723,32 @@ impl TurnRunner<'_> {
         operation_id: OperationId,
         files: Vec<oath_core::event::DispatchedFile>,
     ) -> Result<(), StopReason> {
-        progress.last_event = self
-            .commit(
-                NewEvent::builder(
-                    StreamRef::operation(operation_id),
-                    self.clock.now(),
-                    DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
-                        operation_id,
-                        files,
-                    }),
-                )
+        // The answers held for it are spent in the same commit: "spent" and
+        // "sent" are one fact.
+        let attribute = |builder: oath_core::event::NewEventBuilder| {
+            builder
                 .principal(handle.principal_id)
                 .session(handle.session_id)
                 .turn(turn_id)
                 .task(progress.task.id)
                 .agent(handle.agent_id)
                 .workspace(handle.workspace_id)
-                .caused_by(progress.last_event),
-                vec![StateMutation::DispatchOperation { operation_id }],
-            )?
-            .id;
+        };
+        progress.last_event = self.commit_with_held(
+            attribute(NewEvent::builder(
+                StreamRef::operation(operation_id),
+                self.clock.now(),
+                DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
+                    operation_id,
+                    files,
+                }),
+            ))
+            .caused_by(progress.last_event),
+            vec![StateMutation::DispatchOperation { operation_id }],
+            operation_id,
+            crate::grants::Held::Spent,
+            attribute,
+        )?;
         // Marked dispatched, and its effect not yet sent.
         oath_core::failpoint!("turn.operation_dispatched");
         Ok(())
@@ -3251,31 +3267,76 @@ impl TurnRunner<'_> {
             builder = builder.artifact(ArtifactRef::new(*artifact_id, ArtifactRole::FullReport));
         }
 
-        progress.last_event = self
-            .commit(
-                builder
-                    .principal(handle.principal_id)
-                    .session(handle.session_id)
-                    .turn(turn_id)
-                    .task(progress.task.id)
-                    .agent(handle.agent_id)
-                    .workspace(handle.workspace_id)
-                    .caused_by(progress.last_event),
-                std::iter::once(StateMutation::SetOperationStatus {
-                    operation_id: outcome.operation_id,
-                    status: outcome.status,
-                    error: outcome.error.clone(),
-                })
-                .chain(
-                    (outcome.status == OperationStatus::Completed)
-                        .then(|| outcome.state.iter().cloned())
-                        .into_iter()
-                        .flatten(),
-                )
-                .collect(),
-            )?
-            .id;
+        // An answer still held for the call is spent with a read's outcome,
+        // which is never marked dispatched, and ends with any other call's
+        // that ends unsent.
+        let held = match oath_store::repository::operation::get(
+            &self
+                .writer
+                .database()
+                .reader()
+                .map_err(RuntimeError::from)?,
+            outcome.operation_id,
+        )
+        .map_err(RuntimeError::from)?
+        {
+            Some(operation) => crate::grants::Held::at_ending(
+                operation.recovery_strategy,
+                operation.status == OperationStatus::Started,
+                outcome.status,
+            ),
+            None => crate::grants::Held::EndedUnsent,
+        };
+        let attribute = |builder: oath_core::event::NewEventBuilder| {
+            builder
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .workspace(handle.workspace_id)
+        };
+        progress.last_event = self.commit_with_held(
+            attribute(builder).caused_by(progress.last_event),
+            std::iter::once(StateMutation::SetOperationStatus {
+                operation_id: outcome.operation_id,
+                status: outcome.status,
+                error: outcome.error.clone(),
+            })
+            .chain(
+                (outcome.status == OperationStatus::Completed)
+                    .then(|| outcome.state.iter().cloned())
+                    .into_iter()
+                    .flatten(),
+            )
+            .collect(),
+            outcome.operation_id,
+            held,
+            attribute,
+        )?;
         Ok(())
+    }
+
+    /// Commit an operation's event with what it does to the answers held
+    /// for it, in one transaction, and return the operation's event's identity.
+    fn commit_with_held(
+        &self,
+        builder: oath_core::event::NewEventBuilder,
+        mutations: Vec<StateMutation>,
+        operation_id: OperationId,
+        held: crate::grants::Held,
+        attribute: impl Fn(oath_core::event::NewEventBuilder) -> oath_core::event::NewEventBuilder,
+    ) -> RuntimeResult<EventId> {
+        Ok(crate::grants::commit_with_held(
+            self.writer,
+            builder.build(),
+            mutations,
+            operation_id,
+            held,
+            self.clock.now(),
+            attribute,
+        )?
+        .id)
     }
 
     /// Validate and apply a model's task-state proposal.

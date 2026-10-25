@@ -685,6 +685,7 @@ impl ExtensionHost {
                 created_at: now,
                 expires_at: parent.expires_at,
                 consumed_at: None,
+                held_for_operation_id: None,
                 status: GrantStatus::Active,
             };
             held.push((capability.clone(), grant.id));

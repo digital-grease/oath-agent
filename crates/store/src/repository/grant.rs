@@ -31,7 +31,9 @@ use oath_core::capability::{
     CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus,
     GrantSubject, ResourceScope,
 };
-use oath_core::ids::{AgentId, ApprovalRequestId, GrantId, PolicyRuleId, PrincipalId, ProcessId};
+use oath_core::ids::{
+    AgentId, ApprovalRequestId, GrantId, OperationId, PolicyRuleId, PrincipalId, ProcessId,
+};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -47,7 +49,7 @@ const COLUMNS: &str = "id, principal_id, subject_kind, subject_id, capability, r
                        max_bytes, max_operations, read_only, rate_limit_per_minute, \
                        issuer_kind, issuer_id, reason, parent_grant_id, lifetime, \
                        delegation_allowed, delegation_max_depth, created_at, expires_at, \
-                       consumed_at, status";
+                       consumed_at, status, held_for_operation_id";
 
 /// Record a newly minted grant.
 ///
@@ -65,7 +67,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, grant: &CapabilityGrant) -> StoreResu
         &format!(
             "INSERT INTO capability_grants ({COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21)"
+                     ?17, ?18, ?19, ?20, ?21, ?22)"
         ),
         params![
             grant.id.to_string(),
@@ -95,6 +97,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, grant: &CapabilityGrant) -> StoreResu
             grant.expires_at.map(|at| at.to_rfc3339()),
             grant.consumed_at.map(|at| at.to_rfc3339()),
             enum_to_sql(&grant.status)?,
+            grant.held_for_operation_id.map(|id| id.to_string()),
         ],
     );
     result
@@ -134,6 +137,86 @@ pub(crate) fn consume(
         return Ok(());
     }
     Err(refused(tx, grant_id, "CONSUMED")?)
+}
+
+/// Hold an active one-use grant held for none for `operation_id`, the
+/// operation now the only one that may spend it.
+///
+/// Conditional, as every transition here is: of two commits racing to hold
+/// one grant, the loser changes no row and is refused, so two requests are
+/// never both authorized by one answer.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if the grant is not recorded, and
+/// [`StoreError::InvalidTransition`] if it is not an active one-use grant
+/// held for none, including because another commit held it first.
+pub(crate) fn hold(
+    tx: &Transaction<'_>,
+    grant_id: GrantId,
+    operation_id: OperationId,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE capability_grants SET held_for_operation_id = ?1
+         WHERE id = ?2 AND status = ?3 AND lifetime = ?4 AND held_for_operation_id IS NULL",
+        params![
+            operation_id.to_string(),
+            grant_id.to_string(),
+            enum_to_sql(&GrantStatus::Active)?,
+            enum_to_sql(&GrantLifetime::OneUse)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(refused(tx, grant_id, "HELD")?)
+}
+
+/// Release an active one-use grant from `operation_id`, which held it, so
+/// that it is held for none: recovery's, for a call its host's death left
+/// unsent.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if the grant is not recorded, and
+/// [`StoreError::InvalidTransition`] if it is not an active grant held for
+/// `operation_id`.
+pub(crate) fn release(
+    tx: &Transaction<'_>,
+    grant_id: GrantId,
+    operation_id: OperationId,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE capability_grants SET held_for_operation_id = NULL
+         WHERE id = ?1 AND status = ?2 AND held_for_operation_id = ?3",
+        params![
+            grant_id.to_string(),
+            enum_to_sql(&GrantStatus::Active)?,
+            operation_id.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(refused(tx, grant_id, "RELEASED")?)
+}
+
+/// Every `ACTIVE` one-use grant held for `operation_id`, oldest first: what
+/// the operation's dispatch spends and its ending settles.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_held_for(
+    connection: &Connection,
+    operation_id: OperationId,
+) -> StoreResult<Vec<CapabilityGrant>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM capability_grants
+         WHERE held_for_operation_id = ?1 AND status = 'ACTIVE'
+         ORDER BY created_at, id"
+    ))?;
+    collect(statement.query([operation_id.to_string()])?)
 }
 
 /// Withdraw an active grant.
@@ -338,6 +421,11 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<CapabilityGrant> {
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 17)?)?,
         expires_at: opt_timestamp_from_sql(TABLE, "expires_at", opt_text(row, 18)?)?,
         consumed_at: opt_timestamp_from_sql(TABLE, "consumed_at", opt_text(row, 19)?)?,
+        held_for_operation_id: opt_id_from_sql::<OperationId>(
+            TABLE,
+            "held_for_operation_id",
+            opt_text(row, 21)?,
+        )?,
         status: enum_from_sql(TABLE, "status", &status_raw)?,
     })
 }

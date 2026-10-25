@@ -468,6 +468,10 @@ pub const WITHHELD: &[&str] = &[
     "operation.dispatched",
     "capability.grant.expired",
     "capability.grant.invalidated",
+    // An answer held for its call, and recovery's release of one, withheld as
+    // every grant event is.
+    "capability.grant.held",
+    "capability.grant.released",
     "recovery.started",
     "recovery.completed",
     // ── Catalogued but not yet emitted ──────────────────────────────────────

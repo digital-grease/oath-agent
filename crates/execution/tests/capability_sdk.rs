@@ -151,6 +151,7 @@ fn grant(context: &CapabilityContext, capability: &str, id: GrantId) -> Capabili
         created_at: Timestamp::UNIX_EPOCH,
         expires_at: None,
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     }
 }

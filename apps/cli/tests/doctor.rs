@@ -247,6 +247,7 @@ fn a_lapsed_grant(writer: &EventWriter) -> oath_core::ids::GrantId {
         created_at: now,
         expires_at: Some(Timestamp::from_unix_nanos(now.unix_nanos() - 1_000_000_000).unwrap()),
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     };
     let id = grant.id;
@@ -337,6 +338,52 @@ fn a_host_stopped_mid_turn_leaves_defects_that_repair_settles() {
     assert!(resolved.status.success(), "{resolved:?}");
     let (code, stdout, _) = scenario.doctor(&["--strict"]);
     assert_eq!(code, 0, "{stdout}");
+}
+
+// A clean ending ends the grants it bounded then, not at the next start, so a
+// store whose session was closed has no grant for the sweep to change, and no
+// defect.
+#[test]
+fn a_store_whose_session_was_closed_cleanly_has_no_defect() {
+    let scenario = Scenario::new();
+    let session = scenario.a_session();
+    let closed = scenario.oath(&["session", "close", &session.to_string()]);
+    assert!(closed.status.success(), "{closed:?}");
+    let (db, _writer) = scenario.store();
+    let active = oath_store::repository::grant::list_active(&db.reader().unwrap()).unwrap();
+    assert!(active.is_empty(), "the close ended them: {active:?}");
+    drop(db);
+    let (code, stdout, stderr) = scenario.doctor(&[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("no defects"), "{stdout}");
+}
+
+// A grant whose time passed while no host ran was ended by the clock, not by a
+// host's death, and is listed for information.
+#[test]
+fn a_grant_that_lapsed_while_no_host_ran_is_information() {
+    let scenario = Scenario::new();
+    scenario.a_session();
+    let (_db, writer) = scenario.store();
+    let grant = a_lapsed_grant(&writer);
+    drop(writer);
+    let (code, stdout, _) = scenario.doctor(&["--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lapsed: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "grant_lapsed")
+        .collect();
+    assert_eq!(lapsed.len(), 1, "{report}");
+    assert_eq!(lapsed[0]["weight"], "information");
+    assert!(
+        lapsed[0]["subject"]
+            .as_str()
+            .unwrap()
+            .contains(&grant.to_string())
+    );
 }
 
 // A temporary is information, and `--repair` removes it.

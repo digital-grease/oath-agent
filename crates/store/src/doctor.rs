@@ -90,8 +90,12 @@ pub enum FindingKind {
     ProcessUnended,
     /// A kernel never ended.
     KernelUnended,
-    /// A grant the sweep would mark `EXPIRED` or `INVALID`.
+    /// A grant the sweep would mark `INVALID`: after a clean ending ends
+    /// its own, only a host's death leaves one.
     GrantToSweep,
+    /// A grant whose time passed while no host ran, which the sweep would
+    /// mark `EXPIRED`: ended by the clock, not by a host's death.
+    GrantLapsed,
     /// A memory's evidence, a proposal's source or a relation's event that
     /// resolves to nothing.
     EvidenceUnresolved,
@@ -129,6 +133,7 @@ impl FindingKind {
             Self::ProcessUnended => "process_unended",
             Self::KernelUnended => "kernel_unended",
             Self::GrantToSweep => "grant_to_sweep",
+            Self::GrantLapsed => "grant_lapsed",
             Self::EvidenceUnresolved => "evidence_unresolved",
             Self::IndexStale => "index_stale",
             Self::IndexMissing => "index_missing",
@@ -141,13 +146,15 @@ impl FindingKind {
     /// Content no available artifact names is information: a host that
     /// stopped between a blob's rename and its row's commit leaves exactly
     /// that, nothing canonical names it, and the next write of the same
-    /// content uses it.
+    /// content uses it. A grant whose time passed while no host ran is
+    /// information, as a lapsed approval is: nothing but the clock ended it.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
             Self::OperationUnknown if strict => Weight::Defect,
             Self::OperationHeld
             | Self::OperationUnknown
+            | Self::GrantLapsed
             | Self::ArtifactOrphan
             | Self::ArtifactTemporary
             | Self::PublishTemporary => Weight::Information,

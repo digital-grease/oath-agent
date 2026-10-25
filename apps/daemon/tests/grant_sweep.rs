@@ -110,6 +110,7 @@ fn issue(writer: &EventWriter, now: Timestamp, expires_at: Timestamp) -> GrantId
         created_at: now,
         expires_at: Some(expires_at),
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     };
     let id = grant.id;

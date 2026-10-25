@@ -63,11 +63,20 @@ pub struct Judged {
 ///
 /// Returns the store's error.
 pub fn judge(db: &Database, now: Timestamp) -> RuntimeResult<Vec<Judged>> {
+    judge_these(db, now, grant_repo::list_active(&db.reader()?)?)
+}
+
+/// [`judge`], over `grants`, oldest first.
+fn judge_these(
+    db: &Database,
+    now: Timestamp,
+    grants: Vec<CapabilityGrant>,
+) -> RuntimeResult<Vec<Judged>> {
     let mut judged = Vec::new();
     // What the sweep would mark, so a child is judged by its parent's
     // status after the sweep rather than before.
     let mut marked: BTreeMap<GrantId, GrantStatus> = BTreeMap::new();
-    for grant in grant_repo::list_active(&db.reader()?)? {
+    for grant in grants {
         let parent = match grant.parent_grant_id {
             Some(parent) => match marked.get(&parent) {
                 Some(status) => Some(*status),
@@ -108,40 +117,113 @@ pub fn sweep(
     cause: &DeferredCause,
 ) -> RuntimeResult<Swept> {
     let mut swept = Swept::default();
-    for Judged { grant, verdict } in judge(db, clock.now())? {
-        let (payload, mutation) = match verdict {
-            GrantSweep::Expire => (
-                DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired { grant_id: grant.id }),
-                StateMutation::ExpireCapabilityGrant { grant_id: grant.id },
-            ),
-            GrantSweep::Invalidate(reason) => (
-                DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
-                    grant_id: grant.id,
-                    reason: reason.to_owned(),
-                }),
-                StateMutation::InvalidateCapabilityGrant { grant_id: grant.id },
-            ),
-        };
-        let mut event = NewEvent::builder(StreamRef::capability(grant.id), clock.now(), payload);
-        if let Some(cause) = cause.id()? {
-            event = event.caused_by(cause);
-        }
-        match writer.commit(event.build(), vec![mutation]) {
-            Ok(_) => {}
-            Err(StoreError::InvalidTransition { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        match verdict {
-            GrantSweep::Expire => swept.expired += 1,
-            GrantSweep::Invalidate(_) => swept.invalidated += 1,
-        }
+    for judged in judge(db, clock.now())? {
+        // Asked only now, before the first change it causes.
+        let caused_by = cause.id()?;
+        mark(writer, clock.now(), &judged, caused_by, None, &mut swept)?;
     }
     Ok(swept)
+}
+
+/// Sweep the active grants that serve `session`, each change caused by
+/// `caused_by` and attributed to the session: what a clean ending runs, a
+/// session's close, a turn's end, a child's, so that it leaves no grant it
+/// bounded for the next start to find. The judgment is [`judge`]'s, narrowed to
+/// the session's grants.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn sweep_session(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    session: SessionId,
+    caused_by: Option<oath_core::ids::EventId>,
+) -> RuntimeResult<Swept> {
+    let mut swept = Swept::default();
+    let mut serving = Vec::new();
+    for grant in grant_repo::list_active(&db.reader()?)? {
+        if session_of(db, &grant)? == Some(session) {
+            serving.push(grant);
+        }
+    }
+    for judged in judge_these(db, clock.now(), serving)? {
+        mark(
+            writer,
+            clock.now(),
+            &judged,
+            caused_by,
+            Some(session),
+            &mut swept,
+        )?;
+    }
+    Ok(swept)
+}
+
+/// Commit one judgment's change. A grant something else ended meanwhile, a
+/// revocation racing a daemon's sweep, is left to what ended it.
+fn mark(
+    writer: &EventWriter,
+    now: Timestamp,
+    Judged { grant, verdict }: &Judged,
+    caused_by: Option<oath_core::ids::EventId>,
+    session: Option<SessionId>,
+    swept: &mut Swept,
+) -> RuntimeResult<()> {
+    let (payload, mutation) = match verdict {
+        GrantSweep::Expire => (
+            DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired { grant_id: grant.id }),
+            StateMutation::ExpireCapabilityGrant { grant_id: grant.id },
+        ),
+        GrantSweep::Invalidate(reason) => (
+            DomainEvent::CapabilityGrantInvalidated(CapabilityGrantInvalidated {
+                grant_id: grant.id,
+                reason: (*reason).to_owned(),
+            }),
+            StateMutation::InvalidateCapabilityGrant { grant_id: grant.id },
+        ),
+    };
+    let mut event = NewEvent::builder(StreamRef::capability(grant.id), now, payload);
+    if let Some(cause) = caused_by {
+        event = event.caused_by(cause);
+    }
+    if let Some(session) = session {
+        event = event.principal(grant.principal_id).session(session);
+    }
+    match writer.commit(event.build(), vec![mutation]) {
+        Ok(_) => {}
+        Err(StoreError::InvalidTransition { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match verdict {
+        GrantSweep::Expire => swept.expired += 1,
+        GrantSweep::Invalidate(_) => swept.invalidated += 1,
+    }
+    Ok(())
 }
 
 /// The record `grant`'s lifetime binds it to, and whether it has ended. A
 /// lifetime that ends only by its time binds nothing.
 fn bound(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<GrantBound> {
+    // A one-use grant held for an operation is bound to it: ended once the
+    // operation has any outcome, since every ending spends or ends what it
+    // held, or if no such operation was ever recorded, since no request is
+    // made for one that never was.
+    if grant.lifetime == GrantLifetime::OneUse
+        && let Some(held) = grant.held_for_operation_id
+    {
+        return Ok(match operation_repo::get(&db.reader()?, held)? {
+            Some(operation)
+                if operation.status.is_settled()
+                    || operation.status == OperationStatus::Unknown =>
+            {
+                GrantBound::Ended
+            }
+            Some(_) => GrantBound::Live,
+            None => GrantBound::Ended,
+        });
+    }
     Ok(match grant.lifetime {
         GrantLifetime::Task | GrantLifetime::OneUse => match task_of(db, grant)? {
             Some(task) => task_bound(db, task)?,

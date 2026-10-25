@@ -1084,6 +1084,7 @@ impl Lab {
             created_at: self.clock.now(),
             expires_at,
             consumed_at: None,
+            held_for_operation_id: None,
             status: oath_core::capability::GrantStatus::Active,
         };
         let id = grant.id;

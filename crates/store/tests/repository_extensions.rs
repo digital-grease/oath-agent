@@ -799,6 +799,7 @@ fn a_grant_for_an_integration_session_or_a_skill_invocation_round_trips() {
             created_at: h.now(),
             expires_at: None,
             consumed_at: None,
+            held_for_operation_id: None,
             status: GrantStatus::Active,
         };
         commit(

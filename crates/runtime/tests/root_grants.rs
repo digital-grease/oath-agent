@@ -190,6 +190,7 @@ async fn the_root_grants_follow_the_hosts_configuration_and_leave_approvals_alon
         created_at: lab.clock.now(),
         expires_at: None,
         consumed_at: None,
+        held_for_operation_id: None,
         status: GrantStatus::Active,
     };
     lab.writer
