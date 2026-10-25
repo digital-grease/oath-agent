@@ -12,7 +12,7 @@
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
-use oath_core::ids::{AgentId, ArtifactId, WorkspaceId};
+use oath_core::ids::{AgentId, ArtifactId, SessionId, WorkspaceId};
 use oath_core::workspace::{Workspace, WorkspaceStatus};
 
 use super::{
@@ -109,6 +109,24 @@ pub fn get(connection: &Connection, workspace_id: WorkspaceId) -> StoreResult<Op
     let mut statement =
         connection.prepare(&format!("SELECT {COLUMNS} FROM workspaces WHERE id = ?1"))?;
     let mut rows = statement.query([workspace_id.to_string()])?;
+    rows.next()?.map(from_row).transpose()
+}
+
+/// The root `session_id` works in: its root agent's.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn of_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<Workspace>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM workspaces WHERE id = (
+             SELECT a.workspace_id FROM sessions s JOIN agents a ON a.id = s.root_agent_id
+             WHERE s.id = ?1)"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
     rows.next()?.map(from_row).transpose()
 }
 

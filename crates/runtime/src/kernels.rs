@@ -117,7 +117,7 @@ pub(crate) struct PythonHost {
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
     supervisor: Arc<ProcessSupervisor>,
-    workspace_root: PathBuf,
+    roots: crate::roots::RootDirectories,
     data_dir: Option<PathBuf>,
     kernels: std::sync::Mutex<HashMap<SessionId, Slot>>,
 }
@@ -129,7 +129,7 @@ impl PythonHost {
         artifacts: Arc<dyn ArtifactStore>,
         clock: Arc<dyn Clock>,
         supervisor: Arc<ProcessSupervisor>,
-        workspace_root: PathBuf,
+        roots: crate::roots::RootDirectories,
         data_dir: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -138,7 +138,7 @@ impl PythonHost {
             artifacts,
             clock,
             supervisor,
-            workspace_root,
+            roots,
             data_dir,
             kernels: std::sync::Mutex::new(HashMap::new()),
         }
@@ -205,12 +205,15 @@ impl PythonHost {
     ) -> RuntimeResult<SessionKernel> {
         let runtime = self.runtime(&owner).await?;
         let context = owner.context();
+        let workspace_root = self.roots.path(owner.workspace_id).ok_or_else(|| {
+            RuntimeError::Configuration("the session's workspace is not open on this host".into())
+        })?;
         let channelled = self
             .supervisor
             .start_channelled(Launch {
                 context: &context,
                 access,
-                workspace_root: &self.workspace_root,
+                workspace_root: &workspace_root,
                 cwd: match access {
                     WorkspaceAccess::Hidden => oath_execution::sandbox::HOME_TARGET.to_owned(),
                     _ => oath_execution::sandbox::WORKSPACE_TARGET.to_owned(),

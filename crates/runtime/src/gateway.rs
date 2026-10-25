@@ -78,23 +78,23 @@ pub struct CallOutcome {
     pub artifacts: Vec<ArtifactId>,
 }
 
-/// Where local servers are started: the host's process supervisor, and the
-/// session's workspace on the host.
+/// Where local servers are started: the host's process supervisor, and
+/// where each session's workspace is on the host.
 #[derive(Debug, Clone)]
 pub struct LocalLauncher {
     supervisor: Arc<ProcessSupervisor>,
-    workspace_root: PathBuf,
+    roots: crate::roots::RootDirectories,
 }
 
 impl LocalLauncher {
-    /// Servers started through `supervisor`, over the workspace at
-    /// `workspace_root`.
+    /// Servers started through `supervisor`, each over its session's root
+    /// in `roots`.
     #[must_use]
-    pub const fn new(supervisor: Arc<ProcessSupervisor>, workspace_root: PathBuf) -> Self {
-        Self {
-            supervisor,
-            workspace_root,
-        }
+    pub const fn new(
+        supervisor: Arc<ProcessSupervisor>,
+        roots: crate::roots::RootDirectories,
+    ) -> Self {
+        Self { supervisor, roots }
     }
 }
 
@@ -437,12 +437,17 @@ impl McpGateway {
             .filter(|(text, _)| !text.starts_with("/usr/"))
             .map(|(text, dir)| ExtensionMount::package(text.clone(), dir.clone()))
             .collect();
+        let workspace_root = launcher.roots.path(context.workspace_id).ok_or_else(|| {
+            CapabilityError::ProcessFailed {
+                detail: "the session's workspace is not open on this host".to_owned(),
+            }
+        })?;
         let channelled = launcher
             .supervisor
             .start_channelled(Launch {
                 context: &owner,
                 access: plan.access,
-                workspace_root: &launcher.workspace_root,
+                workspace_root: &workspace_root,
                 cwd: directory_text.unwrap_or_else(|| oath_execution::sandbox::HOME_TARGET.into()),
                 command: CommandLine {
                     program,

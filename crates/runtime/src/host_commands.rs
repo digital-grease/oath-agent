@@ -71,6 +71,9 @@ pub struct HostAuthority {
     /// The host's extensions, found again for the root when its trust
     /// changes.
     extensions: Option<crate::extensions::ExtensionHost>,
+    /// The roots a daemon's sessions work in, each read again when its trust
+    /// changes.
+    roots: Option<Arc<crate::roots::WorkspaceRoots>>,
 }
 
 impl HostAuthority {
@@ -83,6 +86,7 @@ impl HostAuthority {
             clock,
             reload: None,
             extensions: None,
+            roots: None,
         }
     }
 
@@ -102,6 +106,17 @@ impl HostAuthority {
     #[must_use]
     pub fn reloading_extensions(mut self, extensions: crate::extensions::ExtensionHost) -> Self {
         self.extensions = Some(extensions);
+        self
+    }
+
+    /// Read again, when a directory's trust changes, whichever of `roots`
+    /// it is: its project's extensions, then its policy files. For a host whose
+    /// sessions work in more than one folder, in place of
+    /// [`HostAuthority::reloading`] and
+    /// [`HostAuthority::reloading_extensions`].
+    #[must_use]
+    pub fn reloading_roots(mut self, roots: Arc<crate::roots::WorkspaceRoots>) -> Self {
+        self.roots = Some(roots);
         self
     }
 
@@ -563,6 +578,9 @@ impl HostAuthority {
     }
 
     fn reload_if_root(&self, dir: &Path) -> RuntimeResult<()> {
+        if let Some(roots) = &self.roots {
+            roots.reload(dir)?;
+        }
         let Some((root_dir, directories)) = &self.reload else {
             return Ok(());
         };

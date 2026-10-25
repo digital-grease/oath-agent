@@ -118,7 +118,11 @@ pub fn build(
     });
 
     Ok(SessionSnapshot {
-        session: SessionSummary::from_domain(&session),
+        // The folder it works in, which an editor reopening it is shown.
+        session: SessionSummary::from_domain(&session).in_workspace(
+            oath_store::repository::workspace::of_session(&reader, session_id)?
+                .and_then(|w| w.host_path),
+        ),
         root_task,
         active_tasks,
         agents,

@@ -20,6 +20,7 @@ async fn session(client: &oath_protocol::client::Client) -> SessionId {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "understand add".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

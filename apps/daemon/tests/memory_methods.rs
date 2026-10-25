@@ -25,6 +25,7 @@ async fn create(client: &Client) -> SessionId {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "keep the store fast".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

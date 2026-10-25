@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use oath_core::Timestamp;
 use oath_core::checkpoint::LedgerCursor;
 use oath_core::event::GlobalSeq;
-use oath_core::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId};
+use oath_core::ids::{
+    AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId, WorkspaceId,
+};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
 
 use super::{
@@ -255,6 +257,36 @@ pub fn list_recent(connection: &Connection, limit: u32) -> StoreResult<Vec<Sessi
         "SELECT {COLUMNS} FROM sessions ORDER BY created_at DESC, id DESC LIMIT ?1"
     ))?;
     let mut rows = statement.query(params![limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// The sessions whose root agent works in the root `workspace_id`, a
+/// principal's alone when `principal_id` names one, newest first.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_in_workspace(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    principal_id: Option<PrincipalId>,
+    limit: u32,
+) -> StoreResult<Vec<Session>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM sessions
+         WHERE root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1)
+           AND (?2 IS NULL OR principal_id = ?2)
+         ORDER BY created_at DESC, id DESC LIMIT ?3"
+    ))?;
+    let mut rows = statement.query(params![
+        workspace_id.to_string(),
+        principal_id.map(|id| id.to_string()),
+        limit
+    ])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(from_row(row)?);

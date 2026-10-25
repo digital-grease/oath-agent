@@ -24,6 +24,7 @@ async fn a_daemon_continues_a_task_its_predecessors_death_interrupted() {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "keep going".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

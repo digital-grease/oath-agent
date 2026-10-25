@@ -30,6 +30,7 @@ async fn a_grant_whose_time_passes_while_a_daemon_serves_is_marked_expired() {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "hold a grant".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

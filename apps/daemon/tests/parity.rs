@@ -134,6 +134,7 @@ async fn sessions_created_at_the_same_moment_both_succeed() {
                 .call(Request::SessionCreate(SessionCreateParams {
                     principal_id: None,
                     objective: objective.to_owned(),
+                    workspace: None,
                 }))
                 .await
         }));
@@ -174,6 +175,7 @@ async fn one_daemon_serves_many_sessions() {
                 .call(Request::SessionCreate(SessionCreateParams {
                     principal_id: None,
                     objective: objective.to_owned(),
+                    workspace: None,
                 }))
                 .await
                 .expect("create")
@@ -266,6 +268,7 @@ async fn run_over_a_socket() -> Record {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: OBJECTIVE.to_owned(),
+            workspace: None,
         }))
         .await
         .expect("create")

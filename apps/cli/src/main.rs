@@ -1712,6 +1712,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         // choose the subject its work runs.
                         principal_id: None,
                         objective: objective.clone(),
+                        workspace: None,
                     }))
                     .await
             })?;

@@ -232,6 +232,7 @@ mod tests {
                 forked_from: None,
                 created_at: now,
                 updated_at: now,
+                workspace: None,
             },
             root_task: None,
             active_tasks: Vec::new(),

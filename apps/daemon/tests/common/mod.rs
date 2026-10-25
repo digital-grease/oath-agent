@@ -51,6 +51,8 @@ pub struct Harness {
     pub shutdown: Shutdown,
     pub daemon: Arc<Daemon>,
     server: tokio::task::JoinHandle<()>,
+    /// Whether its sessions' folders' project policy files are read.
+    projects: bool,
 }
 
 impl Harness {
@@ -75,6 +77,21 @@ impl Harness {
 
     async fn build(script: &str, live_buffer: usize) -> Self {
         Self::build_in(tempfile::tempdir().expect("temp dir"), script, live_buffer).await
+    }
+
+    /// Start a daemon that reads each session's folder's project policy
+    /// files and extensions, as `oath daemon run` does, and no system's or
+    /// person's.
+    pub async fn start_reading_projects(script: &str) -> Self {
+        Self::build_options(
+            tempfile::tempdir().expect("temp dir"),
+            script,
+            256,
+            None,
+            None,
+            true,
+        )
+        .await
     }
 
     /// Start a daemon that consolidates a session once it has gone `idle`
@@ -112,7 +129,7 @@ impl Harness {
             .expect("the daemon wound down when it was asked to")
             .expect("the server task did not panic");
         drop(self.daemon);
-        Self::build_in(self.dir, script, 256).await
+        Self::build_options(self.dir, script, 256, None, None, self.projects).await
     }
 
     /// Stop this daemon, run `between` while no daemon serves, then start
@@ -125,7 +142,7 @@ impl Harness {
             .expect("the server task did not panic");
         drop(self.daemon);
         between();
-        Self::build_in(self.dir, script, 256).await
+        Self::build_options(self.dir, script, 256, None, None, self.projects).await
     }
 
     async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
@@ -141,6 +158,17 @@ impl Harness {
         live_buffer: usize,
         idle: Option<std::time::Duration>,
         grant_sweep: Option<std::time::Duration>,
+    ) -> Self {
+        Self::build_options(dir, script, live_buffer, idle, grant_sweep, false).await
+    }
+
+    async fn build_options(
+        dir: tempfile::TempDir,
+        script: &str,
+        live_buffer: usize,
+        idle: Option<std::time::Duration>,
+        grant_sweep: Option<std::time::Duration>,
+        projects: bool,
     ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
@@ -159,6 +187,14 @@ impl Harness {
         .granting(
             tool_capabilities()
                 .into_iter()
+                // A daemon reading projects reads their skills too, which
+                // the root agent may take up.
+                .chain(
+                    projects
+                        .then_some(["integration.catalog.read", "integration.skill.read"])
+                        .into_iter()
+                        .flatten(),
+                )
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
@@ -166,6 +202,19 @@ impl Harness {
         // As `oath daemon run` configures it: views for child agents live
         // beside the host's other state.
         .with_state_dir(&data_dir);
+        let mut runtime = runtime;
+        if projects {
+            runtime.policy_directories = oath_runtime::policy_files::PolicyDirectories {
+                system: None,
+                user: None,
+                project: true,
+            };
+            runtime.extension_directories = oath_runtime::extensions::ExtensionDirectories {
+                system: None,
+                user: None,
+                project: true,
+            };
+        }
 
         let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
         config.live_buffer = live_buffer;
@@ -190,6 +239,7 @@ impl Harness {
             shutdown,
             daemon,
             server,
+            projects,
         }
     }
 

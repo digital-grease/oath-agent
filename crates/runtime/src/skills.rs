@@ -55,30 +55,31 @@ use crate::extensions::{ExtensionHost, ToolResult};
 /// artifact. **Provisional**, as an observation's bound.
 const SHOWN_RESULT_BYTES: usize = 2048;
 
-/// Where executable skills are run: the host's supervisor, the session's
-/// workspace, and the data directory their copies and environments are in.
+/// Where executable skills are run: the host's supervisor, where each
+/// session's workspace is, and the data directory their copies and
+/// environments are in.
 #[derive(Debug, Clone)]
 pub struct SkillLauncher {
     supervisor: Arc<ProcessSupervisor>,
-    workspace_root: PathBuf,
+    roots: crate::roots::RootDirectories,
     data_dir: PathBuf,
     artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
 }
 
 impl SkillLauncher {
-    /// Skills run through `supervisor`, over the workspace at
-    /// `workspace_root`, from what is installed under `data_dir`, keeping
-    /// what is too large to show in `artifacts`.
+    /// Skills run through `supervisor`, each over its session's root in
+    /// `roots`, from what is installed under `data_dir`, keeping what is too
+    /// large to show in `artifacts`.
     #[must_use]
     pub fn new(
         supervisor: Arc<ProcessSupervisor>,
-        workspace_root: PathBuf,
+        roots: crate::roots::RootDirectories,
         data_dir: PathBuf,
         artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
     ) -> Self {
         Self {
             supervisor,
-            workspace_root,
+            roots,
             data_dir,
             artifacts,
         }
@@ -186,14 +187,8 @@ impl ExtensionHost {
             .capabilities()
             .cloned()
             .collect();
-        let found: std::collections::BTreeSet<ExtensionId> = self
-            .found
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .records
-            .iter()
-            .map(|(_, record)| record.id)
-            .collect();
+        let found: std::collections::BTreeSet<ExtensionId> =
+            self.records().iter().map(|(_, record)| record.id).collect();
         let mut out = Vec::new();
         for record in extension_repo::list(&self.db.reader()?)? {
             let Some(installed) = record.installed_identity.clone() else {
@@ -422,12 +417,17 @@ impl ExtensionHost {
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CapabilityResult<ToolResult> {
         let access = intersection.access();
+        let workspace_root = launcher.roots.path(context.workspace_id).ok_or_else(|| {
+            CapabilityError::ProcessFailed {
+                detail: "the session's workspace is not open on this host".to_owned(),
+            }
+        })?;
         let channelled = launcher
             .supervisor
             .start_channelled(Launch {
                 context,
                 access,
-                workspace_root: &launcher.workspace_root,
+                workspace_root: &workspace_root,
                 cwd: match access {
                     WorkspaceAccess::Hidden => oath_execution::sandbox::HOME_TARGET.to_owned(),
                     _ => oath_execution::sandbox::WORKSPACE_TARGET.to_owned(),

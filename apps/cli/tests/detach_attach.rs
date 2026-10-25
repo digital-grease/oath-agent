@@ -105,6 +105,7 @@ async fn closing_the_shell_leaves_the_session_running_and_reopening_it_catches_u
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "outlive a frontend".to_owned(),
+            workspace: None,
         }))
         .await
         .expect("create")
@@ -291,6 +292,7 @@ async fn a_shell_that_missed_frames_holds_its_position_before_the_gap() {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "lose a frame".to_owned(),
+            workspace: None,
         }))
         .await
         .expect("create")

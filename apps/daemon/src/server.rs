@@ -68,7 +68,9 @@ use oath_runtime::{Cancellation, InProcessSessionRuntime, SessionRuntime};
 use oath_store::artifact::{
     ArtifactCatalog, ArtifactStore, LocalCasArtifactStore, SqliteArtifactCatalog,
 };
-use oath_store::repository::{session as session_repo, task as task_repo};
+use oath_store::repository::{
+    session as session_repo, task as task_repo, workspace as workspace_repo,
+};
 use oath_store::{
     Database, DatabaseConfig, EventQuery, EventStore, EventWriter, SqliteEventStore, paths,
 };
@@ -269,14 +271,11 @@ impl Daemon {
         // Before the resumptions `resume_what_waited` starts.
         recovery.finish(&runtime)?;
         let plugins = runtime.plugin_host();
-        let mut authority =
-            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
-                config.runtime.workspace_root.clone(),
-                config.runtime.policy_directories.clone(),
-            );
-        if let Some(extensions) = runtime.extensions() {
-            authority = authority.reloading_extensions(extensions.clone());
-        }
+        // A trust change reads again whichever folder it names that this
+        // daemon's sessions work in, its own or one an editor opened.
+        let authority =
+            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock))
+                .reloading_roots(runtime.roots());
         let daemon = Self::assemble(
             db,
             writer,
@@ -820,6 +819,7 @@ impl Daemon {
             Request::SessionCreate(SessionCreateParams {
                 principal_id,
                 objective,
+                workspace,
             }) => {
                 // Refused rather than honoured. Makes local identity an OS
                 // question, which the host answers from the socket's
@@ -834,7 +834,30 @@ impl Daemon {
                             .to_owned(),
                     ));
                 }
-                let session_id = self.runtime.create_session_as(None, &objective).await?;
+                // A folder the session's agent will be granted is the
+                // person's to name: a connection with no peer identity opens
+                // a session on the host's own folder only.
+                let workspace = match workspace {
+                    Some(path) => {
+                        identified(connection.principal)?;
+                        let path = absolute(&path)?;
+                        if !path.is_dir() {
+                            return Err(DaemonError::InvalidParams(
+                                "the workspace is not a directory".to_owned(),
+                            ));
+                        }
+                        Some(path)
+                    }
+                    None => None,
+                };
+                let session_id = self
+                    .runtime
+                    .create_session_in(
+                        None,
+                        oath_runtime::session::InitialTask::new(objective),
+                        workspace,
+                    )
+                    .await?;
                 let reader = self.db.reader()?;
                 let session = session_repo::get(&reader, session_id)?
                     .ok_or(DaemonError::SessionNotFound(session_id))?;
@@ -865,7 +888,10 @@ impl Daemon {
                 };
                 Ok((
                     Response::SessionCreate(SessionCreateResult {
-                        session: SessionSummary::from_domain(&session),
+                        session: SessionSummary::from_domain(&session).in_workspace(
+                            workspace_repo::of_session(&reader, session.id)?
+                                .and_then(|w| w.host_path),
+                        ),
                         root_task,
                     }),
                     None,
@@ -875,6 +901,7 @@ impl Daemon {
             Request::SessionList(SessionListParams {
                 principal_id,
                 limit,
+                workspace,
             }) => {
                 let reader = self.db.reader()?;
                 // **Provisional.** Declares `session.list` and gives it no
@@ -882,13 +909,37 @@ impl Daemon {
                 // Fifty is a person asking what is running; a client that wants
                 // a different number says so.
                 let limit = limit.unwrap_or(50);
-                let sessions = match principal_id {
-                    Some(principal) => session_repo::list_for_principal(&reader, principal, limit)?,
-                    None => session_repo::list_recent(&reader, limit)?,
+                let sessions = match (workspace, principal_id) {
+                    // A folder no session has worked in, or none at all, has
+                    // no root, and so no sessions.
+                    (Some(path), principal) => {
+                        let root = std::fs::canonicalize(absolute(&path)?)
+                            .ok()
+                            .and_then(|dir| dir.to_str().map(str::to_owned))
+                            .map(|dir| workspace_repo::find_root(&reader, &dir))
+                            .transpose()?
+                            .flatten();
+                        match root {
+                            Some(root) => {
+                                session_repo::list_in_workspace(&reader, root.id, principal, limit)?
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    (None, Some(principal)) => {
+                        session_repo::list_for_principal(&reader, principal, limit)?
+                    }
+                    (None, None) => session_repo::list_recent(&reader, limit)?,
                 };
+                let mut summaries = Vec::with_capacity(sessions.len());
+                for session in &sessions {
+                    summaries.push(SessionSummary::from_domain(session).in_workspace(
+                        workspace_repo::of_session(&reader, session.id)?.and_then(|w| w.host_path),
+                    ));
+                }
                 Ok((
                     Response::SessionList(SessionListResult {
-                        sessions: sessions.iter().map(SessionSummary::from_domain).collect(),
+                        sessions: summaries,
                     }),
                     None,
                 ))

@@ -19,7 +19,7 @@ use oath_cognition::context::fragment::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::{DomainEvent, NewEvent, SkillActivated, SkillReferenceLoaded, StreamRef};
 use oath_core::extension::{Extension, ExtensionClass, SkillActivation};
-use oath_core::ids::{AgentId, TaskId};
+use oath_core::ids::{AgentId, TaskId, WorkspaceId};
 use oath_core::time::Clock;
 use oath_execution::capability::integration::{require_catalog_read, require_skill_read};
 use oath_execution::capability::{Authorization, CapabilityContext};
@@ -49,11 +49,11 @@ pub const HIDDEN_PATH: &str = "(a path outside the project, not shown)";
 /// The catalog fragment's source reference.
 const CATALOG_REF: &str = "extensions:catalog";
 
-/// The record of each extension found.
-#[derive(Debug, Default)]
-pub(crate) struct Found {
-    pub(crate) records: Vec<(oath_extensions::Found, Extension)>,
-}
+/// The record of each extension found, by the root it was found for: what
+/// a session in that root meets, the system's and the person's with its
+/// project's. `None` is a host with no root.
+pub(crate) type Found =
+    std::collections::BTreeMap<Option<WorkspaceId>, Vec<(oath_extensions::Found, Extension)>>;
 
 /// The host's extensions, shared by every root agent's catalogue.
 #[derive(Debug, Clone)]
@@ -63,6 +63,8 @@ pub struct ExtensionHost {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) directories: ExtensionDirectories,
     pub(crate) found: Arc<RwLock<Found>>,
+    /// The root whose findings this handle reads.
+    root: Option<WorkspaceId>,
     /// The gateway its integrations are reached through, when the host has
     /// one.
     gateway: Option<Arc<crate::gateway::McpGateway>>,
@@ -247,9 +249,31 @@ impl ExtensionHost {
         directories: ExtensionDirectories,
         project: Option<&ProjectRoot>,
     ) -> RuntimeResult<(Self, Vec<String>)> {
-        let host = Self::unloaded(db, writer, clock, directories);
+        let mut host = Self::unloaded(db, writer, clock, directories);
+        host.root = project.map(|project| project.workspace_id);
         let notices = host.reload(project)?;
         Ok((host, notices))
+    }
+
+    /// The same host, as a session in the root `workspace_id` meets it: its
+    /// findings shared with every other handle, its reads of them that
+    /// root's.
+    #[must_use]
+    pub fn for_root(&self, workspace_id: WorkspaceId) -> Self {
+        Self {
+            root: Some(workspace_id),
+            ..self.clone()
+        }
+    }
+
+    /// What was found for this handle's root.
+    pub(crate) fn records(&self) -> Vec<(oath_extensions::Found, Extension)> {
+        self.found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.root)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// A host over `directories` that has found nothing yet: for a person's
@@ -267,6 +291,7 @@ impl ExtensionHost {
             clock,
             directories,
             found: Arc::default(),
+            root: None,
             gateway: None,
             skills: Arc::default(),
         }
@@ -301,7 +326,8 @@ impl ExtensionHost {
         self
     }
 
-    /// Find and record again, as when a root's trust changes.
+    /// Find and record again, as when a root's trust changes, for `project`'s
+    /// root, or for no root's when it is `None`.
     ///
     /// # Errors
     ///
@@ -338,7 +364,10 @@ impl ExtensionHost {
             }),
         );
         notices.extend(discovery.warnings.iter().cloned());
-        *self.found.write().expect("unpoisoned") = Found { records };
+        self.found
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(project.map(|project| project.workspace_id), records);
         Ok(notices)
     }
 
@@ -346,10 +375,7 @@ impl ExtensionHost {
     /// discovery finds at most one of a name.
     #[must_use]
     pub fn found_integration(&self, name: &str) -> Option<oath_core::ids::ExtensionId> {
-        self.found
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .records
+        self.records()
             .iter()
             .find_map(|(found, record)| match &found.kind {
                 FoundKind::Integration { name: n, .. } if n == name => Some(record.id),
@@ -361,10 +387,9 @@ impl ExtensionHost {
     /// again from the store, so a person's enable or disable since the host
     /// found it decides.
     fn taking_part(&self) -> RuntimeResult<Vec<(oath_extensions::Found, Extension)>> {
-        let found = self.found.read().expect("unpoisoned");
         let reader = self.db.reader()?;
         let mut out = Vec::new();
-        for (f, record) in &found.records {
+        for (f, record) in &self.records() {
             // A runtime plugin is the host's to run and never an agent's to
             // see or use, so nothing an agent reads lists one.
             if matches!(f.kind, FoundKind::Plugin(_)) {
@@ -565,13 +590,11 @@ impl ExtensionHost {
     /// A file of `skill`'s package, as text, read again from where it was
     /// found: the digest it was activated at was checked by the caller.
     fn file_of(&self, skill: &oath_extensions::skill::Skill, path: &str) -> Option<String> {
-        let found = self.found.read().expect("unpoisoned");
-        let location = found
-            .records
+        let location = self
+            .records()
             .iter()
             .find(|(f, _)| f.identity == skill.identity)
             .map(|(f, _)| f.location.clone())?;
-        drop(found);
         let package = oath_execution::package::read_package(
             std::path::Path::new(&location),
             oath_execution::package::PackageLimits::default(),
@@ -1198,7 +1221,7 @@ pub fn host_for_directory(
             clock,
             Arc::clone(&artifacts),
         )),
-        dir.to_path_buf(),
+        crate::roots::RootDirectories::single(root.id, dir.to_path_buf()),
         data_dir,
         artifacts,
     ));
@@ -1323,20 +1346,36 @@ impl ExtensionHost {
     /// Returns the store's error if the records cannot be read.
     pub fn listing(&self) -> RuntimeResult<Vec<Listed>> {
         let reader = self.db.reader()?;
-        let found: std::collections::BTreeMap<_, _> = self
-            .found
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .records
-            .iter()
-            .map(|(f, record)| (record.id, f.clone()))
-            .collect();
-        let taking_part: std::collections::BTreeSet<_> = self
-            .taking_part()?
-            .into_iter()
-            .map(|(_, record)| record.id)
-            .chain(self.installed_skills()?.into_iter().map(|i| i.extension.id))
-            .collect();
+        // Every root's findings: a person is shown every extension, and one
+        // takes part if it does for a session in any root this host opened.
+        let (found, roots) = {
+            let found = self
+                .found
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let records: std::collections::BTreeMap<_, _> = found
+                .values()
+                .flatten()
+                .map(|(f, record)| (record.id, f.clone()))
+                .collect();
+            let mut roots: std::collections::BTreeSet<_> = found.keys().copied().collect();
+            roots.insert(self.root);
+            (records, roots)
+        };
+        let mut taking_part = std::collections::BTreeSet::new();
+        for root in roots {
+            let scoped = Self {
+                root,
+                ..self.clone()
+            };
+            taking_part.extend(scoped.taking_part()?.into_iter().map(|(_, r)| r.id));
+            taking_part.extend(
+                scoped
+                    .installed_skills()?
+                    .into_iter()
+                    .map(|i| i.extension.id),
+            );
+        }
         let mut out = Vec::new();
         for record in extension_repo::list(&reader)? {
             let root = match record.workspace_id {

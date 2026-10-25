@@ -696,6 +696,13 @@
         "objective": {
           "description": "What the session is for.",
           "type": "string"
+        },
+        "workspace": {
+          "description": "The folder the session works in, an absolute path; the host's own when\nabsent. Naming one is an act of the connection's identified principal, since\nthe session's agent is granted its files; a folder that holds the host's\ndata or configuration is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -730,6 +737,13 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "workspace": {
+          "description": "Restrict to the sessions working in this folder, an absolute path. A folder\nno session has worked in lists none.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

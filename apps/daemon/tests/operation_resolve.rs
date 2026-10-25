@@ -121,6 +121,7 @@ async fn a_person_sees_an_unknown_operation_in_the_snapshot_and_settles_it() {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "push the release".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

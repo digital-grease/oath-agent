@@ -112,6 +112,10 @@
 //! watermark over the ledger, at the visibility its grant allows before each batch,
 //! and sends what it renders to the destination `plugins.toml` names, at least once.
 //!
+//! For editors, [`roots`] holds the folders a host's sessions work in: the
+//! host's own, and each an editor opened a session on, each with its
+//! project's extensions and policy files read when this host first opens it.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -164,6 +168,7 @@ pub mod probe;
 pub mod python;
 pub mod recall;
 pub mod recovery;
+pub mod roots;
 pub mod session;
 pub mod situation;
 pub mod skills;

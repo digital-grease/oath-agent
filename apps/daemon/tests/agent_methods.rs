@@ -57,6 +57,7 @@ async fn session(client: &Client) -> SessionId {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "understand add".into(),
+            workspace: None,
         }))
         .await
         .unwrap()

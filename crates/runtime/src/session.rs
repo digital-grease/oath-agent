@@ -208,6 +208,22 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         &self,
         principal_id: Option<PrincipalId>,
         task: InitialTask,
+    ) -> RuntimeResult<SessionId> {
+        self.create_session_in(principal_id, task, None).await
+    }
+
+    /// As [`SessionRuntime::create_session_with`], working in the folder at
+    /// `workspace`, or the host's own when `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::create_session_as`], and
+    /// [`RuntimeError::Refused`] for a folder a session may not work in.
+    async fn create_session_in(
+        &self,
+        principal_id: Option<PrincipalId>,
+        task: InitialTask,
+        workspace: Option<std::path::PathBuf>,
     ) -> RuntimeResult<SessionId>;
 
     /// Create a session under a freshly minted principal.
@@ -448,7 +464,9 @@ pub struct InProcessSessionRuntime {
     clock: Arc<dyn Clock>,
     /// The host's one router, for every agent and the curator.
     router: Arc<Router>,
-    workspace_root: WorkspaceRoot,
+    /// The folders its sessions work in: the host's own, and each an editor
+    /// opened a session on.
+    roots: Arc<crate::roots::WorkspaceRoots>,
     supervisor: Arc<ProcessSupervisor>,
     /// Each session's Python kernel, when the host runs Python.
     python: Option<crate::kernels::PythonHost>,
@@ -458,7 +476,8 @@ pub struct InProcessSessionRuntime {
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
-    /// The host's skills and integrations, when it reads any.
+    /// The host's skills and integrations, when it reads any, as a session in
+    /// the host's own root meets them.
     extensions: Option<crate::extensions::ExtensionHost>,
     /// What finding them refused or warned about, for the person running the
     /// host.
@@ -749,16 +768,23 @@ impl InProcessSessionRuntime {
     /// The catalogue an agent's tools run in, rooted at `root`: the session's
     /// workspace for the root, a child's snapshot view for a child, which may
     /// not delegate in turn and runs no Python.
-    fn catalog_rooted(&self, root: WorkspaceRoot, delegates: bool) -> ToolCatalog {
-        self.catalog_with(root, delegates, None)
+    fn catalog_rooted(
+        &self,
+        root: WorkspaceRoot,
+        delegates: bool,
+        extensions: Option<&crate::extensions::ExtensionHost>,
+    ) -> ToolCatalog {
+        self.catalog_with(root, delegates, None, extensions)
     }
 
-    /// A catalogue rooted at `root`, over `view` when it is a child's.
+    /// A catalogue rooted at `root`, over `view` when it is a child's, its
+    /// processes seeing the skills `extensions` activated for a root.
     fn catalog_with(
         &self,
         root: WorkspaceRoot,
         delegates: bool,
         view: Option<&oath_core::workspace::Workspace>,
+        extensions: Option<&crate::extensions::ExtensionHost>,
     ) -> ToolCatalog {
         let ephemeral =
             view.is_some_and(|v| v.mode == oath_core::workspace::WorkspaceMode::Ephemeral);
@@ -775,7 +801,7 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
-        } else if let Some(extensions) = &self.extensions {
+        } else if let Some(extensions) = extensions {
             // The root alone activates skills, and its processes see the ones
             // it activated.
             process = process.with_mounts(Arc::new(extensions.clone()));
@@ -849,7 +875,7 @@ impl InProcessSessionRuntime {
         root: WorkspaceRoot,
         view: &oath_core::workspace::Workspace,
     ) -> ToolCatalog {
-        self.catalog_with(root, false, Some(view))
+        self.catalog_with(root, false, Some(view), None)
     }
 
     /// Working memory's host side.
@@ -2022,35 +2048,18 @@ impl InProcessSessionRuntime {
         config: RuntimeConfig,
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
     ) -> RuntimeResult<Self> {
-        let workspace_root = WorkspaceRoot::open(&config.workspace_root)?;
+        // The host's own root must be a directory before anything is built
+        // over it.
+        WorkspaceRoot::open(&config.workspace_root)?;
         // Policy files are read before any session runs, so the first request
         // is already decided under them. A broken one refuses to build the
         // runtime, and so the host refuses to start.
-        let mut policy_warnings = Vec::new();
         let reads_policy =
             config.policy_directories != crate::policy_files::PolicyDirectories::none();
         let reads_extensions =
             config.extension_directories != oath_extensions::ExtensionDirectories::none();
-        let root = if reads_policy || reads_extensions {
-            Some(oath_execution::isolation::open_root(
-                &db,
-                &writer,
-                clock.as_ref(),
-                workspace_root.path(),
-                None,
-            )?)
-        } else {
-            None
-        };
-        // Extensions are found and recorded before policy files are read, so
-        // a rule naming an integration resolves to the one found now.
         let mut extensions = None;
-        let mut extension_notices = Vec::new();
         if reads_extensions {
-            let project = match &root {
-                Some(root) => crate::extensions::project_root(&db, clock.as_ref(), root)?,
-                None => None,
-            };
             // The gateway reaches remote servers over HTTPS through the
             // host's own client, and resolves their credentials with the
             // resolver every live deployment uses. A host whose certificate
@@ -2072,26 +2081,47 @@ impl InProcessSessionRuntime {
                 Arc::clone(&resolver),
                 http,
             ));
-            let (host, notices) = crate::extensions::ExtensionHost::load(
-                Arc::clone(&db),
-                Arc::clone(&writer),
-                Arc::clone(&clock),
-                config.extension_directories.clone(),
-                project.as_ref(),
-            )?;
-            extensions = Some(host.with_gateway(gateway));
-            extension_notices = notices;
+            extensions = Some(
+                crate::extensions::ExtensionHost::unloaded(
+                    Arc::clone(&db),
+                    Arc::clone(&writer),
+                    Arc::clone(&clock),
+                    config.extension_directories.clone(),
+                )
+                .with_gateway(gateway),
+            );
         }
-        if let (true, Some(root)) = (reads_policy, &root) {
-            policy_warnings = crate::policy_files::load(
-                &db,
-                &writer,
-                clock.as_ref(),
-                root,
-                &config.policy_directories,
-                extensions.as_ref(),
-            )?
-            .warnings;
+        // No folder but the host's own may hold its data or configuration.
+        let reserved = [
+            config.python_data_dir.clone(),
+            config.state_dir.clone(),
+            config.policy_directories.system.clone(),
+            config.policy_directories.user.clone(),
+            config.extension_directories.system.clone(),
+            config.extension_directories.user.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let roots = Arc::new(crate::roots::WorkspaceRoots::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            Arc::clone(&clock),
+            config.policy_directories.clone(),
+            extensions.clone(),
+            config.workspace_root.clone(),
+            reserved,
+        ));
+        // Extensions are found and recorded before policy files are read, so
+        // a rule naming an integration resolves to the one found now; opening a
+        // root does both.
+        let mut policy_warnings = Vec::new();
+        let mut extension_notices = Vec::new();
+        if reads_policy || reads_extensions {
+            let (root, notices) = roots.open(&config.workspace_root, None)?;
+            policy_warnings = notices.policy;
+            extension_notices = notices.extensions;
+            extensions = root.extensions.clone();
         }
         let embedder = config
             .embedding
@@ -2171,7 +2201,7 @@ impl InProcessSessionRuntime {
             artifacts,
             clock,
             router,
-            workspace_root,
+            roots,
             supervisor,
             python: None,
             memory,
@@ -2368,7 +2398,7 @@ impl InProcessSessionRuntime {
                 Arc::clone(&self.artifacts),
                 Arc::clone(&self.clock),
                 Arc::clone(&self.supervisor),
-                self.workspace_root.path().to_path_buf(),
+                self.roots.directories(),
                 Some(data_dir.clone()),
             )
         })
@@ -2422,6 +2452,13 @@ impl InProcessSessionRuntime {
         self.extensions.as_ref()
     }
 
+    /// The folders this host's sessions work in, for a person's trust
+    /// change to read again.
+    #[must_use]
+    pub fn roots(&self) -> Arc<crate::roots::WorkspaceRoots> {
+        Arc::clone(&self.roots)
+    }
+
     /// What finding the host's extensions refused or warned about, for the
     /// person running it: each names the extension and why, never quoting
     /// what it says.
@@ -2456,12 +2493,12 @@ impl InProcessSessionRuntime {
         if let Some(extensions) = &self.extensions {
             extensions.launch_with(crate::gateway::LocalLauncher::new(
                 Arc::clone(&self.supervisor),
-                self.workspace_root.path().to_path_buf(),
+                self.roots.directories(),
             ));
             if let Some(data_dir) = &self.config.python_data_dir {
                 extensions.run_skills_with(crate::skills::SkillLauncher::new(
                     Arc::clone(&self.supervisor),
-                    self.workspace_root.path().to_path_buf(),
+                    self.roots.directories(),
                     data_dir.clone(),
                     Arc::clone(&self.artifacts),
                 ));
@@ -2883,9 +2920,12 @@ impl InProcessSessionRuntime {
     /// store, so it is given none to hold.
     fn catalog_for(&self, identity: &SessionIdentity) -> RuntimeResult<ToolCatalog> {
         self.root_grants(identity)?;
-        let catalog = self.catalog_rooted(self.workspace_root.clone(), true);
+        // The folder the session works in, opened in this process if it was
+        // not yet.
+        let root = self.roots.get(identity.workspace_id)?;
+        let catalog = self.catalog_rooted(root.root.clone(), true, root.extensions.as_ref());
         // The root agent alone meets the host's extensions in this milestone.
-        Ok(match &self.extensions {
+        Ok(match &root.extensions {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(
                     oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
@@ -2924,10 +2964,11 @@ impl InProcessSessionRuntime {
 
 #[async_trait::async_trait]
 impl SessionRuntime for InProcessSessionRuntime {
-    async fn create_session_with(
+    async fn create_session_in(
         &self,
         principal_id: Option<PrincipalId>,
         task: InitialTask,
+        workspace: Option<std::path::PathBuf>,
     ) -> RuntimeResult<SessionId> {
         // A schema that is not usable Draft 2020-12 is the caller's fault, and
         // is refused here rather than discovered at the first answer, where it
@@ -2944,9 +2985,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         // finds what the winner made. Retrying is what keeps this correct across
         // *processes* too, where a lock in this one would not (the embedded
         // path).
-        match self.try_create_session(principal_id, &task).await {
+        let workspace = workspace.as_deref();
+        match self
+            .try_create_session(principal_id, &task, workspace)
+            .await
+        {
             Err(RuntimeError::Store(oath_store::StoreError::AlreadyExists { .. })) => {
-                self.try_create_session(principal_id, &task).await
+                self.try_create_session(principal_id, &task, workspace)
+                    .await
             }
             outcome => outcome,
         }
@@ -3877,6 +3923,7 @@ impl InProcessSessionRuntime {
         &self,
         principal_id: Option<PrincipalId>,
         initial: &InitialTask,
+        workspace: Option<&std::path::Path>,
     ) -> RuntimeResult<SessionId> {
         // Resolved before anything is generated: a named principal that does not
         // exist is a refusal, not a row to create.
@@ -3922,12 +3969,11 @@ impl InProcessSessionRuntime {
         // trust record about the directory binds this session too. It is
         // recorded before the session, naming the principal only when one
         // already exists: the first session also creates the store's first
-        // principal, in the commit below.
-        let workspace_id: WorkspaceId = oath_execution::isolation::open_root(
-            &self.db,
-            &self.writer,
-            self.clock.as_ref(),
-            self.workspace_root.path(),
+        // principal, in the commit below. The folder an editor named, or the
+        // host's own, its project's extensions found and its policy files read
+        // before the session's first request is decided.
+        let (root, notices) = self.roots.open(
+            workspace.unwrap_or(&self.config.workspace_root),
             existing
                 .as_ref()
                 .map(|principal| oath_execution::isolation::Attribution {
@@ -3937,8 +3983,11 @@ impl InProcessSessionRuntime {
                     agent_id: None,
                 })
                 .as_ref(),
-        )?
-        .id;
+        )?;
+        for notice in notices.policy.iter().chain(&notices.extensions) {
+            tracing::warn!(%notice, "a workspace's configuration was not wholly read");
+        }
+        let workspace_id: WorkspaceId = root.workspace.id;
         let now = self.clock.now();
 
         let principal = Principal {

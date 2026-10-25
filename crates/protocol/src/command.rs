@@ -356,6 +356,12 @@ pub struct SessionCreateParams {
     pub principal_id: Option<PrincipalId>,
     /// What the session is for.
     pub objective: String,
+    /// The folder the session works in, an absolute path; the host's own
+    /// when absent. Naming one is an act of the connection's identified
+    /// principal, since the session's agent is granted its files; a folder that
+    /// holds the host's data or configuration is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Result of [`Method::SessionCreate`].
@@ -374,6 +380,10 @@ pub struct SessionListParams {
     pub principal_id: Option<PrincipalId>,
     /// At most this many, newest first.
     pub limit: Option<u32>,
+    /// Restrict to the sessions working in this folder, an absolute path. A
+    /// folder no session has worked in lists none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Result of [`Method::SessionList`].
@@ -1666,6 +1676,7 @@ mod tests {
             Request::SessionCreate(SessionCreateParams {
                 principal_id: Some(PrincipalId::generate()),
                 objective: "x".into(),
+                workspace: Some("/srv/project".into()),
             }),
             Request::SessionList(SessionListParams::default()),
             Request::SessionDetach(SessionDetachParams {

@@ -159,6 +159,13 @@
         "updated_at": {
           "description": "When it last changed.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "workspace": {
+          "description": "The folder it works in, when the server says.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

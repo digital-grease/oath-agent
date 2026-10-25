@@ -38,9 +38,10 @@
 //! line, and never quotes a value from it, which for a project file is a repository's text; a
 //! key or a path it names is escaped and shortened.
 //!
-//! Files are read when a host builds its runtime, and again when a person
-//! trusts or untrusts the root it is built for ([`crate::host_commands`]).
-//! Any other reload of a file a running host has already read waits for.
+//! Files are read when a host builds its runtime, when it opens another
+//! folder a session works in ([`crate::roots`]), and again when a person
+//! trusts or untrusts a root it has opened ([`crate::host_commands`]). Any
+//! other reload of a file a running host has already read waits for.
 
 use std::path::{Path, PathBuf};
 

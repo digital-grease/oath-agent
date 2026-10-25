@@ -36,6 +36,7 @@ async fn create(client: &oath_protocol::Client, objective: &str) -> oath_core::i
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: objective.to_owned(),
+            workspace: None,
         }))
         .await
         .expect("create a session")
@@ -254,6 +255,7 @@ async fn a_client_cannot_name_the_principal_its_work_runs_under() {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: Some(existing),
             objective: "borrow someone else's authority".to_owned(),
+            workspace: None,
         }))
         .await
         .expect_err("naming a principal is refused");

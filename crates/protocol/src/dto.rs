@@ -660,6 +660,9 @@ pub struct SessionSummary {
     pub created_at: Timestamp,
     /// When it last changed.
     pub updated_at: Timestamp,
+    /// The folder it works in, when the server says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 impl SessionSummary {
@@ -677,7 +680,15 @@ impl SessionSummary {
             forked_from: session.parent_session_id,
             created_at: session.created_at,
             updated_at: session.updated_at,
+            workspace: None,
         }
+    }
+
+    /// The same summary, naming the folder the session works in.
+    #[must_use]
+    pub fn in_workspace(mut self, workspace: Option<String>) -> Self {
+        self.workspace = workspace;
+        self
     }
 }
 

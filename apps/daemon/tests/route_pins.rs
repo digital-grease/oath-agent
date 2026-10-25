@@ -25,6 +25,7 @@ async fn session(client: &Client) -> SessionId {
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
             objective: "routing".into(),
+            workspace: None,
         }))
         .await
         .expect("create")
