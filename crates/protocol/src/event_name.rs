@@ -472,6 +472,10 @@ pub const WITHHELD: &[&str] = &[
     // every grant event is.
     "capability.grant.held",
     "capability.grant.released",
+    // A runtime plugin's run is the host's, as a deployment's health is.
+    "extension.plugin.started",
+    "extension.plugin.health_changed",
+    "extension.plugin.stopped",
     "recovery.started",
     "recovery.completed",
     // ── Catalogued but not yet emitted ──────────────────────────────────────

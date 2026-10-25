@@ -2257,6 +2257,7 @@ pub fn answer_extension_request(
         Request::ExtensionEnable(ExtensionEnableParams {
             extension_id,
             digest,
+            visibility,
         }) => {
             let by = identified(principal)?;
             let expected = digest
@@ -2265,7 +2266,12 @@ pub fn answer_extension_request(
                         .map_err(|_| DaemonError::InvalidParams(format!("`{d}` is not a digest")))
                 })
                 .transpose()?;
-            let done = host.enable(extension_id, by, expected.as_ref())?;
+            let done = host.enable(
+                extension_id,
+                by,
+                expected.as_ref(),
+                visibility.map(Into::into),
+            )?;
             Ok(Response::ExtensionEnable(Box::new(
                 ExtensionEnablementResult {
                     extension: entry_of(done.extension.id)?,

@@ -393,6 +393,10 @@ pub enum StateMutation {
         /// The operation it is held for.
         operation_id: oath_core::ids::OperationId,
     },
+    /// Record a runtime plugin's run, or what changed of one. Commits with
+    /// `extension.plugin.started`, `extension.plugin.health_changed` or
+    /// `extension.plugin.stopped`.
+    RecordPluginInstance(Box<oath_core::plugin::PluginInstance>),
     /// Release an active one-use grant from the operation holding it.
     /// Commits with `capability.grant.released`.
     ReleaseCapabilityGrant {
@@ -1033,8 +1037,8 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
-        credential, extension, grant, inference, kernel, memory, operation, policy, principal,
-        process, projection, sandbox, session, task, trust, working_memory, workspace,
+        credential, extension, grant, inference, kernel, memory, operation, plugin, policy,
+        principal, process, projection, sandbox, session, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1157,6 +1161,7 @@ fn apply_mutation(
             grant_id,
             operation_id,
         } => grant::release(tx, *grant_id, *operation_id)?,
+        StateMutation::RecordPluginInstance(instance) => plugin::record(tx, instance)?,
         StateMutation::InsertPolicyRule(r) => policy::insert(tx, r)?,
         StateMutation::InsertApprovalRequest(a) => approval::insert(tx, a)?,
         StateMutation::ResolveApprovalRequest {

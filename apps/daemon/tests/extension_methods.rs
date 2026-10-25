@@ -173,6 +173,7 @@ fn an_enable_or_disable_is_a_persons_act() {
         Request::ExtensionEnable(ExtensionEnableParams {
             extension_id: tracker.extension_id,
             digest: Some(tracker.digest.clone()),
+            visibility: None,
         })
     };
     assert!(

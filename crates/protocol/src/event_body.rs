@@ -428,15 +428,14 @@ mod tests {
         assert_eq!(body["source"], "PROJECT");
     }
 
-    // A runtime plugin has no wire class, so an event about one has no body
-    // rather than an invented class.
+    // A runtime plugin has a wire class since it is stored, so its installing
+    // and enabling show to a client as any extension's do, by its class.
     #[test]
-    fn a_class_with_no_wire_value_has_no_body() {
-        assert_eq!(
-            body(&installed(
-                oath_core::extension::ExtensionClass::RuntimePlugin
-            )),
-            None
-        );
+    fn a_runtime_plugins_event_shows_its_class() {
+        let shown = body(&installed(
+            oath_core::extension::ExtensionClass::RuntimePlugin,
+        ))
+        .expect("a plugin's event has a body");
+        assert_eq!(shown["class"], "RUNTIME_PLUGIN");
     }
 }

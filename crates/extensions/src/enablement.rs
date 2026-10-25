@@ -8,6 +8,13 @@
 //! neither grants anything: an enabled extension still acts only through the
 //! capabilities of whoever uses it.
 //!
+//! A runtime plugin is enabled at the digest of the version installed, which
+//! is what runs, and its enabling creates, in the same commit, the rule that
+//! lets its runs see the trace at the visibility the person chose:
+//! `history.read` over its `Trace` scope, a user-layer `ALLOW`. Disabling it
+//! revokes the rule with it (a standing answer is a rule, never an immortal
+//! grant).
+//!
 //! `.oath/extensions.lock` is derived, never authority. It is written from
 //! the store's records for a person to read and to commit: an entry a
 //! repository delivers enables nothing, and where the two disagree the store
@@ -17,13 +24,20 @@
 use std::path::Path;
 
 use oath_core::artifact::ContentDigest;
+use oath_core::capability::{
+    Capability, GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule,
+    PolicyScope, ResourceMatch, ResourceScope,
+};
 use oath_core::event::{
-    DisableCause, DomainEvent, ExtensionDisabled, ExtensionEnabled, NewEvent, StreamRef,
+    DisableCause, DomainEvent, ExtensionDisabled, ExtensionEnabled, NewEvent, PolicyRuleCreated,
+    PolicyRuleRevoked, StreamRef,
 };
 use oath_core::extension::{Extension, ExtensionClass, ExtensionSource, ExtensionStatus};
 use oath_core::ids::{ExtensionId, PrincipalId, WorkspaceId};
+use oath_core::plugin::ExportVisibility;
 use oath_core::time::Clock;
 use oath_store::repository::extension as extension_repo;
+use oath_store::repository::policy as policy_repo;
 use oath_store::{Database, EventWriter, StateMutation, StoreError};
 
 /// Where a project's lock is, within its root.
@@ -45,6 +59,12 @@ pub enum EnablementError {
         /// Its digest now.
         now: ContentDigest,
     },
+    /// A visibility was given for an extension that is not a runtime plugin.
+    #[error("only a runtime plugin is given a visibility of the trace")]
+    NotAPlugin,
+    /// A runtime plugin is enabled at what was installed, and none was.
+    #[error("the plugin is not installed; install it with `oath extension install` first")]
+    NotInstalled,
     /// The project's lock could not be written; the record stands.
     #[error("the project's {LOCK_PATH} could not be written: {0}")]
     Lock(std::io::Error),
@@ -61,6 +81,12 @@ pub enum EnablementError {
 /// # Errors
 ///
 /// Returns [`EnablementError`] naming what stopped it.
+///
+/// A runtime plugin is enabled at the digest of the version installed, and
+/// `visibility` is the most of the trace its runs may see, `METADATA` when
+/// none is given; its rule is created with it, and enabling it again at
+/// another visibility replaces the rule. `visibility` is refused for any
+/// other extension.
 pub fn enable(
     db: &Database,
     writer: &EventWriter,
@@ -68,9 +94,24 @@ pub fn enable(
     extension_id: ExtensionId,
     by: PrincipalId,
     expected: Option<&ContentDigest>,
+    visibility: Option<ExportVisibility>,
 ) -> Result<Extension, EnablementError> {
     let mut record = extension_repo::get(&db.reader()?, extension_id)?
         .ok_or(EnablementError::NotFound(extension_id))?;
+    if record.identity.class == ExtensionClass::RuntimePlugin {
+        return enable_plugin(
+            db,
+            writer,
+            clock,
+            record,
+            by,
+            expected,
+            visibility.unwrap_or(ExportVisibility::Metadata),
+        );
+    }
+    if visibility.is_some() {
+        return Err(EnablementError::NotAPlugin);
+    }
     if expected.is_some_and(|digest| *digest != record.identity.digest) {
         return Err(EnablementError::Changed {
             now: record.identity.digest,
@@ -122,22 +163,202 @@ pub fn disable(
     record.status = ExtensionStatus::Disabled;
     record.enabled_digest = None;
     record.updated_at = clock.now();
-    writer.commit(
+    let disabled = NewEvent::builder(
+        StreamRef::extension(record.id),
+        record.updated_at,
+        DomainEvent::ExtensionDisabled(ExtensionDisabled {
+            extension_id: record.id,
+            identity: record.identity.clone(),
+            cause: DisableCause::Person,
+            disabled_by: Some(by),
+        }),
+    )
+    .id(writer.ids().next())
+    .principal(by)
+    .build();
+    // A plugin's rule goes with it, in the same commit.
+    let mut batch = Vec::new();
+    if record.identity.class == ExtensionClass::RuntimePlugin {
+        batch = revocations(
+            db,
+            clock,
+            record.id,
+            by,
+            disabled.id,
+            "the plugin was disabled",
+        )?;
+    }
+    batch.insert(
+        0,
+        (
+            disabled,
+            vec![StateMutation::RecordExtension(Box::new(record.clone()))],
+        ),
+    );
+    writer.commit_all(batch)?;
+    Ok(record)
+}
+
+/// Enable the runtime plugin `record` at the digest it has installed, with
+/// its rule at `visibility`.
+fn enable_plugin(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    mut record: Extension,
+    by: PrincipalId,
+    expected: Option<&ContentDigest>,
+    visibility: ExportVisibility,
+) -> Result<Extension, EnablementError> {
+    let Some(installed) = record.installed_identity.clone() else {
+        return Err(EnablementError::NotInstalled);
+    };
+    if expected.is_some_and(|digest| *digest != installed.digest) {
+        return Err(EnablementError::Changed {
+            now: installed.digest,
+        });
+    }
+    let rules = plugin_rules(db, record.id)?;
+    let enabled_here = record.status == ExtensionStatus::Enabled
+        && record.enabled_digest.as_ref() == Some(&installed.digest);
+    let wanted = trace_scope(record.id, visibility);
+    if enabled_here
+        && rules.len() == 1
+        && matches!(&rules[0].matcher, PolicyMatcher::Capability {
+            resource: ResourceMatch::Scope { resource_scope }, ..
+        } if *resource_scope == wanted)
+    {
+        return Ok(record);
+    }
+    record.status = ExtensionStatus::Enabled;
+    record.enabled_digest = Some(installed.digest.clone());
+    record.updated_at = clock.now();
+    let enabled = NewEvent::builder(
+        StreamRef::extension(record.id),
+        record.updated_at,
+        DomainEvent::ExtensionEnabled(ExtensionEnabled {
+            extension_id: record.id,
+            identity: installed,
+            enabled_by: by,
+        }),
+    )
+    .id(writer.ids().next())
+    .principal(by)
+    .build();
+    let cause = enabled.id;
+    let mut batch = vec![(
+        enabled,
+        vec![StateMutation::RecordExtension(Box::new(record.clone()))],
+    )];
+    batch.extend(revocations(
+        db,
+        clock,
+        record.id,
+        by,
+        cause,
+        "the plugin was enabled again at another visibility",
+    )?);
+    let rule = PolicyRule {
+        id: writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Allow,
+        matcher: PolicyMatcher::Capability {
+            capability: history_read(),
+            resource: ResourceMatch::Scope {
+                resource_scope: wanted,
+            },
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: record.updated_at,
+        revoked_at: None,
+    };
+    batch.push((
         NewEvent::builder(
-            StreamRef::extension(record.id),
-            record.updated_at,
-            DomainEvent::ExtensionDisabled(ExtensionDisabled {
-                extension_id: record.id,
-                identity: record.identity.clone(),
-                cause: DisableCause::Person,
-                disabled_by: Some(by),
-            }),
+            StreamRef::system(),
+            rule.created_at,
+            DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
         )
         .principal(by)
+        .caused_by(cause)
         .build(),
-        vec![StateMutation::RecordExtension(Box::new(record.clone()))],
-    )?;
+        vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+    ));
+    writer.commit_all(batch)?;
     Ok(record)
+}
+
+/// The capability a plugin's trace is read.
+fn history_read() -> Capability {
+    "history.read"
+        .parse()
+        .expect("history.read is a valid capability")
+}
+
+/// A plugin's trace at `visibility`.
+#[must_use]
+pub fn trace_scope(plugin_id: ExtensionId, visibility: ExportVisibility) -> ResourceScope {
+    ResourceScope::Trace {
+        plugin_id,
+        visibility,
+    }
+}
+
+/// The rules standing for `plugin_id`'s trace: `history.read` over a
+/// `Trace` scope naming it, not revoked.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn plugin_rules(db: &Database, plugin_id: ExtensionId) -> Result<Vec<PolicyRule>, StoreError> {
+    Ok(
+        policy_repo::list_for_capability(&db.reader()?, &history_read())?
+            .into_iter()
+            .filter(|rule| {
+                rule.revoked_at.is_none()
+                    && matches!(&rule.matcher, PolicyMatcher::Capability {
+                    resource: ResourceMatch::Scope {
+                        resource_scope: ResourceScope::Trace { plugin_id: named, .. },
+                    },
+                    ..
+                } if *named == plugin_id)
+            })
+            .collect(),
+    )
+}
+
+/// The revocation of each rule standing for `plugin_id`, caused by `cause`.
+fn revocations(
+    db: &Database,
+    clock: &dyn Clock,
+    plugin_id: ExtensionId,
+    by: PrincipalId,
+    cause: oath_core::ids::EventId,
+    reason: &str,
+) -> Result<Vec<(NewEvent, Vec<StateMutation>)>, StoreError> {
+    Ok(plugin_rules(db, plugin_id)?
+        .into_iter()
+        .map(|rule| {
+            (
+                NewEvent::builder(
+                    StreamRef::system(),
+                    clock.now(),
+                    DomainEvent::PolicyRuleRevoked(PolicyRuleRevoked {
+                        rule_id: rule.id,
+                        reason: reason.to_owned(),
+                    }),
+                )
+                .principal(by)
+                .caused_by(cause)
+                .build(),
+                vec![StateMutation::RevokePolicyRule { rule_id: rule.id }],
+            )
+        })
+        .collect())
 }
 
 /// `location` as a path within the project at `root`, or `None` when it

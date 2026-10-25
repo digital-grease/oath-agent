@@ -804,8 +804,13 @@ pub struct ExtensionEnableParams {
     /// Which extension.
     pub extension_id: ExtensionId,
     /// The digest the person was shown, when the client showed one: the
-    /// enable is refused if the extension has changed since.
+    /// enable is refused if the extension has changed since. A runtime
+    /// plugin's is the digest of the version installed.
     pub digest: Option<String>,
+    /// A runtime plugin's visibility of the trace, `METADATA` when absent;
+    /// refused for any other extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<crate::dto::TraceExport>,
 }
 
 /// Parameters for [`Method::ExtensionDisable`].

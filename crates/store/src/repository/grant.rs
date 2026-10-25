@@ -472,6 +472,7 @@ fn subject_to_sql(subject: GrantSubject) -> StoreResult<(&'static str, String)> 
             "INTEGRATION_SESSION",
             format!("{integration_id}/{session_id}"),
         )),
+        GrantSubject::PluginInstance(id) => Ok(("PLUGIN_INSTANCE", id.to_string())),
         other => Err(StoreError::corrupt(
             TABLE,
             "subject_kind",
@@ -510,6 +511,11 @@ fn subject_from_sql(kind: &str, id: &str) -> StoreResult<GrantSubject> {
                 session_id: id_from_sql::<oath_core::ids::SessionId>(TABLE, "subject_id", session)?,
             })
         }
+        "PLUGIN_INSTANCE" => Ok(GrantSubject::PluginInstance(id_from_sql::<
+            oath_core::ids::PluginInstanceId,
+        >(
+            TABLE, "subject_id", id
+        )?)),
         other => Err(StoreError::corrupt(
             TABLE,
             "subject_kind",

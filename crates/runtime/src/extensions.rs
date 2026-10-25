@@ -26,6 +26,7 @@ use oath_execution::capability::{Authorization, CapabilityContext};
 use oath_execution::{CapabilityError, CapabilityResult};
 use oath_extensions::FoundKind;
 use oath_extensions::catalog::{self, CatalogEntry, Searchable};
+pub use oath_extensions::plugin::{Launch as PluginLaunch, Plugin as PluginManifest};
 pub use oath_extensions::{ExtensionDirectories, ProjectRoot};
 use oath_store::repository::extension as extension_repo;
 use oath_store::{Database, EventWriter, StateMutation};
@@ -364,6 +365,11 @@ impl ExtensionHost {
         let reader = self.db.reader()?;
         let mut out = Vec::new();
         for (f, record) in &found.records {
+            // A runtime plugin is the host's to run and never an agent's to
+            // see or use, so nothing an agent reads lists one.
+            if matches!(f.kind, FoundKind::Plugin(_)) {
+                continue;
+            }
             if let Some(current) = extension_repo::get(&reader, record.id)?
                 && current.takes_part()
                 && current.identity == f.identity
@@ -404,7 +410,9 @@ impl ExtensionHost {
                         description: skill.description.clone(),
                     });
                 }
-                FoundKind::Skill(_) => {}
+                // An executable skill's exports are tools, and a plugin is
+                // the host's, never offered to an agent.
+                FoundKind::Skill(_) | FoundKind::Plugin(_) => {}
             }
         }
         Ok(catalog::render(&entries).map(|text| {
@@ -970,7 +978,7 @@ impl ExtensionHost {
                         description: skill.description.clone(),
                     });
                 }
-                FoundKind::Skill(_) => {}
+                FoundKind::Skill(_) | FoundKind::Plugin(_) => {}
             }
         }
         // An executable skill's exports are tools of the same search, from
@@ -1197,9 +1205,11 @@ pub fn host_for_directory(
     Ok((host, notices))
 }
 
-/// Install the executable skill at `path`, as `by`: a person's act. A skill
-/// within a project's `.oath/skills` is installed as that project's, which the
-/// project must be trusted for, and still needs a person's enable to take part.
+/// Install the executable skill or runtime plugin at `path`, as `by`: a
+/// person's act. A skill within a project's `.oath/skills` is installed as that
+/// project's, which the project must be trusted for, and still needs a person's
+/// enable to take part; a plugin runs only once a person enables it, at the
+/// digest installed.
 ///
 /// Blocking: it may download, once.
 ///
@@ -1207,7 +1217,7 @@ pub fn host_for_directory(
 ///
 /// Returns [`crate::RuntimeError::Install`] naming what stopped it, or the
 /// store's error.
-pub fn install_skill(
+pub fn install_extension(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
@@ -1404,7 +1414,8 @@ impl ExtensionHost {
     }
 
     /// Enable `extension_id` as `by` at the digest it has now, which must
-    /// be `expected` when given, and write its project's lock.
+    /// be `expected` when given, and write its project's lock; a runtime plugin
+    /// at its installed digest, its runs seeing the trace at `visibility`.
     ///
     /// # Errors
     ///
@@ -1414,6 +1425,7 @@ impl ExtensionHost {
         extension_id: oath_core::ids::ExtensionId,
         by: oath_core::ids::PrincipalId,
         expected: Option<&oath_core::artifact::ContentDigest>,
+        visibility: Option<oath_core::plugin::ExportVisibility>,
     ) -> RuntimeResult<Enablement> {
         let extension = oath_extensions::enablement::enable(
             &self.db,
@@ -1422,6 +1434,7 @@ impl ExtensionHost {
             extension_id,
             by,
             expected,
+            visibility,
         )?;
         let lock_failure = self.relock(&extension)?;
         Ok(Enablement {

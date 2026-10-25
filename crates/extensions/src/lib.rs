@@ -7,8 +7,8 @@
 //! the MCP client. What *runs* them is the runtime's, since it needs sessions
 //! and the broker: the MCP gateway and its local servers are
 //! `oath_runtime::gateway`, and the executable skill manager is
-//! `oath_runtime::skills`. Plugin interfaces and host, and the A2A and ACP
-//! adapters, are.
+//! `oath_runtime::skills`. A plugin's manifest and records are this crate's,
+//! and running it is `oath_runtime`'s.
 //!
 //! The design makes declarative skills, executable skills, external
 //! integrations, and runtime plugins four *distinct trust classes*. Matter here
@@ -39,7 +39,13 @@
 //! - [`mcp`]: the MCP client, over stdio and streamable HTTP, and an
 //!   integration's catalog, listed and recorded.
 //!
-//! Runtime plugins, A2A and ACP are.
+//! # What adds
+//!
+//! - [`plugin`]: a runtime plugin's `plugin.toml`, its launch, the
+//!   interfaces it declares and the visibility it asks for, found under
+//!   `plugins/` in the system's and the person's directories and never a
+//!   project's, installed as an executable skill is and enabled at its
+//!   installed digest.
 //!
 //! Nothing here grants authority. A skill's text, a manifest's ceiling and a
 //! server's annotations are what an extension says about itself; what it may do
@@ -55,6 +61,7 @@ pub mod frontmatter;
 pub mod install;
 pub mod integration;
 pub mod mcp;
+pub mod plugin;
 pub mod refusal;
 pub mod skill;
 pub mod sync;

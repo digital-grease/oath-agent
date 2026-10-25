@@ -31,7 +31,9 @@
 //! and its findings, and the working-memory item. Added
 //! [`operation::settle_at_start`] and the grant sweep's rule beside the records
 //! they judge, and [`mod@failpoint`], the named points the fault injection matrix
-//! kills the host at, compiled in only under the `fault-injection` feature.
+//! kills the host at, compiled in only under the `fault-injection` feature. Added
+//! [`plugin`]: the interfaces a runtime plugin implements, its runs, and what a
+//! telemetry exporter may.
 
 #![forbid(unsafe_code)]
 
@@ -51,6 +53,7 @@ pub mod inference;
 pub mod kernel;
 pub mod memory;
 pub mod operation;
+pub mod plugin;
 pub mod principal;
 pub mod process;
 pub mod sandbox;

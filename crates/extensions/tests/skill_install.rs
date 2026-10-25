@@ -154,7 +154,14 @@ fn an_install_runs_a_copy_of_what_was_digested_and_is_recorded_once() {
     );
     let mode = std::fs::metadata(&copied).unwrap().permissions().mode();
     assert_eq!(mode & 0o222, 0, "read-only: {mode:o}");
-    assert!(installed.environment.dir.join("COMPLETE").is_file());
+    assert!(
+        installed
+            .environment
+            .unwrap()
+            .dir
+            .join("COMPLETE")
+            .is_file()
+    );
 
     let events = lab.installs();
     assert_eq!(events.len(), 1);

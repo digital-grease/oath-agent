@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::ContentDigest;
-use crate::ids::{AgentId, ExtensionId, TaskId, WorkspaceId};
+use crate::ids::{AgentId, ExtensionId, SessionId, TaskId, WorkspaceId};
 use crate::time::Timestamp;
 
 /// What an extension is.
@@ -23,8 +23,8 @@ pub enum ExtensionClass {
     ExecutableSkill,
     /// An MCP server.
     ExternalIntegration,
-    /// A runtime plugin. Locked, built with the plugin host; no record of this
-    /// milestone holds one.
+    /// A runtime plugin: privileged code a person installs and enables,
+    /// run out of process behind a typed interface.
     RuntimePlugin,
 }
 
@@ -39,6 +39,9 @@ pub enum ExtensionSource {
     User,
     /// A trusted project's `.oath/`.
     Project,
+    /// An editor, through the ACP adapter, for one session: an MCP server
+    /// the editor passed.
+    Editor,
 }
 
 /// Whether an extension takes part. Closed.
@@ -93,12 +96,17 @@ pub struct Extension {
     pub location: String,
     /// A project's root, exactly for [`ExtensionSource::Project`].
     pub workspace_id: Option<WorkspaceId>,
+    /// The session an editor's extension is for, exactly for
+    /// [`ExtensionSource::Editor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
     /// Whether it takes part.
     pub status: ExtensionStatus,
-    /// The digest a person enabled, for a project's code.
+    /// The digest a person enabled: a project's or an editor's code at the
+    /// digest it was found with, a runtime plugin at its installed one.
     pub enabled_digest: Option<ContentDigest>,
-    /// An executable skill's installed version, which is what runs
-    /// (installed and active are distinct).
+    /// An executable skill's or a runtime plugin's installed version, which
+    /// is what runs (installed and active are distinct).
     pub installed_identity: Option<ExtensionIdentity>,
     /// When it was first recorded.
     pub created_at: Timestamp,
@@ -114,33 +122,51 @@ impl Extension {
     /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
         let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
-        if self.identity.class == ExtensionClass::RuntimePlugin {
-            return malformed(
-                "extension.identity.class",
-                "a runtime plugin is not stored until the plugin host is built",
-            );
-        }
         if (self.source == ExtensionSource::Project) != self.workspace_id.is_some() {
             return malformed(
                 "extension.workspace_id",
                 "a project's extension names its root, and only a project's does",
             );
         }
+        if (self.source == ExtensionSource::Editor) != self.session_id.is_some() {
+            return malformed(
+                "extension.session_id",
+                "an editor's extension names its session, and only an editor's does",
+            );
+        }
+        if self.source == ExtensionSource::Editor
+            && self.identity.class != ExtensionClass::ExternalIntegration
+        {
+            return malformed("extension.source", "an editor passes MCP servers only");
+        }
+        if self.identity.class == ExtensionClass::RuntimePlugin
+            && !matches!(self.source, ExtensionSource::System | ExtensionSource::User)
+        {
+            return malformed(
+                "extension.source",
+                "a runtime plugin is read from the system's or the person's configuration only",
+            );
+        }
         if self.installed_identity.is_some()
-            && self.identity.class != ExtensionClass::ExecutableSkill
+            && !matches!(
+                self.identity.class,
+                ExtensionClass::ExecutableSkill | ExtensionClass::RuntimePlugin
+            )
         {
             return malformed(
                 "extension.installed_identity",
-                "only an executable skill is installed",
+                "only an executable skill or a runtime plugin is installed",
             );
         }
-        if self.status == ExtensionStatus::Enabled
-            && self.source == ExtensionSource::Project
-            && self.enabled_digest.is_none()
+        let needs_digest = matches!(
+            self.source,
+            ExtensionSource::Project | ExtensionSource::Editor
+        ) || self.identity.class == ExtensionClass::RuntimePlugin;
+        if self.status == ExtensionStatus::Enabled && needs_digest && self.enabled_digest.is_none()
         {
             return malformed(
                 "extension.enabled_digest",
-                "a project's enabled extension records the digest a person enabled",
+                "an enabled extension that needs a person's act records the digest they enabled",
             );
         }
         if self.identity.name.is_empty() || self.location.is_empty() {
@@ -150,12 +176,24 @@ impl Extension {
     }
 
     /// Whether it takes part now: a system or user extension unless disabled; a
-    /// project's declarative skill unless disabled; a project's executable
-    /// skill or integration only once enabled at the digest it has.
+    /// project's declarative skill unless disabled; a project's or an editor's
+    /// executable skill or integration only once enabled at the digest it has;
+    /// and a runtime plugin, from any source, only once enabled at the digest
+    /// of the version installed, which is what runs.
     #[must_use]
     pub fn takes_part(&self) -> bool {
+        if self.identity.class == ExtensionClass::RuntimePlugin {
+            return self.status == ExtensionStatus::Enabled
+                && self.installed_identity.as_ref().is_some_and(|installed| {
+                    self.enabled_digest.as_ref() == Some(&installed.digest)
+                });
+        }
         match (self.source, self.status) {
             (_, ExtensionStatus::Disabled) => false,
+            (ExtensionSource::Editor, status) => {
+                status == ExtensionStatus::Enabled
+                    && self.enabled_digest.as_ref() == Some(&self.identity.digest)
+            }
             (ExtensionSource::Project, status)
                 if self.identity.class != ExtensionClass::DeclarativeSkill =>
             {
@@ -403,6 +441,7 @@ mod tests {
             location: "/home/p/.config/oath/integrations/github.toml".into(),
             workspace_id: (source == ExtensionSource::Project).then(WorkspaceId::generate),
             status: ExtensionStatus::Available,
+            session_id: None,
             enabled_digest: None,
             installed_identity: None,
             created_at: Timestamp::UNIX_EPOCH,
@@ -451,9 +490,62 @@ mod tests {
             installed.validate().is_err(),
             "only an executable skill is installed"
         );
+        let plugin = extension(ExtensionClass::RuntimePlugin, ExtensionSource::User);
+        assert!(plugin.validate().is_ok(), "a person's plugin is stored");
+        assert!(
+            extension(ExtensionClass::RuntimePlugin, ExtensionSource::Project)
+                .validate()
+                .is_err(),
+            "a project's plugin is never read"
+        );
+        let mut enabled = plugin.clone();
+        enabled.status = ExtensionStatus::Enabled;
+        assert!(
+            enabled.validate().is_err(),
+            "an enabled plugin records the digest a person enabled"
+        );
+        let mut editor = extension(ExtensionClass::ExternalIntegration, ExtensionSource::Editor);
+        assert!(editor.validate().is_err(), "an editor's names its session");
+        editor.session_id = Some(SessionId::generate());
+        assert!(editor.validate().is_ok());
+        editor.identity.class = ExtensionClass::DeclarativeSkill;
+        assert!(
+            editor.validate().is_err(),
+            "an editor passes MCP servers only"
+        );
+    }
+
+    // A runtime plugin takes part only once a person enabled it at the digest
+    // of the version installed, whatever its source, so a plugin in the
+    // person's own directory does not run merely by being there, and one found
+    // at a new version runs nothing new until it is installed and enabled
+    // again.
+    #[test]
+    fn a_plugin_takes_part_only_once_enabled_at_the_version_installed() {
         let mut plugin = extension(ExtensionClass::RuntimePlugin, ExtensionSource::User);
-        plugin.identity.class = ExtensionClass::RuntimePlugin;
-        assert!(plugin.validate().is_err());
+        assert!(!plugin.takes_part(), "found, in the person's directory");
+        plugin.installed_identity = Some(plugin.identity.clone());
+        assert!(!plugin.takes_part(), "installed, not enabled");
+        plugin.status = ExtensionStatus::Enabled;
+        plugin.enabled_digest = Some(digest(1));
+        assert!(plugin.takes_part());
+        plugin.identity.digest = digest(2);
+        assert!(
+            plugin.takes_part(),
+            "found at a new version, it runs the installed"
+        );
+        plugin.installed_identity.as_mut().unwrap().digest = digest(2);
+        assert!(!plugin.takes_part(), "installed again, not enabled again");
+
+        let mut editor = extension(ExtensionClass::ExternalIntegration, ExtensionSource::Editor);
+        editor.session_id = Some(SessionId::generate());
+        assert!(
+            !editor.takes_part(),
+            "an editor's server waits for a person"
+        );
+        editor.status = ExtensionStatus::Enabled;
+        editor.enabled_digest = Some(digest(1));
+        assert!(editor.takes_part());
     }
 
     // Local names are sanitized and bounded; a person's classification decides,

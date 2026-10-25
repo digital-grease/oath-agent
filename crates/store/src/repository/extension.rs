@@ -16,7 +16,7 @@ use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus, Integration,
     IntegrationSelection, IntegrationTool, SkillActivation,
 };
-use oath_core::ids::{AgentId, ExtensionId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, ExtensionId, SessionId, TaskId, WorkspaceId};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -32,7 +32,7 @@ const ACTIVATIONS: &str = "skill_activations";
 
 const EXTENSION_COLUMNS: &str = "id, class, publisher, name, version, digest, source, location, \
                                  workspace_id, status, enabled_digest, installed_identity, \
-                                 created_at, updated_at";
+                                 created_at, updated_at, session_id";
 const INTEGRATION_COLUMNS: &str =
     "extension_id, name, config, catalog_version, protocol_version, server_description";
 const TOOL_COLUMNS: &str = "extension_id, remote_name, local_name, description, input_schema, \
@@ -66,7 +66,7 @@ pub(crate) fn record(tx: &Transaction<'_>, extension: &Extension) -> StoreResult
         .execute(
             &format!(
                 "INSERT INTO extensions ({EXTENSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     class = excluded.class, publisher = excluded.publisher,
                     name = excluded.name, version = excluded.version,
@@ -76,7 +76,8 @@ pub(crate) fn record(tx: &Transaction<'_>, extension: &Extension) -> StoreResult
                     updated_at = excluded.updated_at
                  WHERE extensions.source = excluded.source
                    AND extensions.location = excluded.location
-                   AND extensions.workspace_id IS excluded.workspace_id"
+                   AND extensions.workspace_id IS excluded.workspace_id
+                   AND extensions.session_id IS excluded.session_id"
             ),
             params![
                 &id,
@@ -97,6 +98,7 @@ pub(crate) fn record(tx: &Transaction<'_>, extension: &Extension) -> StoreResult
                     .transpose()?,
                 extension.created_at.to_rfc3339(),
                 extension.updated_at.to_rfc3339(),
+                extension.session_id.map(|s| s.to_string()),
             ],
         )
         .map_err(|e| classify_insert_error("extension", id.clone(), e))?;
@@ -586,6 +588,7 @@ fn extension_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Extension> {
             opt_text(row, 8)?,
         )?,
         status: enum_from_sql::<ExtensionStatus>(EXTENSIONS, "status", &column::<String>(row, 9)?)?,
+        session_id: opt_id_from_sql::<SessionId>(EXTENSIONS, "session_id", opt_text(row, 14)?)?,
         enabled_digest: opt_text(row, 10)?
             .map(|raw| digest_from_sql(EXTENSIONS, "enabled_digest", &raw))
             .transpose()?,

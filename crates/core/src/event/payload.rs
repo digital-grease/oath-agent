@@ -538,6 +538,44 @@ pub struct ExtensionDisabled {
     pub disabled_by: Option<PrincipalId>,
 }
 
+/// A runtime plugin started and agreed its interfaces with the host. On the
+/// plugin's extension stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionPluginStarted {
+    /// The run.
+    pub instance_id: crate::ids::PluginInstanceId,
+    /// The plugin.
+    pub extension_id: crate::ids::ExtensionId,
+    /// The installed identity it runs.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// What it and the host agreed.
+    pub interfaces: Vec<crate::plugin::AgreedInterface>,
+}
+
+/// A runtime plugin's run changed health: it failed, or recovered. On the
+/// plugin's extension stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionPluginHealthChanged {
+    /// The run.
+    pub instance_id: crate::ids::PluginInstanceId,
+    /// Its status now: `RUNNING` or `UNHEALTHY`.
+    pub status: crate::plugin::PluginInstanceStatus,
+    /// Why, in the host's words.
+    pub reason: String,
+}
+
+/// A runtime plugin's run ended. On the plugin's extension stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExtensionPluginStopped {
+    /// The run.
+    pub instance_id: crate::ids::PluginInstanceId,
+    /// Why, in the host's words.
+    pub reason: String,
+}
+
 /// An agent activated a declarative skill for its task. On the agent's stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -2291,6 +2329,15 @@ pub enum DomainEvent {
     /// See [`ExtensionDisabled`].
     #[serde(rename = "extension.disabled")]
     ExtensionDisabled(ExtensionDisabled),
+    /// See [`ExtensionPluginStarted`].
+    #[serde(rename = "extension.plugin.started")]
+    ExtensionPluginStarted(ExtensionPluginStarted),
+    /// See [`ExtensionPluginHealthChanged`].
+    #[serde(rename = "extension.plugin.health_changed")]
+    ExtensionPluginHealthChanged(ExtensionPluginHealthChanged),
+    /// See [`ExtensionPluginStopped`].
+    #[serde(rename = "extension.plugin.stopped")]
+    ExtensionPluginStopped(ExtensionPluginStopped),
     /// See [`SkillActivated`].
     #[serde(rename = "skill.activated")]
     SkillActivated(SkillActivated),
@@ -2478,6 +2525,9 @@ impl DomainEvent {
             Self::ExtensionInstalled(_) => "extension.installed",
             Self::ExtensionEnabled(_) => "extension.enabled",
             Self::ExtensionDisabled(_) => "extension.disabled",
+            Self::ExtensionPluginStarted(_) => "extension.plugin.started",
+            Self::ExtensionPluginHealthChanged(_) => "extension.plugin.health_changed",
+            Self::ExtensionPluginStopped(_) => "extension.plugin.stopped",
             Self::SkillActivated(_) => "skill.activated",
             Self::SkillReferenceLoaded(_) => "skill.reference.loaded",
             Self::IntegrationCatalogUpdated(_) => "integration.catalog.updated",
@@ -3115,6 +3165,24 @@ mod tests {
                 cause: DisableCause::DigestChanged,
                 disabled_by: None,
             }),
+            DomainEvent::ExtensionPluginStarted(ExtensionPluginStarted {
+                instance_id: crate::ids::PluginInstanceId::generate(),
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                interfaces: vec![crate::plugin::AgreedInterface {
+                    interface: crate::plugin::PluginInterface::TelemetryExporter,
+                    version: 1,
+                }],
+            }),
+            DomainEvent::ExtensionPluginHealthChanged(ExtensionPluginHealthChanged {
+                instance_id: crate::ids::PluginInstanceId::generate(),
+                status: crate::plugin::PluginInstanceStatus::Unhealthy,
+                reason: "it did not answer in time".into(),
+            }),
+            DomainEvent::ExtensionPluginStopped(ExtensionPluginStopped {
+                instance_id: crate::ids::PluginInstanceId::generate(),
+                reason: "a person disabled it".into(),
+            }),
             DomainEvent::SkillActivated(SkillActivated {
                 extension_id: crate::ids::ExtensionId::generate(),
                 identity: identity(),
@@ -3456,11 +3524,14 @@ mod tests {
                 DomainEvent::RecoveryCompleted(_) => 108,
                 DomainEvent::CapabilityGrantHeld(_) => 109,
                 DomainEvent::CapabilityGrantReleased(_) => 110,
+                DomainEvent::ExtensionPluginStarted(_) => 111,
+                DomainEvent::ExtensionPluginHealthChanged(_) => 112,
+                DomainEvent::ExtensionPluginStopped(_) => 113,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 111);
+        assert_eq!(listed.len(), 114);
     }
 
     #[test]
@@ -3512,8 +3583,8 @@ mod tests {
         // extension rows and two credential-binding rows, seven routing rows,
         // two pin rows and a verification's withdrawal, four operation rows,
         // two grant-sweep rows, two recovery rows, and an answer's hold and
-        // release.
-        assert_eq!(all_variants().len(), 111);
+        // release three plugin rows.
+        assert_eq!(all_variants().len(), 114);
     }
 
     #[test]
@@ -3582,6 +3653,9 @@ mod tests {
                 "extension.disabled",
                 "extension.enabled",
                 "extension.installed",
+                "extension.plugin.health_changed",
+                "extension.plugin.started",
+                "extension.plugin.stopped",
                 "inference.capability.recorded",
                 "inference.capability.withdrawn",
                 "inference.deployment.health.changed",

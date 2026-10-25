@@ -18,6 +18,9 @@ pub enum Refusal {
     /// An executable skill's manifest or requirements are wrong.
     #[error("{0}")]
     Manifest(&'static str),
+    /// A runtime plugin's manifest is wrong.
+    #[error("{0}")]
+    Plugin(&'static str),
     /// An integration's configuration is wrong.
     #[error("{0}")]
     Integration(String),

@@ -97,6 +97,7 @@ fn found(
         location: format!("/config/{name}"),
         workspace_id,
         status: ExtensionStatus::Available,
+        session_id: None,
         enabled_digest: None,
         installed_identity: None,
         created_at: h.now(),
@@ -336,9 +337,21 @@ fn the_extensions_table_refuses_what_the_domain_refuses() {
                 "NULL, '{}'",
             ),
         ),
+        // A plugin is the system's or the person's, and runs only at the digest
+        // a person enabled.
         (
-            "a runtime plugin is not stored yet",
-            insert("USER", "NULL", "RUNTIME_PLUGIN", "AVAILABLE", "NULL, NULL"),
+            "a project's runtime plugin is never stored",
+            insert(
+                "PROJECT",
+                &root,
+                "RUNTIME_PLUGIN",
+                "AVAILABLE",
+                "NULL, NULL",
+            ),
+        ),
+        (
+            "an enabled runtime plugin keeps the digest a person enabled",
+            insert("USER", "NULL", "RUNTIME_PLUGIN", "ENABLED", "NULL, NULL"),
         ),
     ] {
         assert!(raw(&sql).is_err(), "{why}");
@@ -818,4 +831,220 @@ fn a_grant_for_an_integration_session_or_a_skill_invocation_round_trips() {
             [issued]
         );
     }
+}
+
+// A runtime plugin and an editor's server are stored with what makes them so, a
+// plugin's installed identity and an editor's session, and read back whole.
+#[test]
+fn a_plugin_and_an_editors_server_round_trip() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut plugin = found(
+        &h,
+        ExtensionClass::RuntimePlugin,
+        "otel",
+        ExtensionSource::User,
+        None,
+    );
+    plugin.installed_identity = Some(plugin.identity.clone());
+    install(&h, &plugin).unwrap();
+    let mut editor = found(
+        &h,
+        ExtensionClass::ExternalIntegration,
+        "fs",
+        ExtensionSource::Editor,
+        None,
+    );
+    editor.session_id = Some(b.session_id);
+    install(&h, &editor).unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        extension::get(&connection, plugin.id).unwrap(),
+        Some(plugin)
+    );
+    assert_eq!(
+        extension::get(&connection, editor.id).unwrap(),
+        Some(editor)
+    );
+}
+
+// A plugin's run is recorded as it starts and changes, a stopped one changes no
+// more, and a plugin has at most one live run.
+#[test]
+fn a_plugins_run_is_recorded_and_a_stopped_one_changes_no_more() {
+    use oath_core::event::{
+        ExtensionPluginHealthChanged, ExtensionPluginStarted, ExtensionPluginStopped,
+    };
+    use oath_core::plugin::{
+        AgreedInterface, PluginInstance, PluginInstanceStatus, PluginInterface,
+    };
+    use oath_store::repository::plugin;
+    let h = Harness::new();
+    h.bootstrap();
+    let mut extension = found(
+        &h,
+        ExtensionClass::RuntimePlugin,
+        "otel",
+        ExtensionSource::User,
+        None,
+    );
+    extension.installed_identity = Some(extension.identity.clone());
+    install(&h, &extension).unwrap();
+    let mut run = PluginInstance {
+        id: h.world.next_id(),
+        extension_id: extension.id,
+        identity: extension.identity.clone(),
+        interfaces: Vec::new(),
+        status: PluginInstanceStatus::Starting,
+        process_id: None,
+        started_at: h.now(),
+        ended_at: None,
+        failure: None,
+    };
+    let record = |run: &PluginInstance, payload: DomainEvent| {
+        commit(
+            &h,
+            StreamRef::extension(run.extension_id),
+            payload,
+            vec![StateMutation::RecordPluginInstance(Box::new(run.clone()))],
+        )
+    };
+    record(
+        &run,
+        DomainEvent::ExtensionPluginStarted(ExtensionPluginStarted {
+            instance_id: run.id,
+            extension_id: run.extension_id,
+            identity: run.identity.clone(),
+            interfaces: Vec::new(),
+        }),
+    )
+    .unwrap();
+    run.status = PluginInstanceStatus::Running;
+    run.interfaces = vec![AgreedInterface {
+        interface: PluginInterface::TelemetryExporter,
+        version: 1,
+    }];
+    record(
+        &run,
+        DomainEvent::ExtensionPluginHealthChanged(ExtensionPluginHealthChanged {
+            instance_id: run.id,
+            status: run.status,
+            reason: "agreed".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        plugin::live_for(&h.db.reader().unwrap(), extension.id).unwrap(),
+        Some(run.clone())
+    );
+
+    // A second live run of the plugin is refused.
+    let mut second = run.clone();
+    second.id = h.world.next_id();
+    assert!(
+        record(
+            &second,
+            DomainEvent::ExtensionPluginStarted(ExtensionPluginStarted {
+                instance_id: second.id,
+                extension_id: second.extension_id,
+                identity: second.identity.clone(),
+                interfaces: Vec::new(),
+            }),
+        )
+        .is_err()
+    );
+
+    run.status = PluginInstanceStatus::Stopped;
+    run.ended_at = Some(h.now());
+    let stopped = || {
+        DomainEvent::ExtensionPluginStopped(ExtensionPluginStopped {
+            instance_id: run.id,
+            reason: "disabled".into(),
+        })
+    };
+    record(&run, stopped()).unwrap();
+    assert_eq!(
+        plugin::live_for(&h.db.reader().unwrap(), extension.id).unwrap(),
+        None
+    );
+    let mut revived = run.clone();
+    revived.status = PluginInstanceStatus::Running;
+    revived.ended_at = None;
+    assert!(
+        matches!(
+            record(&revived, stopped()),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "a stopped run changes no more"
+    );
+    assert_eq!(
+        plugin::get(&h.db.reader().unwrap(), run.id).unwrap(),
+        Some(run)
+    );
+}
+
+// A plugin's run holds `history.read` over its trace at a visibility; the grant
+// round-trips, and the scope covers less, never more, and never another
+// plugin's.
+#[test]
+fn a_plugins_trace_grant_round_trips_and_covers_no_more_than_it_names() {
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject,
+    };
+    use oath_core::event::CapabilityGrantIssued;
+    use oath_core::plugin::ExportVisibility;
+    use oath_store::repository::grant;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let plugin_id: ExtensionId = h.world.next_id();
+    let scope = |visibility| ResourceScope::Trace {
+        plugin_id,
+        visibility,
+    };
+    let subject = GrantSubject::PluginInstance(h.world.next_id());
+    let issued = CapabilityGrant {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        subject,
+        capability: "history.read".parse::<Capability>().unwrap(),
+        resource_scope: scope(ExportVisibility::Metadata),
+        constraints: GrantConstraints::default(),
+        issued_by: GrantIssuer::Policy {
+            rule_id: h.world.next_id(),
+        },
+        reason: "the plugin's trace".into(),
+        parent_grant_id: None,
+        lifetime: GrantLifetime::PersistentPolicyDerived,
+        delegation_policy: DelegationPolicy::default(),
+        created_at: h.now(),
+        expires_at: None,
+        consumed_at: None,
+        held_for_operation_id: None,
+        status: GrantStatus::Active,
+    };
+    commit(
+        &h,
+        StreamRef::capability(issued.id),
+        DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&issued)),
+        vec![StateMutation::InsertCapabilityGrant(Box::new(
+            issued.clone(),
+        ))],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(grant::get(&connection, issued.id).unwrap().unwrap(), issued);
+    assert_eq!(
+        grant::list_active_for_subject(&connection, subject).unwrap(),
+        [issued]
+    );
+    assert!(scope(ExportVisibility::Safe).contains(&scope(ExportVisibility::Metadata)));
+    assert!(!scope(ExportVisibility::Metadata).contains(&scope(ExportVisibility::Safe)));
+    assert!(
+        !scope(ExportVisibility::Safe).contains(&ResourceScope::Trace {
+            plugin_id: h.world.next_id(),
+            visibility: ExportVisibility::Metadata,
+        }),
+        "another plugin's trace"
+    );
 }

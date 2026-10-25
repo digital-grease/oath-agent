@@ -580,14 +580,37 @@ enum ExtensionCommand {
         /// The extension, as `oath extension list` shows it.
         extension: oath_core::ids::ExtensionId,
         /// The digest you were shown: the enable is refused if it changed.
+        /// A plugin's is the digest of the version installed.
         #[arg(long)]
         digest: Option<String>,
+        /// How much of the trace a runtime plugin may see: `metadata`, the
+        /// default, or `safe`. Never the full trace.
+        #[arg(long, value_enum)]
+        visibility: Option<TraceVisibilityArg>,
     },
     /// Disable an extension.
     Disable {
         /// The extension, as `oath extension list` shows it.
         extension: oath_core::ids::ExtensionId,
     },
+}
+
+/// How much of the trace a runtime plugin may.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum TraceVisibilityArg {
+    /// Identities, kinds, timings, sizes and outcomes; no content.
+    Metadata,
+    /// Metadata and content redacted for export.
+    Safe,
+}
+
+impl From<TraceVisibilityArg> for oath_protocol::dto::TraceExport {
+    fn from(arg: TraceVisibilityArg) -> Self {
+        match arg {
+            TraceVisibilityArg::Metadata => Self::Metadata,
+            TraceVisibilityArg::Safe => Self::Safe,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1567,7 +1590,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let writer = EventWriter::new(Arc::new(db), Arc::new(SystemClock), 64);
             let db = writer.database();
             eprintln!("installing the skill and its requirements with uv");
-            let installed = oath_runtime::extensions::install_skill(
+            let installed = oath_runtime::extensions::install_extension(
                 db,
                 &writer,
                 &clock,
@@ -1593,6 +1616,28 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             {
                 println!("a project's skill takes part once a person enables it");
             }
+            // What a plugin asks for, shown before a person enables it.
+            if let Some(plugin) = &installed.plugin {
+                for declared in &plugin.interfaces {
+                    println!(
+                        "interface {:?} at versions {:?}",
+                        declared.interface, declared.versions
+                    );
+                }
+                match &plugin.launch {
+                    oath_runtime::extensions::PluginLaunch::Program { path, args } => {
+                        println!("launch    {path} {}", args.join(" "));
+                    }
+                    oath_runtime::extensions::PluginLaunch::Python { module } => {
+                        println!("launch    python {module}");
+                    }
+                }
+                println!(
+                    "asks to see the trace at {:?}; it runs, in a sandbox with no network, \
+                     only once you enable it with `oath extension enable {} --digest {}`",
+                    plugin.requested_visibility, installed.extension.id, identity.digest
+                );
+            }
             Ok(())
         }
 
@@ -1601,12 +1646,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 ExtensionCommand::List => {
                     Request::ExtensionList(oath_protocol::command::ExtensionListParams {})
                 }
-                ExtensionCommand::Enable { extension, digest } => {
-                    Request::ExtensionEnable(oath_protocol::command::ExtensionEnableParams {
-                        extension_id: *extension,
-                        digest: digest.clone(),
-                    })
-                }
+                ExtensionCommand::Enable {
+                    extension,
+                    digest,
+                    visibility,
+                } => Request::ExtensionEnable(oath_protocol::command::ExtensionEnableParams {
+                    extension_id: *extension,
+                    digest: digest.clone(),
+                    visibility: visibility.map(Into::into),
+                }),
                 ExtensionCommand::Disable { extension } => {
                     Request::ExtensionDisable(oath_protocol::command::ExtensionDisableParams {
                         extension_id: *extension,
@@ -2186,6 +2234,7 @@ fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
             oath_protocol::dto::ExtensionKind::DeclarativeSkill => "skill",
             oath_protocol::dto::ExtensionKind::ExecutableSkill => "executable skill",
             oath_protocol::dto::ExtensionKind::ExternalIntegration => "integration",
+            oath_protocol::dto::ExtensionKind::RuntimePlugin => "plugin",
         };
         println!(
             "          asked by {class} {}/{}@{} {}",

@@ -6,6 +6,8 @@
 //! /etc/oath/credentials.toml                  SYSTEM
 //! $XDG_CONFIG_HOME/oath/skills/<name>/        USER
 //! $XDG_CONFIG_HOME/oath/integrations/<n>.toml USER
+//! /etc/oath/plugins/<name>/                   SYSTEM, a runtime plugin
+//! $XDG_CONFIG_HOME/oath/plugins/<name>/       USER, a runtime plugin
 //! $XDG_CONFIG_HOME/oath/credentials.toml      USER
 //! <root>/.oath/skills/<name>/                 PROJECT, only when the root is trusted
 //! <root>/.oath/integrations/<name>.toml       PROJECT, only when the root is trusted
@@ -97,6 +99,8 @@ pub struct ProjectRoot {
 pub enum FoundKind {
     /// A declarative or executable skill.
     Skill(Box<Skill>),
+    /// A runtime plugin.
+    Plugin(Box<crate::plugin::Plugin>),
     /// An MCP integration.
     Integration {
         /// Its configured name, its file's stem.
@@ -220,6 +224,31 @@ fn read_host_dir(
             .map_err(|e| Refusal::Package(e.to_string()))
             .and_then(|package| skill::read(&name, &package, publisher, supported));
         push_skill(discovery, source, None, &path, display, result);
+    }
+    // A runtime plugin is read from here only, never a project.
+    for (name, path) in entries(&dir.join("plugins"), source, discovery) {
+        let display = format!("plugins/{name}");
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let result = read_package(&path, PackageLimits::default())
+            .map_err(|e| Refusal::Package(e.to_string()))
+            .and_then(|package| crate::plugin::read(&name, &package, publisher));
+        match result {
+            Ok(plugin) => discovery.found.push(Found {
+                source,
+                location: canonical_location(&path),
+                workspace_id: None,
+                display,
+                identity: plugin.identity.clone(),
+                kind: FoundKind::Plugin(Box::new(plugin)),
+            }),
+            Err(refusal) => discovery.refused.push(Refused {
+                source,
+                display,
+                refusal,
+            }),
+        }
     }
     for (name, path) in entries(&dir.join("integrations"), source, discovery) {
         let Some(stem) = name.strip_suffix(".toml") else {
@@ -594,6 +623,7 @@ fn read_credentials(
 fn refuse_shared_names(discovery: &mut Discovery) {
     let group = |class: ExtensionClass| match class {
         ExtensionClass::ExternalIntegration => "integration",
+        ExtensionClass::RuntimePlugin => "plugin",
         _ => "skill",
     };
     let mut counts: BTreeMap<(&'static str, String), usize> = BTreeMap::new();

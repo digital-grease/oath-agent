@@ -172,7 +172,7 @@ impl Lab {
             artifacts,
             clock,
         };
-        oath_runtime::extensions::install_skill(
+        oath_runtime::extensions::install_extension(
             &lab.db,
             &lab.writer,
             lab.clock.as_ref(),

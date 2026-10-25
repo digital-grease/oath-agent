@@ -45,7 +45,8 @@ pub use payload::{
 };
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,
-    ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, InferenceCapabilityRecorded,
+    ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, ExtensionPluginHealthChanged,
+    ExtensionPluginStarted, ExtensionPluginStopped, InferenceCapabilityRecorded,
     InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
     InferenceModelRecorded, InstallCause, IntegrationCatalogUpdated, RouteLeaseEnded,
     RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, SkillActivated,

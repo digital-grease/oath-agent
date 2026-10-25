@@ -33,7 +33,7 @@ use oath_store::{Database, EventWriter, StateMutation, StoreError};
 
 use crate::discovery::{ExtensionDirectories, FoundKind, ProjectRoot, canonical_location};
 use crate::refusal::Refusal;
-use crate::skill::{self, Skill};
+use crate::skill;
 
 /// Why a skill was not installed.
 #[derive(Debug, thiserror::Error)]
@@ -83,11 +83,14 @@ pub struct Installed {
     pub extension: Extension,
     /// Its package, as copied.
     pub package_dir: PathBuf,
-    /// Its environment.
-    pub environment: Environment,
+    /// Its environment: an executable skill's, or a Python plugin's.
+    pub environment: Option<Environment>,
     /// Whether this install changed what runs: `false` when the same
     /// version was installed already.
     pub newly: bool,
+    /// A runtime plugin's manifest, as read, for a person to review before
+    /// enabling it.
+    pub plugin: Option<crate::plugin::Plugin>,
 }
 
 /// Where the package an installed skill runs from is kept: named by its
@@ -147,6 +150,9 @@ pub fn install(
     let (skill, source, workspace_id) = match found {
         Some(found) => match &found.kind {
             FoundKind::Skill(skill) => ((**skill).clone(), found.source, found.workspace_id),
+            FoundKind::Plugin(plugin) => {
+                return install_plugin(host, plugin, found.source, location, &canonical, by);
+            }
             FoundKind::Integration { .. } => {
                 return Err(InstallError::NotADirectory(path.to_path_buf()));
             }
@@ -154,6 +160,33 @@ pub fn install(
         None => {
             if in_project_skills(&canonical) {
                 return Err(InstallError::UntrustedProject);
+            }
+            // A plugin from anywhere else is the person's own, as a skill is; a
+            // project's is never read.
+            if canonical.join("plugin.toml").is_file() {
+                let name = canonical
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let package = read_package(&canonical, PackageLimits::default())
+                    .map_err(|e| InstallError::Refused(Refusal::Package(e.to_string())))?;
+                let plugin =
+                    crate::plugin::read(&name, &package, "user").map_err(InstallError::Refused)?;
+                if discovery.found.iter().any(|f| {
+                    f.identity.name == plugin.identity.name
+                        && matches!(f.kind, FoundKind::Plugin(_))
+                        && f.location != location
+                }) {
+                    return Err(InstallError::NameTaken(plugin.identity.name));
+                }
+                return install_plugin(
+                    host,
+                    &plugin,
+                    ExtensionSource::User,
+                    location,
+                    &canonical,
+                    by,
+                );
             }
             let name = canonical
                 .file_name()
@@ -202,11 +235,53 @@ pub fn install(
         &requirements,
     )?;
 
-    record(host, &skill, source, workspace_id, location, by).map(|(extension, newly)| Installed {
+    record(host, &skill.identity, source, workspace_id, location, by).map(|(extension, newly)| {
+        Installed {
+            extension,
+            package_dir,
+            environment: Some(environment),
+            newly,
+            plugin: None,
+        }
+    })
+}
+
+/// Install a runtime plugin: its package copied from the bytes digested,
+/// and a Python plugin's environment made as an executable skill's is.
+/// Installing never enables: a plugin runs only once a person enables it at the
+/// digest installed.
+fn install_plugin(
+    host: InstallHost<'_>,
+    plugin: &crate::plugin::Plugin,
+    source: ExtensionSource,
+    location: String,
+    canonical: &Path,
+    by: PrincipalId,
+) -> Result<Installed, InstallError> {
+    let package = read_package(canonical, PackageLimits::default())
+        .map_err(|e| InstallError::Refused(Refusal::Package(e.to_string())))?;
+    if skill::package_digest(&package) != plugin.identity.digest {
+        return Err(InstallError::Changed);
+    }
+    let package_dir = package_dir(host.data_dir, &plugin.identity.digest);
+    copy_package(&package, &package_dir, &plugin.identity.digest)?;
+    let environment = match &plugin.environment_digest {
+        Some(digest) => {
+            let runtime = ManagedPython::new(host.data_dir).install()?;
+            let requirements = package
+                .get("requirements.txt")
+                .map(|f| f.bytes.clone())
+                .unwrap_or_default();
+            Some(SkillEnvironments::new(host.data_dir).install(&runtime, digest, &requirements)?)
+        }
+        None => None,
+    };
+    record(host, &plugin.identity, source, None, location, by).map(|(extension, newly)| Installed {
         extension,
         package_dir,
         environment,
         newly,
+        plugin: Some(plugin.clone()),
     })
 }
 
@@ -334,7 +409,7 @@ fn make_writable(dir: &Path) {
 /// the person. Installing the version already installed records nothing.
 fn record(
     host: InstallHost<'_>,
-    skill: &Skill,
+    installed: &oath_core::extension::ExtensionIdentity,
     source: ExtensionSource,
     workspace_id: Option<oath_core::ids::WorkspaceId>,
     location: String,
@@ -344,22 +419,26 @@ fn record(
     let stored = extension_repo::find(&host.db.reader()?, source, &location)?;
     let mut extension = stored.unwrap_or_else(|| Extension {
         id: host.writer.ids().next(),
-        identity: skill.identity.clone(),
+        identity: installed.clone(),
         source,
         location,
         workspace_id,
         status: ExtensionStatus::Available,
+        session_id: None,
         enabled_digest: None,
         installed_identity: None,
         created_at: now,
         updated_at: now,
     });
-    debug_assert_eq!(extension.identity.class, ExtensionClass::ExecutableSkill);
-    if extension.installed_identity.as_ref() == Some(&skill.identity) {
+    debug_assert!(matches!(
+        extension.identity.class,
+        ExtensionClass::ExecutableSkill | ExtensionClass::RuntimePlugin
+    ));
+    if extension.installed_identity.as_ref() == Some(installed) {
         return Ok((extension, false));
     }
-    extension.identity = skill.identity.clone();
-    extension.installed_identity = Some(skill.identity.clone());
+    extension.identity = installed.clone();
+    extension.installed_identity = Some(installed.clone());
     extension.updated_at = now;
     let mut mutations = crate::sync::local_user_if_new(host.db, host.clock, by)?;
     mutations.push(StateMutation::RecordExtension(Box::new(extension.clone())));
@@ -369,7 +448,7 @@ fn record(
             now,
             DomainEvent::ExtensionInstalled(ExtensionInstalled {
                 extension_id: extension.id,
-                identity: skill.identity.clone(),
+                identity: installed.clone(),
                 source: extension.source,
                 cause: InstallCause::Installed,
             }),

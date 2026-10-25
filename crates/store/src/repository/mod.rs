@@ -31,6 +31,7 @@ pub mod inference;
 pub mod kernel;
 pub mod memory;
 pub mod operation;
+pub mod plugin;
 pub mod policy;
 pub mod principal;
 pub mod process;

@@ -707,6 +707,7 @@ fn recorded_integration(lab: &Lab, name: &str) -> oath_core::ids::ExtensionId {
         location: format!("/config/{name}.toml"),
         workspace_id: None,
         status: ExtensionStatus::Available,
+        session_id: None,
         enabled_digest: None,
         installed_identity: None,
         created_at: lab.clock.now(),

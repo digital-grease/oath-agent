@@ -252,6 +252,14 @@ pub enum ResourceScope {
         /// One of its tools, by its remote name; every tool when absent.
         tool: Option<String>,
     },
+    /// The trace projection a runtime plugin may be given, at most at
+    /// `visibility`.
+    Trace {
+        /// The plugin, by its extension's identity.
+        plugin_id: crate::ids::ExtensionId,
+        /// The most it may see.
+        visibility: crate::plugin::ExportVisibility,
+    },
 }
 
 impl ResourceScope {
@@ -276,6 +284,18 @@ impl ResourceScope {
                 },
             ) => granted == asked,
             (Self::Task { task_id: granted }, Self::Task { task_id: asked }) => granted == asked,
+            // A plugin's trace at a visibility covers its trace at that
+            // visibility or less, never another plugin's.
+            (
+                Self::Trace {
+                    plugin_id: granted,
+                    visibility: most,
+                },
+                Self::Trace {
+                    plugin_id: asked,
+                    visibility: wanted,
+                },
+            ) => granted == asked && wanted <= most,
             (
                 Self::Integration {
                     integration_id: granted,
@@ -449,6 +469,8 @@ pub enum GrantSubject {
         /// The session.
         session_id: crate::ids::SessionId,
     },
+    /// One run of a runtime plugin.
+    PluginInstance(crate::ids::PluginInstanceId),
 }
 
 /// Who issued a grant.

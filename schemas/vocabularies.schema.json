@@ -1770,7 +1770,7 @@
       ]
     },
     "ExtensionKind": {
-      "description": "What an extension is (converted). A runtime plugin has no wire value: none\nis stored plugin host, and the conversion refuses to invent one.",
+      "description": "What an extension is (converted). A runtime plugin has a wire value stores\none; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",
       "oneOf": [
         {
           "description": "A `SKILL.md` and its files.",
@@ -1786,6 +1786,11 @@
           "description": "An MCP server.",
           "type": "string",
           "const": "EXTERNAL_INTEGRATION"
+        },
+        {
+          "description": "A runtime plugin.",
+          "type": "string",
+          "const": "RUNTIME_PLUGIN"
         }
       ]
     },
@@ -1806,6 +1811,11 @@
           "description": "A trusted project.",
           "type": "string",
           "const": "PROJECT"
+        },
+        {
+          "description": "An editor, for one session.",
+          "type": "string",
+          "const": "EDITOR"
         }
       ]
     },

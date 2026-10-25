@@ -1705,6 +1705,7 @@ mod tests {
             location: "/home/someone/.config/oath/integrations/github.toml".into(),
             workspace_id: None,
             status: ExtensionStatus::Available,
+            session_id: None,
             enabled_digest: None,
             installed_identity: None,
             created_at: Timestamp::UNIX_EPOCH,
@@ -2631,8 +2632,9 @@ pub struct ConsideredRule {
     pub file: Option<String>,
 }
 
-/// What an extension is (converted). A runtime plugin has no wire value: none
-/// is stored plugin host, and the conversion refuses to invent one.
+/// What an extension is (converted). A runtime plugin has a wire value stores
+/// one; the conversion stays fallible, so a class a later build adds is refused
+/// rather than invented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ExtensionKind {
@@ -2642,6 +2644,8 @@ pub enum ExtensionKind {
     ExecutableSkill,
     /// An MCP server.
     ExternalIntegration,
+    /// A runtime plugin.
+    RuntimePlugin,
 }
 
 impl TryFrom<oath_core::extension::ExtensionClass> for ExtensionKind {
@@ -2653,7 +2657,7 @@ impl TryFrom<oath_core::extension::ExtensionClass> for ExtensionKind {
             C::DeclarativeSkill => Ok(Self::DeclarativeSkill),
             C::ExecutableSkill => Ok(Self::ExecutableSkill),
             C::ExternalIntegration => Ok(Self::ExternalIntegration),
-            C::RuntimePlugin => Err(class),
+            C::RuntimePlugin => Ok(Self::RuntimePlugin),
         }
     }
 }
@@ -2668,6 +2672,8 @@ pub enum ExtensionOrigin {
     User,
     /// A trusted project.
     Project,
+    /// An editor, for one session.
+    Editor,
 }
 
 impl From<oath_core::extension::ExtensionSource> for ExtensionOrigin {
@@ -2677,6 +2683,36 @@ impl From<oath_core::extension::ExtensionSource> for ExtensionOrigin {
             S::System => Self::System,
             S::User => Self::User,
             S::Project => Self::Project,
+            S::Editor => Self::Editor,
+        }
+    }
+}
+
+/// How much of the trace a runtime plugin may see (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TraceExport {
+    /// Identities, kinds, timings, sizes and outcomes; no content.
+    Metadata,
+    /// Metadata and content redacted for export.
+    Safe,
+}
+
+impl From<oath_core::plugin::ExportVisibility> for TraceExport {
+    fn from(visibility: oath_core::plugin::ExportVisibility) -> Self {
+        use oath_core::plugin::ExportVisibility as V;
+        match visibility {
+            V::Metadata => Self::Metadata,
+            V::Safe => Self::Safe,
+        }
+    }
+}
+
+impl From<TraceExport> for oath_core::plugin::ExportVisibility {
+    fn from(visibility: TraceExport) -> Self {
+        match visibility {
+            TraceExport::Metadata => Self::Metadata,
+            TraceExport::Safe => Self::Safe,
         }
     }
 }

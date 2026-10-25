@@ -184,6 +184,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0025_held_grants.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 26,
+        name: "runtime_plugins",
+        sql: include_str!("migrations/0026_runtime_plugins.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.

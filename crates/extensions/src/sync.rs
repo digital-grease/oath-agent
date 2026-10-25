@@ -98,6 +98,7 @@ fn sync_extension(
                 location: found.location.clone(),
                 workspace_id: found.workspace_id,
                 status: ExtensionStatus::Available,
+                session_id: None,
                 enabled_digest: None,
                 installed_identity: None,
                 created_at: now,
@@ -108,7 +109,12 @@ fn sync_extension(
     };
     record.identity = found.identity.clone();
     record.updated_at = now;
-    if record.identity.class != ExtensionClass::ExecutableSkill {
+    // What a person installed runs until they install again: an executable
+    // skill's and a runtime plugin's are kept when a new version is found.
+    if !matches!(
+        record.identity.class,
+        ExtensionClass::ExecutableSkill | ExtensionClass::RuntimePlugin
+    ) {
         record.installed_identity = None;
     }
     let digest_changed = record.source == ExtensionSource::Project

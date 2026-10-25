@@ -432,6 +432,11 @@ define_id!(
     ExtensionId => "extension"
 );
 define_id!(
+    /// One run of a runtime plugin, from its start to its stop: what a plugin's
+    /// grant is held by and its process is owned by.
+    PluginInstanceId => "plugin"
+);
+define_id!(
     /// A typed child-agent deliverable.
     AgentResultId => "result"
 );

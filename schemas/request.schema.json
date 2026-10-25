@@ -1691,10 +1691,21 @@
           "$ref": "#/$defs/ExtensionId"
         },
         "digest": {
-          "description": "The digest the person was shown, when the client showed one: the\nenable is refused if the extension has changed since.",
+          "description": "The digest the person was shown, when the client showed one: the\nenable is refused if the extension has changed since. A runtime\nplugin's is the digest of the version installed.",
           "type": [
             "string",
             "null"
+          ]
+        },
+        "visibility": {
+          "description": "A runtime plugin's visibility of the trace, `METADATA` when absent; refused\nfor any other extension.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceExport"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -1706,6 +1717,21 @@
       "description": "Opaque durable identifier of the form `extension_<uuid>`.",
       "type": "string",
       "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TraceExport": {
+      "description": "How much of the trace a runtime plugin may see (converted).",
+      "oneOf": [
+        {
+          "description": "Identities, kinds, timings, sizes and outcomes; no content.",
+          "type": "string",
+          "const": "METADATA"
+        },
+        {
+          "description": "Metadata and content redacted for export.",
+          "type": "string",
+          "const": "SAFE"
+        }
+      ]
     },
     "ExtensionDisableParams": {
       "description": "Parameters for [`Method::ExtensionDisable`].",

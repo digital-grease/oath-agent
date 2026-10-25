@@ -151,6 +151,7 @@ fn enabling_a_projects_server_pins_its_digest_and_writes_the_lock() {
         tracker,
         LOCAL_USER,
         Some(&before.identity.digest),
+        None,
     )
     .unwrap();
     assert_eq!(enabled.status, ExtensionStatus::Enabled);
@@ -193,6 +194,7 @@ fn enabling_a_projects_server_pins_its_digest_and_writes_the_lock() {
         tracker,
         LOCAL_USER,
         None,
+        None,
     )
     .unwrap();
     let after = SqliteEventStore::from_writer(&lab.writer)
@@ -224,6 +226,7 @@ fn an_enable_of_what_changed_since_it_was_shown_is_refused() {
         tracker,
         LOCAL_USER,
         Some(&shown),
+        None,
     );
     assert!(
         matches!(refused, Err(EnablementError::Changed { .. })),
@@ -243,6 +246,7 @@ fn disabling_records_the_person_and_drops_the_lock_entry() {
         lab.clock.as_ref(),
         tracker,
         LOCAL_USER,
+        None,
         None,
     )
     .unwrap();

@@ -85,6 +85,7 @@ fn integration_at(
         location: location.to_owned(),
         workspace_id: None,
         status: ExtensionStatus::Available,
+        session_id: None,
         enabled_digest: None,
         installed_identity: None,
         created_at: lab.clock.now(),
