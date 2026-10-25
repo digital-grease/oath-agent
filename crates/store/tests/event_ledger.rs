@@ -598,6 +598,7 @@ fn a_committed_event_round_trips_with_every_envelope_field() {
         h.now(),
         DomainEvent::UserMessageReceived(UserMessageReceived {
             content: ContentRef::inline("hello").unwrap(),
+            attachments: Vec::new(),
         }),
     )
     .id(h.world.next_id())
@@ -723,6 +724,7 @@ fn a_large_payload_is_refused_so_bulk_data_goes_to_artifacts() {
     let mut event = h.user_message(b.session_id, "see the log");
     event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
         content: ContentRef::artifact(artifact.id, "65 KiB of output").unwrap(),
+        attachments: Vec::new(),
     });
     event.artifact_refs = vec![ArtifactRef::new(artifact.id, ArtifactRole::FullReport)];
     let committed = h.writer.commit(event, Vec::new()).unwrap();
@@ -767,6 +769,7 @@ fn an_artifact_named_only_by_the_payload_is_still_referenced() {
     let mut event = h.user_message(b.session_id, "");
     event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
         content: ContentRef::artifact(artifact.id, "10 bytes").unwrap(),
+        attachments: Vec::new(),
     });
     event.artifact_refs.clear();
 
@@ -926,6 +929,7 @@ fn a_second_handle_appending_to_the_same_stream_does_not_lose_a_write() {
             oath_core::Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 content: ContentRef::inline(text).unwrap(),
+                attachments: Vec::new(),
             }),
         )
         .session(session_id)
@@ -984,6 +988,7 @@ fn an_explicit_expected_position_still_conflicts_across_handles() {
             oath_core::Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 content: ContentRef::inline(text).unwrap(),
+                attachments: Vec::new(),
             }),
         )
         .session(session_id)

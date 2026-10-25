@@ -193,6 +193,7 @@ impl Harness {
             self.now(),
             DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
                 content: oath_core::event::ContentRef::inline(text).expect("small enough"),
+                attachments: Vec::new(),
             }),
         )
         .id(self.world.next_id())

@@ -260,6 +260,7 @@ mod tests {
     fn sample() -> DomainEvent {
         DomainEvent::UserMessageReceived(UserMessageReceived {
             content: ContentRef::inline("hello").unwrap(),
+            attachments: Vec::new(),
         })
     }
 

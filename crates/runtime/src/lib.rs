@@ -115,6 +115,9 @@
 //! For editors, [`roots`] holds the folders a host's sessions work in: the
 //! host's own, and each an editor opened a session on, each with its
 //! project's extensions and policy files read when this host first opens it.
+//! [`editor`] takes what an editor attaches to a prompt: a file inside the session's
+//! folder, checked as the agent's read, screened for credentials, stored and named
+//! by the message, and compiled as editor context below the person's instruction.
 //!
 //! # What is deliberately absent
 //!
@@ -143,6 +146,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod curator;
 pub mod doctor;
+pub mod editor;
 pub mod error;
 pub mod eval;
 pub mod extensions;

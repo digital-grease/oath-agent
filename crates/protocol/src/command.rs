@@ -431,8 +431,26 @@ pub struct SessionPromptParams {
     pub session_id: SessionId,
     /// What the user said.
     pub text: String,
-    /// Files or images the user attached, already in the artifact store.
-    pub attachments: Vec<ArtifactId>,
+    /// What the person's editor attached, each stored and named by the
+    /// message's event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachment>,
+}
+
+/// A file's contents as a person's editor showed them, attached to a prompt.
+///
+/// Only a `file:` URI inside the session's folder is taken, checked as a read
+/// under the session's agent's grants and screened for credentials; anything
+/// else refuses the prompt, and nothing of it is recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PromptAttachment {
+    /// The URI the editor gave it, an absolute `file:` URI.
+    pub uri: String,
+    /// Its media type, as the editor gave it; `text/plain` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// Its contents, as the editor showed them, perhaps unsaved.
+    pub text: String,
 }
 
 /// Result of [`Method::SessionPrompt`].

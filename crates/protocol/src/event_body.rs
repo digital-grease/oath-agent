@@ -81,9 +81,28 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "principal_id": created.principal_id,
             "forked_from": created.parent_session_id,
         })),
-        DomainEvent::UserMessageReceived(received) => Some(json!({
-            "content": content(&received.content),
-        })),
+        DomainEvent::UserMessageReceived(received) => {
+            let mut body = json!({
+                "content": content(&received.content),
+            });
+            // What the person's editor attached, each by its artifact, the
+            // URI the editor gave it and its media type; absent when nothing
+            // was.
+            if !received.attachments.is_empty() {
+                body["attachments"] = received
+                    .attachments
+                    .iter()
+                    .map(|attachment| {
+                        json!({
+                            "artifact_id": attachment.artifact_id,
+                            "uri": attachment.uri,
+                            "media_type": attachment.media_type,
+                        })
+                    })
+                    .collect();
+            }
+            Some(body)
+        }
         DomainEvent::TurnStarted(started) => Some(json!({
             "turn_id": started.turn_id,
         })),

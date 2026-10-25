@@ -473,6 +473,7 @@ mod tests {
             Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 content: ContentRef::inline("hello").unwrap(),
+                attachments: Vec::new(),
             }),
         )
         .session(session)

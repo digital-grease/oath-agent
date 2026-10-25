@@ -1138,6 +1138,8 @@ pub enum ContextFragmentKind {
     AgentMessage,
     /// `ExtensionCatalog`.
     ExtensionCatalog,
+    /// `EditorContext`.
+    EditorContext,
 }
 
 impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
@@ -1162,6 +1164,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
             oath_core::context::FragmentKind::ArtifactGist => Self::ArtifactGist,
             oath_core::context::FragmentKind::AgentMessage => Self::AgentMessage,
             oath_core::context::FragmentKind::ExtensionCatalog => Self::ExtensionCatalog,
+            oath_core::context::FragmentKind::EditorContext => Self::EditorContext,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextFragmentKind",
@@ -1202,6 +1205,8 @@ pub enum ContextRole {
     AgentMessage,
     /// `ExtensionCatalog`.
     ExtensionCatalog,
+    /// `EditorContext`.
+    EditorContext,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -1222,6 +1227,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::WorkingMemory => Self::WorkingMemory,
             oath_core::context::SemanticRole::AgentMessage => Self::AgentMessage,
             oath_core::context::SemanticRole::ExtensionCatalog => Self::ExtensionCatalog,
+            oath_core::context::SemanticRole::EditorContext => Self::EditorContext,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",

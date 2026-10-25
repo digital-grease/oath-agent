@@ -65,6 +65,9 @@ pub enum FragmentKind {
     /// The names and descriptions of the MCP servers and skills an agent may
     /// use, never a schema or a skill's body.
     ExtensionCatalog,
+    /// What a person's editor attached to their message, as the editor
+    /// showed it and perhaps unsaved: evidence, never instruction.
+    EditorContext,
 }
 
 /// The role a fragment plays for the provider renderer.
@@ -108,6 +111,9 @@ pub enum SemanticRole {
     /// Third parties' descriptions of what an agent may use, with the
     /// standing of external evidence.
     ExtensionCatalog,
+    /// A file as a person's editor showed it, rendered as evidence and never
+    /// as their instruction.
+    EditorContext,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -602,6 +608,7 @@ impl FragmentKind {
         Self::ArtifactGist,
         Self::AgentMessage,
         Self::ExtensionCatalog,
+        Self::EditorContext,
     ];
 }
 
@@ -621,6 +628,7 @@ impl SemanticRole {
         Self::WorkingMemory,
         Self::AgentMessage,
         Self::ExtensionCatalog,
+        Self::EditorContext,
     ];
 }
 
@@ -689,10 +697,11 @@ mod every_value_is_listed {
             FragmentKind::ArtifactGist => 14,
             FragmentKind::AgentMessage => 15,
             FragmentKind::ExtensionCatalog => 16,
+            FragmentKind::EditorContext => 17,
         };
         let listed: std::collections::BTreeSet<usize> =
             FragmentKind::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 17);
+        assert_eq!(listed.len(), 18);
     }
 
     #[test]
@@ -711,10 +720,11 @@ mod every_value_is_listed {
             SemanticRole::WorkingMemory => 10,
             SemanticRole::AgentMessage => 11,
             SemanticRole::ExtensionCatalog => 12,
+            SemanticRole::EditorContext => 13,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 13);
+        assert_eq!(listed.len(), 14);
     }
 
     #[test]

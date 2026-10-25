@@ -4029,6 +4029,29 @@ impl TurnRunner<'_> {
             situation::contract_fragment(task),
             situation::state_fragment(state),
         ];
+        // What the person's editor attached to the message this turn
+        // answers, below their instruction. As with working memory below, a
+        // ledger that cannot be read costs the turn these, never the turn.
+        if handle.agent_id == handle.root_agent_id {
+            match self.events.read_one(handle.trigger_event) {
+                Ok(trigger) => {
+                    if let Some(DomainEvent::UserMessageReceived(message)) =
+                        trigger.as_ref().map(|event| &event.payload)
+                    {
+                        fragments.extend(crate::editor::fragments(
+                            &message.attachments,
+                            &|attachment| {
+                                self.artifacts
+                                    .get(attachment.artifact_id)
+                                    .ok()
+                                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                            },
+                        ));
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "the message's attachments could not be read"),
+            }
+        }
         // Its own working memory, and only its own: read for this agent and
         // task, below the task's records. A store that cannot be read costs the
         // turn its notes, never the turn.

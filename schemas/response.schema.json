@@ -3173,6 +3173,11 @@
           "description": "`ExtensionCatalog`.",
           "type": "string",
           "const": "EXTENSION_CATALOG"
+        },
+        {
+          "description": "`EditorContext`.",
+          "type": "string",
+          "const": "EDITOR_CONTEXT"
         }
       ]
     },
@@ -3243,6 +3248,11 @@
           "description": "`ExtensionCatalog`.",
           "type": "string",
           "const": "EXTENSION_CATALOG"
+        },
+        {
+          "description": "`EditorContext`.",
+          "type": "string",
+          "const": "EDITOR_CONTEXT"
         }
       ]
     },

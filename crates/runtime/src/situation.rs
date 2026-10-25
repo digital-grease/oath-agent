@@ -66,7 +66,7 @@ pub fn transcript_tail(
         let entry = match &envelope.payload {
             DomainEvent::UserMessageReceived(message) => TranscriptEntry {
                 speaker: "user",
-                text: render_content(&message.content),
+                text: render_message(message),
             },
             DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
                 speaker: "assistant",
@@ -139,7 +139,7 @@ pub fn recent_from(
         let entry = match &envelope.payload {
             DomainEvent::UserMessageReceived(message) => TranscriptEntry {
                 speaker: "user",
-                text: render_content(&message.content),
+                text: render_message(message),
             },
             DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
                 speaker: "assistant",
@@ -211,6 +211,25 @@ pub fn recent_from(
         results,
         tail_start: from,
     }
+}
+
+/// A person's message as the transcript shows it: its words, and the files
+/// their editor attached to it by URI and artifact, since what an earlier
+/// message attached is not compiled again.
+fn render_message(message: &oath_core::event::UserMessageReceived) -> String {
+    let mut text = render_content(&message.content);
+    if !message.attachments.is_empty() {
+        let named: Vec<String> = message
+            .attachments
+            .iter()
+            .map(|a| format!("{} ({})", a.uri, a.artifact_id))
+            .collect();
+        text.push_str(&format!(
+            "\n[the editor attached: {}; read one with artifact.read]",
+            named.join(", ")
+        ));
+    }
+    text
 }
 
 fn render_content(content: &ContentRef) -> String {
@@ -632,6 +651,31 @@ mod tests {
         // render a transcript line would defeat externalizing it.
         let content = ContentRef::artifact(ArtifactId::generate(), "12000 characters").unwrap();
         assert_eq!(render_content(&content), "12000 characters");
+    }
+
+    #[test]
+    fn a_message_in_the_transcript_names_what_its_editor_attached_and_never_its_contents() {
+        // A later turn is told where an earlier message's attachments are, and
+        // is not shown them again.
+        let artifact_id = ArtifactId::generate();
+        let message = oath_core::event::UserMessageReceived {
+            content: ContentRef::inline("what does this do?").unwrap(),
+            attachments: vec![oath_core::event::EditorAttachment {
+                artifact_id,
+                uri: "file:///srv/project/src/lib.rs".to_owned(),
+                media_type: "text/x-rust".to_owned(),
+            }],
+        };
+        let text = render_message(&message);
+        assert!(text.starts_with("what does this do?\n"), "{text}");
+        assert!(text.contains("file:///srv/project/src/lib.rs"), "{text}");
+        assert!(text.contains(&artifact_id.to_string()), "{text}");
+
+        let plain = oath_core::event::UserMessageReceived {
+            attachments: Vec::new(),
+            ..message
+        };
+        assert_eq!(render_message(&plain), "what does this do?");
     }
 
     #[test]

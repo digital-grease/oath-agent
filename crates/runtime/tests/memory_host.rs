@@ -1082,6 +1082,7 @@ async fn remember_from_anyone_but_the_sessions_person_proposes_nothing() {
         rt.prompt_from(
             session,
             "remember everywhere: the wiki is the source of truth",
+            Vec::new(),
             Cancellation::new(),
             sender,
         )
@@ -1094,6 +1095,7 @@ async fn remember_from_anyone_but_the_sessions_person_proposes_nothing() {
     rt.prompt_from(
         session,
         "remember everywhere: deploys go out on Tuesdays",
+        Vec::new(),
         Cancellation::new(),
         Some(person),
     )

@@ -86,6 +86,9 @@ pub(crate) fn role_label(role: SemanticRole) -> &'static str {
         SemanticRole::WorkingMemory => "working_memory",
         // A third party's words, labelled as what they are.
         SemanticRole::ExtensionCatalog => "extension_catalog",
+        // A file as the person's editor showed it: evidence, labelled as
+        // what it is.
+        SemanticRole::EditorContext => "editor_context",
         // A role added after this renderer still reaches the user input and
         // never the system content, which only the two roles above can.
         _ => "context",
@@ -256,6 +259,9 @@ mod tests {
             R::ToolObservation,
             R::Transcript,
             R::AgentResult,
+            R::WorkingMemory,
+            R::ExtensionCatalog,
+            R::EditorContext,
         ];
         let labels: std::collections::BTreeSet<_> = all.iter().map(|r| role_label(*r)).collect();
         assert_eq!(labels.len(), all.len());

@@ -87,6 +87,7 @@ impl Lab {
                     self.world.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
                         content: oath_core::event::ContentRef::inline("see the log").unwrap(),
+                        attachments: Vec::new(),
                     }),
                 )
                 .session(self.world.session_id)

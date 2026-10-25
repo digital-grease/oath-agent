@@ -172,6 +172,25 @@ pub struct SessionCreated {
 pub struct UserMessageReceived {
     /// What was said.
     pub content: ContentRef,
+    /// What the person's editor attached to it, each stored whole. Absent from
+    /// a message sent with none, and from every record written before editors
+    /// could attach anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<EditorAttachment>,
+}
+
+/// Content a person's editor attached to a message, as the editor showed it
+/// and perhaps unsaved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EditorAttachment {
+    /// Its contents.
+    pub artifact_id: ArtifactId,
+    /// The URI the editor gave it.
+    pub uri: String,
+    /// Its media type, as the editor gave it, or `text/plain` where it gave
+    /// none.
+    pub media_type: String,
 }
 
 /// A continuation cycle began.
@@ -2569,7 +2588,15 @@ impl DomainEvent {
     #[must_use]
     pub fn referenced_artifacts(&self) -> Vec<ArtifactId> {
         let content = match self {
-            Self::UserMessageReceived(e) => Some(&e.content),
+            // The message's own content, and each attachment's.
+            Self::UserMessageReceived(e) => {
+                return e
+                    .content
+                    .artifact_id()
+                    .into_iter()
+                    .chain(e.attachments.iter().map(|a| a.artifact_id))
+                    .collect();
+            }
             Self::AssistantMessageCompleted(e) => Some(&e.content),
             Self::ToolCallRequested(e) => Some(&e.arguments),
             Self::OperationCompleted(e) => Some(&e.observation),
@@ -2639,6 +2666,7 @@ mod tests {
             }),
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 content: ContentRef::inline("hi").unwrap(),
+                attachments: Vec::new(),
             }),
             DomainEvent::TurnStarted(TurnStarted {
                 turn_id: TurnId::generate(),

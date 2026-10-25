@@ -250,22 +250,30 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     ) -> RuntimeResult<TurnOutcome>;
 
     /// As [`SessionRuntime::prompt`], sent by `sender`, the principal the
-    /// host identified for the message, if it identified one. A message is
-    /// read for "remember" only when its sender is the session's person; a
-    /// connection with no peer identity may still prompt, but acts on no
-    /// memory.
+    /// host identified for the message, if it identified one, with what the
+    /// person's editor attached to it. A message is read for "remember" only
+    /// when its sender is the session's person; a connection with no peer
+    /// identity may still prompt, but acts on no memory.
     ///
     /// # Errors
     ///
-    /// As [`SessionRuntime::prompt`].
+    /// As [`SessionRuntime::prompt`], and [`RuntimeError::Refused`] for an
+    /// attachment that may not be taken, recording nothing of the message. A
+    /// runtime that cannot check one refuses every attachment.
     async fn prompt_from(
         &self,
         session_id: SessionId,
         instruction: &str,
+        attachments: Vec<crate::editor::Attachment>,
         cancellation: Cancellation,
         sender: Option<PrincipalId>,
     ) -> RuntimeResult<TurnOutcome> {
         let _ = sender;
+        if !attachments.is_empty() {
+            return Err(RuntimeError::Refused(
+                "this runtime takes no attachments".to_owned(),
+            ));
+        }
         self.prompt(session_id, instruction, cancellation).await
     }
 
@@ -518,11 +526,13 @@ impl Drop for RunningChild {
 }
 
 impl InProcessSessionRuntime {
-    /// A prompt, reading it for "remember" only when `from_person`.
+    /// A prompt, with what the person's editor attached to it, reading it
+    /// for "remember" only when `from_person`.
     async fn prompt_reading(
         &self,
         session_id: SessionId,
         instruction: &str,
+        attachments: Vec<crate::editor::Attachment>,
         cancellation: Cancellation,
         from_person: bool,
     ) -> RuntimeResult<TurnOutcome> {
@@ -561,6 +571,9 @@ impl InProcessSessionRuntime {
             .task
             .ok_or(RuntimeError::NoCurrentTask(session_id))?;
         let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
+        // Checked and stored before the message is recorded, so a refused
+        // one records nothing of it.
+        let attachments = self.attach(&identity, task.id, attachments)?;
 
         // A continuation is triggered by a durable event. The user's message is
         // committed before the turn starts, so a crash between the two leaves a
@@ -575,6 +588,7 @@ impl InProcessSessionRuntime {
                         instruction,
                         oath_core::artifact::ArtifactKind::Blob,
                     )?,
+                    attachments,
                 }),
             )
             .principal(identity.principal_id)
@@ -2528,6 +2542,112 @@ impl InProcessSessionRuntime {
         self.root_grants(&identity)
     }
 
+    /// What a person's editor attached to a prompt to `identity`'s session,
+    /// checked and stored: each a file inside the session's folder, its
+    /// contents free of credentials, read under the root agent's grants as its
+    /// own file read is, then stored whole. The first that may not be taken
+    /// refuses them all, before any is stored.
+    fn attach(
+        &self,
+        identity: &SessionIdentity,
+        task_id: TaskId,
+        attachments: Vec<crate::editor::Attachment>,
+    ) -> RuntimeResult<Vec<oath_core::event::EditorAttachment>> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        if attachments.len() > crate::editor::MAX_ATTACHMENTS {
+            return Err(RuntimeError::Refused(format!(
+                "a prompt carries at most {} attachments; this one carries {}",
+                crate::editor::MAX_ATTACHMENTS,
+                attachments.len()
+            )));
+        }
+        let root = self.roots.get(identity.workspace_id)?;
+        let refused =
+            |uri: &str, why: &str| RuntimeError::Refused(format!("{uri} was not attached: {why}"));
+        for attachment in &attachments {
+            let path = crate::editor::file_path(&attachment.uri).map_err(RuntimeError::Refused)?;
+            if crate::editor::inside(&root.root, &path).is_none() {
+                return Err(refused(
+                    &attachment.uri,
+                    "it is outside the session's folder",
+                ));
+            }
+            if let Some(media_type) = &attachment.media_type
+                && !oath_extensions::plugin_rpc::is_media_type(media_type)
+            {
+                return Err(refused(&attachment.uri, "its media type is not one"));
+            }
+            if let Err(found) = oath_cognition::memory::secret::screen(&attachment.text) {
+                return Err(refused(
+                    &attachment.uri,
+                    &format!("it holds {}", found.reason),
+                ));
+            }
+        }
+        // One read of the folder covers every file in it: a read is decided
+        // for the workspace, as the agent's own is. A read the agent would
+        // have to ask for is refused rather than asked here, where no turn
+        // waits on the answer; the agent may read the file itself, asking.
+        self.root_grants(identity)?;
+        let broker = Arc::new(PolicyBroker::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Vec::new(),
+            SupportedCapabilities::this_build(),
+        ));
+        let context = oath_execution::CapabilityContext {
+            principal_id: identity.principal_id,
+            agent_id: identity.agent_id,
+            task_id,
+            session_id: identity.session_id,
+            workspace_id: identity.workspace_id,
+            operation: None,
+        };
+        let filesystem =
+            LocalFilesystem::new(root.root.clone(), broker, Arc::clone(&self.artifacts));
+        match oath_execution::capability::filesystem::FilesystemCapability::authorize_read(
+            &filesystem,
+            &context,
+        ) {
+            Ok(_) => {}
+            Err(oath_execution::CapabilityError::ApprovalRequired { .. }) => {
+                return Err(RuntimeError::Refused(
+                    "reading the session's folder needs a person's approval, so nothing was \
+                     attached; the agent may read the files itself, asking"
+                        .to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(RuntimeError::Refused(format!(
+                    "nothing was attached: {error}"
+                )));
+            }
+        }
+        attachments
+            .into_iter()
+            .map(|attachment| {
+                let media_type = attachment
+                    .media_type
+                    .unwrap_or_else(|| crate::editor::DEFAULT_MEDIA_TYPE.to_owned());
+                let stored = self.artifacts.put(
+                    attachment.text.as_bytes(),
+                    oath_store::artifact::PutRequest::new(
+                        oath_core::artifact::ArtifactKind::Blob,
+                        media_type.clone(),
+                    ),
+                )?;
+                Ok(oath_core::event::EditorAttachment {
+                    artifact_id: stored.id,
+                    uri: attachment.uri,
+                    media_type,
+                })
+            })
+            .collect()
+    }
+
     /// Store, revoke or keep the root's host grants so they match this host's
     /// configuration, and return them (`crate::grants`).
     fn root_grants(&self, identity: &SessionIdentity) -> RuntimeResult<Vec<CapabilityGrant>> {
@@ -3004,7 +3124,7 @@ impl SessionRuntime for InProcessSessionRuntime {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
         // In process, the message is the person's: the host is their process.
-        self.prompt_reading(session_id, instruction, cancellation, true)
+        self.prompt_reading(session_id, instruction, Vec::new(), cancellation, true)
             .await
     }
 
@@ -3012,6 +3132,7 @@ impl SessionRuntime for InProcessSessionRuntime {
         &self,
         session_id: SessionId,
         instruction: &str,
+        attachments: Vec<crate::editor::Attachment>,
         cancellation: Cancellation,
         sender: Option<PrincipalId>,
     ) -> RuntimeResult<TurnOutcome> {
@@ -3019,8 +3140,14 @@ impl SessionRuntime for InProcessSessionRuntime {
             self.identity(session_id)
                 .is_ok_and(|i| i.principal_id == by)
         });
-        self.prompt_reading(session_id, instruction, cancellation, from_person)
-            .await
+        self.prompt_reading(
+            session_id,
+            instruction,
+            attachments,
+            cancellation,
+            from_person,
+        )
+        .await
     }
     async fn resume(
         &self,

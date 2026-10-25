@@ -308,7 +308,7 @@ impl<T: Transport> PluginClient<T> {
         let media_type = answer
             .get("media_type")
             .and_then(Value::as_str)
-            .filter(|m| media_type(m))
+            .filter(|m| is_media_type(m))
             .ok_or_else(|| {
                 PluginError::Protocol("an export answer without a valid `media_type`".into())
             })?
@@ -445,8 +445,10 @@ fn agree(
 
 /// Whether `text` is a media type a request may carry: `type/subtype`, each
 /// an RFC 9110 token, then parameters, printable ASCII throughout, so it can
-/// end no header and start no other.
-fn media_type(text: &str) -> bool {
+/// end no header and start no other. An editor's attachment's media type is
+/// held to it too.
+#[must_use]
+pub fn is_media_type(text: &str) -> bool {
     let token = |t: &str| {
         !t.is_empty()
             && t.chars()
@@ -744,8 +746,8 @@ mod tests {
                 );
             }
         }
-        assert!(media_type("application/x-protobuf"));
-        assert!(media_type("application/json; charset=utf-8"));
+        assert!(is_media_type("application/x-protobuf"));
+        assert!(is_media_type("application/json; charset=utf-8"));
     }
 
     #[tokio::test]

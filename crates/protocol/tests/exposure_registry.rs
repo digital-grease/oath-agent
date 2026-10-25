@@ -64,6 +64,7 @@ fn samples() -> Vec<DomainEvent> {
         }),
         DomainEvent::UserMessageReceived(UserMessageReceived {
             content: ContentRef::inline("a question").expect("short enough to inline"),
+            attachments: Vec::new(),
         }),
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
             content: ContentRef::inline("an answer").expect("short enough to inline"),

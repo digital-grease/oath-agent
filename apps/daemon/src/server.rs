@@ -983,7 +983,7 @@ impl Daemon {
             Request::SessionPrompt(SessionPromptParams {
                 session_id,
                 text,
-                attachments: _,
+                attachments,
             }) => {
                 // Checked before a worker exists. `worker_for` starts one on
                 // demand, so without this a client could grow the registry by
@@ -997,6 +997,16 @@ impl Daemon {
                 // Who sent it, as the socket says: a message is read for
                 // "remember" only when that is the session's person.
                 let principal = connection.principal;
+                // What the person's editor attached, checked and stored by the
+                // runtime before the message is recorded.
+                let attachments: Vec<oath_runtime::editor::Attachment> = attachments
+                    .into_iter()
+                    .map(|attachment| oath_runtime::editor::Attachment {
+                        uri: attachment.uri,
+                        media_type: attachment.media_type,
+                        text: attachment.text,
+                    })
+                    .collect();
                 // The ledger position is read *inside* the worker, after this
                 // continuation has the session to itself. Reading it before the
                 // queue would give two prompts arriving together the same
@@ -1005,7 +1015,7 @@ impl Daemon {
                     .run_turn(Cancellation::new(), |cancellation| async move {
                         let before = events.head();
                         let outcome = runtime
-                            .prompt_from(session_id, &text, cancellation, principal)
+                            .prompt_from(session_id, &text, attachments, cancellation, principal)
                             .await;
                         (before, outcome)
                     })

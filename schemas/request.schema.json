@@ -807,23 +807,42 @@
           "type": "string"
         },
         "attachments": {
-          "description": "Files or images the user attached, already in the artifact store.",
+          "description": "What the person's editor attached, each stored and named by the message's\nevent.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/ArtifactId"
+            "$ref": "#/$defs/PromptAttachment"
           }
         }
       },
       "required": [
         "session_id",
-        "text",
-        "attachments"
+        "text"
       ]
     },
-    "ArtifactId": {
-      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
-      "type": "string",
-      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    "PromptAttachment": {
+      "description": "A file's contents as a person's editor showed them, attached to a prompt.\n\nOnly a `file:` URI inside the session's folder is taken, checked as a read\nunder the session's agent's grants and screened for credentials; anything\nelse refuses the prompt, and nothing of it is recorded.",
+      "type": "object",
+      "properties": {
+        "uri": {
+          "description": "The URI the editor gave it, an absolute `file:` URI.",
+          "type": "string"
+        },
+        "media_type": {
+          "description": "Its media type, as the editor gave it; `text/plain` when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "Its contents, as the editor showed them, perhaps unsaved.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "text"
+      ]
     },
     "SessionCancelParams": {
       "description": "Parameters for [`Method::SessionCancel`].",
@@ -909,6 +928,11 @@
       "required": [
         "artifact_id"
       ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "AgentInspectParams": {
       "description": "Parameters for [`Method::AgentInspect`].",
