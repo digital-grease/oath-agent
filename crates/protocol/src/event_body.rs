@@ -43,6 +43,27 @@
 use oath_core::event::{ContentRef, DomainEvent};
 use serde_json::{Value, json};
 
+/// The body of the wire frame for a transient event: `agent.output.delta`'s,
+/// the call's identity and the text it carried, so a client can tell one
+/// attempt's text from another's, and can drop what a call's durable completion
+/// supersedes. `None` for a transient event this build sends no client.
+#[must_use]
+pub fn transient_body(
+    event: &oath_core::event::TransientEvent,
+) -> Option<(crate::event_name::PublicEvent, Value)> {
+    match event {
+        oath_core::event::TransientEvent::ModelTextDelta(delta) => Some((
+            crate::event_name::PublicEvent::AgentOutputDelta,
+            json!({
+                "agent_id": delta.agent_id,
+                "invocation_id": delta.invocation_id,
+                "text": delta.text,
+            }),
+        )),
+        _ => None,
+    }
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending

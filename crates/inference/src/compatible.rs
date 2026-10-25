@@ -18,6 +18,16 @@
 //! Rendering is the harness's: the system policy and the agent contract as a
 //! `system` message, everything else as one `user` message. Nothing is kept at
 //! the server between calls.
+//!
+//! # Streaming
+//!
+//! The answer is read as the format streams it, a chunk an event: content and a
+//! tool call's arguments as they arrive, and at `[DONE]` the message rebuilt
+//! from its chunks and read by the same code as a whole answer. Usage is asked
+//! for with the format's `stream_options.include_usage`, and a server that
+//! reports none is recorded as reporting none, as a whole answer without usage
+//! is. A server that ends its body after a finish reason without `[DONE]` has
+//! still answered.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -71,7 +81,7 @@ pub struct CompatibleAdapter {
     deployment: CompatibleDeployment,
     resolver: Arc<dyn CredentialResolver>,
     transport: Arc<dyn HttpTransport>,
-    inflight: Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>,
+    inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl std::fmt::Debug for CompatibleAdapter {
@@ -95,7 +105,7 @@ impl CompatibleAdapter {
             deployment,
             resolver,
             transport,
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -385,6 +395,168 @@ fn normalize_answer(
     })
 }
 
+/// A tool call as the stream builds it.
+#[derive(Debug, Default)]
+struct Call {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// The format's stream, rebuilt into its message (module docs).
+#[derive(Debug)]
+struct ChatStream {
+    request: InferenceRequest,
+    names: HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+    id: Option<String>,
+    content: String,
+    refusal: Option<String>,
+    calls: std::collections::BTreeMap<u64, Call>,
+    finish_reason: Option<String>,
+    usage: Value,
+}
+
+impl ChatStream {
+    fn answer(&self) -> Result<InferenceResult, ProviderError> {
+        let calls: Vec<Value> = self
+            .calls
+            .values()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                })
+            })
+            .collect();
+        let mut message = json!({ "role": "assistant", "content": self.content });
+        if let Some(refusal) = &self.refusal {
+            message["refusal"] = Value::String(refusal.clone());
+        }
+        if !calls.is_empty() {
+            message["tool_calls"] = Value::Array(calls);
+        }
+        let body = json!({
+            "id": self.id,
+            "choices": [{ "index": 0, "message": message, "finish_reason": self.finish_reason }],
+            "usage": self.usage,
+        });
+        let usage = usage_of(&self.usage);
+        normalize_answer(
+            &self.request,
+            &body,
+            &self.names,
+            self.schema_requested,
+            self.request_id.clone(),
+            usage,
+        )
+        .map_err(|error| error.with_usage(usage))
+    }
+}
+
+impl crate::sse::Assembler for ChatStream {
+    fn event(
+        &mut self,
+        event: crate::sse::SseEvent,
+    ) -> Result<crate::sse::Assembled, ProviderError> {
+        let mut out = crate::sse::Assembled::default();
+        if event.data.trim() == "[DONE]" {
+            out.done = Some(self.answer()?);
+            return Ok(out);
+        }
+        let data: Value = serde_json::from_str(&event.data).map_err(|_| {
+            ProviderError::new(ErrorClass::Unknown, "a streamed chunk that is not JSON")
+        })?;
+        if data["error"].is_object() || data["error"].is_string() {
+            let error = if data["error"].is_object() {
+                &data["error"]
+            } else {
+                &data
+            };
+            let message = bounded(
+                error["message"]
+                    .as_str()
+                    .or_else(|| data["error"].as_str())
+                    .unwrap_or_default(),
+            );
+            let class = if says_overflow(&message) {
+                ErrorClass::ContextOverflow
+            } else {
+                ErrorClass::ProviderInternal
+            };
+            return Err(ProviderError::new(class, message).with_usage(usage_of(&self.usage)));
+        }
+        if self.id.is_none() {
+            self.id = data["id"].as_str().map(str::to_owned);
+        }
+        if data["usage"].is_object() {
+            self.usage = data["usage"].clone();
+            out.events
+                .push(StreamEvent::UsageUpdate(usage_of(&self.usage)));
+        }
+        let Some(choice) = data["choices"].as_array().and_then(|c| c.first()) else {
+            return Ok(out);
+        };
+        let delta = &choice["delta"];
+        if let Some(text) = delta["content"].as_str()
+            && !text.is_empty()
+        {
+            self.content.push_str(text);
+            out.events.push(StreamEvent::TextDelta {
+                text: text.to_owned(),
+            });
+        }
+        if let Some(refusal) = delta["refusal"].as_str() {
+            self.refusal
+                .get_or_insert_with(String::new)
+                .push_str(refusal);
+        }
+        for call in delta["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let index = call["index"].as_u64().unwrap_or(0);
+            let entry = self.calls.entry(index).or_default();
+            if let Some(id) = call["id"].as_str() {
+                entry.id = id.to_owned();
+            }
+            if let Some(name) = call["function"]["name"].as_str() {
+                entry.name.push_str(name);
+            }
+            if let Some(piece) = call["function"]["arguments"].as_str() {
+                entry.arguments.push_str(piece);
+                out.events.push(StreamEvent::ToolCallDelta {
+                    call_id: entry.id.clone(),
+                    arguments: piece.to_owned(),
+                });
+            }
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(reason.to_owned());
+            for call in self.calls.values() {
+                if let Some(name) = self.names.get(&call.name) {
+                    out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
+                        call_id: call.id.clone(),
+                        name: name.clone(),
+                        arguments: call.arguments.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn ended(self) -> Result<InferenceResult, ProviderError> {
+        if self.finish_reason.is_some() {
+            return self.answer();
+        }
+        Err(crate::sse::cut_short().with_usage(usage_of(&self.usage)))
+    }
+}
+
 /// Whether `message` says the prompt did not fit the model's window. The
 /// format has no code for it, so each server's words are read, as the
 /// adapter classifies the failure: vLLM's and the format's own `maximum
@@ -541,23 +713,70 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        // The completed answer, delivered as events.
-        let result = self.invoke(request).await?;
-        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
-        for item in &result.items {
-            match item {
-                InferenceOutputItem::AssistantText { text } => {
-                    events.push(Ok(StreamEvent::TextDelta { text: text.clone() }));
-                }
-                InferenceOutputItem::ToolCall(call) => {
-                    events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
-                }
-                _ => {}
-            }
+        let (mut body, names) = self.render(&request)?;
+        body["stream"] = Value::Bool(true);
+        body["stream_options"] = json!({ "include_usage": true });
+        let headers = self.headers()?;
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let response = self
+            .transport
+            .post_streaming(
+                &self.deployment.endpoint,
+                headers,
+                body,
+                self.deployment.timeout,
+                reach(self.deployment.reach, &request),
+            )
+            .await
+            .map_err(transport_error)?;
+        let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
+        let request_id = response.header("x-request-id").map(str::to_owned);
+        if !(200..300).contains(&response.status) {
+            let whole = response.collect().await.map_err(transport_error)?;
+            return Err(error_from(&whole, request_id).with_reached(reached));
         }
-        events.push(Ok(StreamEvent::UsageUpdate(result.usage)));
-        events.push(Ok(StreamEvent::Completed(Box::new(result))));
-        Ok(Box::pin(futures_util::stream::iter(events)))
+        if !crate::sse::is_event_stream(&response) {
+            let whole = response.collect().await.map_err(transport_error)?;
+            let schema_requested = request.output_schema.is_some();
+            return reached_through(
+                &whole,
+                normalize(&request, &whole, &names, schema_requested),
+            )
+            .map(crate::sse::answered);
+        }
+        let invocation_id = request.invocation_id;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(invocation_id, stop);
+        let inflight = Arc::clone(&self.inflight);
+        let schema_requested = request.output_schema.is_some();
+        Ok(crate::sse::drive(
+            response,
+            ChatStream {
+                request,
+                names,
+                schema_requested,
+                request_id,
+                id: None,
+                content: String::new(),
+                refusal: None,
+                calls: std::collections::BTreeMap::new(),
+                finish_reason: None,
+                usage: Value::Null,
+            },
+            self.deployment.timeout,
+            stopped,
+            Box::new(move || {
+                inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&invocation_id);
+            }),
+            reached,
+        ))
     }
 
     async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {

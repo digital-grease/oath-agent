@@ -29,9 +29,16 @@
 //!
 //! # What is not here yet
 //!
-//! Wire streaming: [`ProviderAdapter::stream`] delivers the completed answer as
-//! events, which permits. Prompt-cache metadata. Images and documents: the
-//! deployment advertises text only, so routing never sends one.
+//! Prompt-cache metadata. Images and documents: the deployment advertises text
+//! only, so routing never sends one.
+//!
+//! # Streaming
+//!
+//! ([`ProviderAdapter::stream`]) the answer is read as the Messages API streams
+//! it: text and a tool call's input as they arrive, and at `message_stop` the
+//! message rebuilt from its blocks and read by the same code as a whole answer,
+//! so a streamed answer and an invoked one are the same result. Thinking is not
+//! streamed, as it is not kept.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -89,7 +96,7 @@ pub struct AnthropicAdapter {
     deployment: AnthropicDeployment,
     resolver: Arc<dyn CredentialResolver>,
     transport: Arc<dyn HttpTransport>,
-    inflight: Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>,
+    inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -113,7 +120,7 @@ impl AnthropicAdapter {
             deployment,
             resolver,
             transport,
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -350,7 +357,17 @@ fn normalize(
             format!("the response is not JSON: {e}"),
         )
     })?;
+    normalize_body(request, &body, names, schema_requested, request_id)
+}
 
+/// A 200 response's message, whole or rebuilt from its stream.
+fn normalize_body(
+    request: &InferenceRequest,
+    body: &Value,
+    names: &HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+) -> Result<InferenceResult, ProviderError> {
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost.
     let usage_body = &body["usage"];
@@ -364,8 +381,223 @@ fn normalize(
         provider_reported: true,
         cost_source: None,
     };
-    normalize_answer(request, &body, names, schema_requested, request_id, usage)
+    normalize_answer(request, body, names, schema_requested, request_id, usage)
         .map_err(|error| error.with_usage(usage))
+}
+
+/// An error type the Messages API names, as a class, where its status does
+/// not say: a streamed error arrives after a `200`.
+fn class_of_kind(kind: &str) -> ErrorClass {
+    match kind {
+        "overloaded_error" => ErrorClass::Overloaded,
+        "rate_limit_error" => ErrorClass::RateLimit,
+        "api_error" => ErrorClass::ProviderInternal,
+        "authentication_error" => ErrorClass::Authentication,
+        "permission_error" | "billing_error" => ErrorClass::Authorization,
+        "invalid_request_error" | "not_found_error" | "request_too_large" => {
+            ErrorClass::InvalidRequest
+        }
+        "timeout_error" => ErrorClass::Timeout,
+        _ => ErrorClass::Unknown,
+    }
+}
+
+/// A content block as its stream builds it.
+#[derive(Debug)]
+enum Block {
+    Text(String),
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+    },
+    Thinking,
+}
+
+/// The Messages API's stream, rebuilt into its message (module docs).
+#[derive(Debug)]
+struct MessagesStream {
+    request: InferenceRequest,
+    names: HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+    id: Option<String>,
+    usage: serde_json::Map<String, Value>,
+    blocks: Vec<Block>,
+    stop_reason: Option<String>,
+}
+
+impl MessagesStream {
+    fn usage_now(&self) -> Usage {
+        let read = |key: &str| self.usage.get(key).and_then(Value::as_u64);
+        Usage {
+            input_tokens: read("input_tokens").unwrap_or(0),
+            output_tokens: read("output_tokens").unwrap_or(0),
+            reasoning_tokens: None,
+            cached_input_tokens: read("cache_read_input_tokens"),
+            cache_write_tokens: read("cache_creation_input_tokens"),
+            cost_micros: None,
+            provider_reported: true,
+            cost_source: None,
+        }
+    }
+
+    fn merge_usage(&mut self, usage: &Value) {
+        if let Some(usage) = usage.as_object() {
+            for (key, value) in usage {
+                if !value.is_null() {
+                    self.usage.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    fn message(&self) -> Value {
+        let content: Vec<Value> = self
+            .blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text(text) => json!({ "type": "text", "text": text }),
+                Block::Tool { id, name, input } => json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": serde_json::from_str::<Value>(if input.is_empty() { "{}" } else { input })
+                        .unwrap_or(Value::Null),
+                }),
+                Block::Thinking => json!({ "type": "thinking" }),
+            })
+            .collect();
+        json!({
+            "id": self.id,
+            "content": content,
+            "stop_reason": self.stop_reason,
+            "usage": Value::Object(self.usage.clone()),
+        })
+    }
+}
+
+impl crate::sse::Assembler for MessagesStream {
+    fn event(
+        &mut self,
+        event: crate::sse::SseEvent,
+    ) -> Result<crate::sse::Assembled, ProviderError> {
+        let mut out = crate::sse::Assembled::default();
+        let data: Value = serde_json::from_str(&event.data).map_err(|_| {
+            ProviderError::new(ErrorClass::Unknown, "a streamed event that is not JSON")
+        })?;
+        let kind = event
+            .event
+            .as_deref()
+            .or_else(|| data["type"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        match kind.as_str() {
+            "message_start" => {
+                self.id = data["message"]["id"].as_str().map(str::to_owned);
+                self.merge_usage(&data["message"]["usage"]);
+            }
+            "content_block_start" => {
+                let block = &data["content_block"];
+                self.blocks
+                    .push(match block["type"].as_str().unwrap_or_default() {
+                        "text" => {
+                            Block::Text(block["text"].as_str().unwrap_or_default().to_owned())
+                        }
+                        "tool_use" => Block::Tool {
+                            id: block["id"].as_str().unwrap_or_default().to_owned(),
+                            name: block["name"].as_str().unwrap_or_default().to_owned(),
+                            input: String::new(),
+                        },
+                        "thinking" | "redacted_thinking" => Block::Thinking,
+                        other => {
+                            return Err(ProviderError::new(
+                                ErrorClass::Unknown,
+                                format!("unexpected content block {other:?}"),
+                            ));
+                        }
+                    });
+            }
+            "content_block_delta" => {
+                let delta = &data["delta"];
+                let index = data["index"]
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| *i < self.blocks.len())
+                    .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
+                match (self.blocks.get_mut(index), delta["type"].as_str()) {
+                    (Some(Block::Text(text)), Some("text_delta")) => {
+                        let piece = delta["text"].as_str().unwrap_or_default();
+                        text.push_str(piece);
+                        out.events.push(StreamEvent::TextDelta {
+                            text: piece.to_owned(),
+                        });
+                    }
+                    (Some(Block::Tool { id, input, .. }), Some("input_json_delta")) => {
+                        let piece = delta["partial_json"].as_str().unwrap_or_default();
+                        input.push_str(piece);
+                        out.events.push(StreamEvent::ToolCallDelta {
+                            call_id: id.clone(),
+                            arguments: piece.to_owned(),
+                        });
+                    }
+                    // Thinking and its signature are not kept, so not streamed.
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = data["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+                if let Some(Block::Tool { id, name, input }) =
+                    index.and_then(|i| self.blocks.get(i))
+                    && let Some(catalogued) = self.names.get(name)
+                {
+                    out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
+                        call_id: id.clone(),
+                        name: catalogued.clone(),
+                        arguments: serde_json::from_str::<Value>(if input.is_empty() {
+                            "{}"
+                        } else {
+                            input
+                        })
+                        .map_or_else(|_| input.clone(), |v| v.to_string()),
+                    }));
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = data["delta"]["stop_reason"].as_str() {
+                    self.stop_reason = Some(reason.to_owned());
+                }
+                self.merge_usage(&data["usage"]);
+                out.events.push(StreamEvent::UsageUpdate(self.usage_now()));
+            }
+            "message_stop" => {
+                out.done = Some(normalize_body(
+                    &self.request,
+                    &self.message(),
+                    &self.names,
+                    self.schema_requested,
+                    self.request_id.clone(),
+                )?);
+            }
+            "error" => {
+                let kind = data["error"]["type"].as_str().unwrap_or_default();
+                let message = bounded(data["error"]["message"].as_str().unwrap_or_default());
+                let mut error = ProviderError::new(class_of_kind(kind), message);
+                if !kind.is_empty() {
+                    error = error.with_provider_code(kind);
+                }
+                return Err(error.with_usage(self.usage_now()));
+            }
+            // `ping`, and an event type added later, carry nothing an answer
+            // needs.
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn ended(self) -> Result<InferenceResult, ProviderError> {
+        Err(crate::sse::cut_short().with_usage(self.usage_now()))
+    }
 }
 
 /// The answer of a 200 response, once its usage has been read.
@@ -599,24 +831,67 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        // The completed answer, delivered as events: permits it, because deltas
-        // are transient and the completion is durable.
-        let result = self.invoke(request).await?;
-        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
-        for item in &result.items {
-            match item {
-                InferenceOutputItem::AssistantText { text } => {
-                    events.push(Ok(StreamEvent::TextDelta { text: text.clone() }));
-                }
-                InferenceOutputItem::ToolCall(call) => {
-                    events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
-                }
-                _ => {}
-            }
+        let (mut body, names) = self.render(&request)?;
+        body["stream"] = Value::Bool(true);
+        let headers = self.headers()?;
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let response = self
+            .transport
+            .post_streaming(
+                &self.deployment.endpoint,
+                headers,
+                body,
+                self.deployment.timeout,
+                reach(Reach::Anywhere, &request),
+            )
+            .await
+            .map_err(transport_error)?;
+        let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
+        let request_id = response.header("request-id").map(str::to_owned);
+        if response.status != 200 {
+            let whole = response.collect().await.map_err(transport_error)?;
+            return Err(error_from(&whole, request_id).with_reached(reached));
         }
-        events.push(Ok(StreamEvent::UsageUpdate(result.usage)));
-        events.push(Ok(StreamEvent::Completed(Box::new(result))));
-        Ok(Box::pin(futures_util::stream::iter(events)))
+        if !crate::sse::is_event_stream(&response) {
+            let whole = response.collect().await.map_err(transport_error)?;
+            let schema_requested = request.output_schema.is_some();
+            return reached_through(
+                &whole,
+                normalize(&request, &whole, &names, schema_requested),
+            )
+            .map(crate::sse::answered);
+        }
+        let invocation_id = request.invocation_id;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(invocation_id, stop);
+        let inflight = Arc::clone(&self.inflight);
+        let schema_requested = request.output_schema.is_some();
+        Ok(crate::sse::drive(
+            response,
+            MessagesStream {
+                request,
+                names,
+                schema_requested,
+                request_id,
+                id: None,
+                usage: serde_json::Map::new(),
+                blocks: Vec::new(),
+                stop_reason: None,
+            },
+            self.deployment.timeout,
+            stopped,
+            Box::new(move || {
+                inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&invocation_id);
+            }),
+            reached,
+        ))
     }
 
     async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {

@@ -1875,6 +1875,7 @@ dependencies = [
 name = "oath-contracts"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "oath-core",
  "oath-inference",
  "serde_json",

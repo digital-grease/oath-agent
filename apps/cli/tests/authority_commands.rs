@@ -200,7 +200,10 @@ fn a_deployment_is_probed_from_the_command_line() {
     std::fs::write(
         &script,
         serde_json::json!({ "turns": [
-            respond("READY"), refuse.clone(), refuse.clone(), refuse,
+            // The basic call, then the streaming checks: an answer, and a tool
+            // call this deployment refuses.
+            respond("READY"), respond("READY"), refuse.clone(),
+            refuse.clone(), refuse.clone(), refuse,
             met.clone(), met.clone(), met, respond("READY"), respond("READY"),
         ]})
         .to_string(),

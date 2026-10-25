@@ -55,7 +55,7 @@ use crate::validation::{JsonSchemaValidator, SchemaValidator};
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-1";
+pub const SUITE_VERSION: &str = "oath-contract-2";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -220,6 +220,19 @@ pub fn structured_schema() -> Value {
     })
 }
 
+/// What a streamed check's call came to.
+enum Streamed {
+    /// It streamed to its end: each text delta, each tool call the stream
+    /// announced, whether the answer came last and alone, and the answer.
+    Answered {
+        deltas: Vec<String>,
+        calls: Vec<crate::contract::ToolCall>,
+        last: bool,
+        result: crate::contract::InferenceResult,
+    },
+    Refused(ProviderError),
+}
+
 /// The run's calls, through one adapter.
 struct Run<'a> {
     adapter: &'a dyn ProviderAdapter,
@@ -259,6 +272,132 @@ impl Run<'_> {
                 error,
             }),
         }
+    }
+
+    async fn stream_call(
+        &self,
+        check: &str,
+        request: InferenceRequest,
+    ) -> Result<Streamed, ProbeError> {
+        use crate::contract::StreamEvent;
+        use futures_util::StreamExt as _;
+        let inconclusive = |error: ProviderError| ProbeError::Inconclusive {
+            check: check.to_owned(),
+            error,
+        };
+        let mut stream = match self.adapter.stream(request).await {
+            Ok(stream) => stream,
+            Err(error) if answers_the_check(error.class) => return Ok(Streamed::Refused(error)),
+            Err(error) => return Err(inconclusive(error)),
+        };
+        let (mut deltas, mut calls, mut result) = (Vec::new(), Vec::new(), None);
+        let mut last = true;
+        while let Some(event) = stream.next().await {
+            if result.is_some() {
+                last = false;
+            }
+            match event {
+                Ok(StreamEvent::TextDelta { text }) => deltas.push(text),
+                Ok(StreamEvent::ToolCallCompleted(call)) => calls.push(call),
+                Ok(StreamEvent::Completed(done)) => result = Some(*done),
+                Ok(_) => {}
+                Err(error) if answers_the_check(error.class) => {
+                    return Ok(Streamed::Refused(error));
+                }
+                Err(error) => return Err(inconclusive(error)),
+            }
+        }
+        match result {
+            Some(result) => Ok(Streamed::Answered {
+                deltas,
+                calls,
+                last,
+                result,
+            }),
+            None => Err(inconclusive(ProviderError::new(
+                ErrorClass::Unknown,
+                "the stream ended without an answer",
+            ))),
+        }
+    }
+
+    /// Streaming: the text a stream delivers as it arrives is the answer's
+    /// text, a tool call it announces is the answer's call, and the answer
+    /// comes last. No capability rests on it, since every live wire streams; a
+    /// stream that disagrees with its answer is a defect of the adapter, and
+    /// fails.
+    async fn streaming(&mut self) -> Result<(), ProbeError> {
+        let request = self.request(
+            instruction("Reply with the single word READY."),
+            ReasoningIntensity::Off,
+        );
+        let (passed, detail) = match self.stream_call("stream", request).await? {
+            Streamed::Answered {
+                deltas,
+                last,
+                result,
+                ..
+            } => {
+                let streamed = deltas.concat();
+                let text = result.text();
+                let passed = last
+                    && result.finish_reason == FinishReason::Stop
+                    && !text.trim().is_empty()
+                    && streamed == text;
+                (
+                    passed,
+                    format!(
+                        "streamed {} in {} deltas, answered {}{}",
+                        excerpt(&streamed),
+                        deltas.len(),
+                        excerpt(&text),
+                        if last { "" } else { ", not last" }
+                    ),
+                )
+            }
+            Streamed::Refused(error) => (false, refused(&error)),
+        };
+        self.record("stream", None, passed, detail);
+
+        let request = self
+            .request(
+                instruction(
+                    "Call the tool contract_echo with text set to oath. Do not answer in prose.",
+                ),
+                ReasoningIntensity::Off,
+            )
+            .with_tools(vec![echo_tool()]);
+        let (passed, detail) = match self.stream_call("stream.tools", request).await? {
+            Streamed::Answered {
+                calls,
+                last,
+                result,
+                ..
+            } => {
+                let answered = result.tool_calls();
+                let same = |a: &crate::contract::ToolCall, b: &crate::contract::ToolCall| {
+                    a.call_id == b.call_id
+                        && a.name == b.name
+                        && serde_json::from_str::<Value>(&a.arguments).ok()
+                            == serde_json::from_str::<Value>(&b.arguments).ok()
+                };
+                let passed = last
+                    && !answered.is_empty()
+                    && calls.len() == answered.len()
+                    && calls.iter().zip(&answered).all(|(a, b)| same(a, b));
+                (
+                    passed,
+                    format!(
+                        "streamed {} calls, answered {}",
+                        calls.len(),
+                        described(&result)
+                    ),
+                )
+            }
+            Streamed::Refused(error) => (false, refused(&error)),
+        };
+        self.record("stream.tools", None, passed, detail);
+        Ok(())
     }
 
     fn record(
@@ -476,6 +615,7 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         checks: Vec::new(),
     };
     run.basic().await?;
+    run.streaming().await?;
     let findings = vec![
         run.tools().await?,
         run.structured_output().await?,

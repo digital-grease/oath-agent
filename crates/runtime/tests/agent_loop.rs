@@ -1262,6 +1262,69 @@ fn a_model_failure_ends_the_turn_as_failed_and_says_so() {
     );
 }
 
+// A model's text is published as it arrives, transient, named by its call; text
+// from a call whose stream then fails was never an answer, and the message the
+// turn completes is the retried call's alone.
+#[test]
+fn streamed_text_is_published_and_a_failed_streams_text_is_never_the_answer() {
+    let partial = serde_json::json!({
+        "kind": "PARTIAL_THEN_FAIL",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": "half an ans" }],
+        "class": "PROVIDER_INTERNAL",
+        "message": "the stream broke"
+    });
+    let h = Harness::with(&script(&[partial, text("the whole answer")]));
+    let mut transient = h.writer.subscribe_transient();
+    let session = open(&h, "anything");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+
+    let mut by_call: Vec<(oath_core::ids::InvocationId, String)> = Vec::new();
+    while let Ok(event) = transient.try_recv() {
+        let oath_core::event::TransientEvent::ModelTextDelta(delta) = &*event else {
+            continue;
+        };
+        assert_eq!(delta.session_id, session);
+        match by_call
+            .iter_mut()
+            .find(|(id, _)| *id == delta.invocation_id)
+        {
+            Some((_, text)) => text.push_str(&delta.text),
+            None => by_call.push((delta.invocation_id, delta.text.clone())),
+        }
+    }
+    assert_eq!(
+        by_call.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        ["half an ans", "the whole answer"],
+        "each call's text, apart"
+    );
+
+    let events = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&EventQuery::for_session(session))
+        .unwrap();
+    let messages: Vec<String> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            oath_core::event::DomainEvent::AssistantMessageCompleted(m) => match &m.content {
+                oath_core::event::ContentRef::Inline { text, .. } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        ["the whole answer"],
+        "the partial text was never final"
+    );
+    // Nothing transient reached the ledger.
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.event_type.as_str().contains("delta"))
+    );
+}
+
 #[test]
 fn a_budget_stop_and_an_authority_stop_survive_a_restart_distinguishably() {
     // Own evaluation plan, which asks for four things about each of a budget

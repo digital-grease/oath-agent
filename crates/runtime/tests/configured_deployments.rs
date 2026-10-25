@@ -2448,6 +2448,9 @@ async fn a_probe_records_what_it_found_and_a_failed_verification_is_withdrawn() 
         "capable",
         &[
             respond("READY"),
+            // The streaming checks.
+            respond("READY"),
+            call("contract_echo", json!({ "text": "oath" })),
             call("contract_echo", json!({ "text": "oath" })),
             call("contract_sum", json!({ "a": 2, "b": 3 })),
             respond("lantern"),
@@ -2530,6 +2533,8 @@ async fn a_probe_records_what_it_found_and_a_failed_verification_is_withdrawn() 
         "failing",
         &[
             respond("READY"),
+            respond("READY"),
+            fail("UNSUPPORTED_PARAMETER"),
             fail("UNSUPPORTED_PARAMETER"),
             fail("UNSUPPORTED_PARAMETER"),
             fail("UNSUPPORTED_PARAMETER"),

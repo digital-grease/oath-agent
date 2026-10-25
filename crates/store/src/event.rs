@@ -674,6 +674,8 @@ pub struct EventWriter {
     ids: Arc<dyn IdSource>,
     upcasters: Arc<UpcasterRegistry>,
     bus: broadcast::Sender<CommittedEvent>,
+    /// The live bus's transient half: published as it happens, written nowhere.
+    transient: broadcast::Sender<Arc<oath_core::event::TransientEvent>>,
 }
 
 impl EventWriter {
@@ -686,12 +688,14 @@ impl EventWriter {
     #[must_use]
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, live_buffer: usize) -> Self {
         let (bus, _) = broadcast::channel(live_buffer);
+        let (transient, _) = broadcast::channel(live_buffer);
         Self {
             db,
             clock,
             ids: Arc::new(SystemIds),
             upcasters: Arc::new(UpcasterRegistry::builtin()),
             bus,
+            transient,
         }
     }
 
@@ -720,6 +724,22 @@ impl EventWriter {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
         self.bus.subscribe()
+    }
+
+    /// Publish a transient event to whoever is listening now, and record it
+    /// nowhere. A reader that lags past the live buffer misses some, which is
+    /// what transient means: what one says is said again durably when its work
+    /// completes.
+    pub fn publish_transient(&self, event: oath_core::event::TransientEvent) {
+        let _ = self.transient.send(Arc::new(event));
+    }
+
+    /// Subscribe to transient events as they are published.
+    #[must_use]
+    pub fn subscribe_transient(
+        &self,
+    ) -> broadcast::Receiver<Arc<oath_core::event::TransientEvent>> {
+        self.transient.subscribe()
     }
 
     /// The database this writer owns.

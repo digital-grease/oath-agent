@@ -35,6 +35,9 @@ fn levels(provider: ProviderKind) -> Value {
 fn capable_script() -> ScriptedModel {
     let mut turns = vec![
         ScriptedResponse::text("READY").into_turn(),
+        // The streaming checks: an answer, then a call.
+        ScriptedResponse::text("READY").into_turn(),
+        ScriptedResponse::tool_call("s", "contract_echo", r#"{"text":"oath"}"#).into_turn(),
         ScriptedResponse::tool_call("1", "contract_echo", r#"{"text":"oath"}"#).into_turn(),
         ScriptedResponse::tool_call("2", "contract_sum", r#"{"a":2,"b":3}"#).into_turn(),
         ScriptedResponse::text("lantern").into_turn(),
@@ -130,6 +133,9 @@ async fn a_server_that_answers_text_alone_is_found_without_what_it_lacks() {
 async fn one_lucky_schema_is_discovered_and_not_verified() {
     let mut turns = vec![
         ScriptedResponse::text("READY").into_turn(),
+        // The streaming checks: an answer, then a call.
+        ScriptedResponse::text("READY").into_turn(),
+        ScriptedResponse::tool_call("s", "contract_echo", r#"{"text":"oath"}"#).into_turn(),
         ScriptedResponse::tool_call("1", "contract_echo", r#"{"text":"oath"}"#).into_turn(),
         ScriptedResponse::tool_call("2", "contract_sum", r#"{"a":2,"b":3}"#).into_turn(),
         ScriptedResponse::text("lantern").into_turn(),
@@ -349,6 +355,101 @@ async fn a_refusal_stays_a_refusal_on_every_wire() {
                 .any(|i| matches!(i, InferenceOutputItem::Refusal { .. })),
             "{wire:?}: {:?}",
             result.items
+        );
+    }
+}
+
+// A stream that ends before its answer does, or reports an error part way, ends
+// in an error and never in an answer, on every wire; what it streamed before is
+// not an answer.
+#[tokio::test]
+async fn a_stream_cut_short_or_broken_is_an_error_and_never_an_answer() {
+    use futures_util::StreamExt as _;
+    use oath_inference::contract::StreamEvent;
+    for wire in Wire::ALL {
+        for (behaviour, class) in [
+            (Behaviour::StreamCut, None),
+            (
+                Behaviour::StreamError,
+                Some(match wire {
+                    Wire::Messages => ErrorClass::Overloaded,
+                    _ => ErrorClass::ProviderInternal,
+                }),
+            ),
+        ] {
+            let server = Server::start(wire, behaviour).await;
+            let adapter = adapter(wire, &server.url, declared(), Duration::from_secs(10));
+            let request = InferenceRequest::new(
+                InvocationId::generate(),
+                SemanticContext::new(
+                    ContextManifestId::generate(),
+                    vec![SemanticMessage::text(
+                        SemanticRole::CurrentUser,
+                        ContextAuthority::CurrentUserInstruction,
+                        "Reply with the single word READY.",
+                    )],
+                ),
+                ReasoningIntensity::Off,
+            );
+            let mut stream = adapter.stream(request).await.unwrap();
+            let mut answered = false;
+            let mut failed = None;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(StreamEvent::Completed(_)) => answered = true,
+                    Ok(_) => {}
+                    Err(error) => failed = Some(error),
+                }
+            }
+            assert!(!answered, "{wire:?} {behaviour:?} answered");
+            let failed = failed.unwrap_or_else(|| panic!("{wire:?} {behaviour:?} did not fail"));
+            match class {
+                Some(class) => assert_eq!(failed.class, class, "{wire:?}: {failed:?}"),
+                None => assert_eq!(failed.class, ErrorClass::Network, "{wire:?}: {failed:?}"),
+            }
+        }
+    }
+}
+
+// A server that ignores a request to stream and answers whole is read as an
+// unstreamed answer is, and its answer still arrives as a stream: its text,
+// then the answer.
+#[tokio::test]
+async fn a_server_that_will_not_stream_is_read_whole() {
+    use futures_util::StreamExt as _;
+    use oath_inference::contract::StreamEvent;
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::Unstreamed).await;
+        let adapter = adapter(wire, &server.url, declared(), Duration::from_secs(10));
+        let request = InferenceRequest::new(
+            InvocationId::generate(),
+            SemanticContext::new(
+                ContextManifestId::generate(),
+                vec![SemanticMessage::text(
+                    SemanticRole::CurrentUser,
+                    ContextAuthority::CurrentUserInstruction,
+                    "Reply with the single word READY.",
+                )],
+            ),
+            ReasoningIntensity::Off,
+        );
+        let events: Vec<_> = adapter.stream(request).await.unwrap().collect().await;
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Ok(StreamEvent::TextDelta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let Some(Ok(StreamEvent::Completed(result))) = events.last() else {
+            panic!("{wire:?}: {events:?}");
+        };
+        assert_eq!(text, "READY", "{wire:?}");
+        assert_eq!(result.text(), "READY", "{wire:?}");
+        assert_eq!(
+            server.requests()[0].body["stream"],
+            true,
+            "{wire:?} asked to stream"
         );
     }
 }

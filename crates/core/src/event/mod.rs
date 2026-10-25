@@ -15,6 +15,7 @@ mod envelope;
 mod memory;
 mod payload;
 mod stream;
+mod transient;
 mod upcast;
 
 pub use envelope::{
@@ -61,4 +62,5 @@ pub use payload::{
     RecallChannel, RecallPath, SessionClosed,
 };
 pub use stream::{StreamId, StreamKind, StreamRef};
+pub use transient::{ModelTextDelta, TransientEvent};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

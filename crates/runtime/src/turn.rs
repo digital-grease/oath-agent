@@ -49,7 +49,7 @@ use oath_execution::python::kernel::{Execution, HostCallHandler, Interrupted};
 use oath_execution::python::protocol::HostCallError;
 use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
 use oath_inference::catalog::priced;
-use oath_inference::contract::InferenceRequest;
+use oath_inference::contract::{InferenceRequest, InferenceResult, ProviderAdapter, StreamEvent};
 use oath_inference::health::Observed;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
@@ -1878,7 +1878,22 @@ impl TurnRunner<'_> {
                     began = Some(self.clock.now());
                     // The invocation is recorded started and no answer is.
                     oath_core::failpoint!("inference.calling");
-                    adapter.invoke(request).await
+                    // Streamed, its text published as it arrives, transient:
+                    // the answer is what the completion carries, as an invoked
+                    // call's is.
+                    let writer = self.writer;
+                    streamed(adapter.as_ref(), request, |text| {
+                        writer.publish_transient(oath_core::event::TransientEvent::ModelTextDelta(
+                            oath_core::event::ModelTextDelta {
+                                session_id: handle.session_id,
+                                turn_id,
+                                agent_id: handle.agent_id,
+                                invocation_id,
+                                text,
+                            },
+                        ));
+                    })
+                    .await
                 } => Some(answered),
                 () = self.cancellation.cancelled() => None,
             };
@@ -5225,6 +5240,33 @@ impl RoutingRole {
         prefers_another_family: false,
         other_family: None,
     };
+}
+
+/// Run `request` as a stream, handing each piece of text to `on_text` as it
+/// arrives, and return the answer its completion carries: the same result an
+/// invoked call returns, since the adapters build both from one reading. Text
+/// from a call that then fails was never an answer.
+async fn streamed(
+    adapter: &dyn ProviderAdapter,
+    request: InferenceRequest,
+    mut on_text: impl FnMut(String),
+) -> Result<InferenceResult, oath_inference::ProviderError> {
+    use futures_util::StreamExt as _;
+    let mut stream = adapter.stream(request).await?;
+    let mut answer = None;
+    while let Some(event) = stream.next().await {
+        match event? {
+            StreamEvent::TextDelta { text } if !text.is_empty() => on_text(text),
+            StreamEvent::Completed(result) => answer = Some(*result),
+            _ => {}
+        }
+    }
+    answer.ok_or_else(|| {
+        oath_inference::ProviderError::new(
+            oath_inference::ErrorClass::Unknown,
+            "the model's stream ended without an answer",
+        )
+    })
 }
 
 #[cfg(test)]

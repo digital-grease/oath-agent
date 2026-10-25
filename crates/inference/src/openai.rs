@@ -34,8 +34,15 @@
 //!
 //! # What is not here yet
 //!
-//! Wire streaming, as for the first adapter. Images and documents. Prompt-cache
-//! keys.
+//! Images and documents. Prompt-cache keys.
+//!
+//! # Streaming
+//!
+//! The answer is read as the Responses API streams it: output text and a
+//! function call's arguments as they arrive, and at `response.completed`,
+//! `response.incomplete` or `response.failed` the response that event carries,
+//! read by the same code as a whole answer. Reasoning is not streamed, as it is
+//! not kept.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -95,7 +102,7 @@ pub struct OpenaiAdapter {
     deployment: OpenaiDeployment,
     resolver: Arc<dyn CredentialResolver>,
     transport: Arc<dyn HttpTransport>,
-    inflight: Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>,
+    inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl std::fmt::Debug for OpenaiAdapter {
@@ -119,7 +126,7 @@ impl OpenaiAdapter {
             deployment,
             resolver,
             transport,
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -550,6 +557,96 @@ fn failed(error: &Value) -> ProviderError {
     normalized
 }
 
+/// The Responses API's stream, read into its response (module docs).
+#[derive(Debug)]
+struct ResponsesStream {
+    request: InferenceRequest,
+    names: HashMap<String, String>,
+    schema_requested: bool,
+    request_id: Option<String>,
+    /// Each function call's id, by its output's index, which its argument
+    /// deltas name it by.
+    calls: HashMap<u64, String>,
+    usage: Usage,
+}
+
+impl crate::sse::Assembler for ResponsesStream {
+    fn event(
+        &mut self,
+        event: crate::sse::SseEvent,
+    ) -> Result<crate::sse::Assembled, ProviderError> {
+        let mut out = crate::sse::Assembled::default();
+        let data: Value = serde_json::from_str(&event.data).map_err(|_| {
+            ProviderError::new(ErrorClass::Unknown, "a streamed event that is not JSON")
+        })?;
+        let kind = data["type"]
+            .as_str()
+            .or(event.event.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        let index = data["output_index"].as_u64().unwrap_or(0);
+        match kind.as_str() {
+            "response.output_item.added" if data["item"]["type"] == "function_call" => {
+                self.calls.insert(
+                    index,
+                    data["item"]["call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+            "response.output_text.delta" => {
+                out.events.push(StreamEvent::TextDelta {
+                    text: data["delta"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(call_id) = self.calls.get(&index) {
+                    out.events.push(StreamEvent::ToolCallDelta {
+                        call_id: call_id.clone(),
+                        arguments: data["delta"].as_str().unwrap_or_default().to_owned(),
+                    });
+                }
+            }
+            "response.output_item.done" if data["item"]["type"] == "function_call" => {
+                let item = &data["item"];
+                if let Some(name) = self.names.get(item["name"].as_str().unwrap_or_default()) {
+                    out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
+                        call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
+                        name: name.clone(),
+                        arguments: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                    }));
+                }
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                let response = &data["response"];
+                let usage = usage_of(&response["usage"]);
+                self.usage = usage;
+                out.events.push(StreamEvent::UsageUpdate(usage));
+                out.done = Some(
+                    normalize_answer(
+                        &self.request,
+                        response,
+                        &self.names,
+                        self.schema_requested,
+                        self.request_id.clone(),
+                        usage,
+                    )
+                    .map_err(|error| error.with_usage(usage))?,
+                );
+            }
+            "error" => return Err(failed(&data).with_usage(self.usage)),
+            // The rest say what the terminal event carries whole.
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn ended(self) -> Result<InferenceResult, ProviderError> {
+        Err(crate::sse::cut_short().with_usage(self.usage))
+    }
+}
+
 /// The prompt's tokens as an overflow's message counts them, where it does,
 /// `... resulted in 130000 tokens`: the number after `resulted in`. Nothing
 /// for a message that does not say, which the provider's mostly do not.
@@ -674,24 +771,65 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        // The completed answer, delivered as events: permits it, because deltas
-        // are transient and the completion is durable.
-        let result = self.invoke(request).await?;
-        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
-        for item in &result.items {
-            match item {
-                InferenceOutputItem::AssistantText { text } => {
-                    events.push(Ok(StreamEvent::TextDelta { text: text.clone() }));
-                }
-                InferenceOutputItem::ToolCall(call) => {
-                    events.push(Ok(StreamEvent::ToolCallCompleted(call.clone())));
-                }
-                _ => {}
-            }
+        let (mut body, names) = self.render(&request)?;
+        body["stream"] = Value::Bool(true);
+        let headers = self.headers()?;
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let response = self
+            .transport
+            .post_streaming(
+                &self.deployment.endpoint,
+                headers,
+                body,
+                self.deployment.timeout,
+                reach(Reach::Anywhere, &request),
+            )
+            .await
+            .map_err(transport_error)?;
+        let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
+        let request_id = response.header("x-request-id").map(str::to_owned);
+        if response.status != 200 {
+            let whole = response.collect().await.map_err(transport_error)?;
+            return Err(error_from(&whole, request_id).with_reached(reached));
         }
-        events.push(Ok(StreamEvent::UsageUpdate(result.usage)));
-        events.push(Ok(StreamEvent::Completed(Box::new(result))));
-        Ok(Box::pin(futures_util::stream::iter(events)))
+        if !crate::sse::is_event_stream(&response) {
+            let whole = response.collect().await.map_err(transport_error)?;
+            let schema_requested = request.output_schema.is_some();
+            return reached_through(
+                &whole,
+                normalize(&request, &whole, &names, schema_requested),
+            )
+            .map(crate::sse::answered);
+        }
+        let invocation_id = request.invocation_id;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(invocation_id, stop);
+        let inflight = Arc::clone(&self.inflight);
+        let schema_requested = request.output_schema.is_some();
+        Ok(crate::sse::drive(
+            response,
+            ResponsesStream {
+                request,
+                names,
+                schema_requested,
+                request_id,
+                calls: HashMap::new(),
+                usage: Usage::default(),
+            },
+            self.deployment.timeout,
+            stopped,
+            Box::new(move || {
+                inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&invocation_id);
+            }),
+            reached,
+        ))
     }
 
     async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {

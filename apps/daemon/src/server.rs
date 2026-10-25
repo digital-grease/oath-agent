@@ -583,6 +583,7 @@ impl Daemon {
         let fanout = tokio::spawn(Arc::clone(&self).fan_out(
             Arc::clone(&connection),
             self.writer.subscribe(),
+            self.writer.subscribe_transient(),
             attach_rx,
         ));
 
@@ -1616,6 +1617,7 @@ impl Daemon {
         self: Arc<Self>,
         connection: Arc<Connection>,
         mut bus: tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+        mut transient: tokio::sync::broadcast::Receiver<Arc<oath_core::event::TransientEvent>>,
         mut attach: tokio::sync::mpsc::UnboundedReceiver<PostResponse>,
     ) {
         // Owned by this task alone, so an attach's catch-up and the live stream
@@ -1669,6 +1671,35 @@ impl Daemon {
                             connection.disconnect.notify_one();
                             break;
                         }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                // A transient frame, to the session's attached clients only,
+                // with no cursor. One a slow client missed is gone, which the
+                // design allows: the call's completion is durable and says it
+                // whole. It may arrive after a durable frame of the same call,
+                // since the two travel apart; a client drops text for a call
+                // whose completion it has.
+                delta = transient.recv() => match delta {
+                    Ok(delta) => {
+                        if attached.contains_key(&delta.session_id())
+                            && let Some((event, data)) = oath_protocol::transient_body(&delta)
+                        {
+                            connection
+                                .send_frame(&EventFrame {
+                                    protocol: ProtocolVersion::CURRENT.major,
+                                    cursor: None,
+                                    event,
+                                    session_id: Some(delta.session_id()),
+                                    turn_id: Some(delta.turn_id()),
+                                    recorded_at: None,
+                                    data,
+                                })
+                                .await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::debug!(connection = connection.id, missed, "a client missed transient frames");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },

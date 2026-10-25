@@ -67,6 +67,17 @@ pub enum ScriptedTurnFile {
         #[serde(default)]
         input_tokens: Option<u64>,
     },
+    /// Stream some output, then fail with a normalized error class: a
+    /// provider's stream cut short. Called rather than streamed, it fails at
+    /// once, as a whole answer that failed would.
+    PartialThenFail {
+        /// What is streamed before the failure.
+        items: Vec<InferenceOutputItem>,
+        /// Which class.
+        class: ErrorClass,
+        /// What to say about it.
+        message: String,
+    },
 }
 
 const fn default_finish_reason() -> FinishReason {
@@ -117,6 +128,21 @@ impl ScriptFile {
                     }
                     ScriptedTurn::Fail(error)
                 }
+                ScriptedTurnFile::PartialThenFail {
+                    items,
+                    class,
+                    message,
+                } => ScriptedTurn::PartialThenFail {
+                    partial: Box::new(ScriptedResponse {
+                        items,
+                        finish_reason: FinishReason::Stop,
+                        usage: oath_core::inference::Usage::default(),
+                        provider_state: None,
+                        provider_request_id: None,
+                        provider_response_id: None,
+                    }),
+                    error: ProviderError::new(class, message),
+                },
             })
             .collect()
     }

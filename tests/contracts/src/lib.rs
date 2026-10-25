@@ -80,6 +80,15 @@ pub enum Behaviour {
     Slow(Duration),
     /// By closing the connection without a reply.
     Hanging,
+    /// As a capable deployment, except that a streamed answer ends before
+    /// the event that ends it.
+    StreamCut,
+    /// As a capable deployment, except that a streamed answer reports an
+    /// error after its first text.
+    StreamError,
+    /// As a capable deployment that ignores a request to stream, answering
+    /// whole, as JSON.
+    Unstreamed,
 }
 
 /// A request a server received.
@@ -147,7 +156,10 @@ impl Server {
                             (200, answer(wire, &body))
                         }
                         Behaviour::Failing(status) => (status, json!({})),
-                        Behaviour::Capable => (200, answer(wire, &body)),
+                        Behaviour::Capable
+                        | Behaviour::StreamCut
+                        | Behaviour::StreamError
+                        | Behaviour::Unstreamed => (200, answer(wire, &body)),
                         Behaviour::TextOnly => match unknown_parameter(wire, &body) {
                             Some(parameter) => (
                                 400,
@@ -156,14 +168,36 @@ impl Server {
                             None => (200, answer(wire, &body)),
                         },
                     };
-                    let payload = reply.to_string();
-                    let response = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                    // A request to stream is answered as the wire streams:
+                    // the same answer, as events, written in two pieces so an
+                    // event is split across reads.
+                    let streaming = status == 200
+                        && body["stream"] == true
+                        && behaviour != Behaviour::Unstreamed;
+                    let (kind, payload) = if streaming {
+                        let whole = streamed(wire, &reply);
+                        let payload = match behaviour {
+                            Behaviour::StreamCut => cut(wire, &whole),
+                            Behaviour::StreamError => broken(wire, &whole),
+                            _ => whole,
+                        };
+                        ("text/event-stream", payload)
+                    } else {
+                        ("application/json", reply.to_string())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\n\
                          content-length: {}\r\nrequest-id: req_contract\r\n\
-                         x-request-id: req_contract\r\nconnection: close\r\n\r\n{payload}",
+                         x-request-id: req_contract\r\nconnection: close\r\n\r\n",
                         payload.len()
                     );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let (first, rest) = payload.split_at(payload.len() / 2);
+                    let _ = socket.write_all(format!("{head}{first}").as_bytes()).await;
+                    let _ = socket.flush().await;
+                    if streaming {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let _ = socket.write_all(rest.as_bytes()).await;
                     let _ = socket.shutdown().await;
                 });
             }
@@ -303,6 +337,227 @@ impl Reply {
             ),
         }
     }
+}
+
+/// A whole answer in `wire`'s format, as that wire streams it: every text
+/// and every argument in two deltas, then the event that ends the stream.
+fn streamed(wire: Wire, reply: &Value) -> String {
+    let halves = |text: &str| -> Vec<String> {
+        let cut = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(text.len(), |(i, _)| i);
+        vec![text[..cut].to_owned(), text[cut..].to_owned()]
+    };
+    let mut out = String::new();
+    let mut event = |name: Option<&str>, data: &Value| {
+        if let Some(name) = name {
+            out.push_str(&format!("event: {name}\n"));
+        }
+        out.push_str(&format!("data: {data}\n\n"));
+    };
+    match wire {
+        Wire::Messages => {
+            event(
+                Some("message_start"),
+                &json!({
+                    "type": "message_start",
+                    "message": { "id": reply["id"], "type": "message", "role": "assistant",
+                                 "content": [], "usage": { "input_tokens": reply["usage"]["input_tokens"], "output_tokens": 1 } }
+                }),
+            );
+            event(Some("ping"), &json!({ "type": "ping" }));
+            for (index, block) in reply["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        event(
+                            Some("content_block_start"),
+                            &json!({ "type": "content_block_start", "index": index, "content_block": { "type": "text", "text": "" } }),
+                        );
+                        for piece in halves(block["text"].as_str().unwrap_or_default()) {
+                            event(
+                                Some("content_block_delta"),
+                                &json!({ "type": "content_block_delta", "index": index, "delta": { "type": "text_delta", "text": piece } }),
+                            );
+                        }
+                    }
+                    _ => {
+                        event(
+                            Some("content_block_start"),
+                            &json!({ "type": "content_block_start", "index": index, "content_block": { "type": "tool_use", "id": block["id"], "name": block["name"], "input": {} } }),
+                        );
+                        for piece in halves(&block["input"].to_string()) {
+                            event(
+                                Some("content_block_delta"),
+                                &json!({ "type": "content_block_delta", "index": index, "delta": { "type": "input_json_delta", "partial_json": piece } }),
+                            );
+                        }
+                    }
+                }
+                event(
+                    Some("content_block_stop"),
+                    &json!({ "type": "content_block_stop", "index": index }),
+                );
+            }
+            event(
+                Some("message_delta"),
+                &json!({ "type": "message_delta", "delta": { "stop_reason": reply["stop_reason"] }, "usage": { "output_tokens": reply["usage"]["output_tokens"] } }),
+            );
+            event(Some("message_stop"), &json!({ "type": "message_stop" }));
+        }
+        Wire::Responses => {
+            event(
+                Some("response.created"),
+                &json!({ "type": "response.created", "response": { "id": reply["id"], "status": "in_progress" } }),
+            );
+            for (index, item) in reply["output"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                let added = if item["type"] == "function_call" {
+                    json!({ "type": "function_call", "id": item["id"], "call_id": item["call_id"], "name": item["name"], "arguments": "" })
+                } else {
+                    json!({ "type": item["type"], "id": item["id"] })
+                };
+                event(
+                    Some("response.output_item.added"),
+                    &json!({ "type": "response.output_item.added", "output_index": index, "item": added }),
+                );
+                if item["type"] == "function_call" {
+                    for piece in halves(item["arguments"].as_str().unwrap_or_default()) {
+                        event(
+                            Some("response.function_call_arguments.delta"),
+                            &json!({ "type": "response.function_call_arguments.delta", "output_index": index, "item_id": item["id"], "delta": piece }),
+                        );
+                    }
+                } else {
+                    for part in item["content"].as_array().cloned().unwrap_or_default() {
+                        if part["type"] == "output_text" {
+                            for piece in halves(part["text"].as_str().unwrap_or_default()) {
+                                event(
+                                    Some("response.output_text.delta"),
+                                    &json!({ "type": "response.output_text.delta", "output_index": index, "item_id": item["id"], "content_index": 0, "delta": piece }),
+                                );
+                            }
+                        }
+                    }
+                }
+                event(
+                    Some("response.output_item.done"),
+                    &json!({ "type": "response.output_item.done", "output_index": index, "item": item }),
+                );
+            }
+            let terminal = match reply["status"].as_str() {
+                Some("incomplete") => "response.incomplete",
+                Some("failed") => "response.failed",
+                _ => "response.completed",
+            };
+            event(
+                Some(terminal),
+                &json!({ "type": terminal, "response": reply }),
+            );
+        }
+        Wire::ChatCompletions => {
+            let id = &reply["id"];
+            let choice = &reply["choices"][0];
+            let message = &choice["message"];
+            event(
+                None,
+                &json!({ "id": id, "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": null }] }),
+            );
+            if let Some(text) = message["content"].as_str() {
+                for piece in halves(text) {
+                    event(
+                        None,
+                        &json!({ "id": id, "choices": [{ "index": 0, "delta": { "content": piece }, "finish_reason": null }] }),
+                    );
+                }
+            }
+            if let Some(refusal) = message["refusal"].as_str() {
+                event(
+                    None,
+                    &json!({ "id": id, "choices": [{ "index": 0, "delta": { "refusal": refusal }, "finish_reason": null }] }),
+                );
+            }
+            for (index, call) in message["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                event(
+                    None,
+                    &json!({ "id": id, "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": index, "id": call["id"], "type": "function", "function": { "name": call["function"]["name"], "arguments": "" } }] }, "finish_reason": null }] }),
+                );
+                let arguments = call["function"]["arguments"]
+                    .as_str()
+                    .map_or_else(|| call["function"]["arguments"].to_string(), str::to_owned);
+                for piece in halves(&arguments) {
+                    event(
+                        None,
+                        &json!({ "id": id, "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": index, "function": { "arguments": piece } }] }, "finish_reason": null }] }),
+                    );
+                }
+            }
+            event(
+                None,
+                &json!({ "id": id, "choices": [{ "index": 0, "delta": {}, "finish_reason": choice["finish_reason"] }] }),
+            );
+            if reply["usage"].is_object() {
+                event(
+                    None,
+                    &json!({ "id": id, "choices": [], "usage": reply["usage"] }),
+                );
+            }
+            out.push_str("data: [DONE]\n\n");
+        }
+    }
+    out
+}
+
+/// `whole` without the event that ends it, and what follows it.
+fn cut(wire: Wire, whole: &str) -> String {
+    let marker = match wire {
+        Wire::Messages => "event: message_stop",
+        Wire::Responses => "event: response.completed",
+        // A finish reason ends a Chat Completions answer even without
+        // `[DONE]`, so the cut is before it.
+        Wire::ChatCompletions => "\"finish_reason\":\"",
+    };
+    let at = whole.find(marker).expect("the stream has its ending");
+    let start = whole[..at].rfind("\n\n").map_or(0, |i| i + 2);
+    whole[..start].to_owned()
+}
+
+/// `whole` up to its first text, then the wire's error event.
+fn broken(wire: Wire, whole: &str) -> String {
+    let marker = match wire {
+        Wire::Messages => "text_delta",
+        Wire::Responses => "response.output_text.delta",
+        Wire::ChatCompletions => "\"content\":",
+    };
+    let at = whole.find(marker).expect("the stream has text");
+    let end = at + whole[at..].find("\n\n").expect("an event ends") + 2;
+    let error = match wire {
+        Wire::Messages => {
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+        }
+        Wire::Responses => {
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"the server failed\"}\n\n"
+        }
+        Wire::ChatCompletions => "data: {\"error\":{\"message\":\"the server failed\"}}\n\n",
+    };
+    format!("{}{error}", &whole[..end])
 }
 
 fn messages(content: Value, stop: &str) -> Value {

@@ -102,8 +102,8 @@ pub enum PublicEvent {
     /// Transient: makes token and output deltas droppable marks them by the
     /// absence of a cursor. Named here because as a wire name, and because a
     /// vocabulary that could not express a frame the protocol describes would
-    /// push the first streaming milestone back to free strings. Nothing emits
-    /// it yet; nothing streams.
+    /// push the first streaming milestone back to free strings. Emitted, as a
+    /// model's text arrives.
     AgentOutputDelta,
     /// A session was closed by a person.
     SessionClosed,

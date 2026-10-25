@@ -88,6 +88,73 @@ impl HttpResponse {
     }
 }
 
+/// A response whose body is read as it arrives: an answer streamed as a
+/// provider sends it.
+pub struct StreamingResponse {
+    /// The status code.
+    pub status: u16,
+    /// Response headers, by lowercase name.
+    pub headers: Vec<(String, String)>,
+    /// The address the connection reached, where the transport knows it.
+    pub peer: Option<std::net::SocketAddr>,
+    /// The body, a chunk at a time. Dropping it abandons the response.
+    pub body: BodyChunks,
+}
+
+/// A response body's chunks.
+pub type BodyChunks =
+    std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, TransportError>> + Send>>;
+
+impl std::fmt::Debug for StreamingResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingResponse")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingResponse {
+    /// The first value of header `name`, if present.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The whole body, read up to [`MAX_RESPONSE_BYTES`], as a response
+    /// read at once: for an error, which is read whole and normalized as
+    /// any other is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Read`] when the body cannot be read or is
+    /// too large.
+    pub async fn collect(self) -> Result<HttpResponse, TransportError> {
+        use futures_util::StreamExt as _;
+        let Self {
+            status,
+            headers,
+            peer,
+            mut body,
+        } = self;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            bytes.extend_from_slice(&chunk?);
+            if bytes.len() > MAX_RESPONSE_BYTES {
+                return Err(TransportError::Read("the response is too large".into()));
+            }
+        }
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: bytes,
+            peer,
+        })
+    }
+}
+
 /// Why no response arrived.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
@@ -129,6 +196,33 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
         timeout: Duration,
         reach: Reach,
     ) -> Result<HttpResponse, TransportError>;
+
+    /// POST as [`Self::post`] does, and return as soon as the response's
+    /// head arrives, its body read as it comes. `timeout` bounds the head;
+    /// the caller bounds the body.
+    ///
+    /// The default reads the whole response and hands it over as one chunk,
+    /// for a transport that cannot stream, such as a test's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::post`], for the head.
+    async fn post_streaming(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<StreamingResponse, TransportError> {
+        let response = self.post(url, headers, body, timeout, reach).await?;
+        Ok(StreamingResponse {
+            status: response.status,
+            headers: response.headers,
+            peer: response.peer,
+            body: Box::pin(futures_util::stream::iter([Ok(response.body)])),
+        })
+    }
 }
 
 type Connector<R> =
@@ -403,6 +497,80 @@ impl HttpTransport for HyperTransport {
         tokio::time::timeout(timeout, exchange)
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
+    }
+
+    async fn post_streaming(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<StreamingResponse, TransportError> {
+        let response = tokio::time::timeout(timeout, self.head(url, headers, body, reach))
+            .await
+            .map_err(|_| TransportError::Timeout(timeout))??;
+        Ok(streamed(response))
+    }
+}
+
+impl HyperTransport {
+    async fn head(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        reach: Reach,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
+        let uri = check_reach(url, reach)?;
+        let mut request = hyper::Request::post(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let request = request
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| TransportError::Refused(e.to_string()))?;
+        let sent = match reach {
+            Reach::Anywhere => self.client.request(request).await,
+            Reach::ThisNetwork { .. } => self.this_network.request(request).await,
+        };
+        sent.map_err(|e| connect_error(&e))
+    }
+}
+
+/// A streamed response's head, and its body as chunks.
+fn streamed(response: hyper::Response<hyper::body::Incoming>) -> StreamingResponse {
+    let peer = response
+        .extensions()
+        .get::<hyper_util::client::legacy::connect::HttpInfo>()
+        .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(n, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (n.as_str().to_owned(), v.to_owned()))
+        })
+        .collect();
+    let body = futures_util::stream::unfold(response.into_body(), |mut body| async move {
+        loop {
+            match body.frame().await? {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some((Ok(data.to_vec()), body));
+                    }
+                }
+                Err(e) => return Some((Err(TransportError::Read(e.to_string())), body)),
+            }
+        }
+    });
+    StreamingResponse {
+        status,
+        headers,
+        peer,
+        body: Box::pin(body),
     }
 }
 

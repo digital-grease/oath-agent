@@ -367,6 +367,64 @@ async fn a_completed_turn_reaches_an_attached_client_as_durable_frames() {
     harness.stop().await;
 }
 
+// An attached client sees a model's text as it arrives, in `agent.output.delta`
+// frames that carry no cursor, named by the call they belong to; the text they
+// carry is the text of the message the turn then completes, which stays the
+// durable record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_client_sees_the_answer_stream_before_it_completes() {
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = create(&client, "answer as it comes").await;
+    attach(&client, session_id, None).await;
+    prompt(&client, session_id, "say something").await;
+
+    let mut deltas = Vec::new();
+    let completed = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(20), events.next())
+            .await
+            .expect("a frame arrived within the deadline")
+            .expect("the stream stayed open");
+        if frame.event.as_str() == "agent.output.delta" {
+            assert!(
+                !frame.is_durable(),
+                "a delta is transient and carries no cursor"
+            );
+            assert_eq!(frame.session_id, Some(session_id));
+            assert!(frame.turn_id.is_some());
+            assert!(frame.recorded_at.is_none(), "nothing recorded it");
+            assert!(frame.data["invocation_id"].is_string());
+            assert!(frame.data["agent_id"].is_string());
+            deltas.push(frame.data["text"].as_str().unwrap().to_owned());
+        }
+        if frame.event.as_str() == "session.assistant_message.completed" {
+            break frame;
+        }
+    };
+    assert!(!deltas.is_empty(), "the answer streamed");
+    assert_eq!(
+        completed.data["content"]["text"].as_str(),
+        Some(deltas.concat().as_str()),
+        "the streamed text is the message's"
+    );
+
+    // A client attached to another session is sent none of it.
+    let (other, mut elsewhere) = harness.client().await;
+    let quiet = create(&other, "say nothing").await;
+    attach(&other, quiet, None).await;
+    prompt(&client, session_id, "and again").await;
+    common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "turn.completed"
+    })
+    .await;
+    while let Ok(Some(frame)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), elsewhere.next()).await
+    {
+        assert_ne!(frame.event.as_str(), "agent.output.delta", "{frame:?}");
+    }
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_reattaches_with_its_cursor_gets_the_history_it_missed() {
     // The client supplies its last public cursor and holds continuous history:

@@ -53,6 +53,13 @@
 //! third, for any server speaking the Chat Completions wire format and assuming
 //! nothing from its name.
 //!
+//! # Streaming
+//!
+//! The three live adapters stream on the wire: [`sse`] reads a provider's
+//! server-sent events, bounded and within the call's deadline, and each adapter
+//! rebuilds its provider's whole answer from them, read by the code that reads
+//! an unstreamed one.
+//!
 //! # The contract suite
 //!
 //! [`probe`] holds the provider contract suite's checks, written against
@@ -78,6 +85,7 @@ pub mod probe;
 pub mod routing;
 pub mod script;
 pub mod scripted;
+pub mod sse;
 pub mod validation;
 mod wire;
 
