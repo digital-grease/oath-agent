@@ -179,7 +179,11 @@ impl WorkingMemory {
                     "expire an item, or add one; a call does not do both",
                 ));
             }
-            return self.expire_one(owner, item_id);
+            // Caused by the call's request, as a note's creation is, so a
+            // host that stopped before the call's outcome was recorded finds
+            // the expiry it committed.
+            let cause = context.operation.map(|binding| binding.requested_by);
+            return self.expire_one(owner, item_id, cause);
         }
 
         let kind = request.kind.ok_or_else(|| invalid("a note needs a kind"))?;
@@ -274,6 +278,7 @@ impl WorkingMemory {
         &self,
         owner: NoteOwner,
         item_id: WorkingMemoryItemId,
+        cause: Option<EventId>,
     ) -> Result<(String, serde_json::Value), CapabilityError> {
         let reader = self.db.reader()?;
         // Another agent's note is not disclosed: it is as if there were none.
@@ -292,7 +297,7 @@ impl WorkingMemory {
             ));
         }
         self.writer.commit(
-            expiry_event(&owner, item_id, self.clock.now(), None),
+            expiry_event(&owner, item_id, self.clock.now(), cause),
             vec![StateMutation::ExpireWorkingMemoryItem(item_id)],
         )?;
         if let Some(words) = words {

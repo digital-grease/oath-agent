@@ -793,6 +793,9 @@ impl EventWriter {
         }
         // Where a full disk or a read-only file system meets a commit: the
         // transaction rolls back when it is dropped, and nothing of it stays.
+        // Only the ledger's commits pass here; the artifact catalog's, a
+        // projection's reset, a migration and doctor's rebuild commit on
+        // their own and are not injected.
         oath_core::failpoint!(
             "store.commit",
             |injected: oath_core::failpoint::Injected| {

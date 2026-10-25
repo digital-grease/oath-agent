@@ -3925,7 +3925,13 @@ impl TurnRunner<'_> {
             .events
             .read(&EventQuery::for_session(task.session_id))?;
         let run = crate::interruption::interrupted_run(&events, task.id);
-        crate::interruption::notice(self.writer.database(), &events, task.id, &run)
+        crate::interruption::notice(
+            self.writer.database(),
+            self.artifacts.as_ref(),
+            &events,
+            task.id,
+            &run,
+        )
     }
 
     fn build_situation<'s>(

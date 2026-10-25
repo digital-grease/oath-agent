@@ -361,6 +361,56 @@ fn a_leftover_temporary_is_information_that_repair_removes() {
     assert!(!temporary.exists());
 }
 
+// Past the listing cap, a kind's findings are listed up to it and summed in one
+// more line, and the report's totals count every one of them.
+#[test]
+fn the_totals_count_every_finding_past_the_listing_cap() {
+    let scenario = Scenario::new();
+    scenario.a_session();
+    let listed = oath_store::doctor::LISTED_PER_KIND;
+    let planted = listed + 50;
+    for n in 0..planted {
+        std::fs::write(
+            scenario
+                .data()
+                .join(format!("artifacts/tmp/half-written-{n}")),
+            b"half",
+        )
+        .unwrap();
+    }
+
+    let (code, stdout, _) = scenario.doctor(&["--json", "--quick"]);
+    assert_eq!(code, 0, "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["information"], planted, "{report}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), listed + 1, "the rest summed in one line");
+    assert_eq!(
+        findings[listed]["detail"],
+        format!("and {} more of this kind", planted - listed)
+    );
+    let (_, stdout, _) = scenario.doctor(&["--quick"]);
+    assert!(
+        stdout.contains(&format!("no defects; {planted} for information")),
+        "{stdout}"
+    );
+}
+
+// A look changes nothing it looks at, not even by making the artifact
+// directories a store without content lacks.
+#[test]
+fn doctor_creates_no_artifact_directory() {
+    let scenario = Scenario::new();
+    let info = scenario.oath(&["store", "info"]);
+    assert!(info.status.success(), "{info:?}");
+    let artifacts = scenario.data().join("artifacts");
+    assert!(!artifacts.exists(), "the store starts without content");
+
+    let (code, stdout, stderr) = scenario.doctor(&[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!artifacts.exists(), "doctor made {}", artifacts.display());
+}
+
 // A corrupt artifact is reported and never repaired.
 #[test]
 fn a_corrupt_artifact_fails_the_check_and_survives_repair() {

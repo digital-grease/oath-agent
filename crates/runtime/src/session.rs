@@ -3115,7 +3115,9 @@ impl SessionRuntime for InProcessSessionRuntime {
             // A session waits through its root's latest turn; a child's
             // waiting turn is reached through it, since resuming a session
             // moves every turn whose wait is over.
-            if self.waiting_turn(turn.session_id)?.is_none() {
+            if self.waiting_turn(turn.session_id)?.is_none()
+                && !self.child_waits_on_an_interrupted_root(turn.session_id)?
+            {
                 continue;
             }
             let waiting = oath_store::repository::approval::list_pending_for_session(
@@ -3432,6 +3434,37 @@ impl InProcessSessionRuntime {
     }
 
     /// The session's latest turn, if it is waiting.
+    /// Whether a child's turn waits in a session whose root's latest turn a
+    /// host's recovery interrupted, below the run a daemon continues by
+    /// itself. A child that asked its parent waits on the parent's turn, which
+    /// recovery ended, so its wait is over; resuming the session moves it, and
+    /// then continues the task. A daemon resumes such a session as it resumes a
+    /// root's waiting turn, or the task would wait for a person although
+    /// nothing waits on one.
+    fn child_waits_on_an_interrupted_root(&self, session_id: SessionId) -> RuntimeResult<bool> {
+        let reader = self.db.reader()?;
+        let Some(task_id) =
+            session_repo::get(&reader, session_id)?.and_then(|session| session.current_task_id)
+        else {
+            return Ok(false);
+        };
+        let turns = session_repo::list_turns(&reader, session_id)?;
+        drop(reader);
+        let root_latest = turns.iter().rfind(|turn| {
+            turn.agent_id
+                .is_none_or(|agent| agent == turn.root_agent_id)
+        });
+        if root_latest.is_none_or(|turn| turn.status != TurnStatus::Failed) {
+            return Ok(false);
+        }
+        use oath_store::EventStore as _;
+        let events = self
+            .events
+            .read(&oath_store::EventQuery::for_session(session_id))?;
+        let run = crate::interruption::interrupted_run(&events, task_id);
+        Ok(!run.is_empty() && run.len() < crate::interruption::AUTOMATIC_LIMIT as usize)
+    }
+
     fn waiting_turn(
         &self,
         session_id: SessionId,

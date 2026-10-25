@@ -245,6 +245,17 @@ impl Findings {
         }
     }
 
+    /// How many of each kind were found, listed or not: the totals a report
+    /// gives, which counting the list would undercount past
+    /// [`LISTED_PER_KIND`].
+    #[must_use]
+    pub fn totals(&self) -> BTreeMap<FindingKind, usize> {
+        self.counted
+            .iter()
+            .map(|(kind, (count, _))| (*kind, *count))
+            .collect()
+    }
+
     /// Everything found, in the order found, with one more of each kind that
     /// had more than were listed, saying how many more.
     #[must_use]
@@ -419,9 +430,10 @@ fn artifacts(
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?
     };
-    // Each blob is read once however many rows share it, and judged
-    // against each row.
-    let mut blobs: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    // Each blob is read once however many rows share it, streamed, and what
+    // it read as is kept to judge each row against, never its content: a
+    // store's whole content need not fit in memory.
+    let mut blobs: BTreeMap<String, Option<Content>> = BTreeMap::new();
     let mut named: BTreeSet<String> = BTreeSet::new();
     for raw in ids {
         let artifact = match raw
@@ -484,12 +496,11 @@ fn artifacts(
                     .or_insert_with(|| content_of(&path, artifact.compression));
                 let wrong = match content {
                     None => Some("its content cannot be read or decompressed".to_owned()),
-                    Some(bytes) if bytes.len() as u64 != artifact.size => Some(format!(
+                    Some(content) if content.size != artifact.size => Some(format!(
                         "its content is {} bytes and its record says {}",
-                        bytes.len(),
-                        artifact.size
+                        content.size, artifact.size
                     )),
-                    Some(bytes) => match digest_of(artifact.digest.algorithm(), bytes) {
+                    Some(content) => match content.digest(artifact.digest.algorithm()) {
                         Some(found) if found == artifact.digest => None,
                         Some(found) => Some(format!(
                             "its content's digest is {found} and its record says {}",
@@ -545,24 +556,42 @@ fn artifacts(
     Ok(())
 }
 
-/// A blob's decompressed content, or `None` if it cannot be read.
-fn content_of(path: &Path, compression: Compression) -> Option<Vec<u8>> {
-    let raw = std::fs::read(path).ok()?;
-    match compression {
-        Compression::None => Some(raw),
-        Compression::Zstd => zstd::stream::decode_all(raw.as_slice()).ok(),
+/// What a blob's decompressed content read as: its length and its digest by
+/// every algorithm this build computes.
+struct Content {
+    size: u64,
+    blake3: ContentDigest,
+}
+
+impl Content {
+    /// The content's digest by `algorithm`, or `None` for one this build
+    /// does not compute (the check uses the algorithm a digest is tagged with
+    /// and decides nothing about which).
+    fn digest(&self, algorithm: DigestAlgorithm) -> Option<ContentDigest> {
+        match algorithm {
+            DigestAlgorithm::Blake3 => Some(self.blake3.clone()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
     }
 }
 
-/// `bytes`' digest by `algorithm`, or `None` for one this build does not
-/// compute (the check uses the algorithm a digest is tagged with and decides
-/// nothing about which).
-fn digest_of(algorithm: DigestAlgorithm, bytes: &[u8]) -> Option<ContentDigest> {
-    match algorithm {
-        DigestAlgorithm::Blake3 => Some(local_cas::content_digest(bytes)),
-        #[allow(unreachable_patterns)]
-        _ => None,
-    }
+/// A blob's decompressed content, read through once, or `None` if it
+/// cannot be read or decompressed.
+fn content_of(path: &Path, compression: Compression) -> Option<Content> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader: Box<dyn std::io::Read> = match compression {
+        Compression::None => Box::new(file),
+        Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(file).ok()?),
+    };
+    let mut hasher = blake3::Hasher::new();
+    let size = std::io::copy(&mut reader, &mut hasher).ok()?;
+    let blake3 = ContentDigest::new(
+        DigestAlgorithm::Blake3,
+        hasher.finalize().as_bytes().to_vec(),
+    )
+    .expect("blake3 output is the algorithm's declared length");
+    Some(Content { size, blake3 })
 }
 
 /// Every blob's storage key under `blobs`: `<two hex digits>/<name>`.

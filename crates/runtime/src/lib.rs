@@ -86,6 +86,21 @@
 //! the lease that holds an agent's route for its task and the curator's for a pass,
 //! kept until a reason ends it.
 //!
+//! # Recovery
+//!
+//! [`recovery`] runs at every host's start, before it serves: it ends a turn its
+//! host was running `INTERRUPTED`, settles each operation it left by how far it got
+//! and what the store, its files, its journal or its process record show, never
+//! running one again, and records what it changed between `recovery.started` and
+//! `recovery.completed`. [`grant_sweep`] marks the stored grants past their time or
+//! bound, at start and while a daemon serves, and keeps an interrupted task's.
+//! [`interruption`] is what a task its host's death interrupted continues with: the
+//! notice its next turn is told, and when a daemon continues it by itself.
+//! [`agents`] restarts a lost child under `agents.restart`, as a new task that
+//! continues the lost one; [`inspect`] lists the operations whose outcome is
+//! unknown, which only a person settles; and [`doctor`] is the host's half of `oath
+//! doctor`, what recovery and the sweep would do, foreseen without doing it.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

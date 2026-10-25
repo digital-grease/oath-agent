@@ -40,6 +40,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# A store left as an older build would have left it, written beneath the
+# repositories, which write only as this build does.
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 
 # The fault injection matrix: the real binary, killed at named failpoints,

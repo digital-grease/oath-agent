@@ -234,12 +234,24 @@ impl LocalCasArtifactStore {
         for dir in [root.join("blobs"), root.join("tmp")] {
             std::fs::create_dir_all(&dir).map_err(|e| StoreError::io(dir.display(), e))?;
         }
-        Ok(Self {
-            root,
+        Ok(Self::open_existing(root, db, clock))
+    }
+
+    /// Open a store over `root` as it is, creating nothing: for a reader
+    /// that must not change what it looks at, as `oath doctor` must not.
+    /// Content under a directory that is missing reads as not found.
+    #[must_use]
+    pub fn open_existing(
+        root: impl Into<PathBuf>,
+        db: Arc<Database>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            root: root.into(),
             db,
             clock,
             ids: Arc::new(SystemIds),
-        })
+        }
     }
 
     /// The same store, minting artifact identities from `ids`.

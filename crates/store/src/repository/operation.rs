@@ -427,21 +427,34 @@ pub fn request_event(
     connection: &Connection,
     operation_id: OperationId,
 ) -> StoreResult<Option<oath_core::ids::EventId>> {
-    let id: Option<String> = connection
-        .query_row(
-            "SELECT id FROM events
-             WHERE type = 'tool.call.requested'
-               AND json_extract(payload, '$.operation_id') = ?1
-             ORDER BY global_seq LIMIT 1",
-            [operation_id.to_string()],
-            |row| row.get(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    id.map(|id| id_from_sql("events", "id", &id)).transpose()
+    // An operation's own stream begins with what its request caused,
+    // `operation.authorized` or the ending of one refused: found through
+    // the stream's and the identity's indexes, so a lookup costs the same
+    // however long the ledger is. Only a call never authorized, which has no
+    // stream yet, needs the scan of every request.
+    let by_stream = "SELECT request.id FROM events AS caused
+         JOIN events AS request ON request.id = caused.causation_id
+         WHERE caused.stream_kind = 'OPERATION' AND caused.stream_id = ?1
+           AND request.type = 'tool.call.requested'
+           AND json_extract(request.payload, '$.operation_id') = ?1
+         ORDER BY caused.stream_seq LIMIT 1";
+    let by_scan = "SELECT id FROM events
+         WHERE type = 'tool.call.requested'
+           AND json_extract(payload, '$.operation_id') = ?1
+         ORDER BY global_seq LIMIT 1";
+    for sql in [by_stream, by_scan] {
+        let id: Option<String> = connection
+            .query_row(sql, [operation_id.to_string()], |row| row.get(0))
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        if let Some(id) = id {
+            return id_from_sql("events", "id", &id).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Operation> {

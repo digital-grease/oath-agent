@@ -170,6 +170,26 @@ impl Lab {
         turn_id
     }
 
+    /// A call's arguments as a turn records them: inline, or held in an
+    /// artifact when too large to be.
+    fn arguments(&self, arguments: &serde_json::Value) -> ContentRef {
+        let text = arguments.to_string();
+        if text.len() <= oath_core::event::MAX_INLINE_CONTENT_BYTES {
+            return ContentRef::inline(text).unwrap();
+        }
+        let held = self
+            .artifacts
+            .put(
+                text.as_bytes(),
+                oath_store::artifact::PutRequest::new(
+                    oath_core::artifact::ArtifactKind::Blob,
+                    "application/json",
+                ),
+            )
+            .unwrap();
+        ContentRef::artifact(held.id, "a call's arguments").unwrap()
+    }
+
     /// A call of `tool` in `turn`, journaled as far as `reached`, as the
     /// turn's commits leave it. Returns the operation and the event its call's
     /// effects would cite as their cause.
@@ -204,7 +224,7 @@ impl Lab {
                     DomainEvent::ToolCallRequested(ToolCallRequested {
                         operation_id,
                         tool_name: tool.to_owned(),
-                        arguments: ContentRef::inline(arguments.to_string()).unwrap(),
+                        arguments: self.arguments(&arguments),
                     }),
                     None,
                 ),
@@ -792,8 +812,36 @@ fn a_call_that_records_in_the_store_is_settled_by_whether_its_record_is_there() 
         Reached::Dispatched(Vec::new()),
     );
 
+    // A note's expiry is the call's effect as its creation is, and commits
+    // caused by its request.
+    let (expired, expire_requested) = lab.call(
+        &session,
+        turn,
+        "memory.note",
+        serde_json::json!({ "expire": "wmi_none" }),
+        registry,
+        Reached::Dispatched(Vec::new()),
+    );
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::agent(session.agent),
+                lab.clock.now(),
+                DomainEvent::WorkingMemoryItemExpired(oath_core::event::WorkingMemoryItemExpired {
+                    item_id: lab.writer.ids().next(),
+                }),
+            )
+            .principal(session.principal)
+            .session(session.id)
+            .caused_by(expire_requested)
+            .build(),
+            Vec::new(),
+        )
+        .unwrap();
+
     lab.start(HostKind::Embedded);
 
+    assert_eq!(lab.operation(expired).status, OperationStatus::Completed);
     assert_eq!(lab.operation(restarted).status, OperationStatus::Completed);
     assert_eq!(
         lab.operation(never_admitted).status,
@@ -1391,9 +1439,15 @@ fn an_interrupted_task_continues_in_a_new_turn_told_what_stopped_through_compact
         .cloned()
         .collect();
     let run = oath_runtime::interruption::interrupted_run(&before, session.task);
-    let notice = oath_runtime::interruption::notice(&lab.db, &before, session.task, &run)
-        .unwrap()
-        .unwrap();
+    let notice = oath_runtime::interruption::notice(
+        &lab.db,
+        lab.artifacts.as_ref(),
+        &before,
+        session.task,
+        &run,
+    )
+    .unwrap()
+    .unwrap();
     let words = &notice.renderings[0].text;
     assert!(
         words.contains("Your previous turn on this task was interrupted"),
@@ -1411,6 +1465,44 @@ fn an_interrupted_task_continues_in_a_new_turn_told_what_stopped_through_compact
 
     // Once continued, it is not continued again.
     assert!(runtime.continuable_sessions().unwrap().is_empty());
+}
+
+// The notice names each call by its target, read back from the artifact its
+// arguments were held in when too large to be inline, as a long patch's are.
+#[test]
+fn the_notice_names_a_call_whose_arguments_were_held_apart_by_its_target() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.running_turn(&session);
+    let long = "x".repeat(oath_core::event::MAX_INLINE_CONTENT_BYTES + 1);
+    lab.call(
+        &session,
+        turn,
+        "inspect.file",
+        serde_json::json!({ "path": "src/long.rs", "pad": long }),
+        RecoveryStrategy::SafeRetry,
+        Reached::Requested,
+    );
+    lab.start(HostKind::Embedded);
+    let events = lab.events(&EventQuery::for_session(session.id));
+    assert!(events.iter().any(|e| matches!(&e.payload,
+        DomainEvent::ToolCallRequested(requested)
+            if matches!(requested.arguments, ContentRef::Artifact { .. }))));
+    let run = oath_runtime::interruption::interrupted_run(&events, session.task);
+    let notice = oath_runtime::interruption::notice(
+        &lab.db,
+        lab.artifacts.as_ref(),
+        &events,
+        session.task,
+        &run,
+    )
+    .unwrap()
+    .unwrap();
+    let words = &notice.renderings[0].text;
+    assert!(
+        words.contains("inspect.file (src/long.rs): CANCELLED"),
+        "{words}"
+    );
 }
 
 // A task whose turns have been interrupted three times in a row is not

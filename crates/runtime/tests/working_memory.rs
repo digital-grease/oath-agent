@@ -474,6 +474,26 @@ async fn a_notes_words_go_when_its_task_ends_and_its_identity_stays() {
         .count();
     assert_eq!(expired, 2, "the one expired early is not expired again");
     assert!(!lab.blobs_hold("zebra quartz"));
+    // The early expiry is the call's effect, caused by its request, so a host
+    // stopped before its outcome finds it.
+    let events = lab.events();
+    let early = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload, DomainEvent::WorkingMemoryItemExpired(expired)
+                if expired.item_id == first_item)
+        })
+        .unwrap();
+    let cause = events
+        .iter()
+        .find(|e| Some(e.id) == early.causation_id)
+        .expect("the early expiry names its cause");
+    assert!(
+        matches!(&cause.payload, DomainEvent::ToolCallRequested(requested)
+            if requested.tool_name == "memory.note"),
+        "caused by the call's request: {:?}",
+        cause.payload
+    );
 }
 
 // A child sees only its own notes, never its parent's, and a child its host

@@ -637,14 +637,25 @@ fn assess(reads: &Reads<'_>, operation: &Operation) -> RuntimeResult<Assessed> {
             .is_some_and(|turn| turn.status == TurnStatus::Waiting),
         None => false,
     };
-    let dispatched = operation.dispatched_at.is_some();
-    let evidence = if operation.status == OperationStatus::Started && dispatched {
+    // A person's publish went from `AUTHORIZED` straight to its journal, never
+    // started or marked, so one an older host left with a journal was sent, and
+    // its journal says how it ended. This build marks a publish before its
+    // journal opens, so only an older build's row is `AUTHORIZED` with one.
+    let legacy_publish = operation.status == OperationStatus::Authorized
+        && operation.kind == "changeset.publish"
+        && changeset_repo::journal_for_operation(&reads.db.reader()?, operation.id)?.is_some();
+    let (status, dispatched) = if legacy_publish {
+        (OperationStatus::Started, true)
+    } else {
+        (operation.status, operation.dispatched_at.is_some())
+    };
+    let evidence = if status == OperationStatus::Started && dispatched {
         evidence(reads, operation, &found)?
     } else {
         Evidence::Nothing
     };
     let settlement = settle_at_start(
-        operation.status,
+        status,
         dispatched,
         operation.recovery_strategy,
         held,
@@ -830,7 +841,7 @@ fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "agents.delegate" | "agents.restart" => &["agent.admitted"],
         "agents.message" => &["agent.message.sent"],
-        "memory.note" => &["working_memory.item.created"],
+        "memory.note" => &["working_memory.item.created", "working_memory.item.expired"],
         "memory.propose" => &["memory.proposal.created", "memory.proposal.refused"],
         _ => return None,
     })

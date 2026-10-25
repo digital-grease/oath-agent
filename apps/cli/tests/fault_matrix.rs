@@ -53,6 +53,13 @@ const DEFAULT_GRANTS: &[&str] = &[
 const SEED: u64 = 12;
 
 /// How many identifiers a process may mint before the next one's begin.
+///
+/// **Provisional.** Each process starts this far past the one before it, so
+/// no two mint the same identity and a later process's sort after an earlier
+/// one's. A scenario's process runs a few short turns, minting identities for
+/// their events, operations and records, far fewer than a million; one that
+/// minted more would reach into the next process's range, and that is the bound
+/// to revisit if a scenario grows.
 const PER_PROCESS: u64 = 1_000_000;
 
 /// A data directory, a project, and the processes run over them in order.
@@ -1137,6 +1144,33 @@ fn a_publish_killed_at_any_step_is_finished_at_start_and_doctor_sees_it_first() 
     }
 }
 
+// A person's publish went from `AUTHORIZED` straight to its journal, never
+// started or marked. A store an older host left so, its publish cut off with
+// its journal open, is finished at the first start of this build, and the
+// operation settled by its journal, `COMPLETED`, never `CANCELLED` as a call
+// that never ran.
+#[test]
+fn an_older_builds_publish_left_authorized_is_settled_by_its_journal() {
+    let (lab, names) = a_verified_change_set();
+    publish_killed_at(&lab, &names, "publish.file_written#1");
+    let id = publish_operation(&lab).id.to_string();
+    let connection = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let changed = connection
+        .execute(
+            "UPDATE operations SET status = 'AUTHORIZED', started_at = NULL, dispatched_at = NULL
+             WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(connection);
+    assert_eq!(publish_operation(&lab).status, OperationStatus::Authorized);
+
+    lab.start_a_host();
+    assert_eq!(publish_operation(&lab).status, OperationStatus::Completed);
+    assert_eq!(notes(&lab).as_deref(), Some("written by the child\n"));
+}
+
 // A publish whose target changed while no host ran is undone at start, and its
 // operation is `FAILED`, matching what the journal did.
 #[test]
@@ -1408,6 +1442,94 @@ impl Lab {
     }
 }
 
+// A host killed while its root answered a child's question leaves the child
+// waiting on a turn recovery then interrupts. The child's wait is over, and a
+// daemon resumes it and continues the task by itself, as it would a root's
+// waiting turn, rather than leaving the task for a person although nothing
+// waits on one.
+#[test]
+fn a_daemon_continues_a_task_whose_child_waited_on_its_interrupted_root() {
+    // The root is the first process's, `session new`'s.
+    let probe = Lab::new();
+    let root = root_of(&probe, probe.session()).to_string();
+    let ask = call(
+        "agents.message",
+        json!({ "to": root, "type": "QUESTION", "body": "which file should I read?",
+                "await_answer": true }),
+    );
+    // Nothing the scenario's scripts say names an identity; the child's
+    // task is learned for the daemon's script.
+    let scenario = |lab: &Lab, _: &Names| {
+        let session = lab.session();
+        // The root's two calls and the child's question; the root, woken by
+        // it, is killed at its next call.
+        lab.prompt(
+            session,
+            &[explore(), join(), ask.clone()],
+            Some("inference.calling#4"),
+        );
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        if let Some((child, _)) = children(lab, the_session(lab)).first() {
+            learned.insert("child task", child.task_id.to_string());
+        }
+        learned
+    };
+    let (lab, names) = settle(
+        Names::from([("child task", placeholder("task", 1))]),
+        scenario,
+        learn,
+    );
+    let session = the_session(&lab);
+    let turns = lab.turns(session);
+    let (child, _) = children(&lab, session).remove(0);
+    assert!(
+        turns
+            .iter()
+            .any(|turn| turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting),
+        "the child waits on its question: {turns:?}"
+    );
+    let root_turn = turns
+        .iter()
+        .rfind(|turn| turn.agent_id != Some(child.id))
+        .unwrap()
+        .id;
+
+    let _daemon = lab.daemon(&[
+        complete(&names["child task"], 2, found_add()),
+        answer("found it"),
+        answer("continued after the stop"),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let reader = lab.db().reader().unwrap();
+        let continued = lab.turns(session).into_iter().any(|turn| {
+            turn.id != root_turn
+                && turn.agent_id != Some(child.id)
+                && turn.status == TurnStatus::Completed
+        });
+        if continued {
+            assert_eq!(
+                oath_store::repository::task::get_state(&reader, child.task_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                oath_core::task::TaskStatus::Completed,
+                "the child went on, unanswered"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon never continued the task: {:?}",
+            lab.turns(session)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(lab.outcome(root_turn), LoopOutcome::Interrupted);
+}
+
 // Second criterion: a host killed mid-turn, started again as a daemon,
 // continues the task by itself in a new turn that is told what was interrupted.
 #[test]
@@ -1555,32 +1677,49 @@ fn answers(lab: &Lab) -> Vec<oath_core::capability::CapabilityGrant> {
         .collect()
 }
 
-// A person is not asked again because a host died. Killed after the person
-// answered and before the resumed turn used the answer, a host leaves the
-// answer's one-use grant unspent, and the next host's turn makes the call with
-// it, asking nothing.
+// A person is not asked again because a host died. Killed after the resumed
+// turn began running and before it spent the answer, a host leaves that turn to
+// be interrupted and its held call cancelled, and the answer's one-use grant
+// unspent; the turn that continues the task makes the call with it, asking
+// nothing.
 #[test]
 fn an_answer_given_once_survives_a_host_killed_before_using_it() {
     use oath_core::capability::GrantStatus;
     let tracker = Tracker::start();
     let lab = Lab::new();
     let session = waiting_to_close_an_issue(&lab, &tracker);
-    // The resumed turn's first commit: nothing of it stands.
-    lab.resume_crashing(session, &[answer("closed")], "store.commit#1");
+    // The resume's fifth commit is the answer's spend, and the four before
+    // it, the host's start and the turn's resumption, stand. The two
+    // assertions below fail if a change moves that boundary.
+    lab.resume_crashing(session, &[answer("closed")], "store.commit#5");
+    let running = lab.turns(session).into_iter().last().unwrap();
+    assert_eq!(running.status, TurnStatus::Running, "the resumed turn ran");
+    assert_eq!(
+        answers(&lab)[0].status,
+        GrantStatus::Active,
+        "not yet spent"
+    );
     lab.start_a_host();
+    assert_eq!(lab.outcome(running.id), LoopOutcome::Interrupted);
+    assert_eq!(
+        lab.operation("mcp.tracker.close_issue").status,
+        OperationStatus::Cancelled
+    );
     let kept = answers(&lab);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].status, GrantStatus::Active, "kept, unspent");
 
-    let resumed = lab.resume(session, &[answer("closed it without asking again")]);
+    let resumed = lab.resume(
+        session,
+        &[
+            call("mcp.tracker.close_issue", json!({ "id": 7 })),
+            answer("closed it without asking again"),
+        ],
+    );
     assert!(resumed.contains("without asking again"), "{resumed}");
     assert!(!resumed.contains("waiting   approval"), "{resumed}");
     assert_eq!(tracker.calls(), 1);
     assert_eq!(answers(&lab)[0].status, GrantStatus::Consumed);
-    assert_eq!(
-        lab.operation("mcp.tracker.close_issue").status,
-        OperationStatus::Completed
-    );
 }
 
 // A one-use grant is spent as its call is authorized, in a commit before

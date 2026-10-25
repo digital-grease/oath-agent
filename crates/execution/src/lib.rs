@@ -40,7 +40,9 @@
 //! * [`setting`] — policy settings, questions only policy answers, evaluated
 //!   under the same merge and trust rule as capability rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
-//!   and its sandbox before launching it and records how it ended;
+//!   and its sandbox before launching it and records how it ended commits a
+//!   call's [`DispatchMark`] as the last thing before the spawn, so nothing
+//!   leaves the host unmarked;
 //! * [`background`] — the long-running processes the supervisor holds for the
 //!   agent that started them, read from cursors and ended with their host;
 //! * [`python`] — the managed Python runtime, provisioned by `uv`, and the

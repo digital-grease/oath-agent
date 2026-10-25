@@ -14,6 +14,7 @@
 //! derived indexes, then looks again and reports what is left; it never invents
 //! a canonical fact.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ use clap::Parser as _;
 use oath_core::time::{Clock as _, SystemClock};
 use oath_runtime::SessionRuntime as _;
 use oath_store::artifact::LocalCasArtifactStore;
-use oath_store::doctor::{ArtifactDepth, Finding, Findings, Rebuilt, Repair, Weight};
+use oath_store::doctor::{ArtifactDepth, Finding, FindingKind, Findings, Rebuilt, Repair, Weight};
 use oath_store::{Database, DatabaseConfig, StoreError, paths};
 
 use crate::{Cli, CliError, RunArgs};
@@ -74,6 +75,9 @@ struct Report {
     database: PathBuf,
     strict: bool,
     findings: Vec<Finding>,
+    /// How many of each kind were found, including those past the listing
+    /// cap, which `findings` gives as one line.
+    totals: BTreeMap<FindingKind, usize>,
     repaired: Option<Repaired>,
 }
 
@@ -83,10 +87,11 @@ impl Report {
     }
 
     fn weighed(&self, weight: Weight) -> usize {
-        self.findings
+        self.totals
             .iter()
-            .filter(|finding| finding.kind.weight(self.strict) == weight)
-            .count()
+            .filter(|(kind, _)| kind.weight(self.strict) == weight)
+            .map(|(_, count)| count)
+            .sum()
     }
 }
 
@@ -148,11 +153,12 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
             other => CliError::Store(other),
         })?,
     );
-    let findings = examine(&db, &data_dir, depth)?;
+    let (findings, totals) = examine(&db, &data_dir, depth)?;
     Ok(Report {
         database,
         strict: args.strict,
         findings,
+        totals,
         repaired,
     })
 }
@@ -162,14 +168,16 @@ fn examine(
     db: &Arc<Database>,
     data_dir: &Path,
     depth: ArtifactDepth,
-) -> Result<Vec<Finding>, CliError> {
+) -> Result<(Vec<Finding>, BTreeMap<FindingKind, usize>), CliError> {
     let clock = Arc::new(SystemClock);
     let root = paths::artifact_root(data_dir);
-    let artifacts = LocalCasArtifactStore::open(&root, Arc::clone(db), clock.clone())?;
+    // Opened as it is: a look creates no directory.
+    let artifacts = LocalCasArtifactStore::open_existing(&root, Arc::clone(db), clock.clone());
     let mut findings = Findings::default();
     oath_store::doctor::examine(db, &root, depth, &mut findings)?;
     oath_runtime::doctor::examine(db, &artifacts, data_dir, clock.now(), &mut findings)?;
-    Ok(findings.into_vec())
+    let totals = findings.totals();
+    Ok((findings.into_vec(), totals))
 }
 
 /// `--repair`: the ordinary recovery at a host's start, then memory's

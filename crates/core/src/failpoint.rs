@@ -86,7 +86,7 @@ pub const POINTS: &[(&str, &str)] = &[
     ),
     (
         "store.commit",
-        "every commit, before it commits: an abort, or a store error",
+        "every ledger commit, the event writer's, before it commits: an abort, or a store error",
     ),
 ];
 

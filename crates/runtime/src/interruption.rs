@@ -20,6 +20,7 @@ use oath_core::ids::{EventId, OperationId, TaskId, TurnId};
 use oath_core::operation::OperationStatus;
 use oath_core::session::LoopOutcome;
 use oath_store::Database;
+use oath_store::artifact::ArtifactStore;
 use oath_store::repository::operation as operation_repo;
 
 use crate::error::RuntimeResult;
@@ -146,6 +147,7 @@ pub fn interrupted_run(events: &[EventEnvelope], task: TaskId) -> Vec<&EventEnve
 /// Returns the store's error.
 pub fn notice(
     db: &Database,
+    artifacts: &dyn ArtifactStore,
     events: &[EventEnvelope],
     task: TaskId,
     run: &[&EventEnvelope],
@@ -179,12 +181,20 @@ pub fn notice(
         if let DomainEvent::ToolCallRequested(requested) = &event.payload
             && event.turn_id.is_some_and(|turn| turns.contains(&turn))
         {
-            let target = match &requested.arguments {
+            // Read back from the artifact a call's arguments were held in
+            // when too large to be inline, as recovery's reason and a
+            // person's listing read them: those are the calls, a long patch or
+            // command, whose target matters most.
+            let arguments: Option<serde_json::Value> = match &requested.arguments {
                 oath_core::event::ContentRef::Inline { text, .. } => {
-                    serde_json::from_str(text).ok().as_ref().and_then(target_of)
+                    serde_json::from_str(text).ok()
                 }
-                oath_core::event::ContentRef::Artifact { .. } => None,
+                oath_core::event::ContentRef::Artifact { artifact_id, .. } => artifacts
+                    .get(*artifact_id)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
             };
+            let target = arguments.as_ref().and_then(target_of);
             calls.push((
                 requested.operation_id,
                 described(&requested.tool_name, target.as_deref()),
