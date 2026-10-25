@@ -18,15 +18,15 @@ use oath_core::sandbox::{Sandbox, SandboxStatus};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
-    json_to_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
 };
 use crate::error::{StoreError, StoreResult};
 
 const TABLE: &str = "sandboxes";
 const ENTITY: &str = "sandbox";
 
-const COLUMNS: &str =
-    "id, backend, workspace_id, task_id, spec_digest, spec, status, created_at, ended_at";
+const COLUMNS: &str = "id, backend, workspace_id, task_id, spec_digest, spec, status, created_at, ended_at, \
+     plugin_instance_id";
 
 /// Record a sandbox.
 ///
@@ -35,18 +35,22 @@ const COLUMNS: &str =
 /// Returns [`StoreError::AlreadyExists`] if it is already stored, and
 /// [`StoreError::MissingReference`] if its task is not.
 pub(crate) fn insert(tx: &Transaction<'_>, sandbox: &Sandbox) -> StoreResult<()> {
+    sandbox.validate()?;
     let result = tx.execute(
-        &format!("INSERT INTO sandboxes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        &format!(
+            "INSERT INTO sandboxes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
         params![
             sandbox.id.to_string(),
             enum_to_sql(&sandbox.backend)?,
-            sandbox.workspace_id.to_string(),
-            sandbox.task_id.to_string(),
+            sandbox.workspace_id.map(|id| id.to_string()),
+            sandbox.task_id.map(|id| id.to_string()),
             sandbox.spec_digest.to_string(),
             json_to_sql(TABLE, "spec", &sandbox.spec)?,
             enum_to_sql(&sandbox.status)?,
             sandbox.created_at.to_rfc3339(),
             sandbox.ended_at.map(|at| at.to_rfc3339()),
+            sandbox.plugin_instance_id.map(|id| id.to_string()),
         ],
     );
     result
@@ -133,12 +137,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Sandbox> {
     Ok(Sandbox {
         id: id_from_sql::<SandboxId>(TABLE, "id", &column::<String>(row, 0)?)?,
         backend: enum_from_sql(TABLE, "backend", &column::<String>(row, 1)?)?,
-        workspace_id: id_from_sql::<WorkspaceId>(
-            TABLE,
-            "workspace_id",
-            &column::<String>(row, 2)?,
-        )?,
-        task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 3)?)?,
+        workspace_id: opt_id_from_sql::<WorkspaceId>(TABLE, "workspace_id", opt_text(row, 2)?)?,
+        task_id: opt_id_from_sql::<TaskId>(TABLE, "task_id", opt_text(row, 3)?)?,
+        plugin_instance_id: opt_id_from_sql(TABLE, "plugin_instance_id", opt_text(row, 9)?)?,
         spec_digest: column::<String>(row, 4)?
             .parse::<ContentDigest>()
             .map_err(|e| StoreError::corrupt(TABLE, "spec_digest", e))?,

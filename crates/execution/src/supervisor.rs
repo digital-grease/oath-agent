@@ -108,6 +108,59 @@ impl std::fmt::Debug for Launch<'_> {
     }
 }
 
+/// One runtime plugin's run to launch: an argument vector, never a shell, in a
+/// sandbox of its own with no network, no workspace and a private home, its
+/// package mounted read-only, and for a Python plugin the managed runtime and
+/// its environment beside it.
+#[derive(Debug, Clone)]
+pub struct PluginLaunch {
+    /// The run it launches for, and whether that run is new.
+    pub run: PluginRun,
+    /// What to run.
+    pub command: CommandLine,
+    /// The directory to run in, inside the sandbox: its package's mount.
+    pub cwd: String,
+    /// Its package, read-only.
+    pub package: ExtensionMount,
+    /// A Python plugin's environment, read-only.
+    pub environment: Option<ExtensionMount>,
+    /// The managed Python runtime, for a Python plugin.
+    pub python_runtime: Option<PathBuf>,
+}
+
+/// Where a plugin's sandbox shows its package, read-only.
+pub const PLUGIN_PACKAGE_TARGET: &str = "/opt/oath/plugin";
+
+/// Where a Python plugin's sandbox shows its environment, read-only.
+pub const PLUGIN_ENVIRONMENT_TARGET: &str = "/opt/oath/plugin-env";
+
+/// The run a plugin's process is launched for.
+#[derive(Debug, Clone)]
+pub enum PluginRun {
+    /// A new run, `STARTING`: recorded with `extension.plugin.started`, and
+    /// its grant issued, in the commit that registers its process, so a
+    /// recorded run always holds the grant it was started with.
+    New {
+        /// The run.
+        instance: oath_core::plugin::PluginInstance,
+        /// The grant it holds, minted under its enabling's rule.
+        grant: Box<oath_core::capability::CapabilityGrant>,
+    },
+    /// A live run whose process ended, launched again after a delay: the
+    /// commit that registers its new process names it as the run's.
+    Relaunch(oath_core::plugin::PluginInstance),
+}
+
+impl PluginRun {
+    /// The run.
+    #[must_use]
+    pub fn instance(&self) -> &oath_core::plugin::PluginInstance {
+        match self {
+            Self::New { instance, .. } | Self::Relaunch(instance) => instance,
+        }
+    }
+}
+
 /// Why the supervisor ended a process, when it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
@@ -271,7 +324,7 @@ impl ProcessSupervisor {
         };
         self.held.adopt(Adoption {
             process_id,
-            context: *context,
+            owner: crate::background::ProcessOwner::Agent(*context),
             program: launch.command.program.clone(),
             child,
             backend: Arc::clone(&self.backend),
@@ -321,7 +374,182 @@ impl ProcessSupervisor {
         };
         Ok(crate::background::supervise_channel(Adoption {
             process_id,
-            context: *context,
+            owner: crate::background::ProcessOwner::Agent(*context),
+            program: launch.command.program.clone(),
+            child,
+            backend: Arc::clone(&self.backend),
+            writer: Arc::clone(&self.writer),
+            clock: Arc::clone(&self.clock),
+            artifacts: Arc::clone(&self.artifacts),
+        }))
+    }
+
+    /// Launch a runtime plugin's run, its standard streams the host's
+    /// channel to it. Its process and sandbox are registered as the run's, with
+    /// no agent, task or workspace, on the plugin's stream, and its end is
+    /// recorded there. A new run is recorded, `STARTING`, with
+    /// `extension.plugin.started` in the commit that registers its process; a
+    /// relaunched one is named the new process's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::SandboxDenied`] when its sandbox cannot be
+    /// built, which records nothing, [`CapabilityError::Storage`] when the
+    /// registration cannot be committed, which records nothing either, and
+    /// [`CapabilityError::ProcessFailed`] when it cannot be spawned, its
+    /// process then ended `FAILED`.
+    pub async fn start_plugin(
+        &self,
+        launch: PluginLaunch,
+    ) -> CapabilityResult<crate::background::Channelled> {
+        let instance = launch.run.instance();
+        let (instance_id, extension_id) = (instance.id, instance.extension_id);
+        let mut extensions = vec![launch.package.clone()];
+        extensions.extend(launch.environment.clone());
+        let mut spec = derive_spec(WorkspaceAccess::Hidden, false, &self.layout);
+        if launch.python_runtime.is_some() {
+            spec = crate::sandbox::with_python_runtime(spec);
+        }
+        spec = crate::sandbox::with_extensions(spec, &extensions);
+        let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
+        let bindings = HostBindings {
+            // Hidden: the sandbox mounts no workspace, so none is bound.
+            workspace_root: PathBuf::new(),
+            layout: self.layout.clone(),
+            python_runtime: launch.python_runtime.clone(),
+            extensions: crate::sandbox::extension_bindings(&extensions),
+        };
+        let prepared = self
+            .backend
+            .prepare(&spec, &bindings)
+            .await
+            .map_err(|refusal| {
+                tracing::warn!(reason = ?refusal.reason, detail = %refusal.detail,
+                "refusing to launch a plugin the host cannot confine");
+                CapabilityError::SandboxDenied {
+                    reason: refusal.reason,
+                }
+            })?;
+        let now = self.clock.now();
+        let sandbox = Sandbox {
+            id: self.writer.ids().next(),
+            backend: self.backend.kind(),
+            workspace_id: None,
+            task_id: None,
+            plugin_instance_id: Some(instance_id),
+            spec_digest: spec_digest.clone(),
+            spec,
+            status: SandboxStatus::Active,
+            created_at: now,
+            ended_at: None,
+        };
+        let process = Process {
+            id: self.writer.ids().next(),
+            owner_agent_id: None,
+            task_id: None,
+            workspace_id: None,
+            plugin_instance_id: Some(instance_id),
+            sandbox_id: sandbox.id,
+            operation_id: None,
+            command: launch.command.clone(),
+            lifecycle_class: ProcessLifecycleClass::Attached,
+            supervisor_backend: Some(SupervisorBackend::DaemonService),
+            supervisor_identity: None,
+            status: ProcessStatus::Running,
+            started_at: now,
+            ended_at: None,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+            exit_code: None,
+        };
+        let process_id = process.id;
+        let stream = StreamRef::extension(extension_id);
+        // The run and its process name each other, so a new run is recorded
+        // without its process first, and then with it, after the process is
+        // (`extension.plugin.started` commits with `process.started`).
+        let mut batch = Vec::with_capacity(2);
+        if let PluginRun::New { instance, grant } = &launch.run {
+            batch.push((
+                NewEvent::builder(
+                    stream.clone(),
+                    now,
+                    DomainEvent::ExtensionPluginStarted(oath_core::event::ExtensionPluginStarted {
+                        instance_id,
+                        extension_id,
+                        identity: instance.identity.clone(),
+                    }),
+                )
+                .build(),
+                vec![StateMutation::RecordPluginInstance(Box::new(
+                    oath_core::plugin::PluginInstance {
+                        process_id: None,
+                        ..instance.clone()
+                    },
+                ))],
+            ));
+            batch.push((
+                NewEvent::builder(
+                    StreamRef::capability(grant.id),
+                    grant.created_at,
+                    DomainEvent::CapabilityGrantIssued(
+                        oath_core::event::CapabilityGrantIssued::from(grant.as_ref()),
+                    ),
+                )
+                .principal(grant.principal_id)
+                .build(),
+                vec![StateMutation::InsertCapabilityGrant(grant.clone())],
+            ));
+        }
+        let mut launched = launch.run.instance().clone();
+        launched.process_id = Some(process_id);
+        batch.push((
+            NewEvent::builder(
+                stream,
+                now,
+                DomainEvent::ProcessStarted(ProcessStarted {
+                    process_id,
+                    sandbox_id: sandbox.id,
+                    backend: sandbox.backend,
+                    spec_digest,
+                    command: process.command.clone(),
+                    lifecycle_class: process.lifecycle_class,
+                    operation_id: None,
+                }),
+            )
+            .build(),
+            vec![
+                StateMutation::InsertSandbox(Box::new(sandbox)),
+                StateMutation::InsertProcess(Box::new(process)),
+                StateMutation::RecordPluginInstance(Box::new(launched)),
+            ],
+        ));
+        self.writer.commit_all(batch)?;
+        let owner = crate::background::ProcessOwner::Plugin {
+            instance_id,
+            extension_id,
+        };
+        let child = match self
+            .backend
+            .spawn(&prepared, &launch.cwd, &launch.command, true)
+        {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%error, "a registered plugin could not be launched");
+                record_end(
+                    &self.writer,
+                    self.clock.as_ref(),
+                    &owner,
+                    process_id,
+                    empty_end(ProcessStatus::Failed),
+                );
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("{} could not be launched", launch.command.program),
+                });
+            }
+        };
+        Ok(crate::background::supervise_channel(Adoption {
+            process_id,
+            owner,
             program: launch.command.program.clone(),
             child,
             backend: Arc::clone(&self.backend),
@@ -400,8 +628,9 @@ impl ProcessSupervisor {
         let sandbox = Sandbox {
             id: self.writer.ids().next(),
             backend: self.backend.kind(),
-            workspace_id: context.workspace_id,
-            task_id: context.task_id,
+            workspace_id: Some(context.workspace_id),
+            task_id: Some(context.task_id),
+            plugin_instance_id: None,
             spec_digest: spec_digest.clone(),
             spec,
             status: SandboxStatus::Active,
@@ -410,9 +639,10 @@ impl ProcessSupervisor {
         };
         let process = Process {
             id: self.writer.ids().next(),
-            owner_agent_id: context.agent_id,
-            task_id: context.task_id,
-            workspace_id: context.workspace_id,
+            owner_agent_id: Some(context.agent_id),
+            task_id: Some(context.task_id),
+            workspace_id: Some(context.workspace_id),
+            plugin_instance_id: None,
             sandbox_id: sandbox.id,
             operation_id: context.operation.map(|o| o.operation_id),
             command: command.clone(),
@@ -622,7 +852,13 @@ impl ProcessSupervisor {
     /// Record a process's end, and its sandbox's
     /// ([`crate::background::record_end`]).
     fn ended(&self, context: &CapabilityContext, process_id: ProcessId, end: ProcessEnd) {
-        record_end(&self.writer, self.clock.as_ref(), context, process_id, end);
+        record_end(
+            &self.writer,
+            self.clock.as_ref(),
+            &crate::background::ProcessOwner::Agent(*context),
+            process_id,
+            end,
+        );
     }
 }
 
@@ -767,7 +1003,7 @@ impl HeldHandle<'_> {
                     .ok()
                     .flatten()
             })
-            .filter(|p| p.owner_agent_id == owner)
+            .filter(|p| p.owner_agent_id == Some(owner))
             .ok_or(HeldError::NotFound(process_id))?;
         Ok(Report {
             process_id,

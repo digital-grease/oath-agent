@@ -423,7 +423,7 @@ fn left_running_by_a_crashed_host(lab: &Lab, like: ProcessId) -> ProcessId {
         .writer
         .commit(
             NewEvent::builder(
-                StreamRef::task(left.task_id),
+                StreamRef::task(left.task_id.unwrap()),
                 left.started_at,
                 DomainEvent::ProcessStarted(ProcessStarted {
                     process_id: left.id,
@@ -435,8 +435,8 @@ fn left_running_by_a_crashed_host(lab: &Lab, like: ProcessId) -> ProcessId {
                     operation_id: left.operation_id,
                 }),
             )
-            .agent(left.owner_agent_id)
-            .task(left.task_id)
+            .agent(left.owner_agent_id.unwrap())
+            .task(left.task_id.unwrap())
             .build(),
             vec![
                 oath_store::StateMutation::InsertSandbox(Box::new(sandbox)),

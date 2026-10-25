@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::ContentDigest;
-use crate::ids::{SandboxId, TaskId, WorkspaceId};
+use crate::ids::{PluginInstanceId, SandboxId, TaskId, WorkspaceId};
 use crate::time::Timestamp;
 
 /// The mechanism that enforced a sandbox.
@@ -174,10 +174,14 @@ pub struct Sandbox {
     pub id: SandboxId,
     /// The mechanism that enforced it.
     pub backend: SandboxBackendKind,
-    /// The workspace view it exposes.
-    pub workspace_id: WorkspaceId,
-    /// The task it was prepared for.
-    pub task_id: TaskId,
+    /// The workspace view it exposes, for an agent's sandbox.
+    pub workspace_id: Option<WorkspaceId>,
+    /// The task it was prepared for, for an agent's sandbox.
+    pub task_id: Option<TaskId>,
+    /// The run of a runtime plugin it was prepared for, with no workspace
+    /// and no task: present exactly when those two are absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_instance_id: Option<PluginInstanceId>,
     /// A digest of [`SandboxSpec::canonical_bytes`].
     pub spec_digest: ContentDigest,
     /// What it was asked to enforce.
@@ -188,6 +192,27 @@ pub struct Sandbox {
     pub created_at: Timestamp,
     /// When it ended.
     pub ended_at: Option<Timestamp>,
+}
+
+impl Sandbox {
+    /// Refuse a record whose owner is not exactly one of an agent's task and
+    /// workspace or a plugin's run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let agents = self.task_id.is_some() && self.workspace_id.is_some();
+        let nobody = self.task_id.is_none() && self.workspace_id.is_none();
+        let plugin = self.plugin_instance_id.is_some();
+        if (agents && !plugin) || (nobody && plugin) {
+            return Ok(());
+        }
+        Err(crate::error::DomainError::Malformed {
+            field: "sandbox.owner",
+            reason: "a sandbox is a task's against a workspace, or a plugin's run's",
+        })
+    }
 }
 
 /// Why the host refused to launch a process. Closed.

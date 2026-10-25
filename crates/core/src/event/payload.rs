@@ -538,8 +538,9 @@ pub struct ExtensionDisabled {
     pub disabled_by: Option<PrincipalId>,
 }
 
-/// A runtime plugin started and agreed its interfaces with the host. On the
-/// plugin's extension stream.
+/// A runtime plugin's run was launched, `STARTING`. On the plugin's extension
+/// stream, committed with its process's `process.started`, since its process
+/// and its sandbox are its run's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ExtensionPluginStarted {
@@ -549,12 +550,11 @@ pub struct ExtensionPluginStarted {
     pub extension_id: crate::ids::ExtensionId,
     /// The installed identity it runs.
     pub identity: crate::extension::ExtensionIdentity,
-    /// What it and the host agreed.
-    pub interfaces: Vec<crate::plugin::AgreedInterface>,
 }
 
-/// A runtime plugin's run changed health: it failed, or recovered. On the
-/// plugin's extension stream.
+/// A runtime plugin's run changed health: it agreed its interfaces and
+/// serves, `RUNNING`; it failed, `UNHEALTHY`; or it recovered. On the plugin's
+/// extension stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ExtensionPluginHealthChanged {
@@ -562,6 +562,9 @@ pub struct ExtensionPluginHealthChanged {
     pub instance_id: crate::ids::PluginInstanceId,
     /// Its status now: `RUNNING` or `UNHEALTHY`.
     pub status: crate::plugin::PluginInstanceStatus,
+    /// The interfaces the run agreed, empty until it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<crate::plugin::AgreedInterface>,
     /// Why, in the host's words.
     pub reason: String,
 }
@@ -1205,6 +1208,10 @@ pub struct RecoveryCounts {
     pub views_ended: u32,
     /// Processes and kernels found running and ended lost.
     pub processes_lost: u32,
+    /// Runtime plugins' runs found live and stopped. Absent from a record
+    /// written before plugins ran.
+    #[serde(default)]
+    pub plugin_runs_stopped: u32,
     /// Route leases ended.
     pub leases_ended: u32,
     /// Memory records a curation implied and a stopped host left unwritten.
@@ -3169,15 +3176,15 @@ mod tests {
                 instance_id: crate::ids::PluginInstanceId::generate(),
                 extension_id: crate::ids::ExtensionId::generate(),
                 identity: identity(),
+            }),
+            DomainEvent::ExtensionPluginHealthChanged(ExtensionPluginHealthChanged {
+                instance_id: crate::ids::PluginInstanceId::generate(),
+                status: crate::plugin::PluginInstanceStatus::Running,
                 interfaces: vec![crate::plugin::AgreedInterface {
                     interface: crate::plugin::PluginInterface::TelemetryExporter,
                     version: 1,
                 }],
-            }),
-            DomainEvent::ExtensionPluginHealthChanged(ExtensionPluginHealthChanged {
-                instance_id: crate::ids::PluginInstanceId::generate(),
-                status: crate::plugin::PluginInstanceStatus::Unhealthy,
-                reason: "it did not answer in time".into(),
+                reason: "it agreed its interfaces".into(),
             }),
             DomainEvent::ExtensionPluginStopped(ExtensionPluginStopped {
                 instance_id: crate::ids::PluginInstanceId::generate(),

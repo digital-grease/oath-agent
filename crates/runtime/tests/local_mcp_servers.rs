@@ -401,7 +401,7 @@ async fn a_local_server_runs_sandboxed_with_no_network_and_only_its_own_director
         .unwrap()
         .root_agent_id
         .unwrap();
-    assert_eq!(server.owner_agent_id, root);
+    assert_eq!(server.owner_agent_id, Some(root));
     assert_eq!(
         server.status,
         ProcessStatus::Running,

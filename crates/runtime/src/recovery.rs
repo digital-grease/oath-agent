@@ -6,7 +6,8 @@
 //! 3. workspaces: publish journals completed or rolled back, views found
 //!    gone or corrupt ended, leftover directories and the artifact store's
 //!    temporaries removed;
-//! 4. kernels, then the supervisor's processes, ended lost;
+//! 4. kernels, then the supervisor's processes, ended lost, then the
+//!    runtime plugins' runs they served stopped, with their grants;
 //! 5. route leases ended;
 //! 6. memory's unwritten records written and its purges finished;
 //! 7. children left in flight ended lost;
@@ -187,6 +188,17 @@ impl HostRecovery {
             self.clock.as_ref(),
             &self.cause,
         )?);
+        // A plugin's run, after its process: the run is stopped once its
+        // process is known ended.
+        self.counts.plugin_runs_stopped = count(
+            crate::plugins::recover_plugins(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                &self.cause,
+            )?
+            .len(),
+        );
         // 5. Route leases.
         self.counts.leases_ended = count(crate::leases::recover_leases(
             &self.db,

@@ -419,7 +419,7 @@ impl PythonHost {
                             .ok()
                             .flatten()
                     })
-                    .is_some_and(|p| p.owner_agent_id == owner.agent_id),
+                    .is_some_and(|p| p.owner_agent_id == Some(owner.agent_id)),
                 "artifact" => id.parse().ok().is_some_and(|id| {
                     oath_store::artifact::referenced_in_session(&reader, id, owner.session_id)
                         .unwrap_or(false)

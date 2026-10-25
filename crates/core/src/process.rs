@@ -10,7 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentId, ArtifactId, OperationId, ProcessId, SandboxId, TaskId, WorkspaceId};
+use crate::ids::{
+    AgentId, ArtifactId, OperationId, PluginInstanceId, ProcessId, SandboxId, TaskId, WorkspaceId,
+};
 use crate::time::Timestamp;
 
 /// How durable a registered host process is.
@@ -124,18 +126,23 @@ pub struct CommandLine {
 pub struct Process {
     /// Stable identity.
     pub id: ProcessId,
-    /// The agent that owns it.
-    pub owner_agent_id: AgentId,
-    /// The task it belongs to.
-    pub task_id: TaskId,
-    /// The workspace it runs against.
-    pub workspace_id: WorkspaceId,
+    /// The agent that owns it: present, with its task and its workspace,
+    /// exactly when no plugin owns it.
+    pub owner_agent_id: Option<AgentId>,
+    /// The task it belongs to, for an agent's process.
+    pub task_id: Option<TaskId>,
+    /// The workspace it runs against, for an agent's process.
+    pub workspace_id: Option<WorkspaceId>,
+    /// The run of a runtime plugin that owns it, with no task and no
+    /// workspace: present exactly when no agent owns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_instance_id: Option<PluginInstanceId>,
     /// The sandbox confining it.
     ///
-    /// Required, like the three above it. A registered `Process` is run for an
-    /// agent, on a task, against a workspace, inside a sandbox. The permissive
-    /// case is not a `Process` with fields unset: a raw descendant is an
-    /// unregistered `EPHEMERAL_DESCENDANT` child with no handle.
+    /// Required. A registered `Process` is run for an agent, on a task,
+    /// against a workspace, or for a plugin's run, inside a sandbox. The
+    /// permissive case is not a `Process` with fields unset: a raw descendant
+    /// is an unregistered `EPHEMERAL_DESCENDANT` child with no handle.
     pub sandbox_id: SandboxId,
     /// The operation that ran it.
     ///
@@ -162,6 +169,29 @@ pub struct Process {
     pub stderr_artifact_id: Option<ArtifactId>,
     /// Exit code, once known.
     pub exit_code: Option<i32>,
+}
+
+impl Process {
+    /// Refuse a record whose owner is not exactly one of an agent, with its
+    /// task and its workspace, or a plugin's run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let agents =
+            self.owner_agent_id.is_some() && self.task_id.is_some() && self.workspace_id.is_some();
+        let nobody =
+            self.owner_agent_id.is_none() && self.task_id.is_none() && self.workspace_id.is_none();
+        let plugin = self.plugin_instance_id.is_some();
+        if (agents && !plugin) || (nobody && plugin) {
+            return Ok(());
+        }
+        Err(crate::error::DomainError::Malformed {
+            field: "process.owner",
+            reason: "a process is an agent's, on a task, against a workspace, or a plugin's run's",
+        })
+    }
 }
 
 #[cfg(test)]

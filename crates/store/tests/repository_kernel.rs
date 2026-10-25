@@ -47,8 +47,8 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
     let sandbox = Sandbox {
         id: h.world.next_id(),
         backend: SandboxBackendKind::Bubblewrap,
-        workspace_id: h.world.next_id::<WorkspaceId>(),
-        task_id: b.task_id,
+        workspace_id: Some(h.world.next_id::<WorkspaceId>()),
+        task_id: Some(b.task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
             mounts: vec![SandboxMount {
@@ -69,12 +69,14 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         status: SandboxStatus::Active,
         created_at: h.now(),
         ended_at: None,
+        plugin_instance_id: None,
     };
     let process = Process {
         id: h.world.next_id(),
-        owner_agent_id: b.agent_id,
-        task_id: b.task_id,
+        owner_agent_id: Some(b.agent_id),
+        task_id: Some(b.task_id),
         workspace_id: sandbox.workspace_id,
+        plugin_instance_id: None,
         sandbox_id: sandbox.id,
         operation_id: None,
         command: CommandLine {
@@ -121,7 +123,7 @@ fn kernel_for(h: &Harness, b: &Bootstrap) -> PythonKernel {
         id: h.world.next_id(),
         session_id: b.session_id,
         agent_id: b.agent_id,
-        workspace_id: process.workspace_id,
+        workspace_id: process.workspace_id.expect("an agent's process"),
         process_id: process.id,
         runtime_id: "blake3:runtime".into(),
         runtime_version: "3.13.7".into(),

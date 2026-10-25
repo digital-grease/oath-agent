@@ -260,8 +260,20 @@ fn bound(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<GrantBound> {
             },
             None => GrantBound::Unbound,
         },
-        // A turn's names no turn, and a lease and a rule's grant end only by
-        // their time.
+        // A plugin's run's grant serves that run alone, and is issued in the
+        // commit that records it: a run that stopped, or none recorded, reads
+        // nothing more under it. Its stop revokes it; this ends one a stop
+        // could not.
+        GrantLifetime::PersistentPolicyDerived
+            if let GrantSubject::PluginInstance(instance) = grant.subject =>
+        {
+            match oath_store::repository::plugin::get(&db.reader()?, instance)? {
+                Some(run) if !run.status.is_terminal() => GrantBound::Live,
+                _ => GrantBound::Ended,
+            }
+        }
+        // A turn's names no turn, and a lease and any other rule's grant end
+        // only by their time.
         _ => GrantBound::Unbound,
     })
 }
@@ -304,10 +316,13 @@ fn session_of(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<Option<Se
             agent_repo::get_agent(&reader, holder)?.map(|agent| agent.session_id)
         }
         GrantSubject::IntegrationSession { session_id, .. } => Some(session_id),
-        GrantSubject::Process(process) => match process_repo::get(&reader, process)? {
-            Some(process) => task_session(process.task_id)?,
-            None => None,
-        },
+        // A plugin's process serves no session.
+        GrantSubject::Process(process) => {
+            match process_repo::get(&reader, process)?.and_then(|process| process.task_id) {
+                Some(task) => task_session(task)?,
+                None => None,
+            }
+        }
         GrantSubject::SkillInvocation(operation) => {
             match operation_repo::get(&reader, operation)?.and_then(|op| op.task_id) {
                 Some(task) => task_session(task)?,

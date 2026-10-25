@@ -915,7 +915,6 @@ fn a_plugins_run_is_recorded_and_a_stopped_one_changes_no_more() {
             instance_id: run.id,
             extension_id: run.extension_id,
             identity: run.identity.clone(),
-            interfaces: Vec::new(),
         }),
     )
     .unwrap();
@@ -929,6 +928,7 @@ fn a_plugins_run_is_recorded_and_a_stopped_one_changes_no_more() {
         DomainEvent::ExtensionPluginHealthChanged(ExtensionPluginHealthChanged {
             instance_id: run.id,
             status: run.status,
+            interfaces: run.interfaces.clone(),
             reason: "agreed".into(),
         }),
     )
@@ -948,7 +948,6 @@ fn a_plugins_run_is_recorded_and_a_stopped_one_changes_no_more() {
                 instance_id: second.id,
                 extension_id: second.extension_id,
                 identity: second.identity.clone(),
-                interfaces: Vec::new(),
             }),
         )
         .is_err()

@@ -125,6 +125,28 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// The arguments that start a Python plugin, given to its environment's
+    /// interpreter: isolated, writing no bytecode, with the SDK and the
+    /// plugin's package on the path before its environment's packages, its
+    /// module run as `__main__`. The module's path is an argument, never part
+    /// of the code run, so no path can be read as Python.
+    #[must_use]
+    pub fn plugin_arguments(package: &str, module: &str) -> Vec<String> {
+        vec![
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "import sys, runpy; sys.path[:0] = ['{SANDBOX_RUNTIME}/sdk', sys.argv[1]]; \
+                 sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+            ),
+            package.to_owned(),
+            format!("{package}/{module}"),
+        ]
+    }
+}
+
 /// The managed runtimes under one data directory.
 #[derive(Debug, Clone)]
 pub struct ManagedPython {

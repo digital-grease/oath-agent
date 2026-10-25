@@ -101,6 +101,15 @@
 //! unknown, which only a person settles; and [`doctor`] is the host's half of `oath
 //! doctor`, what recovery and the sweep would do, foreseen without doing it.
 //!
+//! # Runtime plugins
+//!
+//! [`plugins`] is the host the daemon runs plugins with: each start is a run, its
+//! process sandboxed with no network and no workspace, its grant minted under the
+//! rule its enabling created, its interfaces agreed over JSON-RPC; a crash, a hang
+//! or a malformed answer marks it unhealthy and launches a new process after a
+//! growing delay, and a stop, a disable or recovery at a later start ends it with
+//! its grants.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -146,6 +155,7 @@ pub mod messages;
 pub mod models;
 pub mod observation;
 mod pause;
+pub mod plugins;
 pub mod policy_files;
 pub mod probe;
 pub mod python;

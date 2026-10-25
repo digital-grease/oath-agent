@@ -44,18 +44,19 @@ fn registered(h: &Harness, b: &Bootstrap) -> (Sandbox, Process) {
     let sandbox = Sandbox {
         id: h.world.next_id(),
         backend: SandboxBackendKind::Bubblewrap,
-        workspace_id: h.world.next_id::<WorkspaceId>(),
-        task_id: b.task_id,
+        workspace_id: Some(h.world.next_id::<WorkspaceId>()),
+        task_id: Some(b.task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: spec(),
         status: SandboxStatus::Active,
         created_at: h.now(),
         ended_at: None,
+        plugin_instance_id: None,
     };
     let process = Process {
         id: h.world.next_id(),
-        owner_agent_id: b.agent_id,
-        task_id: b.task_id,
+        owner_agent_id: Some(b.agent_id),
+        task_id: Some(b.task_id),
         workspace_id: sandbox.workspace_id,
         sandbox_id: sandbox.id,
         operation_id: None,
@@ -72,6 +73,7 @@ fn registered(h: &Harness, b: &Bootstrap) -> (Sandbox, Process) {
         stdout_artifact_id: None,
         stderr_artifact_id: None,
         exit_code: None,
+        plugin_instance_id: None,
     };
     (sandbox, process)
 }

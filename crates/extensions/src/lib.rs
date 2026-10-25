@@ -45,7 +45,9 @@
 //!   interfaces it declares and the visibility it asks for, found under
 //!   `plugins/` in the system's and the person's directories and never a
 //!   project's, installed as an executable skill is and enabled at its
-//!   installed digest.
+//!   installed digest;
+//! - [`plugin_rpc`]: the host's end of a plugin's JSON-RPC connection, its
+//!   interfaces agreed at `initialize`, and each request's deadline.
 //!
 //! Nothing here grants authority. A skill's text, a manifest's ceiling and a
 //! server's annotations are what an extension says about itself; what it may do
@@ -62,6 +64,7 @@ pub mod install;
 pub mod integration;
 pub mod mcp;
 pub mod plugin;
+pub mod plugin_rpc;
 pub mod refusal;
 pub mod skill;
 pub mod sync;

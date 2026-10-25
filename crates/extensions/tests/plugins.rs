@@ -319,3 +319,47 @@ fn what_a_plugin_is_enabled_at_is_what_was_installed() {
         "{not_a_plugin:?}"
     );
 }
+
+// A plugin's package is read through handles that follow no link, so an
+// entrypoint, or any file beside it, that is a link out of the package is
+// refused before anything could run, and the plugin is not found.
+#[test]
+fn a_link_out_of_a_plugins_package_is_refused() {
+    let lab = Lab::new();
+    let outside = lab.dir.path().join("outside");
+    write(&outside, "#!/bin/sh\necho escaped\n");
+    let entry = lab.user.join("plugins/linked");
+    write(
+        &entry.join("plugin.toml"),
+        &MANIFEST.replace("\"otel\"", "\"linked\""),
+    );
+    std::fs::create_dir_all(entry.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&outside, entry.join("bin/otel")).unwrap();
+    let resource = lab.user.join("plugins/resource");
+    write(
+        &resource.join("plugin.toml"),
+        &MANIFEST.replace("\"otel\"", "\"resource\""),
+    );
+    write(&resource.join("bin/otel"), "#!/bin/sh\n");
+    std::os::unix::fs::symlink(&outside, resource.join("bin/data")).unwrap();
+
+    let supported = BTreeSet::new();
+    let discovery = oath_extensions::discover(&lab.directories(), None, &supported);
+    for name in ["linked", "resource"] {
+        assert!(
+            discovery.get(ExtensionClass::RuntimePlugin, name).is_none(),
+            "{name} was found"
+        );
+        assert!(
+            discovery.refused.iter().any(|r| r.display.contains(name)),
+            "{name} was not refused: {:?}",
+            discovery.refused
+        );
+    }
+    assert!(
+        discovery
+            .get(ExtensionClass::RuntimePlugin, "otel")
+            .is_some(),
+        "its neighbour is still found"
+    );
+}

@@ -703,6 +703,15 @@ pub fn sweep_grant(
         GrantLifetime::Operation if ended => {
             Some(GrantSweep::Invalidate("its operation has an outcome"))
         }
+        // Bound only for a plugin's run's grant; any other rule's grant ends by
+        // its time alone.
+        GrantLifetime::PersistentPolicyDerived
+            if ended && matches!(grant.subject, GrantSubject::PluginInstance(_)) =>
+        {
+            Some(GrantSweep::Invalidate(
+                "the plugin's run it was minted for stopped",
+            ))
+        }
         _ => None,
     }
 }
@@ -1562,6 +1571,19 @@ mod tests {
                 None
             );
         }
+    }
+
+    // A plugin's run's grant serves that run, and is ended once the run has
+    // stopped; a rule's grant to anyone else still ends by its time alone.
+    #[test]
+    fn a_plugin_runs_grant_ends_with_its_run() {
+        let mut grant = swept(GrantLifetime::PersistentPolicyDerived, by_policy());
+        grant.subject = GrantSubject::PluginInstance(crate::ids::PluginInstanceId::generate());
+        assert!(matches!(
+            sweep_grant(&grant, later(), None, GrantBound::Ended),
+            Some(GrantSweep::Invalidate(_))
+        ));
+        assert_eq!(sweep_grant(&grant, later(), None, GrantBound::Live), None);
     }
 
     #[test]

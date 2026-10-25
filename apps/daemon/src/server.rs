@@ -146,6 +146,10 @@ pub struct Daemon {
     grant_sweep: std::sync::Mutex<Option<std::time::Duration>>,
     /// The host's clock, which the periodic grant sweep reads.
     clock: Arc<dyn Clock>,
+    /// The runtime plugins it runs, if it runs any: started when serving
+    /// begins, brought into line when a person enables or disables one, stopped
+    /// when it winds down.
+    plugins: std::sync::Mutex<Option<Arc<oath_runtime::plugins::PluginHost>>>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -264,6 +268,7 @@ impl Daemon {
         )?;
         // Before the resumptions `resume_what_waited` starts.
         recovery.finish(&runtime)?;
+        let plugins = runtime.plugin_host();
         let mut authority =
             HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock)).reloading(
                 config.runtime.workspace_root.clone(),
@@ -287,7 +292,37 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
         daemon.sweep_grants_every(config.grant_sweep);
+        if let Some(plugins) = plugins {
+            daemon.run_plugins_with(plugins);
+        }
         Ok(daemon)
+    }
+
+    /// Run runtime plugins through `plugins`. Takes effect when serving
+    /// begins.
+    pub fn run_plugins_with(&self, plugins: Arc<oath_runtime::plugins::PluginHost>) {
+        *self
+            .plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plugins);
+    }
+
+    fn plugin_host(&self) -> Option<Arc<oath_runtime::plugins::PluginHost>> {
+        self.plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Start the plugins that take part, once serving begins.
+    fn start_plugins(&self) {
+        if let Some(plugins) = self.plugin_host() {
+            tokio::spawn(async move {
+                if let Err(error) = plugins.start_enabled().await {
+                    tracing::warn!(%error, "the enabled plugins could not be read");
+                }
+            });
+        }
     }
 
     /// Sweep the stored grants every `every` while serving, or only at start
@@ -358,6 +393,7 @@ impl Daemon {
             host_lock: std::sync::Mutex::new(None),
             idle_consolidation: std::sync::Mutex::new(None),
             grant_sweep: std::sync::Mutex::new(None),
+            plugins: std::sync::Mutex::new(None),
             clock,
             server_name,
             connections: AtomicU64::new(0),
@@ -433,6 +469,7 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown.clone());
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
         self.resume_what_waited();
+        self.start_plugins();
         self.watch_for_idle_sessions(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
         loop {
@@ -510,6 +547,11 @@ impl Daemon {
         // policy" is a cancel here because there is no policy engine to ask.
         for worker in self.registry.live() {
             worker.cancel();
+        }
+        // Plugins are asked to stop and their runs recorded stopped, before
+        // the runtime's processes end with it.
+        if let Some(plugins) = self.plugin_host() {
+            plugins.stop_all().await;
         }
         // Long-running processes end with their host, each recorded
         // CANCELLED.
@@ -1240,10 +1282,23 @@ impl Daemon {
                         "this host reads no extensions".to_owned(),
                     ))
                 })?;
-                Ok((
-                    answer_extension_request(host, connection.principal, extension)?,
-                    None,
-                ))
+                let acted_on = match &extension {
+                    Request::ExtensionEnable(params) => Some(params.extension_id),
+                    Request::ExtensionDisable(params) => Some(params.extension_id),
+                    _ => None,
+                };
+                let answer = answer_extension_request(host, connection.principal, extension)?;
+                // Enabling and disabling act at once: a plugin's run is brought
+                // into line in the background, so a plugin slow to stop holds
+                // up no answer.
+                if let (Some(extension_id), Some(plugins)) = (acted_on, self.plugin_host()) {
+                    tokio::spawn(async move {
+                        if let Err(error) = plugins.reconcile(extension_id).await {
+                            tracing::warn!(%error, "a plugin's run could not be brought into line");
+                        }
+                    });
+                }
+                Ok((answer, None))
             }
 
             inspection @ (Request::ContextInspect(_)

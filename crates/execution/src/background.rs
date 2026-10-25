@@ -215,10 +215,26 @@ pub(crate) struct HeldProcesses {
     ended_order: Mutex<VecDeque<ProcessId>>,
 }
 
+/// Whose a supervised process is, for the record of its end: an agent's,
+/// under a capability context, or a runtime plugin's run's, on its plugin's
+/// stream.
+#[derive(Debug, Clone, Copy)]
+pub enum ProcessOwner {
+    /// An agent's, on a task, against a workspace.
+    Agent(CapabilityContext),
+    /// A plugin's run.
+    Plugin {
+        /// The run.
+        instance_id: oath_core::ids::PluginInstanceId,
+        /// Its plugin.
+        extension_id: oath_core::ids::ExtensionId,
+    },
+}
+
 /// What [`HeldProcesses::adopt`] needs to keep and record a process.
 pub(crate) struct Adoption {
     pub process_id: ProcessId,
-    pub context: CapabilityContext,
+    pub owner: ProcessOwner,
     pub program: String,
     pub child: tokio::process::Child,
     pub backend: Arc<dyn SandboxBackend>,
@@ -240,7 +256,7 @@ impl HeldProcesses {
     pub(crate) fn adopt(self: &Arc<Self>, adoption: Adoption) {
         let Adoption {
             process_id,
-            context,
+            owner,
             program,
             mut child,
             backend,
@@ -248,6 +264,10 @@ impl HeldProcesses {
             clock,
             artifacts,
         } = adoption;
+        // A held process is an agent's: a plugin's is channelled, never held.
+        let ProcessOwner::Agent(context) = owner else {
+            unreachable!("a plugin's process is channelled, never held for an agent")
+        };
         let stdout = Arc::new(Mutex::new(Stream::default()));
         let stderr = Arc::new(Mutex::new(Stream::default()));
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -272,7 +292,7 @@ impl HeldProcesses {
             &writer,
             &clock,
             &artifacts,
-            context,
+            owner,
             process_id,
             vec![
                 (Arc::clone(&held.stdout), ArtifactKind::ProcessStdout),
@@ -309,7 +329,7 @@ impl HeldProcesses {
                 stderr_artifact_id,
             };
             abandoned.disarm();
-            record_end(&writer, clock.as_ref(), &context, process_id, end);
+            record_end(&writer, clock.as_ref(), &owner, process_id, end);
             let _ = ended_tx.send(Some(Ending {
                 status,
                 exit_code,
@@ -542,7 +562,7 @@ impl ChannelControl {
 pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
     let Adoption {
         process_id,
-        context,
+        owner,
         program: _,
         mut child,
         backend,
@@ -571,14 +591,17 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         &writer,
         &clock,
         &artifacts,
-        context,
+        owner,
         process_id,
         vec![(Arc::clone(&stderr), ArtifactKind::ProcessStderr)],
     );
     tokio::spawn(async move {
         let abandoned = abandoned;
         let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr)));
+        // Biased: a process that has exited when a stop arrives is recorded
+        // as it ended, never as stopped.
         let (status, exit_code) = tokio::select! {
+            biased;
             waited = child.wait() => match waited {
                 Ok(exit) => match exit.code() {
                     Some(code) => (ProcessStatus::Exited, Some(code)),
@@ -600,7 +623,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             stderr_artifact_id,
         };
         abandoned.disarm();
-        record_end(&writer, clock.as_ref(), &context, process_id, end);
+        record_end(&writer, clock.as_ref(), &owner, process_id, end);
         let _ = ended_tx.send(Some(Ending {
             status,
             exit_code,
@@ -638,8 +661,20 @@ pub fn recover_processes(
             stdout_artifact_id: None,
             stderr_artifact_id: None,
         };
-        let event = NewEvent::builder(
-            StreamRef::task(process.task_id),
+        // An agent's process on its task's stream; a plugin's run's on the
+        // plugin's.
+        let stream = match (process.task_id, process.plugin_instance_id) {
+            (Some(task), _) => StreamRef::task(task),
+            (None, Some(instance)) => {
+                match oath_store::repository::plugin::get(&db.reader()?, instance)? {
+                    Some(run) => StreamRef::extension(run.extension_id),
+                    None => StreamRef::system(),
+                }
+            }
+            (None, None) => StreamRef::system(),
+        };
+        let mut event = NewEvent::builder(
+            stream,
             clock.now(),
             DomainEvent::ProcessEnded(ProcessEnded {
                 process_id: process.id,
@@ -648,10 +683,14 @@ pub fn recover_processes(
                 stdout_artifact_id: None,
                 stderr_artifact_id: None,
             }),
-        )
-        .task(process.task_id)
-        .agent(process.owner_agent_id)
-        .workspace(process.workspace_id);
+        );
+        if let (Some(task), Some(agent), Some(workspace)) = (
+            process.task_id,
+            process.owner_agent_id,
+            process.workspace_id,
+        ) {
+            event = event.task(task).agent(agent).workspace(workspace);
+        }
         let event = match cause.id()? {
             Some(cause) => event.caused_by(cause),
             None => event,
@@ -681,10 +720,35 @@ pub fn recover_processes(
 pub(crate) fn record_end(
     writer: &EventWriter,
     clock: &dyn Clock,
-    context: &CapabilityContext,
+    owner: &ProcessOwner,
     process_id: ProcessId,
     end: ProcessEnd,
 ) {
+    let context = match owner {
+        ProcessOwner::Agent(context) => context,
+        // A plugin's run's process ends on its plugin's stream, attributed
+        // to no session.
+        ProcessOwner::Plugin { extension_id, .. } => {
+            let event = NewEvent::builder(
+                StreamRef::extension(*extension_id),
+                clock.now(),
+                DomainEvent::ProcessEnded(ProcessEnded {
+                    process_id,
+                    status: end.status,
+                    exit_code: end.exit_code,
+                    stdout_artifact_id: end.stdout_artifact_id,
+                    stderr_artifact_id: end.stderr_artifact_id,
+                }),
+            )
+            .build();
+            if let Err(error) =
+                writer.commit(event, vec![StateMutation::EndProcess { process_id, end }])
+            {
+                tracing::warn!(%error, %process_id, "could not record process.ended");
+            }
+            return;
+        }
+    };
     let stream = match context.operation {
         Some(operation) => StreamRef::operation(operation.operation_id),
         None => StreamRef::task(context.task_id),
@@ -746,7 +810,7 @@ struct AbandonedEnd {
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     artifacts: Arc<dyn ArtifactStore>,
-    context: CapabilityContext,
+    owner: ProcessOwner,
     process_id: ProcessId,
     streams: Vec<(Arc<Mutex<Stream>>, ArtifactKind)>,
 }
@@ -756,7 +820,7 @@ impl Abandoned {
         writer: &Arc<EventWriter>,
         clock: &Arc<dyn Clock>,
         artifacts: &Arc<dyn ArtifactStore>,
-        context: CapabilityContext,
+        owner: ProcessOwner,
         process_id: ProcessId,
         streams: Vec<(Arc<Mutex<Stream>>, ArtifactKind)>,
     ) -> Self {
@@ -765,7 +829,7 @@ impl Abandoned {
                 writer: Arc::clone(writer),
                 clock: Arc::clone(clock),
                 artifacts: Arc::clone(artifacts),
-                context,
+                owner,
                 process_id,
                 streams,
             }),
@@ -799,7 +863,7 @@ impl Drop for Abandoned {
         record_end(
             &end.writer,
             end.clock.as_ref(),
-            &end.context,
+            &end.owner,
             end.process_id,
             ProcessEnd {
                 status: ProcessStatus::Cancelled,

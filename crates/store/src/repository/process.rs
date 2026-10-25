@@ -26,7 +26,7 @@ const ENTITY: &str = "process";
 const COLUMNS: &str = "id, owner_agent_id, task_id, workspace_id, sandbox_id, operation_id, \
      command, lifecycle_class, supervisor_backend, supervisor_identity_backend, \
      supervisor_identity_handle, status, started_at, ended_at, stdout_artifact_id, \
-     stderr_artifact_id, exit_code";
+     stderr_artifact_id, exit_code, plugin_instance_id";
 
 /// How a process ended, as `process.ended` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,16 +57,17 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
         ),
         None => (None, None),
     };
+    process.validate()?;
     let result = tx.execute(
         &format!(
             "INSERT INTO processes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
         ),
         params![
             process.id.to_string(),
-            process.owner_agent_id.to_string(),
-            process.task_id.to_string(),
-            process.workspace_id.to_string(),
+            process.owner_agent_id.map(|id| id.to_string()),
+            process.task_id.map(|id| id.to_string()),
+            process.workspace_id.map(|id| id.to_string()),
             process.sandbox_id.to_string(),
             process.operation_id.map(|id| id.to_string()),
             json_to_sql(TABLE, "command", &process.command)?,
@@ -83,6 +84,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
             process.stdout_artifact_id.map(|id| id.to_string()),
             process.stderr_artifact_id.map(|id| id.to_string()),
             process.exit_code,
+            process.plugin_instance_id.map(|id| id.to_string()),
         ],
     );
     result
@@ -229,17 +231,10 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Process> {
     };
     Ok(Process {
         id: id_from_sql::<ProcessId>(TABLE, "id", &column::<String>(row, 0)?)?,
-        owner_agent_id: id_from_sql::<AgentId>(
-            TABLE,
-            "owner_agent_id",
-            &column::<String>(row, 1)?,
-        )?,
-        task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 2)?)?,
-        workspace_id: id_from_sql::<WorkspaceId>(
-            TABLE,
-            "workspace_id",
-            &column::<String>(row, 3)?,
-        )?,
+        owner_agent_id: opt_id_from_sql::<AgentId>(TABLE, "owner_agent_id", opt_text(row, 1)?)?,
+        task_id: opt_id_from_sql::<TaskId>(TABLE, "task_id", opt_text(row, 2)?)?,
+        workspace_id: opt_id_from_sql::<WorkspaceId>(TABLE, "workspace_id", opt_text(row, 3)?)?,
+        plugin_instance_id: opt_id_from_sql(TABLE, "plugin_instance_id", opt_text(row, 17)?)?,
         sandbox_id: id_from_sql::<SandboxId>(TABLE, "sandbox_id", &column::<String>(row, 4)?)?,
         operation_id: opt_id_from_sql(TABLE, "operation_id", opt_text(row, 5)?)?,
         command: json_from_sql(TABLE, "command", &column::<String>(row, 6)?)?,

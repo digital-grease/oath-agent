@@ -2382,6 +2382,23 @@ impl InProcessSessionRuntime {
         &self.policy_warnings
     }
 
+    /// A host for runtime plugins, launching through this runtime's
+    /// supervisor from what is installed in its data directory, when it has
+    /// one. Only the daemon builds one and runs it: an embedded command does
+    /// not stay running, and a plugin's delivery catches up when a daemon next
+    /// runs.
+    #[must_use]
+    pub fn plugin_host(&self) -> Option<Arc<crate::plugins::PluginHost>> {
+        let data_dir = self.config.python_data_dir.clone()?;
+        Some(crate::plugins::PluginHost::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.supervisor),
+            data_dir,
+        ))
+    }
+
     /// The host's extensions, when it reads any: shared, so finding them
     /// again on a trust change reaches every catalogue built after.
     #[must_use]

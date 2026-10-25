@@ -293,7 +293,8 @@ fn enable_plugin(
 }
 
 /// The capability a plugin's trace is read.
-fn history_read() -> Capability {
+#[must_use]
+pub fn history_read() -> Capability {
     "history.read"
         .parse()
         .expect("history.read is a valid capability")

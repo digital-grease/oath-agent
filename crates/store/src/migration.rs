@@ -190,6 +190,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0026_runtime_plugins.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 27,
+        name: "plugin_processes",
+        sql: include_str!("migrations/0027_plugin_processes.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.
