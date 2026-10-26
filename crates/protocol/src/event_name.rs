@@ -469,6 +469,9 @@ pub const WITHHELD: &[&str] = &[
     // binding is the host's, and names where its material is kept.
     "skill.reference.loaded",
     "integration.catalog.updated",
+    // A remote agent's card, as an MCP server's catalog: a client reads it
+    // through `extension.list`.
+    "integration.card.recorded",
     "credential.binding.recorded",
     "credential.binding.revoked",
     // Routing records, withheld as `inference.route.selected` is: a deployment,

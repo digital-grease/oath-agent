@@ -26,6 +26,7 @@ use oath_core::extension::{
 use oath_core::ids::{CredentialBindingId, ExtensionId, WorkspaceId};
 use oath_core::inference::{CredentialBinding, CredentialSource, CredentialStatus, CredentialType};
 use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
+use oath_store::artifact::ArtifactStore as _;
 use oath_store::repository::{approval, credential, extension};
 use oath_store::{StateMutation, StoreError};
 
@@ -1047,4 +1048,251 @@ fn a_plugins_trace_grant_round_trips_and_covers_no_more_than_it_names() {
         }),
         "another plugin's trace"
     );
+}
+
+// ── Remote agents ─────────────────────────────────
+
+fn remote_config() -> oath_core::remote_agent::RemoteAgentConfig {
+    oath_core::remote_agent::RemoteAgentConfig {
+        card_url: "https://agent.example/.well-known/agent-card.json".into(),
+        credential: Some("reviewer".into()),
+        header: None,
+        description: None,
+    }
+}
+
+fn remote_card(h: &Harness, digest: u8) -> oath_core::remote_agent::RemoteAgentCard {
+    let artifact = h
+        .artifacts
+        .put(
+            b"{\"name\":\"Reviewer\"}",
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "application/json",
+            ),
+        )
+        .unwrap()
+        .id;
+    oath_core::remote_agent::RemoteAgentCard {
+        artifact_id: artifact,
+        digest: hash(digest),
+        name: "Reviewer".into(),
+        version: "2.1.0".into(),
+        description: "Reviews a change".into(),
+        endpoint: "https://agent.example/a2a".into(),
+        tenant: Some("acme".into()),
+        protocol_version: "1.0".into(),
+        streaming: true,
+        fetched_at: h.now(),
+    }
+}
+
+/// A person's remote agent, recorded with its configuration and no card.
+fn remote_agent(h: &Harness, name: &str) -> Extension {
+    let extension = found(
+        h,
+        ExtensionClass::ExternalIntegration,
+        name,
+        ExtensionSource::User,
+        None,
+    );
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::ExtensionInstalled(ExtensionInstalled {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            source: extension.source,
+            cause: InstallCause::Discovered,
+        }),
+        vec![
+            StateMutation::RecordExtension(Box::new(extension.clone())),
+            StateMutation::RecordRemoteAgent(Box::new(oath_core::remote_agent::RemoteAgent {
+                extension_id: extension.id,
+                name: name.into(),
+                config: remote_config(),
+                card: None,
+                card_version: 0,
+            })),
+        ],
+    )
+    .unwrap();
+    extension
+}
+
+fn record_card(
+    h: &Harness,
+    extension: &Extension,
+    card: oath_core::remote_agent::RemoteAgentCard,
+    version: u64,
+) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::IntegrationCardRecorded(oath_core::event::IntegrationCardRecorded {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            card: card.clone(),
+            card_version: version,
+        }),
+        vec![StateMutation::RecordRemoteAgent(Box::new(
+            oath_core::remote_agent::RemoteAgent {
+                extension_id: extension.id,
+                name: extension.identity.name.clone(),
+                config: remote_config(),
+                card: Some(card),
+                card_version: version,
+            },
+        ))],
+    )
+}
+
+// A remote agent is an integration whose protocol is A2A, read back whole with
+// its card, and never read as an MCP server, nor an MCP server as a remote
+// agent.
+#[test]
+fn a_remote_agent_and_its_card_read_back_whole_and_apart_from_mcp() {
+    let h = Harness::new();
+    let reviewer = remote_agent(&h, "reviewer");
+    let github = integration(&h, "github");
+    let card = remote_card(&h, 4);
+    record_card(&h, &reviewer, card.clone(), 1).unwrap();
+
+    let connection = h.db.reader().unwrap();
+    let stored = extension::get_remote_agent(&connection, reviewer.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.card, Some(card));
+    assert_eq!(stored.card_version, 1);
+    assert_eq!(stored.config, remote_config());
+    assert_eq!(
+        extension::get_integration(&connection, reviewer.id).unwrap(),
+        None
+    );
+    assert_eq!(
+        extension::find_integration(&connection, "reviewer").unwrap(),
+        None
+    );
+    assert_eq!(
+        extension::get_remote_agent(&connection, github.id).unwrap(),
+        None
+    );
+    assert_eq!(
+        extension::remote_agents(&connection)
+            .unwrap()
+            .iter()
+            .map(|a| a.extension_id)
+            .collect::<Vec<_>>(),
+        [reviewer.id]
+    );
+}
+
+// A remote agent has no tools; it is given a task.
+#[test]
+fn a_remote_agent_is_refused_a_catalog() {
+    let h = Harness::new();
+    let reviewer = remote_agent(&h, "reviewer");
+    let refused = list_catalog(
+        &h,
+        &reviewer,
+        1,
+        vec![tool(reviewer.id, "reviewer", "review")],
+    );
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+// An enabled remote agent keeps the digest a person enabled, whatever its
+// source, as the store itself checks.
+#[test]
+fn an_enabled_remote_agent_keeps_the_digest_a_person_enabled() {
+    let h = Harness::new();
+    let mut reviewer = remote_agent(&h, "reviewer");
+    reviewer.status = ExtensionStatus::Enabled;
+    let enable = |record: &Extension| {
+        commit(
+            &h,
+            StreamRef::extension(record.id),
+            DomainEvent::ExtensionEnabled(ExtensionEnabled {
+                extension_id: record.id,
+                identity: record.identity.clone(),
+                enabled_by: oath_core::principal::LOCAL_USER,
+            }),
+            vec![StateMutation::RecordExtension(Box::new(record.clone()))],
+        )
+    };
+    assert!(enable(&reviewer).is_err(), "enabled with no digest");
+    reviewer.enabled_digest = Some(hash(4));
+    enable(&reviewer).unwrap();
+}
+
+// A configuration that turns an MCP server into a remote agent leaves none of
+// its tools offered, and the reverse leaves no card.
+#[test]
+fn a_change_of_protocol_leaves_nothing_of_the_other() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    list_catalog(&h, &github, 1, vec![tool(github.id, "github", "get_issue")]).unwrap();
+    commit(
+        &h,
+        StreamRef::extension(github.id),
+        DomainEvent::ExtensionInstalled(ExtensionInstalled {
+            extension_id: github.id,
+            identity: github.identity.clone(),
+            source: github.source,
+            cause: InstallCause::Discovered,
+        }),
+        vec![StateMutation::RecordRemoteAgent(Box::new(
+            oath_core::remote_agent::RemoteAgent {
+                extension_id: github.id,
+                name: "github".into(),
+                config: remote_config(),
+                card: None,
+                card_version: 0,
+            },
+        ))],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    assert!(
+        extension::tools(&connection, github.id, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        extension::get_remote_agent(&connection, github.id)
+            .unwrap()
+            .is_some()
+    );
+    drop(connection);
+
+    let card = remote_card(&h, 5);
+    record_card(&h, &github, card, 1).unwrap();
+    commit(
+        &h,
+        StreamRef::extension(github.id),
+        DomainEvent::ExtensionInstalled(ExtensionInstalled {
+            extension_id: github.id,
+            identity: github.identity.clone(),
+            source: github.source,
+            cause: InstallCause::Discovered,
+        }),
+        vec![StateMutation::RecordIntegration(Box::new(Integration {
+            extension_id: github.id,
+            name: "github".into(),
+            config: config(),
+            catalog_version: 0,
+            protocol_version: None,
+            server_description: None,
+        }))],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        extension::get_remote_agent(&connection, github.id).unwrap(),
+        None
+    );
+    let mcp = extension::get_integration(&connection, github.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mcp.catalog_version, 0, "the card count is not a catalog's");
 }

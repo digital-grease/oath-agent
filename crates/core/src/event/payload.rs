@@ -647,6 +647,23 @@ pub struct IntegrationCatalogUpdated {
     pub removed: u32,
 }
 
+/// A remote agent's card was read and differs from the one recorded before
+/// it, or is the first. On the integration's stream. A remote agent enabled at
+/// another card's digest is disabled in the same commit, by
+/// `extension.disabled` with the cause `DIGEST_CHANGED`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationCardRecorded {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Its full identity: its configuration's, under which the card was read.
+    pub identity: crate::extension::ExtensionIdentity,
+    /// What the card declared, and where it is stored.
+    pub card: crate::remote_agent::RemoteAgentCard,
+    /// How many different cards have now been recorded for it.
+    pub card_version: u64,
+}
+
 /// A credential binding declared in configuration was stored or changed. On the
 /// system stream; names where the material is read from, never the material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2401,6 +2418,9 @@ pub enum DomainEvent {
     /// See [`IntegrationCatalogUpdated`].
     #[serde(rename = "integration.catalog.updated")]
     IntegrationCatalogUpdated(IntegrationCatalogUpdated),
+    /// See [`IntegrationCardRecorded`].
+    #[serde(rename = "integration.card.recorded")]
+    IntegrationCardRecorded(IntegrationCardRecorded),
     /// See [`CredentialBindingRecorded`].
     #[serde(rename = "credential.binding.recorded")]
     CredentialBindingRecorded(CredentialBindingRecorded),
@@ -2586,6 +2606,7 @@ impl DomainEvent {
             Self::SkillActivated(_) => "skill.activated",
             Self::SkillReferenceLoaded(_) => "skill.reference.loaded",
             Self::IntegrationCatalogUpdated(_) => "integration.catalog.updated",
+            Self::IntegrationCardRecorded(_) => "integration.card.recorded",
             Self::CredentialBindingRecorded(_) => "credential.binding.recorded",
             Self::CredentialBindingRevoked(_) => "credential.binding.revoked",
             Self::InferenceModelRecorded(_) => "inference.model.recorded",
@@ -2642,6 +2663,7 @@ impl DomainEvent {
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
+            Self::IntegrationCardRecorded(e) => return vec![e.card.artifact_id],
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryCreated(e) => return vec![e.body_artifact_id],
             Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
@@ -3274,6 +3296,23 @@ mod tests {
                 added: 3,
                 removed: 1,
             }),
+            DomainEvent::IntegrationCardRecorded(IntegrationCardRecorded {
+                extension_id: crate::ids::ExtensionId::generate(),
+                identity: identity(),
+                card: crate::remote_agent::RemoteAgentCard {
+                    artifact_id: ArtifactId::generate(),
+                    digest: identity().digest,
+                    name: "Reviewer".into(),
+                    version: "2.1".into(),
+                    description: "Reviews a change".into(),
+                    endpoint: "https://agent.example/a2a".into(),
+                    tenant: None,
+                    protocol_version: "1.0".into(),
+                    streaming: true,
+                    fetched_at: Timestamp::from_unix_nanos(0).expect("in range"),
+                },
+                card_version: 1,
+            }),
             DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
                 binding: crate::inference::CredentialBinding {
                     id: crate::ids::CredentialBindingId::generate(),
@@ -3598,11 +3637,12 @@ mod tests {
                 DomainEvent::ExtensionPluginHealthChanged(_) => 112,
                 DomainEvent::ExtensionPluginStopped(_) => 113,
                 DomainEvent::ApprovalPresented(_) => 114,
+                DomainEvent::IntegrationCardRecorded(_) => 115,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 115);
+        assert_eq!(listed.len(), 116);
     }
 
     #[test]
@@ -3654,8 +3694,9 @@ mod tests {
         // extension rows and two credential-binding rows, seven routing rows,
         // two pin rows and a verification's withdrawal, four operation rows,
         // two grant-sweep rows, two recovery rows, and an answer's hold and
-        // release three plugin rows and an approval's presentation.
-        assert_eq!(all_variants().len(), 115);
+        // release three plugin rows, an approval's presentation and a remote
+        // agent's card.
+        assert_eq!(all_variants().len(), 116);
     }
 
     #[test]
@@ -3740,6 +3781,7 @@ mod tests {
                 "inference.route.lease.ended",
                 "inference.route.lease.started",
                 "inference.route.selected",
+                "integration.card.recorded",
                 "integration.catalog.updated",
                 "kernel.ended",
                 "kernel.restored",

@@ -33,7 +33,8 @@
 //! they judge, and [`mod@failpoint`], the named points the fault injection matrix
 //! kills the host at, compiled in only under the `fault-injection` feature. Added
 //! [`plugin`]: the interfaces a runtime plugin implements, its runs, and what a
-//! telemetry exporter may.
+//! telemetry exporter may; and [`remote_agent`]: an agent another host runs, its
+//! card, and the states a task it was given reports.
 
 #![forbid(unsafe_code)]
 
@@ -56,6 +57,7 @@ pub mod operation;
 pub mod plugin;
 pub mod principal;
 pub mod process;
+pub mod remote_agent;
 pub mod sandbox;
 pub mod secret;
 pub mod sensitivity;

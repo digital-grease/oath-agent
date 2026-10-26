@@ -50,8 +50,8 @@ pub use payload::{
     ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, ExtensionPluginHealthChanged,
     ExtensionPluginStarted, ExtensionPluginStopped, InferenceCapabilityRecorded,
     InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
-    InferenceModelRecorded, InstallCause, IntegrationCatalogUpdated, RouteLeaseEnded,
-    RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, SkillActivated,
+    InferenceModelRecorded, InstallCause, IntegrationCardRecorded, IntegrationCatalogUpdated,
+    RouteLeaseEnded, RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, SkillActivated,
     SkillReferenceLoaded,
 };
 pub use payload::{

@@ -255,6 +255,10 @@ pub enum StateMutation {
     /// Record an integration's configuration as read. Commits with its
     /// extension's `extension.installed`.
     RecordIntegration(Box<oath_core::extension::Integration>),
+    /// Record a remote agent: its configuration as read and its card. Commits
+    /// with its extension's `extension.installed`, or with
+    /// `integration.card.recorded`.
+    RecordRemoteAgent(Box<oath_core::remote_agent::RemoteAgent>),
     /// Replace an integration's catalog with what its server listed. Commits
     /// with `integration.catalog.updated`.
     ReplaceIntegrationCatalog {
@@ -1398,6 +1402,7 @@ fn apply_mutation(
         StateMutation::MarkAgentMessageRead(id) => agent_message::mark_read(tx, *id, now)?,
         StateMutation::RecordExtension(e) => extension::record(tx, e)?,
         StateMutation::RecordIntegration(i) => extension::record_integration(tx, i)?,
+        StateMutation::RecordRemoteAgent(a) => extension::record_remote_agent(tx, a)?,
         StateMutation::ReplaceIntegrationCatalog {
             extension_id,
             catalog_version,

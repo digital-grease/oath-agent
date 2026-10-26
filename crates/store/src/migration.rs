@@ -202,6 +202,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0028_approval_resolved_via.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 29,
+        name: "remote_agents",
+        sql: include_str!("migrations/0029_remote_agents.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.

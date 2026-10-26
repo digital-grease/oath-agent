@@ -6,6 +6,11 @@
 //! aggregate: an integration's catalog is replaced whole, and a selection is
 //! only ever read beside the tool it names.
 //!
+//! An integration speaks MCP or A2A. The two share the table and are read as
+//! different records: [`get_integration`] and [`find_integration`] return MCP
+//! servers only, and [`get_remote_agent`] and [`remote_agents`] remote agents
+//! only, so nothing that offers a tool can be handed an agent, or the reverse.
+//!
 //! None of these rows grants anything. An extension's status says whether a
 //! person let it take part; what it may do is the broker's.
 
@@ -16,7 +21,8 @@ use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus, Integration,
     IntegrationSelection, IntegrationTool, SkillActivation,
 };
-use oath_core::ids::{AgentId, ExtensionId, SessionId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, ArtifactId, ExtensionId, SessionId, TaskId, WorkspaceId};
+use oath_core::remote_agent::{RemoteAgent, RemoteAgentCard};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -35,6 +41,10 @@ const EXTENSION_COLUMNS: &str = "id, class, publisher, name, version, digest, so
                                  created_at, updated_at, session_id";
 const INTEGRATION_COLUMNS: &str =
     "extension_id, name, config, catalog_version, protocol_version, server_description";
+const REMOTE_AGENT_COLUMNS: &str = "extension_id, name, config, catalog_version, \
+                                    protocol_version, card_artifact_id, card_digest, card_name, \
+                                    card_agent_version, card_description, card_endpoint, \
+                                    card_tenant, card_streaming, card_fetched_at";
 const TOOL_COLUMNS: &str = "extension_id, remote_name, local_name, description, input_schema, \
                             annotations, classification, catalog_version, available";
 const SELECTION_COLUMNS: &str =
@@ -127,31 +137,21 @@ pub(crate) fn record_integration(
     integration: &Integration,
 ) -> StoreResult<()> {
     let id = integration.extension_id.to_string();
-    let class: Option<String> = tx
-        .query_row("SELECT class FROM extensions WHERE id = ?1", [&id], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    match class {
-        None => {
-            return Err(StoreError::MissingReference {
-                entity: "integration",
-                id,
-            });
-        }
-        Some(class) if class != enum_to_sql(&ExtensionClass::ExternalIntegration)? => {
-            return Err(oath_core::error::DomainError::Malformed {
-                field: "integration.extension_id",
-                reason: "names an extension that is not an integration",
-            }
-            .into());
-        }
-        Some(_) => {}
-    }
+    an_integration(tx, &id)?;
+    // A configuration that changed protocol leaves nothing of the other
+    // behind: a remote agent's card, or an MCP server's tools.
+    tx.execute(
+        "UPDATE integrations SET protocol = 'MCP', catalog_version = 0, protocol_version = NULL,
+            card_artifact_id = NULL, card_digest = NULL, card_name = NULL,
+            card_agent_version = NULL, card_description = NULL, card_endpoint = NULL,
+            card_tenant = NULL, card_streaming = NULL, card_fetched_at = NULL
+         WHERE extension_id = ?1 AND protocol <> 'MCP'",
+        [&id],
+    )?;
     tx.execute(
         &format!(
-            "INSERT INTO integrations ({INTEGRATION_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO integrations ({INTEGRATION_COLUMNS}, protocol)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'MCP')
              ON CONFLICT(extension_id) DO UPDATE SET
                 name = excluded.name, config = excluded.config"
         ),
@@ -166,6 +166,85 @@ pub(crate) fn record_integration(
     )
     .map(|_| ())
     .map_err(|e| classify_insert_error("integration", id, e))
+}
+
+/// Record a remote agent: its configuration as read, and the card it was
+/// last read with, if any. Commits with its extension's
+/// `extension.installed`, or with `integration.card.recorded`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::MissingReference`] for an unknown extension or
+/// card artifact, and [`StoreError::Domain`] when the extension is not an
+/// integration.
+pub(crate) fn record_remote_agent(tx: &Transaction<'_>, agent: &RemoteAgent) -> StoreResult<()> {
+    let id = agent.extension_id.to_string();
+    an_integration(tx, &id)?;
+    // An MCP server's tools are its own: one whose configuration now names
+    // a remote agent offers none of them.
+    tx.execute(
+        "UPDATE integration_tools SET available = 0 WHERE extension_id = ?1",
+        [&id],
+    )?;
+    let card = agent.card.as_ref();
+    tx.execute(
+        &format!(
+            "INSERT INTO integrations ({REMOTE_AGENT_COLUMNS}, protocol, server_description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'A2A', NULL)
+             ON CONFLICT(extension_id) DO UPDATE SET
+                name = excluded.name, protocol = 'A2A', config = excluded.config,
+                catalog_version = excluded.catalog_version,
+                protocol_version = excluded.protocol_version, server_description = NULL,
+                card_artifact_id = excluded.card_artifact_id,
+                card_digest = excluded.card_digest, card_name = excluded.card_name,
+                card_agent_version = excluded.card_agent_version,
+                card_description = excluded.card_description,
+                card_endpoint = excluded.card_endpoint, card_tenant = excluded.card_tenant,
+                card_streaming = excluded.card_streaming,
+                card_fetched_at = excluded.card_fetched_at"
+        ),
+        params![
+            &id,
+            agent.name,
+            json_to_sql(INTEGRATIONS, "config", &agent.config)?,
+            u64_to_sql(INTEGRATIONS, "catalog_version", agent.card_version)?,
+            card.map(|c| c.protocol_version.clone()),
+            card.map(|c| c.artifact_id.to_string()),
+            card.map(|c| c.digest.to_string()),
+            card.map(|c| c.name.clone()),
+            card.map(|c| c.version.clone()),
+            card.map(|c| c.description.clone()),
+            card.map(|c| c.endpoint.clone()),
+            card.and_then(|c| c.tenant.clone()),
+            card.map(|c| c.streaming),
+            card.map(|c| c.fetched_at.to_rfc3339()),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error("remote agent", id, e))
+}
+
+/// Refuse an integration row for anything but an integration's extension.
+fn an_integration(tx: &Transaction<'_>, id: &str) -> StoreResult<()> {
+    let class: Option<String> = tx
+        .query_row("SELECT class FROM extensions WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match class {
+        None => Err(StoreError::MissingReference {
+            entity: "integration",
+            id: id.to_owned(),
+        }),
+        Some(class) if class != enum_to_sql(&ExtensionClass::ExternalIntegration)? => {
+            Err(oath_core::error::DomainError::Malformed {
+                field: "integration.extension_id",
+                reason: "names an extension that is not an integration",
+            }
+            .into())
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Replace an integration's catalog with what its server listed. Commits
@@ -418,7 +497,7 @@ pub fn list(connection: &Connection) -> StoreResult<Vec<Extension>> {
     Ok(out)
 }
 
-/// One integration.
+/// One MCP integration; `None` for a remote agent, as for no integration.
 ///
 /// # Errors
 ///
@@ -429,7 +508,10 @@ pub fn get_integration(
 ) -> StoreResult<Option<Integration>> {
     connection
         .query_row(
-            &format!("SELECT {INTEGRATION_COLUMNS} FROM integrations WHERE extension_id = ?1"),
+            &format!(
+                "SELECT {INTEGRATION_COLUMNS} FROM integrations
+                 WHERE extension_id = ?1 AND protocol = 'MCP'"
+            ),
             [extension_id.to_string()],
             |row| Ok(integration_from_row(row)),
         )
@@ -452,7 +534,7 @@ pub fn find_integration(connection: &Connection, name: &str) -> StoreResult<Opti
         .query_row(
             &format!(
                 "SELECT {INTEGRATION_COLUMNS} FROM integrations
-                 WHERE name = ?1
+                 WHERE name = ?1 AND protocol = 'MCP'
                    AND (SELECT source FROM extensions WHERE id = extension_id) <> 'EDITOR'
                  ORDER BY (SELECT updated_at FROM extensions WHERE id = extension_id) DESC,
                           extension_id DESC
@@ -463,6 +545,46 @@ pub fn find_integration(connection: &Connection, name: &str) -> StoreResult<Opti
         )
         .optional()?
         .transpose()
+}
+
+/// One remote agent; `None` for an MCP integration, as for no integration.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_remote_agent(
+    connection: &Connection,
+    extension_id: ExtensionId,
+) -> StoreResult<Option<RemoteAgent>> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {REMOTE_AGENT_COLUMNS} FROM integrations
+                 WHERE extension_id = ?1 AND protocol = 'A2A'"
+            ),
+            [extension_id.to_string()],
+            |row| Ok(remote_agent_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// Every remote agent recorded, by name.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn remote_agents(connection: &Connection) -> StoreResult<Vec<RemoteAgent>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {REMOTE_AGENT_COLUMNS} FROM integrations WHERE protocol = 'A2A'
+         ORDER BY name, extension_id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(remote_agent_from_row(row)?);
+    }
+    Ok(out)
 }
 
 /// An integration's tools, by remote name; with `available_only`, only those
@@ -619,6 +741,43 @@ fn integration_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Integration> {
         catalog_version: u64_from_sql(INTEGRATIONS, "catalog_version", column::<i64>(row, 3)?)?,
         protocol_version: opt_text(row, 4)?,
         server_description: opt_text(row, 5)?,
+    })
+}
+
+fn remote_agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RemoteAgent> {
+    let card = match opt_text(row, 6)? {
+        None => None,
+        Some(digest) => Some(RemoteAgentCard {
+            artifact_id: id_from_sql::<ArtifactId>(
+                INTEGRATIONS,
+                "card_artifact_id",
+                &column::<String>(row, 5)?,
+            )?,
+            digest: digest_from_sql(INTEGRATIONS, "card_digest", &digest)?,
+            name: column(row, 7)?,
+            version: column(row, 8)?,
+            description: column(row, 9)?,
+            endpoint: column(row, 10)?,
+            tenant: opt_text(row, 11)?,
+            protocol_version: column(row, 4)?,
+            streaming: column::<bool>(row, 12)?,
+            fetched_at: timestamp_from_sql(
+                INTEGRATIONS,
+                "card_fetched_at",
+                &column::<String>(row, 13)?,
+            )?,
+        }),
+    };
+    Ok(RemoteAgent {
+        extension_id: id_from_sql::<ExtensionId>(
+            INTEGRATIONS,
+            "extension_id",
+            &column::<String>(row, 0)?,
+        )?,
+        name: column(row, 1)?,
+        config: json_from_sql(INTEGRATIONS, "config", &column::<String>(row, 2)?)?,
+        card_version: u64_from_sql(INTEGRATIONS, "catalog_version", column::<i64>(row, 3)?)?,
+        card,
     })
 }
 
