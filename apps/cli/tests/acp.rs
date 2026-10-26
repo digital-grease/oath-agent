@@ -1,0 +1,903 @@
+//! An editor running a session through ACP
+//! (third acceptance criterion).
+//!
+//! The adapter is driven as an editor drives it, one JSON-RPC message a line,
+//! against a real daemon on a real socket: it prompts, sees the answer stream,
+//! sees a question and answers it as the person, sees a patch as a diff, and
+//! closing it leaves the session running. The last test runs the installed
+//! binary as an editor launches it, with no daemon serving.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use oath_daemon::{Daemon, DaemonConfig, Shutdown};
+use oath_protocol::client::{Client, EventStream};
+use oath_protocol::command::{
+    ApprovalResolveParams, Request, Response, SessionAttachParams, WorkspaceTrustParams,
+};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::transport::Endpoint;
+use oath_runtime::{ModelSource, RuntimeConfig, tool_capabilities};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A daemon serving a socket, its sessions' folders' policy files read.
+struct Host {
+    dir: tempfile::TempDir,
+    endpoint: Endpoint,
+    shutdown: Shutdown,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Host {
+    async fn start(script: &str) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), script).await
+    }
+
+    /// Stop this host and start another over its data and socket, as a
+    /// restart does.
+    async fn restart(self, script: &str) -> Self {
+        self.shutdown.trigger();
+        let _ = tokio::time::timeout(WAIT, self.server).await;
+        Self::start_in(self.dir, script).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir, script: &str) -> Self {
+        let data = dir.path().join("data");
+        let own = dir.path().join("host");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let endpoint = Endpoint::unix(dir.path().join("s"));
+        let mut runtime = RuntimeConfig::new(
+            &own,
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .granting(
+            tool_capabilities()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .with_state_dir(&data);
+        runtime.policy_directories = oath_runtime::policy_files::PolicyDirectories {
+            system: None,
+            user: None,
+            project: true,
+        };
+        runtime.extension_directories = oath_runtime::extensions::ExtensionDirectories {
+            system: None,
+            user: None,
+            project: true,
+        };
+        let config = DaemonConfig::new(endpoint.clone(), data, runtime);
+        let daemon = Daemon::open(&config).unwrap();
+        let shutdown = Shutdown::new();
+        let listener = oath_protocol::transport::listen(&endpoint).unwrap();
+        let stopping = shutdown.clone();
+        let server = tokio::spawn(async move {
+            daemon.serve_on(listener, stopping).await.unwrap();
+        });
+        Self {
+            dir,
+            endpoint,
+            shutdown,
+            server,
+        }
+    }
+
+    /// A folder of its own, holding `notes.txt`; its project's policy makes
+    /// every write ask first when `asking`, and the person trusts it.
+    async fn folder(&self, name: &str, asking: bool) -> PathBuf {
+        let folder = self.dir.path().join(name);
+        std::fs::create_dir_all(folder.join(".oath/policies")).unwrap();
+        std::fs::write(folder.join("notes.txt"), "hello\n").unwrap();
+        if asking {
+            std::fs::write(
+                folder.join(".oath/policies/ask.toml"),
+                "schema_version = 1\n[[rule]]\neffect = \"require_approval\"\n\
+                 capability = \"filesystem.write\"\n",
+            )
+            .unwrap();
+            let (person, _) = self.person().await;
+            person
+                .call(Request::WorkspaceTrust(WorkspaceTrustParams {
+                    path: folder.to_str().unwrap().to_owned(),
+                }))
+                .await
+                .unwrap();
+        }
+        folder
+    }
+
+    /// The person, through a client of their own.
+    async fn person(&self) -> (Client, EventStream) {
+        Client::connect(&self.endpoint, "oath", Vec::new())
+            .await
+            .unwrap()
+    }
+
+    async fn stop(self) {
+        self.shutdown.trigger();
+        let _ = tokio::time::timeout(WAIT, self.server).await;
+    }
+}
+
+/// Connects to the test's daemon, starting none.
+#[derive(Debug)]
+struct Direct(Endpoint);
+
+#[async_trait::async_trait]
+impl oath_acp::Connector for Direct {
+    async fn connect(
+        &self,
+        client_name: &str,
+        _near: Option<&Path>,
+    ) -> Result<(Client, EventStream), String> {
+        Client::connect(&self.0, client_name, Vec::new())
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// An editor: writes the adapter's input, reads its output.
+struct Editor {
+    input: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    output: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    held: VecDeque<Value>,
+    next_id: i64,
+    served: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Editor {
+    fn start(endpoint: &Endpoint) -> Self {
+        let (editor, agent) = tokio::io::duplex(4 << 20);
+        let (agent_in, agent_out) = tokio::io::split(agent);
+        let served = tokio::spawn(oath_acp::serve(
+            agent_in,
+            agent_out,
+            Arc::new(Direct(endpoint.clone())),
+        ));
+        let (from_agent, input) = tokio::io::split(editor);
+        let (tx, output) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(from_agent).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let value: Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+                    panic!("the adapter wrote a line that is not JSON: {line}")
+                });
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            input,
+            output,
+            held: VecDeque::new(),
+            next_id: 100,
+            served,
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        self.input.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// Send a request; its id.
+    async fn ask(&mut self, method: &str, params: Value) -> i64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await;
+        id
+    }
+
+    /// The next message the adapter wrote.
+    async fn next(&mut self) -> Value {
+        if let Some(held) = self.held.pop_front() {
+            return held;
+        }
+        tokio::time::timeout(WAIT, self.output.recv())
+            .await
+            .expect("the adapter wrote within the deadline")
+            .expect("the adapter's output stayed open")
+    }
+
+    /// The answer to request `id`, everything before it kept in `seen`.
+    async fn answer(&mut self, id: i64, seen: &mut Vec<Value>) -> Result<Value, Value> {
+        loop {
+            let message = self.next().await;
+            if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
+                return match message.get("error") {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(message["result"].clone()),
+                };
+            }
+            seen.push(message);
+        }
+    }
+
+    /// Send a request and wait for its answer, keeping what came before.
+    async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        seen: &mut Vec<Value>,
+    ) -> Result<Value, Value> {
+        let id = self.ask(method, params).await;
+        self.answer(id, seen).await
+    }
+
+    /// The next message satisfying `wanted`, others kept for later.
+    async fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let mut skipped = Vec::new();
+        let found = loop {
+            let message = self.next().await;
+            if wanted(&message) {
+                break message;
+            }
+            skipped.push(message);
+        };
+        for message in skipped.into_iter().rev() {
+            self.held.push_front(message);
+        }
+        found
+    }
+
+    async fn initialize(&mut self) -> Value {
+        self.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "fs": { "readTextFile": true }, "terminal": true },
+                "clientInfo": { "name": "test-editor", "title": "Test Editor", "version": "1" },
+            }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("initialized")
+    }
+
+    async fn open(&mut self, folder: &Path) -> String {
+        let created = self
+            .call(
+                "session/new",
+                json!({ "cwd": folder, "mcpServers": [] }),
+                &mut Vec::new(),
+            )
+            .await
+            .expect("a session");
+        created["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    /// The editor closes: its input ends.
+    async fn close(mut self) {
+        self.input.shutdown().await.unwrap();
+        tokio::time::timeout(WAIT, self.served)
+            .await
+            .expect("the adapter ended with its input")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn updates<'a>(seen: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    seen.iter().filter(move |message| {
+        message["method"] == "session/update"
+            && message["params"]["update"]["sessionUpdate"] == kind
+    })
+}
+
+fn said(seen: &[Value], kind: &str) -> String {
+    updates(seen, kind)
+        .map(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn answers(texts: &[&str]) -> String {
+    json!({ "turns": texts.iter().map(|text| json!({
+        "kind": "RESPOND", "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": text }],
+    })).collect::<Vec<_>>() })
+    .to_string()
+}
+
+/// Patches `notes.txt` to say goodbye, then answers.
+fn patches_notes() -> String {
+    json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+                      "arguments": json!({
+                          "path": "notes.txt",
+                          "operations": [{ "op": "REPLACE_RANGE", "first_line": 1,
+                                           "last_line": 1, "content": "goodbye\n" }]
+                      }).to_string() }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "changed it" }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "and then" }] }
+    ]})
+    .to_string()
+}
+
+// Third criterion: the editor prompts and sees the answer as it streams, once,
+// and the prompt ends with the turn its message started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_prompts_and_sees_its_answer_stream() {
+    let host = Host::start(&answers(&["first answer"])).await;
+    let folder = host.folder("project", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+
+    let initialized = editor.initialize().await;
+    assert_eq!(initialized["protocolVersion"], 1);
+    let capabilities = &initialized["agentCapabilities"];
+    assert_eq!(capabilities["loadSession"], true);
+    assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], true);
+    assert_eq!(capabilities["promptCapabilities"]["image"], false);
+    assert_eq!(capabilities["mcpCapabilities"]["sse"], false);
+
+    let session = editor.open(&folder).await;
+    let mut seen = Vec::new();
+    let ended = editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut seen,
+        )
+        .await
+        .expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(said(&seen, "agent_message_chunk"), "first answer");
+    assert_eq!(
+        updates(&seen, "user_message_chunk").count(),
+        0,
+        "the editor's own prompt is not echoed back to it"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// A question is put to the editor against the tool call it stalls, answered
+// once as the person through it, recorded as the adapter's answer; the patch
+// then shows as a diff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
+    let host = Host::start(&patches_notes()).await;
+    let folder = host.folder("asking", true).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "say goodbye" }] }),
+        )
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    let options: Vec<&str> = asked["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["optionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, ["allow-once", "allow-task", "deny"]);
+    let tool_call = asked["params"]["toolCall"]["toolCallId"].clone();
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+        .await;
+
+    let mut seen = Vec::new();
+    let ended = editor
+        .answer(prompt, &mut seen)
+        .await
+        .expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    let held: Vec<Value> = editor.held.drain(..).collect();
+    seen.extend(held);
+    let call = updates(&seen, "tool_call")
+        .find(|u| u["params"]["update"]["toolCallId"] == tool_call)
+        .expect("the tool call was shown");
+    assert_eq!(call["params"]["update"]["kind"], "edit");
+    assert_eq!(call["params"]["update"]["title"], "Edit notes.txt");
+    let completed = updates(&seen, "tool_call_update")
+        .find(|u| u["params"]["update"]["status"] == "completed")
+        .expect("the tool call completed");
+    let diff = completed["params"]["update"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "diff")
+        .expect("the patch shows as a diff");
+    assert_eq!(diff["path"], folder.join("notes.txt").to_str().unwrap());
+    assert_eq!(diff["oldText"], "hello\n");
+    assert_eq!(diff["newText"], "goodbye\n");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "goodbye\n"
+    );
+
+    // Answered once, through the adapter, which the record names.
+    let (person, mut events) = host.person().await;
+    person
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id: session.parse().unwrap(),
+            cursor: Some(EventCursor::BEGINNING),
+        }))
+        .await
+        .unwrap();
+    let granted = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = events.next().await.unwrap();
+            if frame.event.as_str() == "approval.granted" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(granted.data["resolution"], "ALLOWED_ONCE");
+    assert_eq!(granted.data["resolved_via"], "oath acp (Test Editor)");
+    editor.close().await;
+    host.stop().await;
+}
+
+// Third criterion: the editor closing while a question waits leaves the
+// question waiting and the session running; the person answers it elsewhere and
+// the turn goes on to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_editor_leaves_its_session_running() {
+    let host = Host::start(&patches_notes()).await;
+    let folder = host.folder("left", true).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "say goodbye" }] }),
+        )
+        .await;
+    editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    editor.close().await;
+
+    let (person, mut events) = host.person().await;
+    let Response::SessionAttach(attached) = person
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id: session.parse().unwrap(),
+            cursor: None,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("not attached")
+    };
+    let [waiting] = attached.snapshot.pending_approvals.as_slice() else {
+        panic!(
+            "the question still waits: {:?}",
+            attached.snapshot.pending_approvals
+        )
+    };
+    assert!(
+        waiting.operation_id.is_some(),
+        "and names the call it stalls"
+    );
+    person
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id: waiting.approval_id,
+            answer: oath_protocol::dto::ApprovalAnswer::AllowedOnce,
+        }))
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = events.next().await.unwrap();
+            if frame.event.as_str() == "turn.completed" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("the turn went on to its end with no editor attached");
+    assert_eq!(completed.data["outcome"], "TURN_COMPLETE");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "goodbye\n"
+    );
+    host.stop().await;
+}
+
+// A cancelled prompt ends cancelled, its waiting turn ended by the host and its
+// question withdrawn from the editor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_prompt_ends_cancelled_and_its_question_is_withdrawn() {
+    let host = Host::start(&patches_notes()).await;
+    let folder = host.folder("cancelled", true).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "say goodbye" }] }),
+        )
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    editor
+        .send(json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                      "params": { "sessionId": session } }))
+        .await;
+    let mut seen = Vec::new();
+    let ended = editor
+        .answer(prompt, &mut seen)
+        .await
+        .expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "cancelled");
+    let withdrawn = seen
+        .iter()
+        .find(|m| m["method"] == "$/cancel_request")
+        .expect("the question is taken back from the editor");
+    assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "hello\n",
+        "nothing was written"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// Another editor lists the folder's sessions and loads one, its history
+// replayed before the load answers; one not working in the folder named is
+// refused, and a resume replays nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_is_listed_and_loaded_with_its_history_in_another_editor() {
+    let host = Host::start(&answers(&["first answer", "second answer"])).await;
+    let folder = host.folder("history", false).await;
+    let elsewhere = host.folder("elsewhere", false).await;
+    let mut first = Editor::start(&host.endpoint);
+    first.initialize().await;
+    let session = first.open(&folder).await;
+    first
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    first.close().await;
+
+    let mut second = Editor::start(&host.endpoint);
+    second.initialize().await;
+    let listed = second
+        .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(listed["sessions"][0]["sessionId"], session.as_str());
+    assert!(listed.get("nextCursor").is_none());
+
+    let refused = second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": elsewhere, "mcpServers": [] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], -32602);
+
+    let mut replayed = Vec::new();
+    second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+            &mut replayed,
+        )
+        .await
+        .expect("loaded");
+    assert_eq!(said(&replayed, "user_message_chunk"), "hello");
+    assert_eq!(said(&replayed, "agent_message_chunk"), "first answer");
+
+    // Loaded, it takes the next prompt, and its answer streams once.
+    let mut seen = Vec::new();
+    let ended = second
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "again" }] }),
+            &mut seen,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(said(&seen, "agent_message_chunk"), "second answer");
+
+    // Loaded again in the same editor, all of it is shown again.
+    let mut again = Vec::new();
+    second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+            &mut again,
+        )
+        .await
+        .expect("loaded again");
+    assert_eq!(said(&again, "user_message_chunk"), "helloagain");
+    assert_eq!(
+        said(&again, "agent_message_chunk"),
+        "first answersecond answer"
+    );
+    second.close().await;
+
+    let mut third = Editor::start(&host.endpoint);
+    third.initialize().await;
+    let mut resumed = Vec::new();
+    third
+        .call(
+            "session/resume",
+            json!({ "sessionId": session, "cwd": folder }),
+            &mut resumed,
+        )
+        .await
+        .expect("resumed");
+    assert!(
+        resumed.iter().all(|m| m["method"] != "session/update"),
+        "a resume replays nothing: {resumed:?}"
+    );
+    third.close().await;
+    host.stop().await;
+}
+
+/// The data directory's daemon, found by its command line, stopped when the
+/// test ends however it ends.
+struct Started(PathBuf);
+
+impl Started {
+    fn pids(&self) -> Vec<u32> {
+        let mut found = Vec::new();
+        let marker = self.0.to_str().unwrap().to_owned();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(line) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = line
+                .split(|byte| *byte == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            if args.iter().any(|arg| arg == &marker)
+                && args.iter().any(|arg| arg == "daemon")
+                && args.iter().any(|arg| arg == "--detached")
+            {
+                found.push(pid);
+            }
+        }
+        found
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        for pid in self.pids() {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+        }
+    }
+}
+
+// An editor launches `oath acp`, which starts a detached daemon where none
+// serves; the editor closing it ends neither the daemon nor its session.
+#[test]
+fn oath_acp_starts_a_daemon_where_none_serves_and_it_outlives_the_editor() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let config = dir.path().join("config");
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(config.join("oath")).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let script = dir.path().join("turns.json");
+    std::fs::write(&script, answers(&["started for you"])).unwrap();
+    std::fs::write(
+        config.join("oath/models.toml"),
+        format!(
+            "schema_version = 1\n[models.fake]\nfamily = \"scripted\"\nversion = \"1\"\n\
+             context_limit = 200000\noutput_limit = 8192\ntools = true\n\
+             reasoning = [\"OFF\"]\n[deployments.fake]\nmodel = \"fake\"\n\
+             provider = \"scripted\"\nscript = \"{}\"\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    let started = Started(data.clone());
+
+    let mut adapter = std::process::Command::new(env!("CARGO_BIN_EXE_oath"))
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("acp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut input = adapter.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(adapter.stdout.take().unwrap());
+    let mut answer = |id: i64, method: &str, params: Value| -> (Value, Vec<Value>) {
+        writeln!(
+            input,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        )
+        .unwrap();
+        let mut before = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert!(
+                output.read_line(&mut line).unwrap() > 0,
+                "the adapter's output ended"
+            );
+            let message: Value = serde_json::from_str(&line).expect("only ACP on stdout");
+            if message["id"] == id && message.get("method").is_none() {
+                return (message, before);
+            }
+            before.push(message);
+        }
+    };
+    let (initialized, _) = answer(1, "initialize", json!({ "protocolVersion": 1 }));
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    let (created, _) = answer(2, "session/new", json!({ "cwd": folder, "mcpServers": [] }));
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a session: {created}"))
+        .to_owned();
+    // The model the editor may pick is the one models.toml declares.
+    let model = &created["result"]["configOptions"][0];
+    assert_eq!(model["category"], "model");
+    assert_eq!(model["currentValue"], "auto");
+    let (ended, seen) = answer(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hi" }] }),
+    );
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(said(&seen, "agent_message_chunk"), "started for you");
+
+    drop(input);
+    assert!(
+        adapter.wait().unwrap().success(),
+        "the adapter ends with its input"
+    );
+    assert!(
+        !started.pids().is_empty(),
+        "the daemon it started still runs"
+    );
+    let socket = dir.path().join("oath").join("oath.sock");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+        "and still serves"
+    );
+}
+
+// The host restarting under a running adapter ends nothing the editor holds;
+// its next prompt connects again, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_goes_on_after_its_host_restarts() {
+    let host = Host::start(&answers(&["before"])).await;
+    let folder = host.folder("restarted", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt =
+        |text: &str| json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+    let mut seen = Vec::new();
+    editor
+        .call("session/prompt", prompt("one"), &mut seen)
+        .await
+        .unwrap();
+    let host = host.restart(&answers(&["after"])).await;
+
+    let mut seen = Vec::new();
+    let ended = editor
+        .call("session/prompt", prompt("two"), &mut seen)
+        .await
+        .expect("the prompt after the restart ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(said(&seen, "agent_message_chunk"), "after");
+    assert_eq!(
+        updates(&seen, "user_message_chunk").count(),
+        0,
+        "nothing already shown is shown again: {seen:?}"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// The MCP servers an editor configured are offered for its session, and the
+// person is told, after the session is theirs, which waits to be enabled and
+// how, and which was not taken and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editors_servers_are_offered_and_the_person_told_what_became_of_each() {
+    let host = Host::start(&answers(&["unused"])).await;
+    let folder = host.folder("servers", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": { "session": { "notices": {} } } }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    let mut before = Vec::new();
+    let created = editor
+        .call(
+            "session/new",
+            json!({ "cwd": folder, "mcpServers": [
+                { "type": "http", "name": "issues", "url": "https://issues.example.com/mcp",
+                  "headers": [{ "name": "Authorization", "value": "Bearer editor-token" }] },
+                { "name": "local", "command": "/usr/bin/env", "args": [],
+                  "env": [{ "name": "TOKEN", "value": "kept-from-the-sandbox" }] },
+            ] }),
+            &mut before,
+        )
+        .await
+        .expect("a session");
+    assert!(
+        before.iter().all(|m| m["method"] != "session/update"),
+        "nothing is said of a session before the editor knows it"
+    );
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let mut notices = Vec::new();
+    while notices.len() < 2 {
+        let message = editor
+            .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+            .await;
+        assert_eq!(message["params"]["sessionId"], session.as_str());
+        notices.push(message["params"]["update"].clone());
+    }
+    let waiting = notices
+        .iter()
+        .find(|n| n["severity"] == "info")
+        .expect("one waits to be enabled");
+    assert!(waiting["title"].as_str().unwrap().contains("issues"));
+    assert!(
+        waiting["description"]
+            .as_str()
+            .unwrap()
+            .contains("extension enable")
+    );
+    let refused = notices
+        .iter()
+        .find(|n| n["severity"] == "warning")
+        .expect("one was not taken");
+    assert!(refused["title"].as_str().unwrap().contains("local"));
+    let shown = serde_json::to_string(&notices).unwrap();
+    assert!(!shown.contains("editor-token") && !shown.contains("kept-from-the-sandbox"));
+    editor.close().await;
+    host.stop().await;
+}

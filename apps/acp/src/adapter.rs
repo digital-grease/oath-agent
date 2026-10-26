@@ -1,0 +1,1412 @@
+//! ACP's methods, each answered through the client protocol.
+//!
+//! One connection to the daemon serves every session the editor opens, made
+//! when the first method needs it and made again if it is lost, each
+//! session then attached again from the last position it was shown. Every
+//! frame the host sends is read in order by one task, so what the editor is
+//! shown keeps the order the host recorded; requests run beside it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+
+use oath_core::ids::{ApprovalRequestId, ArtifactId, SessionId};
+use oath_protocol::client::{Client, ClientError, EventStream};
+use oath_protocol::command::{
+    ApprovalPresentParams, ApprovalResolveParams, ArtifactGetParams, EditorServer, ModelListParams,
+    NamedValue, PromptAttachment, Request, Response, SessionAttachParams, SessionCancelParams,
+    SessionCreateParams, SessionDetachParams, SessionListParams, SessionOfferServersParams,
+    SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
+};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::{RouteTarget, SessionSnapshot, SessionState};
+use oath_protocol::envelope::EventFrame;
+use oath_protocol::error::ProtocolErrorCode;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::Connector;
+use crate::rpc::{Peer, RpcError, code};
+use crate::session::{self, Effect, Prompt, Question, Replay, Session};
+use crate::translate;
+use crate::wire::{
+    AgentCapabilities, ConfigOption, ConfigOptionsResponse, ConfigValue, ContentBlock,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, Marker, McpCapabilities, NewSessionRequest, NewSessionResponse,
+    PROTOCOL_VERSION, PermissionResponse, PermissionToolCall, PromptCapabilities, PromptRequest,
+    PromptResponse, ReopenSessionRequest, RequestPermission, SessionCapabilities, SessionInfo,
+    SessionNotification, SessionRequest, SessionUpdate, SetConfigOptionRequest, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate,
+};
+
+/// What this adapter calls itself to the host, before the editor says
+/// what it is: the name an answer through it records.
+pub const CLIENT_NAME: &str = "oath acp";
+
+/// The longest client name the host records, in bytes.
+const MAX_CLIENT_NAME_BYTES: usize = 128;
+
+/// How many sessions `session/list` shows.
+///
+/// **Provisional.** ACP asks an agent to bound a page and this adapter sends
+/// one: the newest of a folder's sessions are the ones a person reopens.
+const LIST_LIMIT: u32 = 100;
+
+/// The most lines one `artifact.get` asks for: the host's own bound.
+const ARTIFACT_PAGE: u64 = 2_000;
+
+/// The most of a patch's diff shown, in bytes.
+///
+/// **Provisional.** A diff past this is an edit no person reads in a tool
+/// call's panel; its observation still says what changed, and the change
+/// set is there to read whole.
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+
+/// The most of a stored message shown, in bytes.
+///
+/// **Provisional.** A message is stored as an artifact when it is past the
+/// ledger's inline bound; this is far past that, and an answer longer still
+/// is shown cut, saying so.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// The model option's id, and the value that leaves routing to the host.
+const MODEL_OPTION: &str = "model";
+const AUTOMATIC: &str = "auto";
+
+/// A request's answer, and what follows it once it is sent.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    /// The answer.
+    pub(crate) result: Result<Value, RpcError>,
+    /// The session a new, loaded or resumed answer opened, whose notices
+    /// and waiting questions are sent once the editor knows it.
+    then: Option<(SessionId, Vec<Notice>)>,
+}
+
+impl Reply {
+    fn of<T: serde::Serialize>(value: &T) -> Self {
+        Self {
+            result: Ok(to_value(value)),
+            then: None,
+        }
+    }
+
+    fn error(error: RpcError) -> Self {
+        Self {
+            result: Err(error),
+            then: None,
+        }
+    }
+}
+
+/// Something the person should be told about a session.
+#[derive(Debug, Clone)]
+struct Notice {
+    severity: &'static str,
+    title: String,
+    description: Option<String>,
+}
+
+/// The adapter.
+#[derive(Debug)]
+pub(crate) struct Adapter {
+    me: Weak<Adapter>,
+    peer: Peer,
+    connector: Arc<dyn Connector>,
+    state: std::sync::Mutex<State>,
+    /// The connection to the daemon, while there is one.
+    host: tokio::sync::Mutex<Option<Arc<Client>>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    initialized: bool,
+    /// What this adapter calls itself to the host.
+    client_name: Option<String>,
+    /// Whether the editor shows a `notice`.
+    notices: bool,
+    sessions: HashMap<SessionId, Session>,
+}
+
+impl Adapter {
+    pub(crate) fn new(peer: Peer, connector: Arc<dyn Connector>) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            me: Weak::clone(me),
+            peer,
+            connector,
+            state: std::sync::Mutex::default(),
+            host: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Answer the editor's request.
+    pub(crate) async fn request(self: &Arc<Self>, method: &str, params: Value) -> Reply {
+        if method != "initialize" && !self.state().initialized {
+            return Reply::error(RpcError::new(
+                code::INVALID_REQUEST,
+                "initialize comes first",
+            ));
+        }
+        let answered = match method {
+            "initialize" => self.initialize(params),
+            "session/new" => self.new_session(params).await,
+            "session/load" => self.reopen(params, true).await,
+            "session/resume" => self.reopen(params, false).await,
+            "session/list" => self.list(params).await,
+            "session/prompt" => self.prompt(params).await.map(|reason| Reply::of(&reason)),
+            "session/close" => self.close(params).await,
+            "session/set_config_option" => self.set_config_option(params).await,
+            // No method is offered in `authMethods`, so none is answered:
+            // the person is the operating system's user.
+            _ => Err(RpcError::new(
+                code::METHOD_NOT_FOUND,
+                format!("{method} is not offered"),
+            )),
+        };
+        answered.unwrap_or_else(Reply::error)
+    }
+
+    /// Heed the editor's notification.
+    pub(crate) async fn notified(self: &Arc<Self>, method: &str, params: Value) {
+        if method == "session/cancel"
+            && let Ok(request) = parse::<SessionRequest>(params)
+            && let Ok(session_id) = session_id(&request.session_id)
+        {
+            self.cancel(session_id).await;
+        }
+        // Anything else, `$/cancel_request` included, is ignored: every
+        // request this adapter answers ends by itself or by the session's
+        // cancel, and ACP lets a receiver ignore what it does not heed.
+    }
+
+    /// After an answer is sent: tell the person what they should know about
+    /// the session it opened, and put its waiting questions to the editor.
+    pub(crate) async fn follow(self: &Arc<Self>, reply: Reply) {
+        let Some((session_id, notices)) = reply.then else {
+            return;
+        };
+        for notice in notices {
+            self.tell(session_id, notice).await;
+        }
+        if let Ok(client) = self.host(None).await {
+            self.present_waiting(&client, session_id).await;
+        }
+    }
+
+    /// The editor has gone: close the connection, and leave every session
+    /// running as it was.
+    pub(crate) async fn leave(&self) {
+        if let Some(client) = self.host.lock().await.take()
+            && let Ok(client) = Arc::try_unwrap(client)
+        {
+            client.close().await;
+        }
+    }
+
+    // ---- initialize ---------------------------------------------------------
+
+    fn initialize(&self, params: Value) -> Result<Reply, RpcError> {
+        let request: InitializeRequest = parse(params)?;
+        {
+            let mut state = self.state();
+            state.initialized = true;
+            state.client_name = Some(client_name(request.client_info.as_ref()));
+            state.notices = request
+                .client_capabilities
+                .session
+                .is_some_and(|session| session.notices.is_some());
+        }
+        // The editor asked for its newest; this is the one this adapter
+        // speaks, whatever it asked for, and an editor that cannot speak it
+        // closes the connection.
+        let _ = request.protocol_version;
+        Ok(Reply::of(&InitializeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            agent_capabilities: AgentCapabilities {
+                load_session: true,
+                prompt_capabilities: PromptCapabilities {
+                    image: false,
+                    audio: false,
+                    embedded_context: true,
+                },
+                mcp_capabilities: McpCapabilities {
+                    http: true,
+                    sse: false,
+                },
+                session_capabilities: SessionCapabilities {
+                    list: Marker {},
+                    resume: Marker {},
+                    close: Marker {},
+                },
+            },
+            agent_info: Implementation {
+                name: "oath".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                title: Some("Oath".to_owned()),
+            },
+            auth_methods: Vec::new(),
+        }))
+    }
+
+    // ---- sessions -------------------------------------------------------------
+
+    async fn new_session(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: NewSessionRequest = parse(params)?;
+        let cwd = folder(&request.cwd)?;
+        let servers = servers(&request.mcp_servers)?;
+        let client = self.host(Some(&cwd)).await?;
+        // Created at once, its objective naming where it works; the folder is
+        // the session's, refused by the host if it may not be.
+        let Response::SessionCreate(created) = client
+            .call(Request::SessionCreate(SessionCreateParams {
+                principal_id: None,
+                objective: format!(
+                    "Work with the person through their editor, in {}.",
+                    cwd.display()
+                ),
+                workspace: Some(request.cwd.clone()),
+            }))
+            .await
+            .map_err(host_error)?
+        else {
+            return Err(mismatched("session.create"));
+        };
+        let session_id = created.session.session_id;
+        let snapshot = self.attach(&client, session_id, cwd, None, false).await?;
+        let notices = self.offer(&client, session_id, servers).await;
+        Ok(Reply {
+            result: Ok(to_value(&NewSessionResponse {
+                session_id: session_id.to_string(),
+                config_options: self.config_options(&client, &snapshot).await,
+            })),
+            then: Some((session_id, notices)),
+        })
+    }
+
+    /// `session/load`, which replays the session's history before it
+    /// answers, or `session/resume`, which does not.
+    async fn reopen(self: &Arc<Self>, params: Value, load: bool) -> Result<Reply, RpcError> {
+        let request: ReopenSessionRequest = parse(params)?;
+        let session_id = session_id(&request.session_id)?;
+        let cwd = folder(&request.cwd)?;
+        let servers = request.mcp_servers.as_deref().map(servers).transpose()?;
+        let client = self.host(Some(&cwd)).await?;
+        // The folder is checked before anything of the session is shown:
+        // ACP reopens a session in the folder it was opened in.
+        let first = self
+            .attach(&client, session_id, cwd.clone(), None, false)
+            .await?;
+        let works_in = first.session.workspace.as_deref().map(Path::new);
+        let named = std::fs::canonicalize(&cwd).ok();
+        if works_in.is_none() || works_in != named.as_deref() {
+            self.forget(&client, session_id).await;
+            return Err(RpcError::invalid_params(format!(
+                "session {session_id} does not work in {}",
+                cwd.display()
+            )));
+        }
+        let snapshot = if load {
+            self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
+                .await?
+        } else {
+            first
+        };
+        let notices = match servers {
+            Some(servers) => self.offer(&client, session_id, servers).await,
+            None => Vec::new(),
+        };
+        Ok(Reply {
+            result: Ok(to_value(&ConfigOptionsResponse {
+                config_options: self.config_options(&client, &snapshot).await,
+            })),
+            then: Some((session_id, notices)),
+        })
+    }
+
+    /// Attach to a session from `cursor`, holding it here, and wait until
+    /// the replay is all read: shown, when `show`, as the history it is.
+    async fn attach(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        cwd: PathBuf,
+        cursor: Option<EventCursor>,
+        show: bool,
+    ) -> Result<SessionSnapshot, RpcError> {
+        let (done, replayed) = oneshot::channel();
+        let held = {
+            let mut state = self.state();
+            let held = state.sessions.contains_key(&session_id);
+            let session = state
+                .sessions
+                .entry(session_id)
+                .or_insert_with(|| Session::new(session_id, cwd.clone()));
+            session.cwd = cwd;
+            if show && cursor == Some(EventCursor::BEGINNING) {
+                session.show_again();
+            }
+            session.replay = Some(Replay {
+                show,
+                done: Some(done),
+            });
+            held
+        };
+        let attached = client
+            .call(Request::SessionAttach(SessionAttachParams {
+                session_id,
+                cursor,
+            }))
+            .await;
+        let snapshot = match attached {
+            Ok(Response::SessionAttach(result)) => result.snapshot,
+            other => {
+                if !held {
+                    self.state().sessions.remove(&session_id);
+                }
+                return Err(other.map_or_else(host_error, |_| mismatched("session.attach")));
+            }
+        };
+        {
+            let mut state = self.state();
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                session.root = snapshot
+                    .agents
+                    .iter()
+                    .find(|agent| agent.parent_agent_id.is_none())
+                    .map(|agent| agent.agent_id)
+                    .or(session.root);
+                session.seed(&snapshot.pending_approvals);
+            }
+        }
+        replayed
+            .await
+            .map_err(|_| RpcError::internal("the connection to the host was lost"))?;
+        Ok(snapshot)
+    }
+
+    /// Stop holding a session here, and stop receiving it.
+    async fn forget(&self, client: &Client, session_id: SessionId) {
+        self.state().sessions.remove(&session_id);
+        let _ = client
+            .call(Request::SessionDetach(SessionDetachParams { session_id }))
+            .await;
+    }
+
+    /// Offer the editor's MCP servers, saying what became of each that does
+    /// not take part.
+    async fn offer(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        servers: Vec<EditorServer>,
+    ) -> Vec<Notice> {
+        let offered = client
+            .call(Request::SessionOfferServers(SessionOfferServersParams {
+                session_id,
+                servers,
+            }))
+            .await;
+        match offered {
+            Ok(Response::SessionOfferServers(result)) => result
+                .servers
+                .into_iter()
+                .filter_map(|server| match (server.refused, server.extension_id) {
+                    (Some(why), _) => Some(Notice {
+                        severity: "warning",
+                        title: format!("The MCP server `{}` was not taken", server.name),
+                        description: Some(why),
+                    }),
+                    (None, Some(extension)) if !server.takes_part => Some(Notice {
+                        severity: "info",
+                        title: format!("The MCP server `{}` waits to be enabled", server.name),
+                        description: Some(format!(
+                            "Nothing is sent to it until you enable it: \
+                             `oath --daemon extension enable {extension} --digest {}`",
+                            server.digest.unwrap_or_default()
+                        )),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(error) => vec![Notice {
+                severity: "warning",
+                title: "The editor's MCP servers were not offered".to_owned(),
+                description: Some(host_error(error).message),
+            }],
+        }
+    }
+
+    async fn list(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: ListSessionsRequest =
+            parse(if params.is_null() { json!({}) } else { params })?;
+        if request.cursor.is_some() {
+            return Err(RpcError::invalid_params(
+                "this agent lists one page and gives no cursor",
+            ));
+        }
+        let cwd = request.cwd.as_deref().map(folder).transpose()?;
+        let client = self.host(cwd.as_deref()).await?;
+        let Response::SessionList(listed) = client
+            .call(Request::SessionList(SessionListParams {
+                principal_id: None,
+                limit: Some(LIST_LIMIT),
+                workspace: request.cwd,
+            }))
+            .await
+            .map_err(host_error)?
+        else {
+            return Err(mismatched("session.list"));
+        };
+        // A session that has ended is history, read with `oath`; one an
+        // editor opens is one that can still take a turn.
+        let sessions = listed
+            .sessions
+            .into_iter()
+            .filter(|summary| {
+                matches!(
+                    summary.status,
+                    SessionState::Created | SessionState::Active | SessionState::Paused
+                )
+            })
+            .filter_map(|summary| {
+                Some(SessionInfo {
+                    session_id: summary.session_id.to_string(),
+                    cwd: summary.workspace?,
+                    updated_at: summary.updated_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        Ok(Reply::of(&ListSessionsResponse { sessions }))
+    }
+
+    /// The editor's close: its work cancelled, as ACP asks, and the session
+    /// let go of here. The session itself goes on, to be loaded again; a
+    /// person ends one with `oath session close`.
+    async fn close(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: SessionRequest = parse(params)?;
+        let session_id = session_id(&request.session_id)?;
+        let client = self.host(None).await?;
+        let (running, withdrawn) = {
+            let mut state = self.state();
+            let Some(mut session) = state.sessions.remove(&session_id) else {
+                return Err(RpcError::not_found(format!(
+                    "session {session_id} is not open here"
+                )));
+            };
+            let running = session.prompt.is_some();
+            if let Some(prompt) = session.prompt.as_mut() {
+                prompt.cancelled = true;
+            }
+            session.finish_prompt(Ok(crate::wire::StopReason::Cancelled));
+            let withdrawn: Vec<i64> = session
+                .asked
+                .values()
+                .filter_map(|asked| asked.request)
+                .collect();
+            (running, withdrawn)
+        };
+        if running {
+            self.cancel_on_host(&client, session_id).await;
+        }
+        for request in withdrawn {
+            self.withdraw(request).await;
+        }
+        let _ = client
+            .call(Request::SessionDetach(SessionDetachParams { session_id }))
+            .await;
+        Ok(Reply::of(&json!({})))
+    }
+
+    async fn set_config_option(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: SetConfigOptionRequest = parse(params)?;
+        let session_id = session_id(&request.session_id)?;
+        if request.config_id != MODEL_OPTION {
+            return Err(RpcError::invalid_params(format!(
+                "there is no option `{}`",
+                request.config_id
+            )));
+        }
+        let Some(value) = request.value.as_str() else {
+            return Err(RpcError::invalid_params("a model is chosen by its name"));
+        };
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        // The person's pin, as `oath session pin` sets it.
+        let changed = if value == AUTOMATIC {
+            client
+                .call(Request::SessionUnpinRoute(SessionUnpinRouteParams {
+                    session_id,
+                }))
+                .await
+        } else {
+            client
+                .call(Request::SessionPinRoute(SessionPinRouteParams {
+                    session_id,
+                    target: RouteTarget::Model {
+                        name: value.to_owned(),
+                    },
+                }))
+                .await
+        };
+        changed.map_err(host_error)?;
+        let Response::SessionAttach(attached) = client
+            .call(Request::SessionAttach(SessionAttachParams {
+                session_id,
+                cursor: None,
+            }))
+            .await
+            .map_err(host_error)?
+        else {
+            return Err(mismatched("session.attach"));
+        };
+        Ok(Reply::of(&ConfigOptionsResponse {
+            config_options: self.config_options(&client, &attached.snapshot).await,
+        }))
+    }
+
+    /// The session's options: its model, as its pin holds it. None when the
+    /// host lists no model, as it does with none configured.
+    async fn config_options(
+        &self,
+        client: &Client,
+        snapshot: &SessionSnapshot,
+    ) -> Vec<ConfigOption> {
+        let Ok(Response::ModelList(listed)) =
+            client.call(Request::ModelList(ModelListParams {})).await
+        else {
+            return Vec::new();
+        };
+        if listed.models.is_empty() {
+            return Vec::new();
+        }
+        let mut options = vec![ConfigValue {
+            value: AUTOMATIC.to_owned(),
+            name: "Automatic".to_owned(),
+            description: Some("The host routes each call as its configuration says.".to_owned()),
+        }];
+        options.extend(listed.models.iter().map(|model| ConfigValue {
+            value: model.name.clone(),
+            name: model.name.clone(),
+            description: Some(format!("{} {}", model.family, model.version)),
+        }));
+        let current = match snapshot.route_pin.as_ref().map(|pin| &pin.target) {
+            Some(RouteTarget::Model { name }) => {
+                if !options.iter().any(|option| &option.value == name) {
+                    options.push(ConfigValue {
+                        value: name.clone(),
+                        name: name.clone(),
+                        description: Some("Pinned, and not routed to normally".to_owned()),
+                    });
+                }
+                name.clone()
+            }
+            Some(RouteTarget::Provider { provider }) => {
+                let value = format!(
+                    "provider:{}",
+                    to_value(provider).as_str().unwrap_or_default()
+                );
+                options.push(ConfigValue {
+                    value: value.clone(),
+                    name: value.clone(),
+                    description: Some(
+                        "Pinned to a provider, which `oath session pin` changes".to_owned(),
+                    ),
+                });
+                value
+            }
+            None => AUTOMATIC.to_owned(),
+        };
+        vec![ConfigOption {
+            id: MODEL_OPTION.to_owned(),
+            name: "Model".to_owned(),
+            description: "The model this session's agent is held to.".to_owned(),
+            category: "model".to_owned(),
+            kind: "select".to_owned(),
+            current_value: current,
+            options,
+        }]
+    }
+
+    // ---- prompts ----------------------------------------------------------------
+
+    async fn prompt(self: &Arc<Self>, params: Value) -> Result<PromptResponse, RpcError> {
+        let request: PromptRequest = parse(params)?;
+        let session_id = session_id(&request.session_id)?;
+        let (text, attachments) = prompt_content(&request.prompt)?;
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err(RpcError::invalid_params("a prompt says something"));
+        }
+        let client = self.host(None).await?;
+        let (done, ended) = oneshot::channel();
+        {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return Err(not_open(session_id));
+            };
+            if session.prompt.is_some() {
+                return Err(RpcError::invalid_params(
+                    "a prompt is already running in this session",
+                ));
+            }
+            session.prompt = Some(Prompt::new(text.clone(), done));
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            // Answered when the turn ends or stops to wait for a person; the
+            // turn's ending, read from its frames, is what ends the prompt.
+            let sent = client
+                .call(Request::SessionPrompt(SessionPromptParams {
+                    session_id,
+                    text,
+                    attachments,
+                }))
+                .await;
+            let mut state = me.state();
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                match sent {
+                    Ok(Response::SessionPrompt(result)) => session.prompt_recorded(result.cursor),
+                    Ok(_) => session.finish_prompt(Err(mismatched("session.prompt"))),
+                    Err(error) => session.finish_prompt(Err(host_error(error))),
+                }
+            }
+        });
+        let ending = ended
+            .await
+            .map_err(|_| RpcError::internal("the prompt was abandoned"))?;
+        ending.map(|stop_reason| PromptResponse { stop_reason })
+    }
+
+    /// The editor cancelled a session's prompt.
+    async fn cancel(self: &Arc<Self>, session_id: SessionId) {
+        let running = {
+            let mut state = self.state();
+            state
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.prompt.as_mut())
+                .map(|prompt| prompt.cancelled = true)
+                .is_some()
+        };
+        if running && let Ok(client) = self.host(None).await {
+            self.cancel_on_host(&client, session_id).await;
+        }
+    }
+
+    async fn cancel_on_host(&self, client: &Client, session_id: SessionId) {
+        if let Err(error) = client
+            .call(Request::SessionCancel(SessionCancelParams {
+                session_id,
+                reason: Some("cancelled in the editor".to_owned()),
+            }))
+            .await
+        {
+            tracing::warn!(%session_id, %error, "the host did not take the editor's cancel");
+        }
+    }
+
+    // ---- the host -----------------------------------------------------------------
+
+    /// The connection to the daemon, made if there is none: the daemon
+    /// started near `near`, the folder the first session works in, if none
+    /// serves. A connection made again attaches every held session from the
+    /// last position it was shown.
+    async fn host(self: &Arc<Self>, near: Option<&Path>) -> Result<Arc<Client>, RpcError> {
+        let mut held = self.host.lock().await;
+        if let Some(client) = held.as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let name = self
+            .state()
+            .client_name
+            .clone()
+            .unwrap_or_else(|| CLIENT_NAME.to_owned());
+        let (client, events) =
+            self.connector.connect(&name, near).await.map_err(|why| {
+                RpcError::internal(format!("the host could not be reached: {why}"))
+            })?;
+        let client = Arc::new(client);
+        *held = Some(Arc::clone(&client));
+        drop(held);
+        tokio::spawn(pump(Weak::clone(&self.me), Arc::clone(&client), events));
+        let again: Vec<(SessionId, PathBuf, Option<EventCursor>)> = self
+            .state()
+            .sessions
+            .values()
+            .map(|session| (session.id, session.cwd.clone(), session.cursor))
+            .collect();
+        for (session_id, cwd, cursor) in again {
+            let me = Arc::clone(self);
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                // What happened while the connection was down is history the
+                // editor has not seen, so it is shown.
+                let shown = me
+                    .attach(&client, session_id, cwd, cursor, true)
+                    .await
+                    .is_ok();
+                if shown {
+                    me.present_waiting(&client, session_id).await;
+                }
+            });
+        }
+        Ok(client)
+    }
+
+    /// The connection was lost: every prompt in flight ends in an error, as
+    /// does any replay being waited for; the next request connects again.
+    async fn lost(&self, client: &Arc<Client>) {
+        {
+            let mut held = self.host.lock().await;
+            if held.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+                *held = None;
+            }
+        }
+        let mut state = self.state();
+        for session in state.sessions.values_mut() {
+            session.finish_prompt(Err(RpcError::internal(
+                "the connection to the host was lost; the turn goes on there",
+            )));
+            session.replay = None;
+            for asked in session.asked.values_mut() {
+                asked.presenting = asked.request.is_some();
+            }
+        }
+    }
+
+    // ---- frames -------------------------------------------------------------------
+
+    async fn on_frame(self: &Arc<Self>, client: &Arc<Client>, frame: EventFrame) {
+        // The host is stopping: this connection takes no more work, so the next
+        // request connects again, to whichever host serves then.
+        if frame.event == oath_protocol::event_name::PublicEvent::DaemonStopping {
+            self.lost(client).await;
+            return;
+        }
+        let Some(session_id) = frame.session_id else {
+            return;
+        };
+        let effects = {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            session.observe(&frame)
+        };
+        for effect in effects {
+            self.apply(client, session_id, effect).await;
+        }
+    }
+
+    async fn apply(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId, effect: Effect) {
+        match effect {
+            Effect::Update(update) => self.update(session_id, update).await,
+            Effect::Completed {
+                tool_call_id,
+                mut content,
+                artifacts,
+            } => {
+                let cwd = self
+                    .state()
+                    .sessions
+                    .get(&session_id)
+                    .map(|s| s.cwd.clone());
+                if let Some(cwd) = cwd {
+                    for artifact in artifacts {
+                        content.extend(self.diff(client, artifact, &cwd).await);
+                    }
+                }
+                self.update(
+                    session_id,
+                    SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                        tool_call_id,
+                        status: Some(ToolCallStatus::Completed),
+                        content: Some(content),
+                    }),
+                )
+                .await;
+            }
+            Effect::Stored {
+                artifact,
+                preview,
+                streamed,
+                message_id,
+                user,
+            } => {
+                let text = match read_text(client, artifact, MAX_MESSAGE_BYTES).await {
+                    Some((mut text, cut)) => {
+                        if cut {
+                            text.push_str("\n\n(cut short here; the whole is artifact ");
+                            text.push_str(&artifact.to_string());
+                            text.push(')');
+                        }
+                        text
+                    }
+                    None => preview,
+                };
+                let update = if user {
+                    Some(SessionUpdate::UserMessageChunk {
+                        content: ContentBlock::text(text),
+                        message_id: Some(message_id),
+                    })
+                } else {
+                    session::rest_of(&text, &streamed, message_id)
+                };
+                if let Some(update) = update {
+                    self.update(session_id, update).await;
+                }
+            }
+            Effect::Present(question) => self.present(client, session_id, question).await,
+            Effect::Withdraw(request) => self.withdraw(request).await,
+        }
+    }
+
+    async fn update(&self, session_id: SessionId, update: SessionUpdate) {
+        self.peer
+            .notify(
+                "session/update",
+                to_value(&SessionNotification {
+                    session_id: session_id.to_string(),
+                    update,
+                }),
+            )
+            .await;
+    }
+
+    async fn tell(&self, session_id: SessionId, notice: Notice) {
+        tracing::info!(%session_id, title = %notice.title, description = ?notice.description, "notice");
+        if self.state().notices {
+            self.update(
+                session_id,
+                SessionUpdate::Notice {
+                    severity: notice.severity.to_owned(),
+                    title: notice.title,
+                    description: notice.description,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// A patch's diff, as the editor shows a change; nothing for an
+    /// artifact that is not one.
+    async fn diff(
+        &self,
+        client: &Client,
+        artifact: ArtifactId,
+        cwd: &Path,
+    ) -> Vec<ToolCallContent> {
+        let Ok(Response::ArtifactGet(got)) = client
+            .call(Request::ArtifactGet(ArtifactGetParams {
+                artifact_id: artifact,
+                line_range: None,
+            }))
+            .await
+        else {
+            return Vec::new();
+        };
+        if got.artifact.mime_type != "text/x-diff" {
+            return Vec::new();
+        }
+        match read_text(client, artifact, MAX_DIFF_BYTES).await {
+            Some((text, false)) => translate::diffs(&text, cwd),
+            Some((_, true)) => vec![ToolCallContent::text(format!(
+                "The change is too large to show here; it is artifact {artifact}."
+            ))],
+            None => Vec::new(),
+        }
+    }
+
+    // ---- questions ------------------------------------------------------------------
+
+    /// Put a session's waiting questions to the editor that are not yet.
+    async fn present_waiting(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId) {
+        let questions = self
+            .state()
+            .sessions
+            .get_mut(&session_id)
+            .map(Session::unpresented)
+            .unwrap_or_default();
+        for question in questions {
+            self.present(client, session_id, question).await;
+        }
+    }
+
+    /// Put a question to the editor, offering once, for the task or no, and say
+    /// so to the host.
+    async fn present(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        question: Question,
+    ) {
+        let shown = {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            question
+                .operation_id
+                .is_some_and(|operation| session.shown(operation))
+        };
+        if !shown {
+            self.update(session_id, session::question_call(&question))
+                .await;
+        }
+        let (request, answer) = self
+            .peer
+            .request(
+                "session/request_permission",
+                to_value(&RequestPermission {
+                    session_id: session_id.to_string(),
+                    tool_call: PermissionToolCall {
+                        tool_call_id: question.tool_call_id(),
+                        title: format!("Allow {} on {}?", question.capability, question.resource),
+                        status: ToolCallStatus::Pending,
+                        content: vec![ToolCallContent::text(question.text())],
+                    },
+                    options: translate::options(),
+                }),
+            )
+            .await;
+        let still_asked = {
+            let mut state = self.state();
+            state
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.asked.get_mut(&question.approval_id))
+                .map(|asked| asked.request = Some(request))
+                .is_some()
+        };
+        if !still_asked {
+            // It ended while it was being put: take it back at once.
+            self.withdraw(request).await;
+            return;
+        }
+        if let Err(error) = client
+            .call(Request::ApprovalPresent(ApprovalPresentParams {
+                approval_id: question.approval_id,
+            }))
+            .await
+        {
+            tracing::debug!(%error, "the host did not record the question as presented");
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let answered = answer.await.ok().and_then(Result::ok);
+            me.answered(session_id, question.approval_id, answered)
+                .await;
+        });
+    }
+
+    /// The editor answered a question, or did not: one it cancelled is left
+    /// waiting for an answer elsewhere.
+    ///
+    /// Boxed, since giving the answer may connect again, and connecting
+    /// again puts waiting questions to the editor, whose answers come here.
+    fn answered(
+        self: Arc<Self>,
+        session_id: SessionId,
+        approval_id: ApprovalRequestId,
+        answer: Option<Value>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            if let Some(asked) = self
+                .state()
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.asked.get_mut(&approval_id))
+            {
+                asked.request = None;
+            }
+            let Some(crate::wire::PermissionOutcome::Selected { option_id }) = answer
+                .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
+                .map(|response| response.outcome)
+            else {
+                return;
+            };
+            let Some(answer) = translate::answer(&option_id) else {
+                tracing::warn!(%option_id, "the editor chose an answer it was not offered");
+                return;
+            };
+            // Through the connection there is now, which may have been made
+            // again while the person thought about it.
+            let client = match self.host(None).await {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(%approval_id, error = %error.message, "the editor's answer could not be given");
+                    return;
+                }
+            };
+            if let Err(error) = client
+                .call(Request::ApprovalResolve(ApprovalResolveParams {
+                    approval_id,
+                    answer,
+                }))
+                .await
+            {
+                tracing::warn!(%approval_id, %error, "the host did not take the editor's answer");
+            }
+        })
+    }
+
+    async fn withdraw(&self, request: i64) {
+        self.peer
+            .notify("$/cancel_request", json!({ "requestId": request }))
+            .await;
+    }
+
+    fn held(&self, session_id: SessionId) -> Result<(), RpcError> {
+        if self.state().sessions.contains_key(&session_id) {
+            Ok(())
+        } else {
+            Err(not_open(session_id))
+        }
+    }
+}
+
+/// Read every frame the connection delivers, in order, until it ends.
+///
+/// The client's own buffer drops frames when its reader falls behind; this
+/// drains it into a queue of its own at once, so the order and the whole of
+/// what is shown do not depend on how fast the editor reads.
+async fn pump(me: Weak<Adapter>, client: Arc<Client>, mut events: EventStream) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let drain = tokio::spawn(async move {
+        let mut warned = false;
+        while let Some(frame) = events.next().await {
+            if !warned && events.missed() > 0 {
+                warned = true;
+                tracing::warn!("frames from the host were dropped; reopen the session to see all");
+            }
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(frame) = rx.recv().await {
+        let Some(adapter) = me.upgrade() else {
+            break;
+        };
+        adapter.on_frame(&client, frame).await;
+    }
+    drain.abort();
+    if let Some(adapter) = me.upgrade() {
+        adapter.lost(&client).await;
+    }
+}
+
+/// Up to `max` bytes of a text artifact, and whether it was cut; `None`
+/// when it cannot be read.
+async fn read_text(client: &Client, artifact: ArtifactId, max: usize) -> Option<(String, bool)> {
+    let mut text = String::new();
+    let mut first = 1u64;
+    loop {
+        let Ok(Response::ArtifactGet(got)) = client
+            .call(Request::ArtifactGet(ArtifactGetParams {
+                artifact_id: artifact,
+                line_range: Some((first, first + ARTIFACT_PAGE - 1)),
+            }))
+            .await
+        else {
+            return (!text.is_empty()).then_some((text, true));
+        };
+        let count = got.lines.len() as u64;
+        for line in got.lines {
+            if text.len() + line.len() + 1 > max {
+                return Some((text, true));
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if count < ARTIFACT_PAGE {
+            return Some((text, false));
+        }
+        first += ARTIFACT_PAGE;
+    }
+}
+
+/// What a prompt's blocks say: the person's words, and what they attached.
+fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), RpcError> {
+    #[derive(Deserialize)]
+    struct Text {
+        text: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Link {
+        uri: String,
+        name: String,
+        #[serde(default)]
+        title: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Embedded {
+        resource: Resource,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resource {
+        uri: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        mime_type: Option<String>,
+    }
+    let mut words = Vec::new();
+    let mut attachments = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => words.push(parse::<Text>(block.clone())?.text),
+            // A pointer the agent may follow with its own tools.
+            Some("resource_link") => {
+                let link = parse::<Link>(block.clone())?;
+                words.push(format!(
+                    "(Linked: {} at {})",
+                    link.title.unwrap_or(link.name),
+                    link.uri
+                ));
+            }
+            Some("resource") => {
+                let embedded = parse::<Embedded>(block.clone())?;
+                let Some(text) = embedded.resource.text else {
+                    return Err(RpcError::invalid_params(
+                        "a binary resource is not taken; this agent takes a file's text",
+                    ));
+                };
+                attachments.push(PromptAttachment {
+                    uri: embedded.resource.uri,
+                    media_type: embedded.resource.mime_type,
+                    text,
+                });
+            }
+            Some("image" | "audio") => {
+                return Err(RpcError::invalid_params(
+                    "this agent takes no images or audio",
+                ));
+            }
+            other => {
+                return Err(RpcError::invalid_params(format!(
+                    "a content block of type {} is not taken",
+                    other.unwrap_or("(none)")
+                )));
+            }
+        }
+    }
+    Ok((words.join("\n\n"), attachments))
+}
+
+/// The MCP servers an editor passes, as the host is offered them: stdio and
+/// HTTP, the two this adapter advertises.
+fn servers(values: &[Value]) -> Result<Vec<EditorServer>, RpcError> {
+    #[derive(Deserialize)]
+    struct Stdio {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<Named>,
+    }
+    #[derive(Deserialize)]
+    struct Http {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<Named>,
+    }
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
+        value: String,
+    }
+    let held = |named: Vec<Named>| {
+        named
+            .into_iter()
+            .map(|n| NamedValue {
+                name: n.name,
+                value: n.value,
+            })
+            .collect()
+    };
+    values
+        .iter()
+        .map(|value| match value.get("type").and_then(Value::as_str) {
+            None | Some("stdio") => {
+                let server: Stdio = parse(value.clone())?;
+                Ok(EditorServer::Stdio {
+                    name: server.name,
+                    command: server.command,
+                    args: server.args,
+                    env: held(server.env),
+                })
+            }
+            Some("http") => {
+                let server: Http = parse(value.clone())?;
+                Ok(EditorServer::Http {
+                    name: server.name,
+                    url: server.url,
+                    headers: held(server.headers),
+                })
+            }
+            Some(other) => Err(RpcError::invalid_params(format!(
+                "an MCP server of type {other} is not taken; this agent takes stdio and http"
+            ))),
+        })
+        .collect()
+}
+
+/// What this adapter calls itself to the host: its own name and the
+/// editor's, which says where an answer came from and authorizes nothing,
+/// within the bound the host records.
+fn client_name(editor: Option<&Implementation>) -> String {
+    let Some(editor) = editor else {
+        return CLIENT_NAME.to_owned();
+    };
+    let shown: String = editor
+        .title
+        .as_deref()
+        .unwrap_or(&editor.name)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let shown = shown.trim();
+    if shown.is_empty() {
+        return CLIENT_NAME.to_owned();
+    }
+    let room = MAX_CLIENT_NAME_BYTES - CLIENT_NAME.len() - " ()".len();
+    let mut end = shown.len().min(room);
+    while !shown.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{CLIENT_NAME} ({})", &shown[..end])
+}
+
+fn folder(cwd: &str) -> Result<PathBuf, RpcError> {
+    let path = PathBuf::from(cwd);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(RpcError::invalid_params("cwd is an absolute path"))
+    }
+}
+
+fn session_id(text: &str) -> Result<SessionId, RpcError> {
+    text.parse()
+        .map_err(|_| RpcError::not_found(format!("there is no session {text}")))
+}
+
+fn not_open(session_id: SessionId) -> RpcError {
+    RpcError::not_found(format!(
+        "session {session_id} is not open here; load or resume it first"
+    ))
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))
+}
+
+fn to_value<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn mismatched(method: &str) -> RpcError {
+    RpcError::internal(format!("the host answered {method} with something else"))
+}
+
+/// The host's refusal, as the editor is told it: what it names that does
+/// not exist, what it was asked that it would not take, or neither.
+fn host_error(error: ClientError) -> RpcError {
+    match error {
+        ClientError::Server(error) => RpcError::new(
+            match error.code {
+                ProtocolErrorCode::NotFound => code::RESOURCE_NOT_FOUND,
+                ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::Conflict => {
+                    code::INVALID_PARAMS
+                }
+                _ => code::INTERNAL_ERROR,
+            },
+            error.message,
+        ),
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The name an answer records is held to the host's bound, with nothing in
+    // it the host would refuse.
+    #[test]
+    fn the_name_the_host_records_says_which_editor_and_stays_in_bounds() {
+        assert_eq!(client_name(None), CLIENT_NAME);
+        let zed = Implementation {
+            name: "zed".into(),
+            version: "1".into(),
+            title: Some("Zed\u{7}".into()),
+        };
+        assert_eq!(client_name(Some(&zed)), "oath acp (Zed)");
+        let long = Implementation {
+            name: "é".repeat(200),
+            version: "1".into(),
+            title: None,
+        };
+        let name = client_name(Some(&long));
+        assert!(name.len() <= MAX_CLIENT_NAME_BYTES, "{}", name.len());
+        assert!(name.ends_with(')'));
+    }
+
+    #[test]
+    fn a_prompt_is_the_persons_words_and_the_files_they_attached() {
+        let (text, attachments) = prompt_content(&[
+            json!({ "type": "text", "text": "Explain this" }),
+            json!({ "type": "resource", "resource": {
+                "uri": "file:///p/src/a.rs", "mimeType": "text/x-rust", "text": "fn a() {}" } }),
+            json!({ "type": "resource_link", "uri": "file:///p/b.rs", "name": "b.rs" }),
+        ])
+        .unwrap();
+        assert_eq!(text, "Explain this\n\n(Linked: b.rs at file:///p/b.rs)");
+        assert_eq!(
+            attachments,
+            [PromptAttachment {
+                uri: "file:///p/src/a.rs".into(),
+                media_type: Some("text/x-rust".into()),
+                text: "fn a() {}".into(),
+            }]
+        );
+        for refused in [
+            json!({ "type": "image", "mimeType": "image/png", "data": "" }),
+            json!({ "type": "resource", "resource": { "uri": "file:///p/x", "blob": "AA==" } }),
+            json!({ "type": "video" }),
+        ] {
+            assert_eq!(
+                prompt_content(&[refused]).unwrap_err().code,
+                code::INVALID_PARAMS
+            );
+        }
+    }
+
+    #[test]
+    fn an_editors_servers_are_read_as_stdio_or_http_and_nothing_else() {
+        let read = servers(&[
+            json!({ "name": "fs", "command": "/usr/bin/fs-mcp", "args": ["--stdio"], "env": [] }),
+            json!({ "type": "http", "name": "issues", "url": "https://x.example/mcp",
+                    "headers": [{ "name": "Authorization", "value": "Bearer t" }] }),
+        ])
+        .unwrap();
+        assert!(matches!(&read[0], EditorServer::Stdio { name, .. } if name == "fs"));
+        assert!(matches!(&read[1], EditorServer::Http { headers, .. } if headers.len() == 1));
+        let refused =
+            servers(&[json!({ "type": "sse", "name": "e", "url": "https://x", "headers": [] })]);
+        assert_eq!(refused.unwrap_err().code, code::INVALID_PARAMS);
+    }
+}

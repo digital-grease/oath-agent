@@ -20,6 +20,7 @@ members = [
     "apps/daemon",
     "apps/cli",
     "apps/tui",
+    "apps/acp",
     "tests/contracts",
 ]
 
@@ -44,6 +45,7 @@ oath-protocol = { path = "crates/protocol" }
 oath-telemetry = { path = "crates/telemetry" }
 oath-daemon = { path = "apps/daemon" }
 oath-tui = { path = "apps/tui" }
+oath-acp = { path = "apps/acp" }
 
 # --- external ---
 async-trait = "0.1"

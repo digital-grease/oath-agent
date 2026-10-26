@@ -37,4 +37,4 @@ pub mod subscriber;
 pub mod trace;
 
 pub use redaction::{TraceVisibility, redact};
-pub use subscriber::init_tracing;
+pub use subscriber::{init_tracing, init_tracing_on_stderr};

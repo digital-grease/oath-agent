@@ -1,0 +1,1130 @@
+//! One session as the adapter holds it for its editor, and how each frame
+//! the host sends about it reads.
+//!
+//! Nothing here is canonical. What the adapter holds is what it needs to
+//! present the session: which agent the person talks to, which tool calls
+//! the editor has been shown, the text streamed so far, the prompt in
+//! flight and the questions waiting. Losing all of it loses nothing the
+//! host holds, which is why the editor may close at any time.
+//!
+//! [`Session::observe`] is synchronous and does no I/O: it says what to
+//! send, and [`crate::adapter`] sends it, reading what an artifact holds
+//! where an effect needs it.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+
+use oath_core::ids::{
+    AgentId, ApprovalRequestId, ArtifactId, InvocationId, OperationId, SessionId, TurnId,
+};
+use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::{
+    ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, TurnOutcome,
+};
+use oath_protocol::envelope::EventFrame;
+use oath_protocol::event_name::PublicEvent;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::rpc::RpcError;
+use crate::translate;
+use crate::wire::{
+    ContentBlock, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
+};
+
+/// How many of a session's recent messages, turn endings and answered
+/// questions are remembered, to match a prompt's answer to its turn and to
+/// keep a question that ended from being shown.
+///
+/// **Provisional.** A prompt's turn starts and ends within a few frames of
+/// its message; this is room for a busy session's children and for another
+/// client's prompts besides.
+const RECENT: usize = 64;
+
+/// What a prompt's ending is sent as.
+pub(crate) type Ending = Result<StopReason, RpcError>;
+
+/// A session the editor has open through this adapter.
+#[derive(Debug)]
+pub(crate) struct Session {
+    /// Its identity.
+    pub(crate) id: SessionId,
+    /// The folder it works in, as the editor named it.
+    pub(crate) cwd: PathBuf,
+    /// The agent the person talks to.
+    pub(crate) root: Option<AgentId>,
+    /// The newest durable frame seen, from which a lost connection replays.
+    pub(crate) cursor: Option<EventCursor>,
+    /// An attach's replay, until the host says it is all sent.
+    pub(crate) replay: Option<Replay>,
+    /// The prompt in flight.
+    pub(crate) prompt: Option<Prompt>,
+    /// The questions waiting, by approval.
+    pub(crate) asked: HashMap<ApprovalRequestId, Asked>,
+    /// The tool calls the editor has been shown.
+    calls: HashSet<OperationId>,
+    /// The text streamed for each of the root's calls not yet complete.
+    streamed: HashMap<InvocationId, String>,
+    /// The root's calls that completed, whose late text is dropped.
+    finished: VecDeque<InvocationId>,
+    /// The root's latest call to complete.
+    last_invocation: Option<InvocationId>,
+    /// The root's recent messages, and the turn each started once it did.
+    message_turns: VecDeque<(EventCursor, Option<TurnId>)>,
+    /// The message whose turn has not started yet.
+    awaiting_turn: Option<EventCursor>,
+    /// The root's recent turns' endings, newest last.
+    endings: VecDeque<(TurnId, TurnOutcome)>,
+    /// Questions that ended, so a snapshot read before the ending does not
+    /// bring one back.
+    ended: VecDeque<ApprovalRequestId>,
+}
+
+/// An attach's replay, as it arrives.
+#[derive(Debug)]
+pub(crate) struct Replay {
+    /// Whether the replayed history is shown, as `session/load` shows it,
+    /// or only read, as a resume reads what the editor already has.
+    pub(crate) show: bool,
+    /// Told once the replay is all sent.
+    pub(crate) done: Option<oneshot::Sender<()>>,
+}
+
+/// A prompt the editor sent, until its turn ends.
+#[derive(Debug)]
+pub(crate) struct Prompt {
+    /// What the person said, to know its message when it is recorded.
+    pub(crate) text: String,
+    /// Its message, once known.
+    pub(crate) message: Option<EventCursor>,
+    /// The turn the message started, once known.
+    pub(crate) turn: Option<TurnId>,
+    /// Whether the editor cancelled it, which is how it ends however the
+    /// turn records its ending (ACP's `session/cancel`).
+    pub(crate) cancelled: bool,
+    /// Where its ending is sent.
+    pub(crate) done: Option<oneshot::Sender<Ending>>,
+}
+
+impl Prompt {
+    /// A prompt saying `text`, whose ending goes to `done`.
+    pub(crate) fn new(text: String, done: oneshot::Sender<Ending>) -> Self {
+        Self {
+            text,
+            message: None,
+            turn: None,
+            cancelled: false,
+            done: Some(done),
+        }
+    }
+}
+
+/// A question waiting for the person.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    /// The question.
+    pub(crate) question: Question,
+    /// Whether it has been put to the editor, or is being.
+    pub(crate) presenting: bool,
+    /// The editor's request it was put in, while unanswered there.
+    pub(crate) request: Option<i64>,
+}
+
+/// A question, as the host describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Question {
+    /// What `approval.resolve` names.
+    pub(crate) approval_id: ApprovalRequestId,
+    /// The operation it stalls.
+    pub(crate) operation_id: Option<OperationId>,
+    /// The capability asked for.
+    pub(crate) capability: String,
+    /// What it would apply to.
+    pub(crate) resource: String,
+    /// Why it is asked.
+    pub(crate) reason: String,
+    /// How much is at stake.
+    pub(crate) risk: ApprovalRiskLevel,
+}
+
+impl Question {
+    /// The tool call it is shown against: its operation's, or one of its
+    /// own for a question no operation is behind.
+    pub(crate) fn tool_call_id(&self) -> String {
+        self.operation_id.map_or_else(
+            || format!("approval-{}", self.approval_id),
+            |operation| operation.to_string(),
+        )
+    }
+
+    /// The question, in words.
+    pub(crate) fn text(&self) -> String {
+        let risk = match self.risk {
+            ApprovalRiskLevel::Low => "low",
+            ApprovalRiskLevel::Medium => "medium",
+            ApprovalRiskLevel::High => "high",
+            ApprovalRiskLevel::Critical => "critical",
+            ApprovalRiskLevel::Unknown => "not rated",
+        };
+        format!(
+            "Allow `{}` on {}?\n\n{}\n\nRisk: {risk}.",
+            self.capability, self.resource, self.reason
+        )
+    }
+
+    /// A question as a snapshot shows it.
+    pub(crate) fn pending(pending: &PendingApproval) -> Self {
+        Self {
+            approval_id: pending.approval_id,
+            operation_id: pending.operation_id,
+            capability: pending.capability.clone(),
+            resource: pending.resource.clone(),
+            reason: pending.reason.clone(),
+            risk: pending.risk,
+        }
+    }
+}
+
+/// What to do about a frame.
+#[derive(Debug)]
+pub(crate) enum Effect {
+    /// Send an update.
+    Update(SessionUpdate),
+    /// An operation completed: send its update once its artifacts are read
+    /// for a diff.
+    Completed {
+        /// Its tool call.
+        tool_call_id: String,
+        /// What it observed.
+        content: Vec<ToolCallContent>,
+        /// What it produced.
+        artifacts: Vec<ArtifactId>,
+    },
+    /// A message whose text is in an artifact: send it once read.
+    Stored {
+        /// The artifact.
+        artifact: ArtifactId,
+        /// What to show if it cannot be read.
+        preview: String,
+        /// The part of it already streamed.
+        streamed: String,
+        /// The message it is.
+        message_id: String,
+        /// Whether the person said it.
+        user: bool,
+    },
+    /// Put a question to the editor.
+    Present(Question),
+    /// Withdraw a question the editor was asked and the host no longer
+    /// asks, naming the editor's request.
+    Withdraw(i64),
+}
+
+impl Session {
+    /// A session working in `cwd`.
+    pub(crate) fn new(id: SessionId, cwd: PathBuf) -> Self {
+        Self {
+            id,
+            cwd,
+            root: None,
+            cursor: None,
+            replay: None,
+            prompt: None,
+            asked: HashMap::new(),
+            calls: HashSet::new(),
+            streamed: HashMap::new(),
+            finished: VecDeque::new(),
+            last_invocation: None,
+            message_turns: VecDeque::new(),
+            awaiting_turn: None,
+            endings: VecDeque::new(),
+            ended: VecDeque::new(),
+        }
+    }
+
+    /// Take in the questions a snapshot shows waiting, as asked but not yet
+    /// put to the editor; one that ended since is not brought back.
+    pub(crate) fn seed(&mut self, pending: &[PendingApproval]) {
+        for pending in pending {
+            if self.ended.contains(&pending.approval_id) {
+                continue;
+            }
+            self.asked
+                .entry(pending.approval_id)
+                .or_insert_with(|| Asked {
+                    question: Question::pending(pending),
+                    presenting: false,
+                    request: None,
+                });
+        }
+    }
+
+    /// The questions waiting that have not been put to the editor, now
+    /// marked as being put.
+    pub(crate) fn unpresented(&mut self) -> Vec<Question> {
+        let mut questions: Vec<Question> = self
+            .asked
+            .values_mut()
+            .filter(|asked| !asked.presenting)
+            .map(|asked| {
+                asked.presenting = true;
+                asked.question.clone()
+            })
+            .collect();
+        questions.sort_by_key(|q| q.approval_id.to_string());
+        questions
+    }
+
+    /// Forget what the editor has been shown, as a load shows the whole
+    /// history again from its beginning.
+    pub(crate) fn show_again(&mut self) {
+        self.calls.clear();
+        self.streamed.clear();
+        self.finished.clear();
+        self.last_invocation = None;
+    }
+
+    /// Whether the editor has been shown the tool call for `operation`;
+    /// marks it shown either way.
+    pub(crate) fn shown(&mut self, operation: OperationId) -> bool {
+        !self.calls.insert(operation)
+    }
+
+    /// The prompt's message was recorded at `cursor`, as `session.prompt`
+    /// answered.
+    pub(crate) fn prompt_recorded(&mut self, cursor: EventCursor) {
+        if let Some(prompt) = self.prompt.as_mut()
+            && prompt.message != Some(cursor)
+        {
+            prompt.message = Some(cursor);
+            prompt.turn = None;
+        }
+        self.settle_prompt();
+    }
+
+    /// End the prompt in flight with `ending`, or as cancelled if the
+    /// editor cancelled it.
+    pub(crate) fn finish_prompt(&mut self, ending: Ending) {
+        if let Some(mut prompt) = self.prompt.take()
+            && let Some(done) = prompt.done.take()
+        {
+            let ending = if prompt.cancelled {
+                Ok(StopReason::Cancelled)
+            } else {
+                ending
+            };
+            let _ = done.send(ending);
+        }
+    }
+
+    /// End the prompt in flight if its turn has ended.
+    fn settle_prompt(&mut self) {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return;
+        };
+        if prompt.turn.is_none()
+            && let Some(message) = prompt.message
+        {
+            prompt.turn = self
+                .message_turns
+                .iter()
+                .find(|(cursor, _)| *cursor == message)
+                .and_then(|(_, turn)| *turn);
+        }
+        let Some(turn) = prompt.turn else {
+            return;
+        };
+        // The latest: a turn that waited and then ended has two.
+        let Some(outcome) = self
+            .endings
+            .iter()
+            .rev()
+            .find(|(ended, _)| *ended == turn)
+            .map(|(_, outcome)| *outcome)
+        else {
+            return;
+        };
+        match translate::stop_reason(outcome) {
+            Ok(None) => {}
+            Ok(Some(reason)) => self.finish_prompt(Ok(reason)),
+            Err(error) => self.finish_prompt(Err(error)),
+        }
+    }
+
+    /// What `frame` means for the editor.
+    pub(crate) fn observe(&mut self, frame: &EventFrame) -> Vec<Effect> {
+        if let Some(cursor) = frame.cursor {
+            self.cursor = Some(cursor);
+        }
+        let show = self.replay.as_ref().is_none_or(|replay| replay.show);
+        let live = self.replay.is_none();
+        let from_root = frame.agent_id.is_some() && frame.agent_id == self.root;
+        let mut effects = Vec::new();
+        match &frame.event {
+            PublicEvent::SessionCaughtUp => {
+                if let Some(mut replay) = self.replay.take()
+                    && let Some(done) = replay.done.take()
+                {
+                    let _ = done.send(());
+                }
+            }
+            PublicEvent::UserMessageReceived => {
+                if self.root.is_none() {
+                    self.root = frame.agent_id;
+                }
+                let (Some(cursor), Some(body)) = (frame.cursor, body::<bodies::UserMessage>(frame))
+                else {
+                    return effects;
+                };
+                if frame.agent_id != self.root {
+                    return effects;
+                }
+                let text = body.content.text.clone().unwrap_or_default();
+                // The prompt's own message: the one `session.prompt` said it
+                // recorded, which may answer before its frame arrives, or the
+                // first after it was sent that says what it said, which a
+                // replay's history may also say and so is not taken from one.
+                let ours = self.prompt.as_mut().is_some_and(|prompt| {
+                    let ours = prompt.message == Some(cursor)
+                        || (live && prompt.message.is_none() && prompt.text == text);
+                    if ours {
+                        prompt.message = Some(cursor);
+                    }
+                    ours
+                });
+                remember(&mut self.message_turns, (cursor, None));
+                self.awaiting_turn = Some(cursor);
+                if show && !ours {
+                    let message_id = Some(cursor.to_string());
+                    match body.content {
+                        bodies::Content {
+                            artifact_id: Some(artifact),
+                            preview,
+                            ..
+                        } => effects.push(Effect::Stored {
+                            artifact,
+                            preview: preview.unwrap_or_default(),
+                            streamed: String::new(),
+                            message_id: cursor.to_string(),
+                            user: true,
+                        }),
+                        _ => effects.push(Effect::Update(SessionUpdate::UserMessageChunk {
+                            content: ContentBlock::text(text),
+                            message_id: message_id.clone(),
+                        })),
+                    }
+                    for attachment in body.attachments {
+                        let name = attachment
+                            .uri
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&attachment.uri)
+                            .to_owned();
+                        effects.push(Effect::Update(SessionUpdate::UserMessageChunk {
+                            content: ContentBlock::ResourceLink {
+                                uri: attachment.uri,
+                                name,
+                                mime_type: Some(attachment.media_type),
+                            },
+                            message_id: message_id.clone(),
+                        }));
+                    }
+                }
+            }
+            PublicEvent::TurnStarted => {
+                if let (true, Some(body)) = (from_root, body::<bodies::Turn>(frame))
+                    && let Some(message) = self.awaiting_turn.take()
+                {
+                    if let Some(entry) = self
+                        .message_turns
+                        .iter_mut()
+                        .find(|(cursor, _)| *cursor == message)
+                    {
+                        entry.1 = Some(body.turn_id);
+                    }
+                    if let Some(prompt) = self.prompt.as_mut()
+                        && prompt.message == Some(message)
+                    {
+                        prompt.turn = Some(body.turn_id);
+                    }
+                }
+            }
+            PublicEvent::TurnCompleted => {
+                if let (true, Some(body)) = (from_root, body::<bodies::TurnEnded>(frame)) {
+                    remember(&mut self.endings, (body.turn_id, body.outcome));
+                    self.settle_prompt();
+                }
+            }
+            PublicEvent::AgentOutputDelta => {
+                if let (true, Some(body)) = (show, body::<bodies::Delta>(frame))
+                    && Some(body.agent_id) == self.root
+                    && !self.finished.contains(&body.invocation_id)
+                {
+                    self.streamed
+                        .entry(body.invocation_id)
+                        .or_default()
+                        .push_str(&body.text);
+                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                        content: ContentBlock::text(body.text),
+                        message_id: Some(body.invocation_id.to_string()),
+                    }));
+                }
+            }
+            PublicEvent::InferenceInvocationCompleted => {
+                if let (true, Some(body)) = (from_root, body::<bodies::Invocation>(frame)) {
+                    self.last_invocation = Some(body.invocation_id);
+                    remember(&mut self.finished, body.invocation_id);
+                }
+            }
+            PublicEvent::AssistantMessageCompleted => {
+                if let (true, Some(body), Some(cursor)) = (
+                    from_root,
+                    body::<bodies::AssistantMessage>(frame),
+                    frame.cursor,
+                ) {
+                    let streamed = if live {
+                        self.last_invocation
+                            .and_then(|call| self.streamed.remove(&call))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    // Text from a call no completion confirms was shown as
+                    // it came and stays as it was shown; what the editor is
+                    // owed now is this message.
+                    self.streamed.clear();
+                    let message_id = match (live, self.last_invocation) {
+                        (true, Some(call)) if !streamed.is_empty() => call.to_string(),
+                        _ => cursor.to_string(),
+                    };
+                    if show {
+                        match body.content {
+                            bodies::Content {
+                                artifact_id: Some(artifact),
+                                preview,
+                                ..
+                            } => effects.push(Effect::Stored {
+                                artifact,
+                                preview: preview.unwrap_or_default(),
+                                streamed,
+                                message_id,
+                                user: false,
+                            }),
+                            bodies::Content { text, .. } => {
+                                if let Some(update) =
+                                    rest_of(&text.unwrap_or_default(), &streamed, message_id)
+                                {
+                                    effects.push(Effect::Update(update));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PublicEvent::ToolCallRequested => {
+                if let Some(body) = body::<bodies::ToolRequested>(frame) {
+                    let arguments = body
+                        .arguments
+                        .text
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                    let described =
+                        translate::describe(&body.tool_name, arguments.as_ref(), &self.cwd);
+                    // Marked shown only when shown, so a call read but not
+                    // shown has no update sent for it either.
+                    if show && self.calls.insert(body.operation_id) {
+                        effects.push(Effect::Update(SessionUpdate::ToolCall(ToolCall {
+                            tool_call_id: body.operation_id.to_string(),
+                            title: described.title,
+                            kind: described.kind,
+                            status: ToolCallStatus::Pending,
+                            locations: described.locations,
+                            raw_input: arguments,
+                        })));
+                    }
+                }
+            }
+            PublicEvent::OperationStarted => {
+                if let Some(operation) = self.shown_operation(frame, show) {
+                    effects.push(update(operation, Some(ToolCallStatus::InProgress), None));
+                }
+            }
+            PublicEvent::OperationCompleted => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::OperationCompleted>(frame),
+                ) {
+                    effects.push(Effect::Completed {
+                        tool_call_id: operation.to_string(),
+                        content: observed(&body.observation),
+                        artifacts: body.artifacts,
+                    });
+                }
+            }
+            PublicEvent::OperationFailed => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::OperationFailed>(frame),
+                ) {
+                    effects.push(if body.status == OperationState::Unknown {
+                        unknown(operation, &body.error)
+                    } else {
+                        update(
+                            operation,
+                            Some(ToolCallStatus::Failed),
+                            Some(vec![ToolCallContent::text(body.error)]),
+                        )
+                    });
+                }
+            }
+            PublicEvent::OperationCancelled => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::OperationReason>(frame),
+                ) {
+                    effects.push(update(
+                        operation,
+                        Some(ToolCallStatus::Failed),
+                        Some(vec![ToolCallContent::text(format!(
+                            "Cancelled: {}",
+                            body.reason
+                        ))]),
+                    ));
+                }
+            }
+            PublicEvent::OperationUnknown => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::OperationReason>(frame),
+                ) {
+                    effects.push(unknown(operation, &body.reason));
+                }
+            }
+            PublicEvent::OperationResolved => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::OperationResolved>(frame),
+                ) {
+                    let (status, said) = match body.resolution {
+                        OperationResolution::Happened => {
+                            (ToolCallStatus::Completed, "A person says this happened.")
+                        }
+                        OperationResolution::DidNotHappen => {
+                            (ToolCallStatus::Failed, "A person says this did not happen.")
+                        }
+                    };
+                    effects.push(update(
+                        operation,
+                        Some(status),
+                        Some(vec![ToolCallContent::text(said)]),
+                    ));
+                }
+            }
+            PublicEvent::ApprovalRequested => {
+                if let Some(body) = body::<bodies::ApprovalRequested>(frame)
+                    && !self.ended.contains(&body.approval_id)
+                {
+                    let question = Question {
+                        approval_id: body.approval_id,
+                        operation_id: body.operation_id,
+                        capability: body.capability,
+                        resource: body.resource,
+                        reason: body.reason,
+                        risk: body.risk,
+                    };
+                    let asked = self.asked.entry(question.approval_id).or_insert(Asked {
+                        question: question.clone(),
+                        presenting: false,
+                        request: None,
+                    });
+                    if live && !asked.presenting {
+                        asked.presenting = true;
+                        effects.push(Effect::Present(question));
+                    }
+                }
+            }
+            PublicEvent::ApprovalGranted
+            | PublicEvent::ApprovalDenied
+            | PublicEvent::ApprovalExpired
+            | PublicEvent::ApprovalCancelled => {
+                if let Some(body) = body::<bodies::ApprovalEnded>(frame) {
+                    remember(&mut self.ended, body.approval_id);
+                    if let Some(asked) = self.asked.remove(&body.approval_id)
+                        && let Some(request) = asked.request
+                    {
+                        effects.push(Effect::Withdraw(request));
+                    }
+                }
+            }
+            PublicEvent::SessionClosed => {
+                self.finish_prompt(Err(RpcError::internal("the session was closed")));
+            }
+            _ => {}
+        }
+        effects
+    }
+
+    /// The operation `frame` is about, if the editor was shown its tool
+    /// call and updates are shown now.
+    fn shown_operation(&self, frame: &EventFrame, show: bool) -> Option<OperationId> {
+        let operation = body::<bodies::OperationRef>(frame)?.operation_id;
+        (show && self.calls.contains(&operation)).then_some(operation)
+    }
+}
+
+/// What remains of `text` to send after `streamed` was, as one message:
+/// the rest when the stream was its beginning, the whole of it as a
+/// message of its own when not.
+pub(crate) fn rest_of(text: &str, streamed: &str, message_id: String) -> Option<SessionUpdate> {
+    let rest = text.strip_prefix(streamed).unwrap_or(text);
+    (!rest.is_empty()).then(|| SessionUpdate::AgentMessageChunk {
+        content: ContentBlock::text(rest),
+        message_id: Some(if text.starts_with(streamed) {
+            message_id
+        } else {
+            format!("{message_id}-whole")
+        }),
+    })
+}
+
+fn update(
+    operation: OperationId,
+    status: Option<ToolCallStatus>,
+    content: Option<Vec<ToolCallContent>>,
+) -> Effect {
+    Effect::Update(SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+        tool_call_id: operation.to_string(),
+        status,
+        content,
+    }))
+}
+
+/// An operation whose effect the host cannot confirm: said so, its status
+/// left as it was, since ACP has no status for not knowing and neither
+/// "failed" nor "completed" would be true.
+fn unknown(operation: OperationId, why: &str) -> Effect {
+    update(
+        operation,
+        None,
+        Some(vec![ToolCallContent::text(format!(
+            "Whether this happened is not known: {why}. The host will not repeat it; \
+             a person settles it with `oath operation resolve`."
+        ))]),
+    )
+}
+
+/// What an operation observed, as tool call content.
+fn observed(observation: &bodies::Content) -> Vec<ToolCallContent> {
+    match observation {
+        bodies::Content {
+            text: Some(text), ..
+        } if !text.is_empty() => vec![ToolCallContent::text(format!("```\n{text}\n```"))],
+        bodies::Content {
+            artifact_id: Some(artifact),
+            preview,
+            ..
+        } => vec![ToolCallContent::text(format!(
+            "{}\n\n(The whole of it is artifact {artifact}.)",
+            preview.as_deref().unwrap_or_default()
+        ))],
+        _ => Vec::new(),
+    }
+}
+
+fn remember<T>(recent: &mut VecDeque<T>, item: T) {
+    if recent.len() == RECENT {
+        recent.pop_front();
+    }
+    recent.push_back(item);
+}
+
+fn body<T: for<'de> Deserialize<'de>>(frame: &EventFrame) -> Option<T> {
+    serde_json::from_value(frame.data.clone()).ok()
+}
+
+/// What the frames this adapter reads carry, as `oath_protocol::event_body`
+/// writes them.
+mod bodies {
+    use super::{
+        AgentId, ApprovalRequestId, ApprovalRiskLevel, ArtifactId, InvocationId, OperationId,
+        OperationResolution, OperationState, TurnId, TurnOutcome,
+    };
+    use serde::Deserialize;
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub(super) struct Content {
+        #[serde(default)]
+        pub(super) text: Option<String>,
+        #[serde(default)]
+        pub(super) artifact_id: Option<ArtifactId>,
+        #[serde(default)]
+        pub(super) preview: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Attachment {
+        pub(super) uri: String,
+        pub(super) media_type: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct UserMessage {
+        pub(super) content: Content,
+        #[serde(default)]
+        pub(super) attachments: Vec<Attachment>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct AssistantMessage {
+        pub(super) content: Content,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Turn {
+        pub(super) turn_id: TurnId,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct TurnEnded {
+        pub(super) turn_id: TurnId,
+        pub(super) outcome: TurnOutcome,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Delta {
+        pub(super) agent_id: AgentId,
+        pub(super) invocation_id: InvocationId,
+        pub(super) text: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Invocation {
+        pub(super) invocation_id: InvocationId,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct ToolRequested {
+        pub(super) operation_id: OperationId,
+        pub(super) tool_name: String,
+        pub(super) arguments: Content,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct OperationRef {
+        pub(super) operation_id: OperationId,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct OperationCompleted {
+        pub(super) observation: Content,
+        #[serde(default)]
+        pub(super) artifacts: Vec<ArtifactId>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct OperationFailed {
+        pub(super) status: OperationState,
+        pub(super) error: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct OperationReason {
+        pub(super) reason: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct OperationResolved {
+        pub(super) resolution: OperationResolution,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct ApprovalRequested {
+        pub(super) approval_id: ApprovalRequestId,
+        #[serde(default)]
+        pub(super) operation_id: Option<OperationId>,
+        pub(super) capability: String,
+        pub(super) resource: String,
+        pub(super) reason: String,
+        pub(super) risk: ApprovalRiskLevel,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct ApprovalEnded {
+        pub(super) approval_id: ApprovalRequestId,
+    }
+}
+
+/// A tool call for a question no tool call the editor was shown is behind:
+/// the question's own, so the editor can show it.
+pub(crate) fn question_call(question: &Question) -> SessionUpdate {
+    SessionUpdate::ToolCall(ToolCall {
+        tool_call_id: question.tool_call_id(),
+        title: format!("{} on {}", question.capability, question.resource),
+        kind: ToolKind::Other,
+        status: ToolCallStatus::Pending,
+        locations: Vec::new(),
+        raw_input: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::event::GlobalSeq;
+    use serde_json::json;
+
+    fn frame(
+        event: PublicEvent,
+        at: Option<u64>,
+        agent: Option<AgentId>,
+        data: Value,
+    ) -> EventFrame {
+        EventFrame {
+            protocol: 1,
+            cursor: at.map(|seq| EventCursor::from_global_seq(GlobalSeq::new(seq))),
+            event,
+            session_id: None,
+            turn_id: None,
+            agent_id: agent,
+            recorded_at: None,
+            data,
+        }
+    }
+
+    fn session() -> (Session, AgentId) {
+        let root = AgentId::generate();
+        let mut session = Session::new(SessionId::generate(), PathBuf::from("/p"));
+        session.root = Some(root);
+        (session, root)
+    }
+
+    // A prompt ends when the turn its own message started ends, and a turn that
+    // waits for an answer has not ended.
+    #[test]
+    fn a_prompt_ends_with_the_turn_its_message_started_and_not_while_it_waits() {
+        let (mut session, root) = session();
+        let (tx, mut rx) = oneshot::channel();
+        session.prompt = Some(Prompt::new("fix it".into(), tx));
+        let turn = TurnId::generate();
+        let child = AgentId::generate();
+
+        let echoed = session.observe(&frame(
+            PublicEvent::UserMessageReceived,
+            Some(1),
+            Some(root),
+            json!({ "content": { "text": "fix it" } }),
+        ));
+        assert!(
+            echoed.is_empty(),
+            "the editor's own prompt is not echoed back"
+        );
+        session.observe(&frame(
+            PublicEvent::TurnStarted,
+            Some(2),
+            Some(root),
+            json!({ "turn_id": turn }),
+        ));
+        // A child's turn ending is not the prompt's.
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(3),
+            Some(child),
+            json!({ "turn_id": TurnId::generate(), "status": "COMPLETED", "outcome": "TURN_COMPLETE" }),
+        ));
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(4),
+            Some(root),
+            json!({ "turn_id": turn, "status": "WAITING", "outcome": "WAITING" }),
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a turn waiting for an answer goes on"
+        );
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(5),
+            Some(root),
+            json!({ "turn_id": turn, "status": "COMPLETED", "outcome": "TURN_COMPLETE" }),
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
+    }
+
+    // A prompt whose message the text did not match is found by the
+    // position `session.prompt` answered with, after its turn ended.
+    #[test]
+    fn a_prompt_answered_after_its_turn_ended_ends_at_once() {
+        let (mut session, root) = session();
+        let (tx, mut rx) = oneshot::channel();
+        session.prompt = Some(Prompt::new("different words".into(), tx));
+        let turn = TurnId::generate();
+        let shown = session.observe(&frame(
+            PublicEvent::UserMessageReceived,
+            Some(7),
+            Some(root),
+            json!({ "content": { "text": "normalized" } }),
+        ));
+        assert_eq!(shown.len(), 1, "a message not matched is shown");
+        session.observe(&frame(
+            PublicEvent::TurnStarted,
+            Some(8),
+            Some(root),
+            json!({ "turn_id": turn }),
+        ));
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(9),
+            Some(root),
+            json!({ "turn_id": turn, "status": "COMPLETED", "outcome": "TASK_COMPLETE" }),
+        ));
+        assert!(rx.try_recv().is_err());
+        session.prompt_recorded(EventCursor::from_global_seq(GlobalSeq::new(7)));
+        assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
+    }
+
+    #[test]
+    fn a_cancelled_prompt_ends_cancelled_however_its_turn_ended() {
+        let (mut session, _) = session();
+        let (tx, mut rx) = oneshot::channel();
+        let mut prompt = Prompt::new("x".into(), tx);
+        prompt.cancelled = true;
+        session.prompt = Some(prompt);
+        session.finish_prompt(Err(RpcError::internal("the turn failed")));
+        assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::Cancelled));
+    }
+
+    // Text streams as it arrives, and the completed message sends only what the
+    // stream did not, so the editor shows it once.
+    #[test]
+    fn a_streamed_answer_is_shown_once() {
+        let (mut session, root) = session();
+        let call = InvocationId::generate();
+        for part in ["Hel", "lo"] {
+            let effects = session.observe(&frame(
+                PublicEvent::AgentOutputDelta,
+                None,
+                Some(root),
+                json!({ "agent_id": root, "invocation_id": call, "text": part }),
+            ));
+            assert_eq!(effects.len(), 1);
+        }
+        session.observe(&frame(
+            PublicEvent::InferenceInvocationCompleted,
+            Some(1),
+            Some(root),
+            json!({ "invocation_id": call }),
+        ));
+        let effects = session.observe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            Some(2),
+            Some(root),
+            json!({ "content": { "text": "Hello, world" } }),
+        ));
+        let [
+            Effect::Update(SessionUpdate::AgentMessageChunk {
+                content,
+                message_id,
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(content, &ContentBlock::text(", world"));
+        assert_eq!(message_id.as_deref(), Some(call.to_string().as_str()));
+        // Text for a call already complete, arriving late, is dropped.
+        let late = session.observe(&frame(
+            PublicEvent::AgentOutputDelta,
+            None,
+            Some(root),
+            json!({ "agent_id": root, "invocation_id": call, "text": "!" }),
+        ));
+        assert!(late.is_empty());
+        // A child's text is not the answer to the person.
+        let child = AgentId::generate();
+        let theirs = session.observe(&frame(
+            PublicEvent::AgentOutputDelta,
+            None,
+            Some(child),
+            json!({ "agent_id": child, "invocation_id": InvocationId::generate(), "text": "x" }),
+        ));
+        assert!(theirs.is_empty());
+    }
+
+    // A question is put to the editor when it is raised, and withdrawn there
+    // when it ends another way.
+    #[test]
+    fn a_question_is_presented_once_and_withdrawn_when_answered_elsewhere() {
+        let (mut session, root) = session();
+        let approval = ApprovalRequestId::generate();
+        let asked = json!({
+            "approval_id": approval, "operation_id": OperationId::generate(),
+            "agent_id": root, "task_id": oath_core::ids::TaskId::generate(),
+            "capability": "process.exec", "resource": "the workspace",
+            "reason": "run the tests", "risk": "MEDIUM",
+            "expires_at": null, "extension_id": null,
+        });
+        let effects = session.observe(&frame(
+            PublicEvent::ApprovalRequested,
+            Some(1),
+            Some(root),
+            asked.clone(),
+        ));
+        assert!(matches!(effects.as_slice(), [Effect::Present(q)] if q.approval_id == approval));
+        assert!(session.unpresented().is_empty(), "presented once");
+        session.asked.get_mut(&approval).unwrap().request = Some(41);
+        let effects = session.observe(&frame(
+            PublicEvent::ApprovalGranted,
+            Some(2),
+            Some(root),
+            json!({ "approval_id": approval, "resolution": "ALLOWED_ONCE", "resolved_via": "oath" }),
+        ));
+        assert!(matches!(effects.as_slice(), [Effect::Withdraw(41)]));
+        // A snapshot read before the answer does not bring it back.
+        session.seed(&[]);
+        assert!(session.asked.is_empty());
+    }
+
+    // During a replay nothing is put to the editor: what is still asked is
+    // presented once the replay ends, and what ended in it is not.
+    #[test]
+    fn a_replayed_question_is_presented_only_if_it_is_still_asked() {
+        let (mut session, root) = session();
+        let (tx, mut rx) = oneshot::channel();
+        session.replay = Some(Replay {
+            show: true,
+            done: Some(tx),
+        });
+        let open = ApprovalRequestId::generate();
+        let closed = ApprovalRequestId::generate();
+        for approval in [open, closed] {
+            let effects = session.observe(&frame(
+                PublicEvent::ApprovalRequested,
+                Some(1),
+                Some(root),
+                json!({
+                    "approval_id": approval, "operation_id": null, "agent_id": root,
+                    "task_id": oath_core::ids::TaskId::generate(),
+                    "capability": "filesystem.write", "resource": "a.rs",
+                    "reason": "edit", "risk": "LOW", "expires_at": null, "extension_id": null,
+                }),
+            ));
+            assert!(effects.is_empty());
+        }
+        session.observe(&frame(
+            PublicEvent::ApprovalDenied,
+            Some(2),
+            Some(root),
+            json!({ "approval_id": closed, "resolved_via": null }),
+        ));
+        session.observe(&frame(PublicEvent::SessionCaughtUp, None, None, json!({})));
+        assert!(rx.try_recv().is_ok());
+        let presented: Vec<_> = session
+            .unpresented()
+            .into_iter()
+            .map(|q| q.approval_id)
+            .collect();
+        assert_eq!(presented, [open]);
+    }
+}

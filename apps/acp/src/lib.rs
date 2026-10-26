@@ -1,0 +1,135 @@
+//! The editor adapter: `oath acp`.
+//!
+//! An editor launches it and speaks the Agent Client Protocol, version 1,
+//! on its standard streams; it speaks the client protocol to the daemon,
+//! over its socket, as the local user. It is a client like the shell, and the
+//! same boundary holds it: it reaches the host only through the protocol, so it
+//! can own no canonical state, and the editor closing it leaves every session
+//! running.
+//!
+//! # What it translates
+//!
+//! - A session opens on the folder the editor names, created at once, loaded
+//!   with its history replayed, or resumed without it; closing one in the
+//!   editor lets go of it here and ends nothing.
+//! - A prompt is the person's words, with the files the editor attached as
+//!   editor context; the answer streams as it arrives, and the prompt ends when
+//!   the turn its message started ends.
+//! - Each operation is a tool call, a patch shown as a diff.
+//! - A question is put to the editor with once, for the task, or no, the answer
+//!   given as the person, recording this adapter as the client that gave it.
+//! - The editor's MCP servers are offered to the host, which takes each
+//!   only once a person enables it.
+//!
+//! It never calls the editor's file or terminal methods: the agent keeps its
+//! own tools, under the host's one privilege system.
+//!
+//! # What it is not
+//!
+//! Not an authority. Nothing an editor sends grants anything: a prompt is a
+//! person's words, an attachment is evidence, an editor's server waits for
+//! a person, and an answer is the person's answer through their own
+//! connection, which the host checks as it checks any.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+use oath_protocol::client::{Client, EventStream};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+
+mod adapter;
+mod rpc;
+mod session;
+mod translate;
+mod wire;
+
+pub use adapter::CLIENT_NAME;
+
+/// How the adapter reaches the daemon.
+///
+/// The command line's to provide: it knows the socket, and how to start a
+/// daemon where none serves.
+#[async_trait::async_trait]
+pub trait Connector: Send + Sync + std::fmt::Debug {
+    /// A negotiated connection, calling itself `client_name`; when no daemon
+    /// serves, one is started, working by default in `near`, the folder the
+    /// first session the editor opens works in.
+    ///
+    /// # Errors
+    ///
+    /// Says why the host could not be reached, in words the editor shows.
+    async fn connect(
+        &self,
+        client_name: &str,
+        near: Option<&Path>,
+    ) -> Result<(Client, EventStream), String>;
+}
+
+/// Speak ACP on `input` and `output` until the editor closes `input`.
+///
+/// # Errors
+///
+/// Returns the input's error, if reading it fails. A request that fails is
+/// answered with an error, and the adapter goes on.
+pub async fn serve<R, W>(
+    input: R,
+    output: W,
+    connector: std::sync::Arc<dyn Connector>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (peer, _writer) = rpc::Peer::start(output);
+    let adapter = adapter::Adapter::new(peer.clone(), connector);
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    while let Some(read) = rpc::read_line(&mut input, &mut line).await? {
+        if read == rpc::Line::TooLong {
+            peer.respond(
+                Value::Null,
+                Err(rpc::RpcError::new(
+                    rpc::code::INVALID_REQUEST,
+                    "the message is larger than this agent reads",
+                )),
+            )
+            .await;
+            continue;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match rpc::parse(&line) {
+            // Answered before anything after it is read, as nothing else is
+            // taken before it: it does no I/O, and an editor that sends its
+            // first session at once is not refused for the order the two
+            // happened to run in.
+            rpc::Message::Request { id, method, params } if method == "initialize" => {
+                let reply = adapter.request(&method, params).await;
+                peer.respond(id, reply.result).await;
+            }
+            rpc::Message::Request { id, method, params } => {
+                let adapter = std::sync::Arc::clone(&adapter);
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let reply = adapter.request(&method, params).await;
+                    peer.respond(id, reply.result.clone()).await;
+                    adapter.follow(reply).await;
+                });
+            }
+            rpc::Message::Notification { method, params } => {
+                let adapter = std::sync::Arc::clone(&adapter);
+                tokio::spawn(async move { adapter.notified(&method, params).await });
+            }
+            rpc::Message::Response { id, outcome } => peer.answered(&id, outcome),
+            rpc::Message::Invalid { id, error } => peer.respond(id, Err(error)).await,
+        }
+    }
+    // The editor has gone. Its questions stay waiting for an answer
+    // elsewhere, and its sessions go on.
+    peer.abandon();
+    adapter.leave().await;
+    Ok(())
+}

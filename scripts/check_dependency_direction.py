@@ -69,8 +69,12 @@ ALLOWED: dict[str, set[str]] = {
         "oath-telemetry",
         "oath-daemon",
         "oath-tui",
+        "oath-acp",
     },
     "oath-tui": {"oath-core", "oath-protocol", "oath-telemetry"},
+    # The editor adapter: a client of the client protocol, held to what the
+    # shell is held to, and no further.
+    "oath-acp": {"oath-core", "oath-protocol"},
     # The provider contract suite: the adapters and the domain they speak, and
     # nothing of the host's.
     "oath-contracts": {"oath-core", "oath-inference"},

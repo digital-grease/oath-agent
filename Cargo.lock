@@ -1838,10 +1838,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "oath-acp"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "oath-core",
+ "oath-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oath-cli"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "clap",
+ "oath-acp",
  "oath-core",
  "oath-daemon",
  "oath-protocol",

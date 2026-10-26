@@ -1,0 +1,609 @@
+//! ACP's messages, as far as this adapter speaks them: protocol version 1,
+//! from its published specification.
+//!
+//! Tolerant in what it reads, so a field a newer editor adds is ignored,
+//! and strict in what it writes: every message sent is one of the types
+//! below, never a loose object. Keys are `camelCase` and discriminators
+//! `snake_case`, as the specification has them.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The protocol version this adapter speaks.
+pub(crate) const PROTOCOL_VERSION: u16 = 1;
+
+// ---- What the editor sends --------------------------------------------------
+
+/// `initialize`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InitializeRequest {
+    /// The newest version the editor speaks.
+    pub(crate) protocol_version: u64,
+    /// What it can do.
+    #[serde(default)]
+    pub(crate) client_capabilities: ClientCapabilities,
+    /// What it is.
+    #[serde(default)]
+    pub(crate) client_info: Option<Implementation>,
+}
+
+/// What the editor says it can do; only what this adapter uses is read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClientCapabilities {
+    /// Its session capabilities.
+    #[serde(default)]
+    pub(crate) session: Option<ClientSessionCapabilities>,
+}
+
+/// The editor's session capabilities.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClientSessionCapabilities {
+    /// Present, as an object, when it shows a `notice` update.
+    #[serde(default)]
+    pub(crate) notices: Option<Value>,
+}
+
+/// A program's name and version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Implementation {
+    /// Its name.
+    pub(crate) name: String,
+    /// Its version.
+    #[serde(default)]
+    pub(crate) version: String,
+    /// What a person is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+}
+
+/// `session/new`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewSessionRequest {
+    /// The folder the session works in, absolute.
+    pub(crate) cwd: String,
+    /// The MCP servers the editor configured.
+    #[serde(default)]
+    pub(crate) mcp_servers: Vec<Value>,
+}
+
+/// `session/load`'s and `session/resume`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReopenSessionRequest {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// The folder it works in, absolute.
+    pub(crate) cwd: String,
+    /// The MCP servers the editor configured; absent on a resume that
+    /// passes none.
+    #[serde(default)]
+    pub(crate) mcp_servers: Option<Vec<Value>>,
+}
+
+/// `session/list`'s parameters.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListSessionsRequest {
+    /// Only the sessions working in this folder.
+    #[serde(default)]
+    pub(crate) cwd: Option<String>,
+    /// Where a previous page ended; this adapter sends one page.
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+}
+
+/// Parameters naming a session alone: `session/cancel`, `session/close`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionRequest {
+    /// Which session.
+    pub(crate) session_id: String,
+}
+
+/// `session/prompt`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptRequest {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// What the person sent, each block read by [`crate::adapter`].
+    pub(crate) prompt: Vec<Value>,
+}
+
+/// `session/set_config_option`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetConfigOptionRequest {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// Which option.
+    pub(crate) config_id: String,
+    /// The value chosen: a select's value's id.
+    pub(crate) value: Value,
+}
+
+/// The editor's answer to `session/request_permission`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PermissionResponse {
+    /// What the person did.
+    pub(crate) outcome: PermissionOutcome,
+}
+
+/// What a person did with a permission request.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum PermissionOutcome {
+    /// Chose an option.
+    Selected {
+        /// Which.
+        #[serde(rename = "optionId")]
+        option_id: String,
+    },
+    /// Nothing: the prompt was cancelled.
+    Cancelled,
+}
+
+// ---- What the adapter sends -------------------------------------------------
+
+/// `initialize`'s result.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InitializeResponse {
+    /// The version agreed.
+    pub(crate) protocol_version: u16,
+    /// What this adapter offers.
+    pub(crate) agent_capabilities: AgentCapabilities,
+    /// What it is.
+    pub(crate) agent_info: Implementation,
+    /// None: the person is the operating system's user.
+    pub(crate) auth_methods: Vec<Value>,
+}
+
+/// What this adapter offers.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentCapabilities {
+    /// `session/load` is offered.
+    pub(crate) load_session: bool,
+    /// What a prompt may hold.
+    pub(crate) prompt_capabilities: PromptCapabilities,
+    /// Which MCP transports an editor may pass.
+    pub(crate) mcp_capabilities: McpCapabilities,
+    /// Which further session methods are offered.
+    pub(crate) session_capabilities: SessionCapabilities,
+}
+
+/// What a prompt may hold beyond text and links.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptCapabilities {
+    /// Images: no adapter can send one yet.
+    pub(crate) image: bool,
+    /// Audio: likewise.
+    pub(crate) audio: bool,
+    /// A file's contents as the editor shows them.
+    pub(crate) embedded_context: bool,
+}
+
+/// The MCP transports an editor may pass.
+#[derive(Debug, Serialize)]
+pub(crate) struct McpCapabilities {
+    /// Streamable HTTP.
+    pub(crate) http: bool,
+    /// Server-sent events, which MCP deprecates and the host does not speak.
+    pub(crate) sse: bool,
+}
+
+/// The further session methods offered, each an object when it is.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionCapabilities {
+    /// `session/list`.
+    pub(crate) list: Marker,
+    /// `session/resume`.
+    pub(crate) resume: Marker,
+    /// `session/close`.
+    pub(crate) close: Marker,
+}
+
+/// A capability that is offered: an empty object.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Marker {}
+
+/// `session/new`'s result.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewSessionResponse {
+    /// The session, by the host's identity.
+    pub(crate) session_id: String,
+    /// Its options.
+    pub(crate) config_options: Vec<ConfigOption>,
+}
+
+/// `session/load`'s, `session/resume`'s and `session/set_config_option`'s
+/// result.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigOptionsResponse {
+    /// The session's options, all of them.
+    pub(crate) config_options: Vec<ConfigOption>,
+}
+
+/// One of a session's options: a choice among values.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigOption {
+    /// Its id.
+    pub(crate) id: String,
+    /// What a person is shown.
+    pub(crate) name: String,
+    /// What it decides.
+    pub(crate) description: String,
+    /// What kind of option it is.
+    pub(crate) category: String,
+    /// `select`.
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+    /// The value chosen now.
+    pub(crate) current_value: String,
+    /// Every value it may take.
+    pub(crate) options: Vec<ConfigValue>,
+}
+
+/// One value an option may take.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigValue {
+    /// Its id.
+    pub(crate) value: String,
+    /// What a person is shown.
+    pub(crate) name: String,
+    /// What choosing it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+}
+
+/// `session/list`'s result: one page, with no cursor after it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListSessionsResponse {
+    /// The sessions.
+    pub(crate) sessions: Vec<SessionInfo>,
+}
+
+/// A session, as a list shows it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionInfo {
+    /// Its identity.
+    pub(crate) session_id: String,
+    /// The folder it works in.
+    pub(crate) cwd: String,
+    /// When it last changed.
+    pub(crate) updated_at: String,
+}
+
+/// `session/prompt`'s result.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptResponse {
+    /// Why the turn stopped.
+    pub(crate) stop_reason: StopReason,
+}
+
+/// Why a turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopReason {
+    /// It answered.
+    EndTurn,
+    /// It reached its limit of steps.
+    MaxTurnRequests,
+    /// It, or the host's policy, declined to go on.
+    Refusal,
+    /// The editor cancelled it.
+    Cancelled,
+}
+
+/// `session/update`'s parameters.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionNotification {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// What changed.
+    pub(crate) update: SessionUpdate,
+}
+
+/// What changed in a session, as an editor is told it.
+#[derive(Debug, Serialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+pub(crate) enum SessionUpdate {
+    /// Part of what the person said: in a replay, or sent by another client.
+    UserMessageChunk {
+        /// The part.
+        content: ContentBlock,
+        /// The message it belongs to.
+        #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// Part of what the agent answered.
+    AgentMessageChunk {
+        /// The part.
+        content: ContentBlock,
+        /// The message it belongs to.
+        #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// A tool call, new.
+    ToolCall(ToolCall),
+    /// A tool call, changed.
+    ToolCallUpdate(ToolCallUpdate),
+    /// Something the person should know that is not part of the session's
+    /// history; sent only to an editor that shows one.
+    Notice {
+        /// How much it matters.
+        severity: String,
+        /// What it says.
+        title: String,
+        /// More, if there is more.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+}
+
+/// Content, as ACP carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ContentBlock {
+    /// Text, perhaps Markdown.
+    Text {
+        /// It.
+        text: String,
+    },
+    /// A pointer to a resource.
+    ResourceLink {
+        /// Where it is.
+        uri: String,
+        /// What it is called.
+        name: String,
+        /// Its media type.
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+impl ContentBlock {
+    pub(crate) fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+}
+
+/// What kind of thing a tool call does, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolKind {
+    /// Reads.
+    Read,
+    /// Changes a file.
+    Edit,
+    /// Searches.
+    Search,
+    /// Runs something.
+    Execute,
+    /// Thinks aloud, or notes.
+    Think,
+    /// Anything else.
+    Other,
+}
+
+/// Where a tool call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolCallStatus {
+    /// Not running yet: waiting to start, or for a person's answer.
+    Pending,
+    /// Running.
+    InProgress,
+    /// Done.
+    Completed,
+    /// Did not finish.
+    Failed,
+}
+
+/// A tool call, as first reported.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolCall {
+    /// The operation it is, by its identity.
+    pub(crate) tool_call_id: String,
+    /// What a person is shown.
+    pub(crate) title: String,
+    /// What kind of thing it does.
+    pub(crate) kind: ToolKind,
+    /// Where it is.
+    pub(crate) status: ToolCallStatus,
+    /// The files it concerns.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) locations: Vec<ToolCallLocation>,
+    /// Its arguments, as the model gave them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) raw_input: Option<Value>,
+}
+
+/// A change to a tool call: only what changed.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolCallUpdate {
+    /// Which.
+    pub(crate) tool_call_id: String,
+    /// Where it is now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<ToolCallStatus>,
+    /// What it produced, in place of anything shown before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) content: Option<Vec<ToolCallContent>>,
+}
+
+/// What a tool call produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ToolCallContent {
+    /// Content.
+    Content {
+        /// It.
+        content: ContentBlock,
+    },
+    /// A change to a file.
+    Diff {
+        /// The file, absolute.
+        path: String,
+        /// What was there; absent for a file created.
+        #[serde(rename = "oldText")]
+        old_text: Option<String>,
+        /// What is there now.
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+}
+
+impl ToolCallContent {
+    pub(crate) fn text(text: impl Into<String>) -> Self {
+        Self::Content {
+            content: ContentBlock::text(text),
+        }
+    }
+}
+
+/// A file a tool call concerns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ToolCallLocation {
+    /// The file, absolute.
+    pub(crate) path: String,
+    /// The line, one-based, when it is about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line: Option<u64>,
+}
+
+/// `session/request_permission`'s parameters.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestPermission {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// The tool call it is about.
+    pub(crate) tool_call: PermissionToolCall,
+    /// What the person may answer.
+    pub(crate) options: Vec<PermissionOption>,
+}
+
+/// The tool call a permission request is about, with the question.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PermissionToolCall {
+    /// Which.
+    pub(crate) tool_call_id: String,
+    /// What a person is shown.
+    pub(crate) title: String,
+    /// Waiting for the answer.
+    pub(crate) status: ToolCallStatus,
+    /// What is asked, and why.
+    pub(crate) content: Vec<ToolCallContent>,
+}
+
+/// One answer a person may give.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PermissionOption {
+    /// Its id.
+    pub(crate) option_id: String,
+    /// What a person is shown.
+    pub(crate) name: String,
+    /// What kind of answer it is, for the editor's display.
+    pub(crate) kind: PermissionOptionKind,
+}
+
+/// What kind of answer an option is.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PermissionOptionKind {
+    /// Yes, this once.
+    AllowOnce,
+    /// Yes, beyond this once.
+    AllowAlways,
+    /// No.
+    RejectOnce,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_is_written_as_the_specification_spells_it() {
+        let call = SessionUpdate::ToolCall(ToolCall {
+            tool_call_id: "op_1".into(),
+            title: "Read src/main.rs".into(),
+            kind: ToolKind::Read,
+            status: ToolCallStatus::Pending,
+            locations: vec![ToolCallLocation {
+                path: "/p/src/main.rs".into(),
+                line: None,
+            }],
+            raw_input: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&call).unwrap(),
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "op_1",
+                "title": "Read src/main.rs",
+                "kind": "read",
+                "status": "pending",
+                "locations": [{ "path": "/p/src/main.rs" }],
+            })
+        );
+        let diff = ToolCallContent::Diff {
+            path: "/p/a".into(),
+            old_text: None,
+            new_text: "x".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&diff).unwrap(),
+            serde_json::json!({ "type": "diff", "path": "/p/a", "oldText": null, "newText": "x" })
+        );
+        let chunk = SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("hi"),
+            message_id: Some("m".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&chunk).unwrap(),
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hi" },
+                "messageId": "m",
+            })
+        );
+    }
+
+    #[test]
+    fn an_editors_answer_to_a_question_is_read() {
+        let selected: PermissionResponse = serde_json::from_value(serde_json::json!({
+            "outcome": { "outcome": "selected", "optionId": "allow-once" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            selected.outcome,
+            PermissionOutcome::Selected { option_id } if option_id == "allow-once"
+        ));
+        let cancelled: PermissionResponse =
+            serde_json::from_value(serde_json::json!({ "outcome": { "outcome": "cancelled" } }))
+                .unwrap();
+        assert!(matches!(cancelled.outcome, PermissionOutcome::Cancelled));
+    }
+}

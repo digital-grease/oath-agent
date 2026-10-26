@@ -57,6 +57,7 @@
 // force every line through a wrapper that did the same thing.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod acp;
 mod descriptors;
 mod doctor;
 
@@ -202,6 +203,15 @@ enum Command {
     /// Probe the deployments `models.toml` declares.
     #[command(subcommand)]
     Model(ModelCommand),
+
+    /// Speak the Agent Client Protocol to an editor on standard streams.
+    ///
+    /// An editor launches this as its agent. It reaches the daemon at its
+    /// socket, starting a detached one where none serves, and translates
+    /// what the editor asks into the client protocol: the editor closing it
+    /// leaves every session running. Its standard output is ACP's, and its
+    /// log goes to standard error.
+    Acp,
 
     /// Check the state a stopped host left, and say what is wrong.
     ///
@@ -749,6 +759,12 @@ enum DaemonCommand {
         /// never does.
         #[arg(long, value_name = "MINUTES", default_value_t = 30)]
         idle_consolidation_minutes: u64,
+
+        /// Leave the session and process group of whatever started this,
+        /// so its ending does not end the daemon: how `oath acp` starts one
+        /// for an editor.
+        #[arg(long)]
+        detached: bool,
     },
     /// Report whether a daemon is reachable, and what it negotiated.
     Status,
@@ -1069,7 +1085,13 @@ fn main() -> ExitCode {
     // may reach a process it starts, the sandbox's included.
     descriptors::close_inherited_on_exec();
     let cli = Cli::parse();
-    oath_telemetry::init_tracing(&cli.log);
+    // ACP owns `oath acp`'s standard output; a log line there would be a
+    // message its editor cannot read.
+    if matches!(cli.command, Command::Acp) {
+        oath_telemetry::init_tracing_on_stderr(&cli.log);
+    } else {
+        oath_telemetry::init_tracing(&cli.log);
+    }
 
     // Its own exit codes: 1 is a defect found, not a failure to look.
     if let Command::Doctor(args) = &cli.command {
@@ -2060,10 +2082,41 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Acp => {
+            let endpoint = match remote.clone() {
+                Some(endpoint) => endpoint,
+                None => default_endpoint(cli)?,
+            };
+            let data_dir =
+                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let connector = Arc::new(acp::Starting {
+                endpoint,
+                data_dir,
+                socket: cli.socket.clone(),
+                log: cli.log.clone(),
+            });
+            block_on_multi(async move {
+                oath_acp::serve(tokio::io::stdin(), tokio::io::stdout(), connector)
+                    .await
+                    .map_err(|source| CliError::Io {
+                        what: "the editor's input".to_owned(),
+                        source,
+                    })
+            })
+        }
+
         Command::Daemon(DaemonCommand::Run {
             run,
             idle_consolidation_minutes,
+            detached,
         }) => {
+            if *detached {
+                // Fails only for a process that already leads a process
+                // group, which one started as a child does not.
+                if let Err(error) = rustix::process::setsid() {
+                    tracing::warn!(%error, "the daemon could not leave its starter's session");
+                }
+            }
             let data_dir =
                 paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
             let endpoint = match remote.clone() {

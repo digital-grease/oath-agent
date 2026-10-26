@@ -23,6 +23,7 @@ workspace = true
 fault-injection = ["oath-daemon/fault-injection", "oath-runtime/fault-injection"]
 
 [dependencies]
+oath-acp = { workspace = true }
 oath-core = { workspace = true }
 oath-daemon = { workspace = true }
 oath-protocol = { workspace = true }
@@ -31,6 +32,7 @@ oath-store = { workspace = true }
 oath-telemetry = { workspace = true }
 oath-tui = { workspace = true }
 
+async-trait = { workspace = true }
 clap = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
