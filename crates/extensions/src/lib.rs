@@ -49,7 +49,14 @@
 //! - [`plugin_rpc`]: the host's end of a plugin's JSON-RPC connection, its
 //!   interfaces agreed at `initialize`, `export` and each request's deadline;
 //! - [`destination`]: where a telemetry exporter's output is sent, read from
-//!   the system's and the person's `plugins.toml`.
+//!   the system's and the person's `plugins.toml`;
+//! - [`a2a`]: a remote agent's card, read, checked and recorded, and the
+//!   host's end of A2A 1.0 over JSON-RPC, outbound only; a remote agent is
+//!   an integration whose protocol is A2A, configured by the system or the
+//!   person and never a project, and enabled at its card's digest;
+//! - [`http`]: the HTTP an MCP server, a remote agent and an exporter's
+//!   destination are reached over, which says whether a failed request may
+//!   have reached its server.
 //!
 //! Nothing here grants authority. A skill's text, a manifest's ceiling and a
 //! server's annotations are what an extension says about itself; what it may do
@@ -57,6 +64,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a2a;
 pub mod catalog;
 pub mod credentials;
 pub mod destination;
@@ -65,6 +73,7 @@ pub mod editor;
 pub mod enablement;
 pub mod encoding;
 pub mod frontmatter;
+pub mod http;
 pub mod install;
 pub mod integration;
 pub mod mcp;

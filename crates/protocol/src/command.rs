@@ -137,6 +137,10 @@ pub enum Method {
     /// Disable an extension: the person's act.
     #[serde(rename = "extension.disable")]
     ExtensionDisable,
+    /// Read a remote agent's card again and record it: the person's act, so
+    /// they see the card before enabling it.
+    #[serde(rename = "extension.fetch_card")]
+    ExtensionFetchCard,
 
     /// Fetch an artifact's metadata and a bounded view of its content.
     #[serde(rename = "artifact.get")]
@@ -241,6 +245,7 @@ impl Method {
             Self::ExtensionList => "extension.list",
             Self::ExtensionEnable => "extension.enable",
             Self::ExtensionDisable => "extension.disable",
+            Self::ExtensionFetchCard => "extension.fetch_card",
             Self::ArtifactGet => "artifact.get",
             Self::ArtifactSearch => "artifact.search",
             Self::ContextInspect => "context.inspect",
@@ -292,6 +297,7 @@ impl Method {
             Self::ExtensionList,
             Self::ExtensionEnable,
             Self::ExtensionDisable,
+            Self::ExtensionFetchCard,
             Self::ArtifactGet,
             Self::ArtifactSearch,
             Self::ContextInspect,
@@ -362,6 +368,7 @@ impl Method {
                 | Self::ExtensionList
                 | Self::ExtensionEnable
                 | Self::ExtensionDisable
+                | Self::ExtensionFetchCard
         )
     }
 }
@@ -962,6 +969,75 @@ pub struct ExtensionEntry {
     /// enabling it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// A remote agent's card, where it is and what was last read of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_agent: Option<RemoteAgentEntry>,
+}
+
+/// A remote agent, as a person is shown it before enabling it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RemoteAgentEntry {
+    /// Where its card is.
+    pub card_url: String,
+    /// The card last read, if one has been.
+    pub card: Option<RemoteAgentCardEntry>,
+}
+
+/// What a remote agent's card declared, as the host read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RemoteAgentCardEntry {
+    /// Its name.
+    pub name: String,
+    /// Its own version.
+    pub version: String,
+    /// Its description.
+    pub description: String,
+    /// The endpoint everything a delegation names is sent to.
+    pub endpoint: String,
+    /// The protocol version that endpoint speaks.
+    pub protocol_version: String,
+    /// Whether it says it streams a task's updates.
+    pub streaming: bool,
+    /// The card's digest: what a person enables.
+    pub digest: String,
+    /// When the host read it, RFC 3339.
+    pub fetched_at: String,
+}
+
+/// A skill a remote agent's card lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RemoteAgentSkillEntry {
+    /// Its identity.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// What it says it does.
+    pub description: String,
+}
+
+/// Parameters for [`Method::ExtensionFetchCard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionFetchCardParams {
+    /// Which remote agent.
+    pub extension_id: ExtensionId,
+}
+
+/// Result of [`Method::ExtensionFetchCard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionFetchCardResult {
+    /// The remote agent afterwards.
+    pub extension: ExtensionEntry,
+    /// Whether the card differed from the one recorded, or was the first.
+    pub changed: bool,
+    /// Whether a person's enable at another card was undone by it.
+    pub disabled: bool,
+    /// The skills it lists, at most 64.
+    pub skills: Vec<RemoteAgentSkillEntry>,
+    /// How many skills it lists.
+    pub skill_count: u32,
+    /// The security schemes it declares, by name, each with its kind: the
+    /// credential it expects, which a person binds.
+    pub security: Vec<(String, String)>,
 }
 
 /// What a project's local server runs.
@@ -1549,6 +1625,9 @@ pub enum Request {
     /// See [`ExtensionDisableParams`].
     #[serde(rename = "extension.disable")]
     ExtensionDisable(ExtensionDisableParams),
+    /// See [`ExtensionFetchCardParams`].
+    #[serde(rename = "extension.fetch_card")]
+    ExtensionFetchCard(ExtensionFetchCardParams),
 }
 
 impl Request {
@@ -1594,6 +1673,7 @@ impl Request {
             Self::ExtensionList(_) => Method::ExtensionList,
             Self::ExtensionEnable(_) => Method::ExtensionEnable,
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
+            Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
         }
     }
 
@@ -1629,6 +1709,9 @@ impl Request {
                 | Self::MemoryConsolidate(_)
                 | Self::ExtensionEnable(_)
                 | Self::ExtensionDisable(_)
+                // Reading a remote agent's card again can undo a person's
+                // enable of the last.
+                | Self::ExtensionFetchCard(_)
         )
     }
 }
@@ -1754,6 +1837,9 @@ pub enum Response {
     /// See [`ExtensionEnablementResult`].
     #[serde(rename = "extension.disable")]
     ExtensionDisable(Box<ExtensionEnablementResult>),
+    /// See [`ExtensionFetchCardResult`].
+    #[serde(rename = "extension.fetch_card")]
+    ExtensionFetchCard(Box<ExtensionFetchCardResult>),
 }
 
 impl Response {
@@ -1799,6 +1885,7 @@ impl Response {
             Self::ExtensionList(_) => Method::ExtensionList,
             Self::ExtensionEnable(_) => Method::ExtensionEnable,
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
+            Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
         }
     }
 }

@@ -31,7 +31,7 @@ use oath_core::time::Timestamp;
 use oath_execution::credential::CredentialResolver;
 use oath_extensions::ExtensionDirectories;
 use oath_extensions::destination::Destination;
-use oath_extensions::mcp::http::HttpClient;
+use oath_extensions::http::HttpClient;
 use oath_extensions::mcp::transport::Transport;
 use oath_extensions::plugin_rpc::{ExportBody, PluginClient, PluginError};
 use oath_store::repository::{

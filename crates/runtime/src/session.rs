@@ -2101,10 +2101,8 @@ impl InProcessSessionRuntime {
             // host's own client, and resolves their credentials with the
             // resolver every live deployment uses. A host whose certificate
             // store cannot be read reaches none.
-            let http = match oath_extensions::mcp::hyper_client::HyperClient::new() {
-                Ok(client) => {
-                    Some(Arc::new(client) as Arc<dyn oath_extensions::mcp::http::HttpClient>)
-                }
+            let http = match oath_extensions::http::HyperClient::new() {
+                Ok(client) => Some(Arc::new(client) as Arc<dyn oath_extensions::http::HttpClient>),
                 Err(error) => {
                     tracing::warn!(%error, "no remote MCP server can be reached");
                     None
@@ -2116,17 +2114,20 @@ impl InProcessSessionRuntime {
                 Arc::clone(&clock),
                 Arc::clone(&artifacts),
                 Arc::clone(&resolver),
-                http,
+                http.clone(),
             ));
-            extensions = Some(
-                crate::extensions::ExtensionHost::unloaded(
-                    Arc::clone(&db),
-                    Arc::clone(&writer),
-                    Arc::clone(&clock),
-                    config.extension_directories.clone(),
-                )
-                .with_gateway(gateway),
-            );
+            let mut host = crate::extensions::ExtensionHost::unloaded(
+                Arc::clone(&db),
+                Arc::clone(&writer),
+                Arc::clone(&clock),
+                config.extension_directories.clone(),
+            )
+            .with_gateway(gateway);
+            // A remote agent's card is read through the same client.
+            if let Some(http) = http {
+                host = host.with_remote_agents(Arc::clone(&artifacts), http);
+            }
+            extensions = Some(host);
         }
         // No folder but the host's own may hold its data or configuration.
         let reserved = [
@@ -2461,8 +2462,8 @@ impl InProcessSessionRuntime {
         // client, and their credentials resolved by the resolver every
         // deployment uses. A host whose certificate store cannot be read sends
         // nothing.
-        let http = match oath_extensions::mcp::hyper_client::HyperClient::new() {
-            Ok(client) => Some(Arc::new(client) as Arc<dyn oath_extensions::mcp::http::HttpClient>),
+        let http = match oath_extensions::http::HyperClient::new() {
+            Ok(client) => Some(Arc::new(client) as Arc<dyn oath_extensions::http::HttpClient>),
             Err(error) => {
                 tracing::warn!(%error, "no telemetry destination can be reached");
                 None

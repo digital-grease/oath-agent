@@ -648,6 +648,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`ExtensionFetchCardParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.fetch_card"
+        },
+        "params": {
+          "$ref": "#/$defs/ExtensionFetchCardParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -1959,6 +1976,19 @@
       "properties": {
         "extension_id": {
           "description": "Which extension.",
+          "$ref": "#/$defs/ExtensionId"
+        }
+      },
+      "required": [
+        "extension_id"
+      ]
+    },
+    "ExtensionFetchCardParams": {
+      "description": "Parameters for [`Method::ExtensionFetchCard`].",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "description": "Which remote agent.",
           "$ref": "#/$defs/ExtensionId"
         }
       },

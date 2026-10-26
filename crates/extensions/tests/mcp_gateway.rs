@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use oath_core::secret::Secret;
-use oath_extensions::mcp::http::{Chunks, HttpClient, HttpReply, HttpTransport};
+use oath_extensions::http::{Chunks, HttpClient, HttpError, HttpReply};
+use oath_extensions::mcp::http::HttpTransport;
 use oath_extensions::mcp::stdio::StdioTransport;
 use oath_extensions::mcp::{ContentItem, McpClient, McpError};
 
@@ -371,7 +372,7 @@ struct Fixed(VecDeque<Vec<u8>>);
 
 #[async_trait]
 impl Chunks for Fixed {
-    async fn next(&mut self) -> Option<Result<Vec<u8>, McpError>> {
+    async fn next(&mut self) -> Option<Result<Vec<u8>, HttpError>> {
         self.0.pop_front().map(Ok)
     }
 }
@@ -381,7 +382,7 @@ struct Open(VecDeque<Vec<u8>>);
 
 #[async_trait]
 impl Chunks for Open {
-    async fn next(&mut self) -> Option<Result<Vec<u8>, McpError>> {
+    async fn next(&mut self) -> Option<Result<Vec<u8>, HttpError>> {
         match self.0.pop_front() {
             Some(chunk) => Some(Ok(chunk)),
             None => std::future::pending().await,
@@ -415,7 +416,7 @@ impl HttpClient for ScriptedHttp {
         _url: &str,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
-    ) -> Result<HttpReply, McpError> {
+    ) -> Result<HttpReply, HttpError> {
         let body: Value = serde_json::from_slice(&body).unwrap();
         let n = {
             let mut sent = self.sent.lock().unwrap();
@@ -426,6 +427,14 @@ impl HttpClient for ScriptedHttp {
             sent.len()
         };
         Ok((self.script.lock().unwrap())(&body, n))
+    }
+
+    async fn get(
+        &self,
+        _url: &str,
+        _headers: Vec<(String, String)>,
+    ) -> Result<HttpReply, HttpError> {
+        Err(HttpError::Connect("MCP never GETs".into()))
     }
 }
 
@@ -626,7 +635,7 @@ async fn an_unresolvable_credential_sends_nothing() {
 // loopback server, a JSON answer is read.
 #[tokio::test]
 async fn the_real_client_speaks_to_a_loopback_server_and_nowhere_else_in_the_clear() {
-    use oath_extensions::mcp::hyper_client::{HyperClient, check_url};
+    use oath_extensions::http::{HyperClient, check_url};
     assert!(check_url("http://mcp.example.com/mcp").is_err());
     assert!(check_url("https://mcp.example.com/mcp").is_ok());
     assert!(check_url("http://127.0.0.1:1/mcp").is_ok());

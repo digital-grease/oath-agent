@@ -616,6 +616,23 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`ExtensionFetchCardResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "extension.fetch_card"
+        },
+        "result": {
+          "$ref": "#/$defs/ExtensionFetchCardResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -4515,6 +4532,17 @@
             "string",
             "null"
           ]
+        },
+        "remote_agent": {
+          "description": "A remote agent's card, where it is and what was last read of it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteAgentEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -4663,6 +4691,78 @@
         }
       ]
     },
+    "RemoteAgentEntry": {
+      "description": "A remote agent, as a person is shown it before enabling it.",
+      "type": "object",
+      "properties": {
+        "card_url": {
+          "description": "Where its card is.",
+          "type": "string"
+        },
+        "card": {
+          "description": "The card last read, if one has been.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteAgentCardEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "card_url"
+      ]
+    },
+    "RemoteAgentCardEntry": {
+      "description": "What a remote agent's card declared, as the host read it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its own version.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Its description.",
+          "type": "string"
+        },
+        "endpoint": {
+          "description": "The endpoint everything a delegation names is sent to.",
+          "type": "string"
+        },
+        "protocol_version": {
+          "description": "The protocol version that endpoint speaks.",
+          "type": "string"
+        },
+        "streaming": {
+          "description": "Whether it says it streams a task's updates.",
+          "type": "boolean"
+        },
+        "digest": {
+          "description": "The card's digest: what a person enables.",
+          "type": "string"
+        },
+        "fetched_at": {
+          "description": "When the host read it, RFC 3339.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "description",
+        "endpoint",
+        "protocol_version",
+        "streaming",
+        "digest",
+        "fetched_at"
+      ]
+    },
     "ExtensionEnablementResult": {
       "description": "Result of [`Method::ExtensionEnable`] and [`Method::ExtensionDisable`].",
       "type": "object",
@@ -4681,6 +4781,85 @@
       },
       "required": [
         "extension"
+      ]
+    },
+    "ExtensionFetchCardResult": {
+      "description": "Result of [`Method::ExtensionFetchCard`].",
+      "type": "object",
+      "properties": {
+        "extension": {
+          "description": "The remote agent afterwards.",
+          "$ref": "#/$defs/ExtensionEntry"
+        },
+        "changed": {
+          "description": "Whether the card differed from the one recorded, or was the first.",
+          "type": "boolean"
+        },
+        "disabled": {
+          "description": "Whether a person's enable at another card was undone by it.",
+          "type": "boolean"
+        },
+        "skills": {
+          "description": "The skills it lists, at most 64.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RemoteAgentSkillEntry"
+          }
+        },
+        "skill_count": {
+          "description": "How many skills it lists.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "security": {
+          "description": "The security schemes it declares, by name, each with its kind: the\ncredential it expects, which a person binds.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      },
+      "required": [
+        "extension",
+        "changed",
+        "disabled",
+        "skills",
+        "skill_count",
+        "security"
+      ]
+    },
+    "RemoteAgentSkillEntry": {
+      "description": "A skill a remote agent's card lists.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Its identity.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "description": {
+          "description": "What it says it does.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description"
       ]
     }
   }

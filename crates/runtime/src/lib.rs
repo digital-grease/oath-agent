@@ -175,6 +175,7 @@ pub mod probe;
 pub mod python;
 pub mod recall;
 pub mod recovery;
+pub mod remote_agents;
 pub mod roots;
 pub mod session;
 pub mod situation;

@@ -153,6 +153,11 @@
           "const": "extension.disable"
         },
         {
+          "description": "Read a remote agent's card again and record it: the person's act, so they\nsee the card before enabling it.",
+          "type": "string",
+          "const": "extension.fetch_card"
+        },
+        {
           "description": "Fetch an artifact's metadata and a bounded view of its content.",
           "type": "string",
           "const": "artifact.get"

@@ -590,7 +590,8 @@ enum ExtensionCommand {
         /// The extension, as `oath extension list` shows it.
         extension: oath_core::ids::ExtensionId,
         /// The digest you were shown: the enable is refused if it changed.
-        /// A plugin's is the digest of the version installed.
+        /// A plugin's is the digest of the version installed, and a remote
+        /// agent's its card's.
         #[arg(long)]
         digest: Option<String>,
         /// How much of the trace a runtime plugin may see: `metadata`, the
@@ -601,6 +602,14 @@ enum ExtensionCommand {
     /// Disable an extension.
     Disable {
         /// The extension, as `oath extension list` shows it.
+        extension: oath_core::ids::ExtensionId,
+    },
+    /// Read a remote agent's card and show it: where a delegation would be
+    /// sent, what it says it does and the credential it expects. A remote
+    /// agent takes part only once you enable it at the card's digest, and a
+    /// card that changes must be enabled again.
+    Fetch {
+        /// The remote agent, as `oath extension list` shows it.
         extension: oath_core::ids::ExtensionId,
     },
 }
@@ -1685,6 +1694,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         extension_id: *extension,
                     })
                 }
+                ExtensionCommand::Fetch { extension } => {
+                    Request::ExtensionFetchCard(oath_protocol::command::ExtensionFetchCardParams {
+                        extension_id: *extension,
+                    })
+                }
                 ExtensionCommand::Install { .. } => unreachable!("answered above"),
             };
             let response = match &remote {
@@ -1696,11 +1710,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     // daemon answers.
                     refuse_if_a_daemon_is_serving(cli)?;
                     let host = local_extensions(cli)?;
-                    oath_daemon::answer_extension_request(
-                        &host,
-                        Some(oath_core::principal::LOCAL_USER),
-                        request,
-                    )?
+                    match request {
+                        // Reading a card is a request over the network.
+                        Request::ExtensionFetchCard(params) => block_on_multi(async {
+                            Ok(oath_daemon::answer_extension_fetch(
+                                &host,
+                                Some(oath_core::principal::LOCAL_USER),
+                                params,
+                            )
+                            .await?)
+                        })?,
+                        request => oath_daemon::answer_extension_request(
+                            &host,
+                            Some(oath_core::principal::LOCAL_USER),
+                            request,
+                        )?,
+                    }
                 }
             };
             print_extension_response(&response);
@@ -3626,6 +3651,28 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
             launch.directory.as_deref().unwrap_or("its private home")
         );
     }
+    if let Some(agent) = &entry.remote_agent {
+        println!("  card at   {}", agent.card_url);
+        match &agent.card {
+            Some(card) => {
+                println!("  agent     {} {}", card.name, card.version);
+                if !card.description.is_empty() {
+                    println!("            {}", card.description);
+                }
+                println!(
+                    "  sends to  {} (A2A {}{})",
+                    card.endpoint,
+                    card.protocol_version,
+                    if card.streaming { ", streams" } else { "" }
+                );
+                println!("  card      {}, read {}", card.digest, card.fetched_at);
+            }
+            None => println!(
+                "  its card has not been read: `oath extension fetch {}`",
+                entry.extension_id
+            ),
+        }
+    }
     for tool in &entry.tools {
         println!(
             "  tool      {} ({:?}){}",
@@ -3654,6 +3701,35 @@ fn print_extension_response(response: &Response) {
             print_extension(&result.extension);
             if let Some(why) = &result.lock_failure {
                 eprintln!("the project's extensions lock was not written: {why}");
+            }
+        }
+        Response::ExtensionFetchCard(result) => {
+            print_extension(&result.extension);
+            for skill in &result.skills {
+                println!("  skill     {}: {}", skill.name, skill.description);
+            }
+            let shown = u32::try_from(result.skills.len()).unwrap_or(u32::MAX);
+            if result.skill_count > shown {
+                println!("  and {} more skills", result.skill_count - shown);
+            }
+            for (name, kind) in &result.security {
+                println!("  expects   {name} ({kind})");
+            }
+            if !result.changed {
+                println!("the card is the one read before");
+            }
+            if result.disabled {
+                println!("the card has changed since you enabled it, so it was disabled");
+            }
+            let entry = &result.extension;
+            if !entry.takes_part
+                && let Some(card) = entry.remote_agent.as_ref().and_then(|a| a.card.as_ref())
+            {
+                println!(
+                    "it is sent nothing until you enable it with `oath extension enable {} \
+                     --digest {}`",
+                    entry.extension_id, card.digest
+                );
             }
         }
         other => println!("{other:?}"),

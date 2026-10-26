@@ -8,6 +8,9 @@
 //! neither grants anything: an enabled extension still acts only through the
 //! capabilities of whoever uses it.
 //!
+//! A remote agent is enabled at the digest of the card the host last read,
+//! which a person was shown, and a card read since that differs disables it.
+//!
 //! A runtime plugin is enabled at the digest of the version installed, which
 //! is what runs, and its enabling creates, in the same commit, the rule that
 //! lets its runs see the trace at the visibility the person chose:
@@ -65,6 +68,13 @@ pub enum EnablementError {
     /// A runtime plugin is enabled at what was installed, and none was.
     #[error("the plugin is not installed; install it with `oath extension install` first")]
     NotInstalled,
+    /// A remote agent is enabled at the card a person was shown, and none
+    /// has been read under its configuration.
+    #[error(
+        "the remote agent's card has not been read; read it with `oath extension fetch` and \
+         look at it first"
+    )]
+    NoCard,
     /// The project's lock could not be written; the record stands.
     #[error("the project's {LOCK_PATH} could not be written: {0}")]
     Lock(std::io::Error),
@@ -112,18 +122,20 @@ pub fn enable(
     if visibility.is_some() {
         return Err(EnablementError::NotAPlugin);
     }
-    if expected.is_some_and(|digest| *digest != record.identity.digest) {
-        return Err(EnablementError::Changed {
-            now: record.identity.digest,
-        });
+    // A remote agent's digest is its card's; anything else's, its own.
+    let digest = match extension_repo::get_remote_agent(&db.reader()?, extension_id)? {
+        Some(agent) => agent.card.ok_or(EnablementError::NoCard)?.digest,
+        None => record.identity.digest.clone(),
+    };
+    if expected.is_some_and(|expected| *expected != digest) {
+        return Err(EnablementError::Changed { now: digest });
     }
-    if record.status == ExtensionStatus::Enabled
-        && record.enabled_digest.as_ref() == Some(&record.identity.digest)
+    if record.status == ExtensionStatus::Enabled && record.enabled_digest.as_ref() == Some(&digest)
     {
         return Ok(record);
     }
     record.status = ExtensionStatus::Enabled;
-    record.enabled_digest = Some(record.identity.digest.clone());
+    record.enabled_digest = Some(digest);
     record.updated_at = clock.now();
     writer.commit(
         NewEvent::builder(

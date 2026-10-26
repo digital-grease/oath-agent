@@ -44,6 +44,6 @@ pub use config::{DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DaemonConfig};
 pub use error::{DaemonError, DaemonResult};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
-    Daemon, SHUTDOWN_EVENT, Shutdown, answer_authority_request, answer_extension_request,
-    answer_memory_request, hold_host_lock,
+    Daemon, SHUTDOWN_EVENT, Shutdown, answer_authority_request, answer_extension_fetch,
+    answer_extension_request, answer_memory_request, hold_host_lock,
 };

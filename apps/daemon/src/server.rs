@@ -1450,6 +1450,18 @@ impl Daemon {
                 ))
             }
 
+            Request::ExtensionFetchCard(params) => {
+                let host = self.runtime.extensions().ok_or_else(|| {
+                    DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "this host reads no extensions".to_owned(),
+                    ))
+                })?;
+                Ok((
+                    answer_extension_fetch(host, connection.principal, params).await?,
+                    None,
+                ))
+            }
+
             extension @ (Request::ExtensionList(_)
             | Request::ExtensionEnable(_)
             | Request::ExtensionDisable(_)) => {
@@ -2652,7 +2664,69 @@ fn extension_entry(
             .collect(),
         session_id: record.session_id,
         url: listed.url,
+        remote_agent: listed
+            .remote_agent
+            .map(|agent| oath_protocol::command::RemoteAgentEntry {
+                card_url: agent.config.card_url,
+                card: agent
+                    .card
+                    .map(|card| oath_protocol::command::RemoteAgentCardEntry {
+                        name: card.name,
+                        version: card.version,
+                        description: card.description,
+                        endpoint: card.endpoint,
+                        protocol_version: card.protocol_version,
+                        streaming: card.streaming,
+                        digest: card.digest.to_string(),
+                        fetched_at: card.fetched_at.to_rfc3339(),
+                    }),
+            }),
     })
+}
+
+/// Read a remote agent's card again and record it, as `principal`: the
+/// person's act, so they see the card before enabling it. Answered by the
+/// daemon and by an in-process command alike.
+///
+/// # Errors
+///
+/// Returns [`DaemonError`] for a connection with no identified principal,
+/// an extension that is not a remote agent, or a card that could not be read
+/// or used, saying why.
+pub async fn answer_extension_fetch(
+    host: &oath_runtime::extensions::ExtensionHost,
+    principal: Option<PrincipalId>,
+    params: oath_protocol::command::ExtensionFetchCardParams,
+) -> DaemonResult<Response> {
+    identified(principal)?;
+    let fetched = host.fetch_card(params.extension_id).await?;
+    let extension = host
+        .listing()?
+        .into_iter()
+        .find(|listed| listed.extension.id == params.extension_id)
+        .and_then(extension_entry)
+        .ok_or_else(|| {
+            DaemonError::InvalidParams(format!("extension {} is not known", params.extension_id))
+        })?;
+    let card = fetched.card;
+    Ok(Response::ExtensionFetchCard(Box::new(
+        oath_protocol::command::ExtensionFetchCardResult {
+            extension,
+            changed: fetched.recorded.changed,
+            disabled: fetched.recorded.disabled,
+            skills: card
+                .skills
+                .into_iter()
+                .map(|skill| oath_protocol::command::RemoteAgentSkillEntry {
+                    id: skill.id,
+                    name: skill.name,
+                    description: skill.description,
+                })
+                .collect(),
+            skill_count: u32::try_from(card.skill_count).unwrap_or(u32::MAX),
+            security: card.security,
+        },
+    )))
 }
 
 /// A pin as a client is shown it. The host records a provider pin only by

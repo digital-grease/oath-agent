@@ -27,6 +27,7 @@ use oath_execution::{CapabilityError, CapabilityResult};
 use oath_extensions::FoundKind;
 use oath_extensions::catalog::{self, CatalogEntry, Searchable};
 pub use oath_extensions::editor::{Server as EditorServer, Transport as EditorTransport};
+pub use oath_extensions::enablement::EnablementError;
 pub use oath_extensions::plugin::{Launch as PluginLaunch, Plugin as PluginManifest};
 pub use oath_extensions::{ExtensionDirectories, ProjectRoot};
 use oath_store::repository::extension as extension_repo;
@@ -83,6 +84,9 @@ pub struct ExtensionHost {
     /// Where its executable skills run, once the host says; shared by every
     /// clone, as what was found is.
     pub(crate) skills: Arc<RwLock<Option<crate::skills::SkillLauncher>>>,
+    /// How its remote agents' cards are read and kept, when the host reads
+    /// any.
+    pub(crate) remote: Option<crate::remote_agents::RemoteReach>,
 }
 
 /// The most selected tools offered at once. **Provisional**: a task uses a
@@ -331,6 +335,7 @@ impl ExtensionHost {
             session: None,
             gateway: None,
             skills: Arc::default(),
+            remote: None,
         }
     }
 
@@ -493,6 +498,18 @@ impl ExtensionHost {
         self
     }
 
+    /// The same host, reading its remote agents' cards through `http` and
+    /// keeping them in `artifacts`.
+    #[must_use]
+    pub fn with_remote_agents(
+        mut self,
+        artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+        http: Arc<dyn oath_extensions::http::HttpClient>,
+    ) -> Self {
+        self.remote = Some(crate::remote_agents::RemoteReach { artifacts, http });
+        self
+    }
+
     /// Find and record again, as when a root's trust changes, for `project`'s
     /// root, or for no root's when it is `None`.
     ///
@@ -558,8 +575,10 @@ impl ExtensionHost {
         let mut out = Vec::new();
         for (f, record) in &self.records() {
             // A runtime plugin is the host's to run and never an agent's to
-            // see or use, so nothing an agent reads lists one.
-            if matches!(f.kind, FoundKind::Plugin(_)) {
+            // see or use, so nothing an agent reads lists one. A remote agent
+            // takes part by a rule of its own, at its card's digest, and is
+            // delegated to rather than called: nothing here offers one.
+            if matches!(f.kind, FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. }) {
                 continue;
             }
             if let Some(current) = extension_repo::get(&reader, record.id)?
@@ -604,7 +623,7 @@ impl ExtensionHost {
                 }
                 // An executable skill's exports are tools, and a plugin is
                 // the host's, never offered to an agent.
-                FoundKind::Skill(_) | FoundKind::Plugin(_) => {}
+                FoundKind::Skill(_) | FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. } => {}
             }
         }
         Ok(catalog::render(&entries).map(|text| {
@@ -1168,7 +1187,7 @@ impl ExtensionHost {
                         description: skill.description.clone(),
                     });
                 }
-                FoundKind::Skill(_) | FoundKind::Plugin(_) => {}
+                FoundKind::Skill(_) | FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. } => {}
             }
         }
         // An executable skill's exports are tools of the same search, from
@@ -1390,8 +1409,17 @@ pub fn host_for_directory(
         )),
         crate::roots::RootDirectories::single(root.id, dir.to_path_buf()),
         data_dir,
-        artifacts,
+        Arc::clone(&artifacts),
     ));
+    // A remote agent's card is read as a host serving the directory reads
+    // it; a machine whose certificate store cannot be read reads none.
+    let host = match oath_extensions::http::HyperClient::new() {
+        Ok(http) => host.with_remote_agents(artifacts, Arc::new(http)),
+        Err(error) => {
+            tracing::warn!(%error, "no remote agent's card can be read");
+            host
+        }
+    };
     Ok((host, notices))
 }
 
@@ -1498,6 +1526,8 @@ pub struct Listed {
     /// An editor's remote server's endpoint, for a person to read before
     /// enabling it: screened for credentials when it was offered.
     pub url: Option<String>,
+    /// A remote agent's record: where its card is, and the card last read.
+    pub remote_agent: Option<oath_core::remote_agent::RemoteAgent>,
 }
 
 /// What became of one server an editor offered.
@@ -1670,9 +1700,17 @@ impl ExtensionHost {
             let installed_elsewhere = record.source == oath_core::extension::ExtensionSource::User
                 && record.installed_identity.is_some()
                 && !self.read_here(&record.location);
+            // A remote agent takes part by its own rule, at its card's digest,
+            // wherever it was found.
+            let remote_agent = extension_repo::get_remote_agent(&reader, record.id)?;
+            let takes_part = match &remote_agent {
+                Some(agent) => found.contains_key(&record.id) && agent.takes_part(&record),
+                None => taking_part.contains(&record.id),
+            };
             out.push(Listed {
                 found: found.contains_key(&record.id) || installed_elsewhere,
-                takes_part: taking_part.contains(&record.id),
+                takes_part,
+                remote_agent,
                 transport: integration.map(|i| i.config.transport),
                 shown_as,
                 tools,

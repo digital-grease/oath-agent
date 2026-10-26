@@ -1917,6 +1917,7 @@ version = "0.0.0"
 dependencies = [
  "oath-core",
  "oath-execution",
+ "oath-extensions",
  "oath-protocol",
  "oath-runtime",
  "oath-store",

@@ -1,4 +1,4 @@
-//! An MCP integration's configuration file.
+//! An integration's configuration file: an MCP server's, or a remote agent's.
 //!
 //! ```toml
 //! schema_version = 1
@@ -15,6 +15,21 @@
 //! exclude = []
 //! ```
 //!
+//! A remote agent names its card, and nothing it would run:
+//!
+//! ```toml
+//! schema_version = 1
+//! protocol = "a2a"                    # "mcp" when absent
+//! card = "https://agent.example.com/.well-known/agent-card.json"
+//! credential = "reviewer"             # a credential binding's name
+//! header = "X-Api-Key"                # bearer by default
+//! description = "Reviews a change"    # the card's otherwise
+//! ```
+//!
+//! A remote agent's file is read from the system's and the person's
+//! configuration only, never a project's ([`crate::discovery`]): naming
+//! where the person's work may be sent is the person's to do.
+//!
 //! An unknown key warns, as a policy file's does: an integration's
 //! configuration grants nothing, so a key ignored cannot widen anything.
 //! Everything else wrong refuses the integration. A path is checked here for
@@ -25,6 +40,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use oath_core::extension::{IntegrationConfig, IntegrationTransport, WorkspaceRequest};
+use oath_core::remote_agent::RemoteAgentConfig;
 
 use crate::refusal::Refusal;
 
@@ -42,6 +58,8 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 const KNOWN: &[&str] = &[
     "schema_version",
+    "protocol",
+    "card",
     "transport",
     "command",
     "directory",
@@ -66,14 +84,37 @@ const RESERVED_HEADERS: &[&str] = &[
     "accept",
     "mcp-protocol-version",
     "mcp-session-id",
+    "a2a-version",
+    "a2a-extensions",
 ];
+
+/// The keys an MCP server's configuration has and a remote agent's does not.
+const MCP_ONLY: &[&str] = &[
+    "transport",
+    "command",
+    "directory",
+    "url",
+    "workspace",
+    "read",
+    "include",
+    "exclude",
+];
+
+/// What a configuration configures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Configured {
+    /// An MCP server.
+    Mcp(IntegrationConfig),
+    /// A remote agent.
+    A2a(RemoteAgentConfig),
+}
 
 /// A configuration, read: what it says and the keys it held that this build
 /// does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
     /// The configuration.
-    pub config: IntegrationConfig,
+    pub config: Configured,
     /// Unknown keys, named, never their values.
     pub unknown_keys: Vec<String>,
 }
@@ -132,6 +173,34 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
             Some(_) => Err(refuse(format!("`{key}` is a list of strings"))),
         }
     };
+    match string("protocol")?.as_deref() {
+        None | Some("mcp") => {
+            if table.contains_key("card") {
+                return Err(refuse("`card` is a remote agent's"));
+            }
+        }
+        Some("a2a") => {
+            if let Some(key) = MCP_ONLY.iter().find(|k| table.contains_key(**k)) {
+                return Err(refuse(format!("`{key}` is an MCP server's")));
+            }
+            let card_url =
+                string("card")?.ok_or_else(|| refuse("a remote agent names its `card`"))?;
+            let config = RemoteAgentConfig {
+                card_url,
+                credential: string("credential")?,
+                header: string("header")?,
+                description: string("description")?
+                    .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS))
+                    .filter(|d| !d.is_empty()),
+            };
+            check_remote_agent(&config)?;
+            return Ok(Read {
+                config: Configured::A2a(config),
+                unknown_keys,
+            });
+        }
+        Some(_) => return Err(refuse("`protocol` is \"mcp\" or \"a2a\"")),
+    }
     let transport = match string("transport")?.as_deref() {
         Some("stdio") => IntegrationTransport::Stdio,
         Some("http") => IntegrationTransport::Http,
@@ -160,9 +229,28 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
     };
     check(&config)?;
     Ok(Read {
-        config,
+        config: Configured::Mcp(config),
         unknown_keys,
     })
+}
+
+/// Refuse a configuration no remote agent may have: its card is HTTPS, or
+/// HTTP to a loopback address, and a credential goes only in a header the
+/// transport does not own.
+pub(crate) fn check_remote_agent(config: &RemoteAgentConfig) -> Result<(), Refusal> {
+    check_url(&config.card_url).map_err(|refusal| match refusal {
+        Refusal::Integration(why) => Refusal::Integration(why.replace("`url`", "`card`")),
+        other => other,
+    })?;
+    if config.header.is_some() && config.credential.is_none() {
+        return Err(refuse("`header` says where a `credential` goes"));
+    }
+    if let Some(header) = &config.header
+        && !credential_header(header)
+    {
+        return Err(refuse("`header` is a header a credential may be sent in"));
+    }
+    Ok(())
 }
 
 /// `text` cut to `limit` characters.
@@ -289,9 +377,12 @@ mod tests {
     #[test]
     fn a_local_integration_is_read_with_its_defaults() {
         let read = read(STDIO).unwrap();
-        assert_eq!(read.config.transport, IntegrationTransport::Stdio);
-        assert_eq!(read.config.include, ["*"]);
-        assert_eq!(read.config.workspace, WorkspaceRequest::None);
+        let Configured::Mcp(config) = read.config else {
+            panic!("an MCP server")
+        };
+        assert_eq!(config.transport, IntegrationTransport::Stdio);
+        assert_eq!(config.include, ["*"]);
+        assert_eq!(config.workspace, WorkspaceRequest::None);
         assert!(read.unknown_keys.is_empty());
     }
 
@@ -352,6 +443,45 @@ mod tests {
     #[test]
     fn a_description_is_cut() {
         let read = read(&format!("{STDIO}description = \"{}\"\n", "é".repeat(300))).unwrap();
-        assert_eq!(read.config.description.unwrap().chars().count(), 200);
+        let Configured::Mcp(config) = read.config else {
+            panic!("an MCP server")
+        };
+        assert_eq!(config.description.unwrap().chars().count(), 200);
+    }
+
+    const A2A: &str = "schema_version = 1\nprotocol = \"a2a\"\n\
+                       card = \"https://agent.example/.well-known/agent-card.json\"\n";
+
+    // A remote agent names its card and how it is reached, and nothing an MCP
+    // server would run or be offered by.
+    #[test]
+    fn a_remote_agent_names_its_card_and_nothing_an_mcp_server_has() {
+        let Configured::A2a(config) = read(A2A).unwrap().config else {
+            panic!("a remote agent")
+        };
+        assert_eq!(
+            config.card_url,
+            "https://agent.example/.well-known/agent-card.json"
+        );
+        assert_eq!(config.credential, None);
+        let with = |extra: &str| read(&format!("{A2A}{extra}"));
+        assert!(with("credential = \"r\"\nheader = \"X-Api-Key\"\n").is_ok());
+        assert!(with("header = \"X-Api-Key\"\n").is_err());
+        assert!(with("credential = \"r\"\nheader = \"A2A-Version\"\n").is_err());
+        for key in [
+            "transport = \"http\"",
+            "command = [\"/bin/x\"]",
+            "url = \"https://x\"",
+            "read = [\"x\"]",
+            "workspace = \"read\"",
+        ] {
+            assert!(with(&format!("{key}\n")).is_err(), "{key}");
+        }
+        assert!(read("schema_version = 1\nprotocol = \"a2a\"\n").is_err());
+        assert!(read(&A2A.replace("https://agent.example", "http://agent.example")).is_err());
+        assert!(read(&A2A.replace("https://agent.example", "http://127.0.0.1:8080")).is_ok());
+        assert!(read(&A2A.replace("a2a", "acp")).is_err());
+        assert!(read(&format!("{STDIO}card = \"https://x\"\n")).is_err());
+        assert!(read(&format!("{STDIO}protocol = \"mcp\"\n")).is_ok());
     }
 }

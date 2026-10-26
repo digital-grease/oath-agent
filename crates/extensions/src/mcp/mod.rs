@@ -8,7 +8,6 @@
 pub mod catalog;
 pub mod client;
 pub mod http;
-pub mod hyper_client;
 pub mod jsonrpc;
 pub mod stdio;
 pub mod transport;

@@ -2,15 +2,16 @@
 //!
 //! ```text
 //! /etc/oath/skills/<name>/                    SYSTEM
-//! /etc/oath/integrations/<name>.toml          SYSTEM
+//! /etc/oath/integrations/<name>.toml          SYSTEM, an MCP server or a remote agent
 //! /etc/oath/credentials.toml                  SYSTEM
 //! $XDG_CONFIG_HOME/oath/skills/<name>/        USER
-//! $XDG_CONFIG_HOME/oath/integrations/<n>.toml USER
+//! $XDG_CONFIG_HOME/oath/integrations/<n>.toml USER, an MCP server or a remote agent
 //! /etc/oath/plugins/<name>/                   SYSTEM, a runtime plugin
 //! $XDG_CONFIG_HOME/oath/plugins/<name>/       USER, a runtime plugin
 //! $XDG_CONFIG_HOME/oath/credentials.toml      USER
 //! <root>/.oath/skills/<name>/                 PROJECT, only when the root is trusted
-//! <root>/.oath/integrations/<name>.toml       PROJECT, only when the root is trusted
+//! <root>/.oath/integrations/<name>.toml       PROJECT, only when the root is trusted,
+//!                                             and never a remote agent
 //! ```
 //!
 //! The source comes from where a thing is, never from what it says. An
@@ -18,7 +19,8 @@
 //! written into an agent's context, and an integration's configuration names
 //! a program. A trusted project's `.oath`, and every directory and file of
 //! its extensions, must be real, never a link; its integration may name only
-//! paths of its own.
+//! paths of its own. A project never names a remote agent: a cloned repository does
+//! not say where the person's work goes.
 //!
 //! This module reads the file system and nothing else: whether a found
 //! extension may take part is the store's to say ([`mod@crate::sync`]), and what
@@ -35,6 +37,7 @@ use oath_core::extension::{
     ExtensionClass, ExtensionIdentity, ExtensionSource, IntegrationConfig, IntegrationTransport,
 };
 use oath_core::ids::WorkspaceId;
+use oath_core::remote_agent::RemoteAgentConfig;
 use oath_execution::package::{PackageLimits, read_package, read_package_no_link};
 
 use crate::credentials::{self, Declarations};
@@ -107,6 +110,13 @@ pub enum FoundKind {
         name: String,
         /// Its configuration.
         config: Box<IntegrationConfig>,
+    },
+    /// A remote agent: an integration whose protocol is A2A. Never a project's.
+    RemoteAgent {
+        /// Its configured name, its file's stem.
+        name: String,
+        /// Its configuration.
+        config: Box<RemoteAgentConfig>,
     },
 }
 
@@ -318,9 +328,16 @@ fn read_project(root: &ProjectRoot, supported: &BTreeSet<Capability>, discovery:
                 };
                 let result = read_file(&path, integration::MAX_CONFIG_BYTES, true)
                     .and_then(|bytes| integration_of(stem, &bytes, &publisher, &display, discovery))
-                    .and_then(|(identity, name, config)| {
-                        check_project_paths(&config, &root.host_path)?;
-                        Ok((identity, name, config))
+                    .and_then(|(identity, name, config)| match config {
+                        integration::Configured::Mcp(mcp) => {
+                            check_project_paths(&mcp, &root.host_path)?;
+                            Ok((identity, name, integration::Configured::Mcp(mcp)))
+                        }
+                        integration::Configured::A2a(_) => Err(Refusal::Integration(
+                            "a project does not name a remote agent; the person's configuration \
+                             does"
+                                .into(),
+                        )),
                     });
                 push_integration(
                     discovery,
@@ -452,7 +469,7 @@ fn integration_of(
     publisher: &str,
     display: &str,
     discovery: &mut Discovery,
-) -> Result<(ExtensionIdentity, String, IntegrationConfig), Refusal> {
+) -> Result<(ExtensionIdentity, String, integration::Configured), Refusal> {
     if !integration::valid_name(stem) {
         return Err(Refusal::Integration(
             "an integration's file name is lowercase letters, digits and single hyphens".into(),
@@ -571,7 +588,7 @@ fn push_integration(
     workspace_id: Option<WorkspaceId>,
     path: &Path,
     display: String,
-    result: Result<(ExtensionIdentity, String, IntegrationConfig), Refusal>,
+    result: Result<(ExtensionIdentity, String, integration::Configured), Refusal>,
 ) {
     match result {
         Ok((identity, name, config)) => discovery.found.push(Found {
@@ -581,9 +598,15 @@ fn push_integration(
             session_id: None,
             display,
             identity,
-            kind: FoundKind::Integration {
-                name,
-                config: Box::new(config),
+            kind: match config {
+                integration::Configured::Mcp(config) => FoundKind::Integration {
+                    name,
+                    config: Box::new(config),
+                },
+                integration::Configured::A2a(config) => FoundKind::RemoteAgent {
+                    name,
+                    config: Box::new(config),
+                },
             },
         }),
         Err(refusal) => discovery.refused.push(Refused {

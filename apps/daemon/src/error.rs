@@ -124,6 +124,27 @@ impl DaemonError {
             Self::Runtime(oath_runtime::RuntimeError::NotFound(what)) => {
                 ProtocolError::new(ProtocolErrorCode::NotFound, format!("no {what}"))
             }
+            // Why a person's enable did not happen, in words written for
+            // them: none names a host path, which only a lock's failure
+            // would, and that one stays in the log.
+            Self::Runtime(oath_runtime::RuntimeError::Enablement(error)) => {
+                use oath_runtime::extensions::EnablementError;
+                match error {
+                    EnablementError::NotFound(_) => {
+                        ProtocolError::new(ProtocolErrorCode::NotFound, error.to_string())
+                    }
+                    EnablementError::Changed { .. }
+                    | EnablementError::NotAPlugin
+                    | EnablementError::NotInstalled
+                    | EnablementError::NoCard => {
+                        ProtocolError::new(ProtocolErrorCode::Conflict, error.to_string())
+                    }
+                    _ => ProtocolError::new(
+                        ProtocolErrorCode::SessionUnavailable,
+                        "the host could not complete the request",
+                    ),
+                }
+            }
             Self::Store(oath_store::StoreError::NotFound { .. }) => {
                 ProtocolError::new(ProtocolErrorCode::NotFound, "not found")
             }

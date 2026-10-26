@@ -52,6 +52,18 @@ pub enum McpError {
     Credential(String),
 }
 
+impl From<crate::http::HttpError> for McpError {
+    fn from(error: crate::http::HttpError) -> Self {
+        use crate::http::HttpError;
+        match error {
+            HttpError::Timeout => Self::Timeout,
+            HttpError::TooLarge(what) => Self::TooLarge(what),
+            HttpError::HeaderValue => Self::Credential("a header value that is not valid".into()),
+            other => Self::Transport(other.to_string()),
+        }
+    }
+}
+
 /// What arrived from a server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {

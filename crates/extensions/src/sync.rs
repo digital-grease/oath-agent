@@ -5,9 +5,11 @@
 //! `extension.installed`; a project's executable skill or integration, or an
 //! editor's server, whose digest no longer matches the one a person enabled is disabled in the same
 //! commit, by `extension.disabled` with the cause `DIGEST_CHANGED`, until a
-//! person enables it again. An extension recorded and no longer found keeps
-//! its record, which a later find reuses; it is not offered while absent,
-//! since what is offered is what [`crate::discovery`] found.
+//! person enables it again. So is a remote agent whose configuration
+//! changed, from any source: the card it was read with is dropped, since it
+//! was read under the old one, and a person enables it again at the card
+//! read next. An extension recorded and no longer found keeps its record, which a later find reuses; it is not
+//! offered while absent, since what is offered is what [`crate::discovery`] found.
 //!
 //! Credential bindings declared in configuration are stored the same way, on
 //! the system stream: a new or changed one with `credential.binding.recorded`,
@@ -22,6 +24,7 @@ use oath_core::extension::{
 };
 use oath_core::ids::{CredentialBindingId, ExtensionId, PrincipalId};
 use oath_core::inference::{CredentialBinding, CredentialStatus};
+use oath_core::remote_agent::RemoteAgent;
 use oath_core::time::Clock;
 use oath_store::repository::{credential, extension};
 use oath_store::{Database, EventWriter, StateMutation, StoreResult};
@@ -134,12 +137,18 @@ fn sync_extension(
     ) {
         record.installed_identity = None;
     }
-    let digest_changed = matches!(
-        record.source,
-        ExtensionSource::Project | ExtensionSource::Editor
-    ) && record.identity.class != ExtensionClass::DeclarativeSkill
-        && record.status == ExtensionStatus::Enabled
-        && record.enabled_digest.as_ref() != Some(&record.identity.digest);
+    let remote_agent = matches!(found.kind, FoundKind::RemoteAgent { .. });
+    let digest_changed = if remote_agent {
+        // Found with another identity: its configuration changed.
+        record.status == ExtensionStatus::Enabled
+    } else {
+        matches!(
+            record.source,
+            ExtensionSource::Project | ExtensionSource::Editor
+        ) && record.identity.class != ExtensionClass::DeclarativeSkill
+            && record.status == ExtensionStatus::Enabled
+            && record.enabled_digest.as_ref() != Some(&record.identity.digest)
+    };
     if digest_changed {
         record.status = ExtensionStatus::Disabled;
     }
@@ -154,6 +163,16 @@ fn sync_extension(
             catalog_version: kept.as_ref().map_or(0, |i| i.catalog_version),
             protocol_version: kept.as_ref().and_then(|i| i.protocol_version.clone()),
             server_description: kept.and_then(|i| i.server_description),
+        })));
+    }
+    if let FoundKind::RemoteAgent { name, config } = &found.kind {
+        let kept = extension::get_remote_agent(&db.reader()?, record.id)?;
+        mutations.push(StateMutation::RecordRemoteAgent(Box::new(RemoteAgent {
+            extension_id: record.id,
+            name: name.clone(),
+            config: (**config).clone(),
+            card: None,
+            card_version: kept.map_or(0, |a| a.card_version),
         })));
     }
     let stream = StreamRef::extension(record.id);

@@ -1137,9 +1137,7 @@ impl Lab {
             Some(Delivery {
                 directories: self.directories(),
                 resolver: Arc::new(TestSecret),
-                http: Some(Arc::new(
-                    oath_extensions::mcp::hyper_client::HyperClient::new().unwrap(),
-                )),
+                http: Some(Arc::new(oath_extensions::http::HyperClient::new().unwrap())),
             }),
             pacing,
         )

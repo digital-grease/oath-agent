@@ -52,7 +52,8 @@ use oath_execution::{
     CapabilityContext, CapabilityError, PolicyBroker, ProcessSupervisor, SupportedCapabilities,
     WorkspaceAccess,
 };
-use oath_extensions::mcp::http::{HttpClient, HttpTransport};
+use oath_extensions::http::HttpClient;
+use oath_extensions::mcp::http::HttpTransport;
 use oath_extensions::mcp::stdio::StdioTransport;
 use oath_extensions::mcp::{CallResult, ContentItem, McpClient, McpError, Transport};
 use oath_store::artifact::{ArtifactStore, PutRequest};
