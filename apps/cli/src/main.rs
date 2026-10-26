@@ -1168,6 +1168,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     oath_daemon::answer_authority_request(
                         &authority,
                         Some(oath_core::principal::LOCAL_USER),
+                        // The client is this command, by the name it gives
+                        // the daemon when it goes through one.
+                        Some("oath".to_owned()),
                         request,
                     )?
                 }

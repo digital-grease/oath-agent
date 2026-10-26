@@ -196,6 +196,7 @@ fn an_approval(h: &Harness, b: &Bootstrap) -> ApprovalRequest {
         resolution: None,
         resolved_by: None,
         extension_id: None,
+        resolved_via: None,
     }
 }
 
@@ -233,12 +234,14 @@ fn answer(
         DomainEvent::ApprovalDenied(ApprovalDenied {
             approval_id,
             resolved_by: decider,
+            resolved_via: Some("oath".to_owned()),
         })
     } else {
         DomainEvent::ApprovalGranted(ApprovalGranted {
             approval_id,
             resolution,
             resolved_by: decider,
+            resolved_via: Some("oath".to_owned()),
         })
     };
     h.writer
@@ -251,6 +254,8 @@ fn answer(
                 approval_id,
                 resolution,
                 resolved_by: decider,
+                // The client that answered.
+                resolved_via: Some("oath".to_owned()),
             }],
         )
         .map(|_| ())
@@ -752,6 +757,25 @@ fn rules_are_listed_by_capability_including_the_untrusted_ones() {
 
 // ── Approvals ──────────────────────────────────────────────────────────────
 
+// The client that answered is recorded with the answer, so a question nobody
+// has answered names no client, and the store refuses one that does.
+#[test]
+fn a_question_not_yet_answered_names_no_client_that_answered_it() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let request = ApprovalRequest {
+        resolved_via: Some("oath acp".into()),
+        ..an_approval(&h, &b)
+    };
+    let before = event_count(&h);
+    request_approval(&h, &request).unwrap_err();
+    assert_eq!(event_count(&h), before);
+    assert_eq!(
+        approval::get(&h.db.reader().unwrap(), request.id).unwrap(),
+        None
+    );
+}
+
 #[test]
 fn an_approval_is_answered_once_and_its_answer_is_kept() {
     let h = Harness::new();
@@ -777,6 +801,7 @@ fn an_approval_is_answered_once_and_its_answer_is_kept() {
         answered.resolved_at.is_some(),
         "set together with the resolution"
     );
+    assert_eq!(answered.resolved_via.as_deref(), Some("oath"));
     assert!(approval::list_pending(&connection).unwrap().is_empty());
 
     // A second answer may be a different one, and the first may already have
@@ -1137,6 +1162,7 @@ fn a_task_constraint_survives_a_storage_round_trip_and_needs_its_task() {
                 DomainEvent::ApprovalDenied(ApprovalDenied {
                     approval_id: h.world.next_id(),
                     resolved_by: None,
+                    resolved_via: None,
                 }),
             )
             .id(c.source_event_id)

@@ -1368,6 +1368,11 @@ pub struct ApprovalRequest {
     /// client protocol takes it from the connection's peer identity, never from
     /// anything the client says.
     pub resolved_by: Option<PrincipalId>,
+    /// The client that gave the answer, by the name it gave at connection,
+    /// set with `resolution` when a client gave it. Says where an answer came
+    /// from and authorizes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_via: Option<String>,
     /// The integration or executable skill whose call asked, so a person is
     /// shown its identity and version. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

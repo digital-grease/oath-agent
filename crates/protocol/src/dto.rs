@@ -1008,32 +1008,43 @@ impl PendingApproval {
         Self {
             approval_id: request.id,
             capability: request.capability.to_string(),
-            resource: match &request.resource_scope {
-                ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
-                ResourceScope::Task { task_id } => format!("task {task_id}"),
-                ResourceScope::Nothing => "nothing".to_owned(),
-                ResourceScope::Integration {
-                    integration_id,
-                    tool,
-                } => {
-                    let integration = extension
-                        .filter(|e| e.id == *integration_id)
-                        .map_or_else(|| integration_id.to_string(), |e| e.identity.name.clone());
-                    match tool {
-                        Some(tool) => format!("tool {tool} of integration {integration}"),
-                        None => format!("integration {integration}"),
-                    }
-                }
-                // A scope added later is not described until someone decides
-                // how.
-                _ => "another resource".to_owned(),
-            },
+            resource: describe_resource(&request.resource_scope, extension),
             reason: request.reason.clone(),
             risk: request.risk.into(),
             created_at: request.created_at,
             expires_at: request.expires_at,
             extension: shown,
         }
+    }
+}
+
+/// What a question's resource scope is, as a person is shown it: a
+/// snapshot's pending approval and `approval.requested` alike. An integration
+/// is named by `extension` when it is that integration's record, and by its
+/// identity otherwise.
+#[must_use]
+pub fn describe_resource(
+    scope: &ResourceScope,
+    extension: Option<&oath_core::extension::Extension>,
+) -> String {
+    match scope {
+        ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
+        ResourceScope::Task { task_id } => format!("task {task_id}"),
+        ResourceScope::Nothing => "nothing".to_owned(),
+        ResourceScope::Integration {
+            integration_id,
+            tool,
+        } => {
+            let integration = extension
+                .filter(|e| e.id == *integration_id)
+                .map_or_else(|| integration_id.to_string(), |e| e.identity.name.clone());
+            match tool {
+                Some(tool) => format!("tool {tool} of integration {integration}"),
+                None => format!("integration {integration}"),
+            }
+        }
+        // A scope added later is not described until someone decides how.
+        _ => "another resource".to_owned(),
     }
 }
 
@@ -1748,6 +1759,7 @@ mod tests {
             resolution: None,
             resolved_by: None,
             extension_id,
+            resolved_via: None,
         }
     }
 
@@ -2530,6 +2542,18 @@ pub enum ApprovalAnswer {
     AllowedSession,
     /// Yes, from now on: a standing policy rule.
     AllowedPolicy,
+}
+
+impl From<ApprovalResolution> for ApprovalAnswer {
+    fn from(resolution: ApprovalResolution) -> Self {
+        match resolution {
+            ApprovalResolution::Denied => Self::Denied,
+            ApprovalResolution::AllowedOnce => Self::AllowedOnce,
+            ApprovalResolution::AllowedTask => Self::AllowedTask,
+            ApprovalResolution::AllowedSession => Self::AllowedSession,
+            ApprovalResolution::AllowedPolicy => Self::AllowedPolicy,
+        }
+    }
 }
 
 impl From<ApprovalAnswer> for ApprovalResolution {

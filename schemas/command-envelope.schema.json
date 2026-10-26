@@ -236,6 +236,11 @@
           "description": "Settle an operation whose outcome is `UNKNOWN` as having happened or not:\nthe person's act.",
           "type": "string",
           "const": "operation.resolve"
+        },
+        {
+          "description": "Say that this client put a pending approval in front of its person, which\nrecords `approval.presented` and changes nothing about the question.",
+          "type": "string",
+          "const": "approval.present"
         }
       ]
     }

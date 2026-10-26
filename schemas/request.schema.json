@@ -361,6 +361,23 @@
       ]
     },
     {
+      "description": "See [`ApprovalPresentParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "approval.present"
+        },
+        "params": {
+          "$ref": "#/$defs/ApprovalPresentParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -1185,6 +1202,19 @@
           "type": "string",
           "const": "DID_NOT_HAPPEN"
         }
+      ]
+    },
+    "ApprovalPresentParams": {
+      "description": "Parameters for [`Method::ApprovalPresent`].\n\nWho presented it is the connection's identified principal, and only a\nquestion raised for them; the client is the one that named itself at\nconnection.",
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "description": "Which request.",
+          "$ref": "#/$defs/ApprovalRequestId"
+        }
+      },
+      "required": [
+        "approval_id"
       ]
     },
     "SessionCloseParams": {

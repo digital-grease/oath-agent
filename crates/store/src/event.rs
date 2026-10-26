@@ -421,6 +421,8 @@ pub enum StateMutation {
         resolution: oath_core::capability::ApprovalResolution,
         /// Who decided it.
         resolved_by: Option<oath_core::ids::PrincipalId>,
+        /// The client that gave the answer, if one did.
+        resolved_via: Option<String>,
     },
     /// Record that nobody answered a request in time. Commits with
     /// `approval.expired`.
@@ -1219,7 +1221,15 @@ fn apply_mutation(
             approval_id,
             resolution,
             resolved_by,
-        } => approval::resolve(tx, *approval_id, *resolution, *resolved_by, now)?,
+            resolved_via,
+        } => approval::resolve(
+            tx,
+            *approval_id,
+            *resolution,
+            *resolved_by,
+            resolved_via.as_deref(),
+            now,
+        )?,
         StateMutation::ExpireApprovalRequest { approval_id } => approval::end_unanswered(
             tx,
             *approval_id,

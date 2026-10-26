@@ -143,6 +143,27 @@ pub fn describe(frame: &EventFrame) -> String {
                 "HAPPENED" => "  settled by a person: it happened".to_owned(),
                 _ => "  settled by a person: it did not happen".to_owned(),
             }),
+        // A question, and how it ended. The shell shows it and does not answer
+        // it: `oath approval resolve` does.
+        "approval.requested" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("capability").map(|capability| {
+                format!(
+                    "  asks to allow {capability} on {}: {}; answer with oath approval resolve {}",
+                    field("resource").unwrap_or("its resource"),
+                    field("reason").unwrap_or("no reason given"),
+                    field("approval_id").unwrap_or("?"),
+                )
+            })
+        }
+        "approval.granted" => frame
+            .data
+            .get("resolution")
+            .and_then(|value| value.as_str())
+            .map(|resolution| format!("  allowed, {resolution}")),
+        "approval.denied" => Some("  refused".to_owned()),
+        "approval.expired" => Some("  the question expired unanswered".to_owned()),
+        "approval.cancelled" => Some("  the question was withdrawn".to_owned()),
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -267,6 +288,26 @@ mod tests {
         assert!(shown.contains("may have taken effect"), "{shown}");
         assert!(shown.contains("oath operation resolve"), "{shown}");
         assert!(!shown.to_lowercase().contains("failed"), "{shown}");
+    }
+
+    #[test]
+    fn a_question_says_what_it_asks_and_how_to_answer_it() {
+        // Approval events reach the shell.
+        let shown = describe(&frame(
+            PublicEvent::ApprovalRequested,
+            serde_json::json!({
+                "approval_id": "apr_1", "capability": "process.exec",
+                "resource": "workspace ws_1", "reason": "run cargo test",
+            }),
+        ));
+        assert!(shown.contains("process.exec on workspace ws_1"), "{shown}");
+        assert!(shown.contains("run cargo test"), "{shown}");
+        assert!(shown.contains("oath approval resolve apr_1"), "{shown}");
+        let ended = describe(&frame(
+            PublicEvent::ApprovalGranted,
+            serde_json::json!({ "approval_id": "apr_1", "resolution": "ALLOWED_ONCE" }),
+        ));
+        assert_eq!(ended, "  allowed, ALLOWED_ONCE");
     }
 
     #[test]

@@ -221,6 +221,39 @@ fn samples() -> Vec<DomainEvent> {
             },
             structured_output_mechanism: None,
         }),
+        // The design approvals.
+        DomainEvent::ApprovalRequested(oath_core::event::ApprovalRequested {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+            principal_id: oath_core::ids::PrincipalId::generate(),
+            requesting_agent_id: oath_core::ids::AgentId::generate(),
+            task_id: TaskId::generate(),
+            operation_id: Some(OperationId::generate()),
+            capability: "filesystem.read".parse().unwrap(),
+            resource_scope: oath_core::capability::ResourceScope::Task {
+                task_id: TaskId::generate(),
+            },
+            reason: "read notes.txt".into(),
+            risk: oath_core::capability::ApprovalRisk::Low,
+            expires_at: None,
+            extension_id: None,
+        }),
+        DomainEvent::ApprovalGranted(oath_core::event::ApprovalGranted {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+            resolution: oath_core::capability::ApprovalResolution::AllowedTask,
+            resolved_by: Some(oath_core::ids::PrincipalId::generate()),
+            resolved_via: Some("oath acp".into()),
+        }),
+        DomainEvent::ApprovalDenied(oath_core::event::ApprovalDenied {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+            resolved_by: Some(oath_core::ids::PrincipalId::generate()),
+            resolved_via: None,
+        }),
+        DomainEvent::ApprovalExpired(oath_core::event::ApprovalExpired {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+        }),
+        DomainEvent::ApprovalCancelled(oath_core::event::ApprovalCancelled {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+        }),
     ]
 }
 

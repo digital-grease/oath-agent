@@ -131,6 +131,17 @@ pub enum PublicEvent {
     ExtensionDisabled,
     /// An agent took up a declarative skill for its task.
     SkillActivated,
+    /// A person is asked to allow something, so a client can present the
+    /// question as it is raised.
+    ApprovalRequested,
+    /// And allowed it.
+    ApprovalGranted,
+    /// Or refused it.
+    ApprovalDenied,
+    /// Or nobody answered in time.
+    ApprovalExpired,
+    /// Or it was withdrawn before anyone answered.
+    ApprovalCancelled,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -186,6 +197,11 @@ impl PublicEvent {
             Self::ExtensionEnabled => "extension.enabled",
             Self::ExtensionDisabled => "extension.disabled",
             Self::SkillActivated => "skill.activated",
+            Self::ApprovalRequested => "approval.requested",
+            Self::ApprovalGranted => "approval.granted",
+            Self::ApprovalDenied => "approval.denied",
+            Self::ApprovalExpired => "approval.expired",
+            Self::ApprovalCancelled => "approval.cancelled",
             Self::DaemonStopping => "daemon.stopping",
             Self::Unrecognised(name) => name,
         }
@@ -232,6 +248,11 @@ impl PublicEvent {
         Self::ExtensionEnabled,
         Self::ExtensionDisabled,
         Self::SkillActivated,
+        Self::ApprovalRequested,
+        Self::ApprovalGranted,
+        Self::ApprovalDenied,
+        Self::ApprovalExpired,
+        Self::ApprovalCancelled,
     ];
 }
 
@@ -332,19 +353,12 @@ pub const WITHHELD: &[&str] = &[
     // that wants to show a tool call in progress already has the tool-call
     // events it is sent.
     "operation.authorized",
-    // ── Authority, emitted ───────────────────────────────── Written now, with
-    // the grant, rule and approval rows they commit beside. Withheld because no
-    // client acts on them yet, and the first one that does, an approval
-    // presenter answering `approval.requested`, is the client that should
-    // decide what it is shown: a raw grant carries its subject, issuer and
-    // resource scope, which are host identifiers and policy internals that off
-    // the wire until someone has reviewed the projection. Each is a strong
-    // candidate for exposure; moving a row up is additive and ordinary.
-    "approval.requested",
-    "approval.granted",
-    "approval.denied",
-    "approval.expired",
-    "approval.cancelled",
+    // ── Authority, emitted ───────────────────────────────── Written with the
+    // grant and rule rows they commit beside. Withheld because a raw grant
+    // carries its subject, issuer and resource scope, which are host
+    // identifiers and policy internals that off the wire. The approval events
+    // beside them were withheld until the first presenter, editor adapter,
+    // reviewed what a client is shown of a question, and are exposed above.
     "capability.grant.issued",
     "capability.grant.consumed",
     "capability.grant.revoked",
@@ -478,6 +492,10 @@ pub const WITHHELD: &[&str] = &[
     "extension.plugin.stopped",
     "recovery.started",
     "recovery.completed",
+    // A client's own account of having shown a person a question. Another
+    // client has no use for it, and it changes nothing about the question,
+    // whose end is exposed.
+    "approval.presented",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -560,6 +578,16 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::ExtensionEnabled(_) => Some(PublicEvent::ExtensionEnabled),
         DomainEvent::ExtensionDisabled(_) => Some(PublicEvent::ExtensionDisabled),
         DomainEvent::SkillActivated(_) => Some(PublicEvent::SkillActivated),
+        // ── Approvals ───────────────────────────────────────────────────────
+        // Exposed: the editor adapter is the first presenter, and puts a
+        // question in front of the person as it is raised and takes it down
+        // however it ends. Each body is the question as the snapshot gives it,
+        // with no principal, grant or host path.
+        DomainEvent::ApprovalRequested(_) => Some(PublicEvent::ApprovalRequested),
+        DomainEvent::ApprovalGranted(_) => Some(PublicEvent::ApprovalGranted),
+        DomainEvent::ApprovalDenied(_) => Some(PublicEvent::ApprovalDenied),
+        DomainEvent::ApprovalExpired(_) => Some(PublicEvent::ApprovalExpired),
+        DomainEvent::ApprovalCancelled(_) => Some(PublicEvent::ApprovalCancelled),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

@@ -34,7 +34,7 @@ const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
                        resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
-                       resolved_by, expires_at, extension_id";
+                       resolved_by, expires_at, extension_id, resolved_via";
 
 /// Record a request raised to a principal.
 ///
@@ -48,7 +48,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ),
         params![
             request.id.to_string(),
@@ -67,6 +67,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.resolved_by.map(|id| id.to_string()),
             request.expires_at.map(|at| at.to_rfc3339()),
             request.extension_id.map(|id| id.to_string()),
+            request.resolved_via,
         ],
     );
     result
@@ -74,7 +75,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
         .map_err(|e| classify_insert_error(ENTITY, request.id.to_string(), e))
 }
 
-/// Record a decider's answer to a pending request.
+/// Record a decider's answer to a pending request, and the client that gave
+/// it, if one did.
 ///
 /// # Errors
 ///
@@ -86,12 +88,13 @@ pub(crate) fn resolve(
     approval_id: ApprovalRequestId,
     resolution: ApprovalResolution,
     resolved_by: Option<PrincipalId>,
+    resolved_via: Option<&str>,
     resolved_at: Timestamp,
 ) -> StoreResult<()> {
     let id = approval_id.to_string();
     let changed = tx.execute(
         "UPDATE approval_requests SET status = ?1, resolution = ?2, resolved_at = ?3,
-                resolved_by = ?6
+                resolved_by = ?6, resolved_via = ?7
          WHERE id = ?4 AND status = ?5",
         params![
             enum_to_sql(&ApprovalStatus::Resolved)?,
@@ -100,6 +103,7 @@ pub(crate) fn resolve(
             &id,
             enum_to_sql(&ApprovalStatus::Pending)?,
             resolved_by.map(|id| id.to_string()),
+            resolved_via,
         ],
     )?;
     if changed == 1 {
@@ -309,5 +313,6 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
         resolved_by: opt_id_from_sql::<PrincipalId>(TABLE, "resolved_by", opt_text(row, 13)?)?,
         expires_at: opt_timestamp_from_sql(TABLE, "expires_at", opt_text(row, 14)?)?,
         extension_id: opt_id_from_sql::<ExtensionId>(TABLE, "extension_id", opt_text(row, 15)?)?,
+        resolved_via: opt_text(row, 16)?,
     })
 }

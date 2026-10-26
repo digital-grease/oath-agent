@@ -111,6 +111,13 @@ const CONCURRENT_REQUESTS: usize = 16;
 /// up from materialising a whole session at once.
 const CATCH_UP_BATCH: u32 = 512;
 
+/// The longest name a client may give itself at `connection.hello`, in
+/// bytes. **Provisional**: the name is recorded with each answer a client
+/// gives, and the store holds it to the same bound; a client's name is a word
+/// or two, and 128 bytes is far past one while keeping a record from carrying
+/// whatever a client sends.
+const MAX_CLIENT_NAME_BYTES: usize = 128;
+
 /// The wire name for the daemon's own shutdown notice.
 ///
 /// **Provisional.** A graceful shutdown to "notify clients" and names no event.
@@ -570,6 +577,7 @@ impl Daemon {
             attach: attach_tx,
             in_flight: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_REQUESTS)),
             negotiated: std::sync::Mutex::new(None),
+            client_name: std::sync::Mutex::new(None),
             disconnect: tokio::sync::Notify::new(),
             principal,
         });
@@ -802,7 +810,21 @@ impl Daemon {
                         client: format!("{}.{}", hello.protocol.major, hello.protocol.minor),
                     });
                 }
-                connection.negotiated(hello.capabilities.clone());
+                // The name is recorded with what the client answers and
+                // presents, so one the host could not record as given is
+                // refused, and an empty one names nobody.
+                if hello.client_name.len() > MAX_CLIENT_NAME_BYTES
+                    || hello.client_name.chars().any(char::is_control)
+                {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "a client's name is at most {MAX_CLIENT_NAME_BYTES} bytes, with no \
+                         control character"
+                    )));
+                }
+                connection.negotiated(
+                    hello.capabilities.clone(),
+                    Some(hello.client_name.clone()).filter(|name| !name.is_empty()),
+                );
                 Ok((
                     Response::ConnectionHello(HelloResult {
                         protocol: ProtocolVersion::CURRENT,
@@ -1378,6 +1400,7 @@ impl Daemon {
             )),
 
             authority @ (Request::ApprovalResolve(_)
+            | Request::ApprovalPresent(_)
             | Request::PolicyExplain(_)
             | Request::WorkspaceTrust(_)
             | Request::WorkspaceUntrust(_)
@@ -1389,8 +1412,12 @@ impl Daemon {
                     Request::ApprovalResolve(params) => Some(params.approval_id),
                     _ => None,
                 };
-                let response =
-                    answer_authority_request(&self.authority, connection.principal, authority)?;
+                let response = answer_authority_request(
+                    &self.authority,
+                    connection.principal,
+                    connection.client_name(),
+                    authority,
+                )?;
                 if let Some(approval_id) = answered {
                     self.resume_after_answer(approval_id);
                 }
@@ -1837,6 +1864,10 @@ struct Connection {
     /// exchange an exchange rather than a discard; nothing consults it yet,
     /// presentation stays a client's business either way.
     negotiated: std::sync::Mutex<Option<Vec<ClientCapability>>>,
+    /// The name the client gave itself at `connection.hello`, if it gave one:
+    /// what an answer or a presentation through it records as the client. Says
+    /// where an act came from and authorizes nothing.
+    client_name: std::sync::Mutex<Option<String>>,
     /// Raised when the host must end this connection itself.
     ///
     /// The only user is a replay that could not be completed. Ending the
@@ -1889,12 +1920,24 @@ impl Connection {
             .is_some()
     }
 
-    /// Record what the client said it can render.
-    fn negotiated(&self, capabilities: Vec<ClientCapability>) {
+    /// Record what the client said it can render, and what it called itself.
+    fn negotiated(&self, capabilities: Vec<ClientCapability>, client_name: Option<String>) {
         *self
             .negotiated
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(capabilities);
+        *self
+            .client_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = client_name;
+    }
+
+    /// The name the client gave itself, if it gave one.
+    fn client_name(&self) -> Option<String> {
+        self.client_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -1927,7 +1970,7 @@ fn frame_for(envelope: &EventEnvelope) -> Option<EventFrame> {
     // nothing, which is a claim rather than an absence. The registry check in
     // `scripts/check_specification_conformance.py` makes this unreachable, and
     // it says so out loud rather than degrading quietly if it ever is not.
-    let Some(data) = oath_protocol::event_body(&envelope.payload) else {
+    let Some(data) = oath_protocol::event_envelope_body(envelope) else {
         tracing::error!(%event, "an exposed event has no wire body; dropping the frame");
         return None;
     };
@@ -2085,6 +2128,7 @@ fn reflected(text: &str) -> String {
 pub fn answer_authority_request(
     authority: &HostAuthority,
     principal: Option<PrincipalId>,
+    client: Option<String>,
     request: Request,
 ) -> DaemonResult<Response> {
     if request.acts_on_authority() && principal.is_none() {
@@ -2098,7 +2142,7 @@ pub fn answer_authority_request(
             answer,
         }) => {
             let by = identified(principal)?;
-            let outcome = authority.resolve_approval(by, approval_id, answer.into())?;
+            let outcome = authority.resolve_approval(by, approval_id, answer.into(), client)?;
             let (grant_id, policy_rule_id) = match outcome {
                 oath_execution::ApprovalOutcome::Denied => (None, None),
                 oath_execution::ApprovalOutcome::Granted { grant } => (Some(grant.id), None),
@@ -2108,6 +2152,12 @@ pub fn answer_authority_request(
                 grant_id,
                 policy_rule_id,
             }))
+        }
+
+        Request::ApprovalPresent(oath_protocol::command::ApprovalPresentParams { approval_id }) => {
+            let by = identified(principal)?;
+            authority.present_approval(by, approval_id, client)?;
+            Ok(Response::ApprovalPresent)
         }
 
         Request::PolicyExplain(PolicyExplainParams {

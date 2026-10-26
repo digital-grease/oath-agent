@@ -120,7 +120,8 @@ impl HostAuthority {
         self
     }
 
-    /// Answer an approval request as `by`.
+    /// Answer an approval request as `by`, through `via`, the client that gave
+    /// the answer by the name it gave at connection, when a client gave it.
     ///
     /// # Errors
     ///
@@ -132,30 +133,56 @@ impl HostAuthority {
         by: PrincipalId,
         approval_id: ApprovalRequestId,
         resolution: ApprovalResolution,
+        via: Option<String>,
     ) -> RuntimeResult<ApprovalOutcome> {
+        self.persons_approval(by, approval_id)?;
+        self.desk()
+            .resolve_via(approval_id, resolution, by, via)
+            .map_err(approval_refusal)
+    }
+
+    /// Record that `via`, a client of `by`'s, put `by`'s pending approval
+    /// request in front of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostAuthority::resolve_approval`].
+    pub fn present_approval(
+        &self,
+        by: PrincipalId,
+        approval_id: ApprovalRequestId,
+        via: Option<String>,
+    ) -> RuntimeResult<()> {
+        self.persons_approval(by, approval_id)?;
+        self.desk()
+            .present(approval_id, via)
+            .map_err(approval_refusal)
+    }
+
+    /// Refuse unless `approval_id` was raised for `by`: a request asks its
+    /// principal, and another principal answering it would be deciding
+    /// authority over work that is not theirs.
+    fn persons_approval(
+        &self,
+        by: PrincipalId,
+        approval_id: ApprovalRequestId,
+    ) -> RuntimeResult<()> {
         let request = approval_repo::get(&self.db.reader()?, approval_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("approval request {approval_id}")))?;
-        // A request asks its principal. Another principal answering it would be
-        // deciding authority over work that is not theirs.
         if request.principal_id != by {
             return Err(RuntimeError::Refused(
                 "the approval was raised for another principal".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    fn desk(&self) -> ApprovalDesk {
         ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
         )
-        .resolve(approval_id, resolution, by)
-        .map_err(|error| match error {
-            ApprovalError::NotFound(id) => RuntimeError::NotFound(format!("approval request {id}")),
-            ApprovalError::NotPending { .. } => {
-                RuntimeError::Refused("the approval is no longer pending".to_owned())
-            }
-            ApprovalError::Store(error) => RuntimeError::Store(error),
-            other => RuntimeError::Refused(other.to_string()),
-        })
     }
 
     /// Why policy decides as it does about `capability` for `session`'s root
@@ -641,4 +668,16 @@ fn canonical_dir(dir: &Path) -> RuntimeResult<String> {
         .to_str()
         .map(str::to_owned)
         .ok_or_else(|| RuntimeError::Refused("the path is not UTF-8".to_owned()))
+}
+
+/// An approval desk's refusal, as the runtime reports it.
+fn approval_refusal(error: ApprovalError) -> RuntimeError {
+    match error {
+        ApprovalError::NotFound(id) => RuntimeError::NotFound(format!("approval request {id}")),
+        ApprovalError::NotPending { .. } => {
+            RuntimeError::Refused("the approval is no longer pending".to_owned())
+        }
+        ApprovalError::Store(error) => RuntimeError::Store(error),
+        other => RuntimeError::Refused(other.to_string()),
+    }
 }

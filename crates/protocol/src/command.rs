@@ -194,6 +194,12 @@ pub enum Method {
     /// not: the person's act.
     #[serde(rename = "operation.resolve")]
     OperationResolve,
+
+    /// Say that this client put a pending approval in front of its person,
+    /// which records `approval.presented` and changes nothing about the
+    /// question.
+    #[serde(rename = "approval.present")]
+    ApprovalPresent,
 }
 
 impl Method {
@@ -242,6 +248,7 @@ impl Method {
             Self::WorkspaceUntrust => "workspace.untrust",
             Self::GrantRevoke => "grant.revoke",
             Self::OperationResolve => "operation.resolve",
+            Self::ApprovalPresent => "approval.present",
         }
     }
 
@@ -290,6 +297,7 @@ impl Method {
             Self::WorkspaceUntrust,
             Self::GrantRevoke,
             Self::OperationResolve,
+            Self::ApprovalPresent,
         ]
     }
 
@@ -323,6 +331,7 @@ impl Method {
                 | Self::WorkspaceUntrust
                 | Self::GrantRevoke
                 | Self::OperationResolve
+                | Self::ApprovalPresent
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -742,6 +751,17 @@ pub struct OperationResolveResult {
     /// Its status now: `COMPLETED` for an effect that happened, `FAILED` for
     /// one that did not.
     pub status: OperationState,
+}
+
+/// Parameters for [`Method::ApprovalPresent`].
+///
+/// Who presented it is the connection's identified principal, and only a
+/// question raised for them; the client is the one that named itself at
+/// connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalPresentParams {
+    /// Which request.
+    pub approval_id: ApprovalRequestId,
 }
 
 /// Parameters for [`Method::ExtensionList`]: none, so every client asks
@@ -1335,6 +1355,9 @@ pub enum Request {
     /// See [`OperationResolveParams`].
     #[serde(rename = "operation.resolve")]
     OperationResolve(OperationResolveParams),
+    /// See [`ApprovalPresentParams`].
+    #[serde(rename = "approval.present")]
+    ApprovalPresent(ApprovalPresentParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -1405,6 +1428,7 @@ impl Request {
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke(_) => Method::GrantRevoke,
             Self::OperationResolve(_) => Method::OperationResolve,
+            Self::ApprovalPresent(_) => Method::ApprovalPresent,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -1437,6 +1461,9 @@ impl Request {
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
                 | Self::OperationResolve(_)
+                // Not an act on authority, but the person's: presenting
+                // their question is their client's account of them.
+                | Self::ApprovalPresent(_)
                 | Self::SessionClose(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
@@ -1522,6 +1549,9 @@ pub enum Response {
     /// See [`OperationResolveResult`].
     #[serde(rename = "operation.resolve")]
     OperationResolve(OperationResolveResult),
+    /// Presenting returns nothing; the record says what happened.
+    #[serde(rename = "approval.present")]
+    ApprovalPresent,
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -1591,6 +1621,7 @@ impl Response {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
+            Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,

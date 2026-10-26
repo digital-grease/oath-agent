@@ -57,8 +57,8 @@ use oath_core::capability::{
     PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
 };
 use oath_core::event::{
-    ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalRequested,
-    CapabilityGrantIssued, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
+    ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalPresented,
+    ApprovalRequested, CapabilityGrantIssued, DomainEvent, NewEvent, PolicyRuleCreated, StreamRef,
 };
 use oath_core::ids::{ApprovalRequestId, EventId, OperationId, PrincipalId};
 use oath_core::time::Clock;
@@ -191,6 +191,7 @@ impl ApprovalDesk {
             resolution: None,
             resolved_by: None,
             extension_id,
+            resolved_via: None,
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),
@@ -227,6 +228,23 @@ impl ApprovalDesk {
         resolution: ApprovalResolution,
         resolved_by: PrincipalId,
     ) -> Result<ApprovalOutcome, ApprovalError> {
+        self.resolve_via(approval_id, resolution, resolved_by, None)
+    }
+
+    /// As [`ApprovalDesk::resolve`], recording `via`, the client that gave
+    /// the answer by the name it gave at connection, when a client gave it. The
+    /// name authorizes nothing and limits nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalDesk::resolve`].
+    pub fn resolve_via(
+        &self,
+        approval_id: ApprovalRequestId,
+        resolution: ApprovalResolution,
+        resolved_by: PrincipalId,
+        via: Option<String>,
+    ) -> Result<ApprovalOutcome, ApprovalError> {
         let request = self.pending(approval_id)?;
         // Past its time, an answer is refused and the request ends unanswered:
         // a lapsed question is not answerable just because nobody had swept it
@@ -243,19 +261,23 @@ impl ApprovalDesk {
             DomainEvent::ApprovalDenied(ApprovalDenied {
                 approval_id,
                 resolved_by: Some(resolved_by),
+                resolved_via: via.clone(),
             })
         } else {
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id,
                 resolution,
                 resolved_by: Some(resolved_by),
+                resolved_via: via.clone(),
             })
         };
-        let mut answer_event = self.about(&request, StreamRef::task(request.task_id), answer, None);
+        let mut answer_event =
+            self.about(&request, StreamRef::task(request.task_id), answer, None)?;
         let mut mutations = vec![StateMutation::ResolveApprovalRequest {
             approval_id,
             resolution,
             resolved_by: Some(resolved_by),
+            resolved_via: via,
         }];
         // A person saying no establishes a constraint, recorded with the answer
         // and naming it as its source. Activating it is the runtime's, which
@@ -300,7 +322,7 @@ impl ApprovalDesk {
                     DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
                     Some(answered.id),
                     rule.created_at,
-                ),
+                )?,
                 vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
             )?;
             return Ok(ApprovalOutcome::RuleCreated {
@@ -342,7 +364,7 @@ impl ApprovalDesk {
                 DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
                 Some(answered.id),
                 grant.created_at,
-            ),
+            )?,
             vec![StateMutation::InsertCapabilityGrant(Box::new(
                 grant.clone(),
             ))],
@@ -374,7 +396,7 @@ impl ApprovalDesk {
                     StreamRef::task(request.task_id),
                     DomainEvent::ApprovalExpired(ApprovalExpired { approval_id }),
                     caused_by,
-                ),
+                )?,
                 vec![StateMutation::ExpireApprovalRequest { approval_id }],
             )
             .map_err(|e| refusal(e, approval_id))?;
@@ -435,10 +457,43 @@ impl ApprovalDesk {
                     StreamRef::task(request.task_id),
                     DomainEvent::ApprovalCancelled(ApprovalCancelled { approval_id }),
                     caused_by,
-                ),
+                )?,
                 vec![StateMutation::CancelApprovalRequest { approval_id }],
             )
             .map_err(|e| refusal(e, approval_id))?;
+        Ok(())
+    }
+
+    /// Record that `via`, a client, put a pending request in front of its
+    /// person. The client's own account: it changes nothing about the request,
+    /// which waits as before.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalDesk::resolve`], less the mint: a request past its time
+    /// is expired and refused, as an answer to it would be.
+    pub fn present(
+        &self,
+        approval_id: ApprovalRequestId,
+        via: Option<String>,
+    ) -> Result<(), ApprovalError> {
+        let request = self.pending(approval_id)?;
+        if lapsed(&request, self.clock.now()) {
+            self.expire(approval_id)?;
+            return Err(ApprovalError::NotPending { approval_id });
+        }
+        self.writer.commit(
+            self.about(
+                &request,
+                StreamRef::task(request.task_id),
+                DomainEvent::ApprovalPresented(ApprovalPresented {
+                    approval_id,
+                    presented_via: via,
+                }),
+                None,
+            )?,
+            Vec::new(),
+        )?;
         Ok(())
     }
 
@@ -498,7 +553,7 @@ impl ApprovalDesk {
         stream: StreamRef,
         payload: DomainEvent,
         caused_by: Option<EventId>,
-    ) -> NewEvent {
+    ) -> Result<NewEvent, ApprovalError> {
         self.about_at(request, stream, payload, caused_by, self.clock.now())
     }
 
@@ -515,16 +570,26 @@ impl ApprovalDesk {
         payload: DomainEvent,
         caused_by: Option<EventId>,
         at: oath_core::time::Timestamp,
-    ) -> NewEvent {
-        let event = NewEvent::builder(stream, at, payload)
+    ) -> Result<NewEvent, ApprovalError> {
+        let on_task = stream == StreamRef::task(request.task_id);
+        let mut event = NewEvent::builder(stream, at, payload)
             .principal(request.principal_id)
             .task(request.task_id)
             .agent(request.requesting_agent_id);
-        match caused_by {
+        // On the request's task stream, the event names the task's session,
+        // as `approval.requested` does, so the session's clients see a
+        // question end however it ends.
+        if on_task
+            && let Some(task) =
+                oath_store::repository::task::get(&self.db.reader()?, request.task_id)?
+        {
+            event = event.session(task.session_id);
+        }
+        Ok(match caused_by {
             Some(cause) => event.caused_by(cause),
             None => event,
         }
-        .build()
+        .build())
     }
 }
 

@@ -66,6 +66,7 @@ pub use envelope::{
 };
 pub use error::ProtocolErrorCode;
 pub use event_body::body as event_body;
+pub use event_body::envelope_body as event_envelope_body;
 pub use event_body::transient_body;
 pub use event_name::public_name;
 pub use transport::{Endpoint, TransportError};

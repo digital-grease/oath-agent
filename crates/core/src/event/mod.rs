@@ -22,7 +22,6 @@ pub use envelope::{
     EventEnvelope, EventType, EventTypeParseError, GlobalSeq, NewEvent, NewEventBuilder,
     SchemaVersion, StreamSeq,
 };
-pub use payload::EditorAttachment;
 pub use payload::{
     AgentAdmitted, AgentEnded, AgentMessageRead, AgentMessageSent, AgentResultRecorded,
     AgentStarted, ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted,
@@ -40,6 +39,7 @@ pub use payload::{
     WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted,
     WorkspaceTrustRevoked,
 };
+pub use payload::{ApprovalPresented, EditorAttachment};
 pub use payload::{
     CapabilityGrantExpired, CapabilityGrantHeld, CapabilityGrantInvalidated,
     CapabilityGrantReleased, DispatchedFile, OperationCancelled, OperationDispatched,

@@ -1430,6 +1430,11 @@ pub struct ApprovalGranted {
     /// Who answered. Absent on an answer recorded before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<PrincipalId>,
+    /// The client that gave the answer, by the name it gave at connection. Says
+    /// where an answer came from and authorizes nothing. Absent on an answer
+    /// given before the field existed, and on one given by no client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_via: Option<String>,
 }
 
 /// A decider refused a request.
@@ -1444,6 +1449,10 @@ pub struct ApprovalDenied {
     /// Who answered, as for [`ApprovalGranted::resolved_by`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<PrincipalId>,
+    /// The client that gave the answer, as for
+    /// [`ApprovalGranted::resolved_via`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_via: Option<String>,
 }
 
 /// Nobody answered a request in time.
@@ -1465,6 +1474,22 @@ pub struct ApprovalExpired {
 pub struct ApprovalCancelled {
     /// The request.
     pub approval_id: ApprovalRequestId,
+}
+
+/// A client put a pending request in front of its person.
+///
+/// The client's own account of presenting it, recorded as it gave it: it
+/// changes nothing about the request, which stays pending until it is
+/// answered, and authorizes nothing. A request presented by several clients,
+/// or again, is presented each time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ApprovalPresented {
+    /// The request.
+    pub approval_id: ApprovalRequestId,
+    /// The client that presented it, by the name it gave at connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presented_via: Option<String>,
 }
 
 // ── Workspace trust ───────────────────────────────────────────
@@ -2175,6 +2200,9 @@ pub enum DomainEvent {
     /// See [`ApprovalCancelled`].
     #[serde(rename = "approval.cancelled")]
     ApprovalCancelled(ApprovalCancelled),
+    /// See [`ApprovalPresented`].
+    #[serde(rename = "approval.presented")]
+    ApprovalPresented(ApprovalPresented),
     /// See [`WorkspaceTrustGranted`].
     #[serde(rename = "workspace.trust.granted")]
     WorkspaceTrustGranted(WorkspaceTrustGranted),
@@ -2491,6 +2519,7 @@ impl DomainEvent {
             Self::ApprovalDenied(_) => "approval.denied",
             Self::ApprovalExpired(_) => "approval.expired",
             Self::ApprovalCancelled(_) => "approval.cancelled",
+            Self::ApprovalPresented(_) => "approval.presented",
             Self::WorkspaceTrustGranted(_) => "workspace.trust.granted",
             Self::WorkspaceTrustRevoked(_) => "workspace.trust.revoked",
             Self::CapabilityDenied(_) => "capability.denied",
@@ -2804,13 +2833,19 @@ mod tests {
                 approval_id: ApprovalRequestId::generate(),
                 resolution: ApprovalResolution::AllowedOnce,
                 resolved_by: Some(PrincipalId::generate()),
+                resolved_via: None,
             }),
             DomainEvent::ApprovalDenied(ApprovalDenied {
                 approval_id: ApprovalRequestId::generate(),
                 resolved_by: None,
+                resolved_via: None,
             }),
             DomainEvent::ApprovalExpired(ApprovalExpired {
                 approval_id: ApprovalRequestId::generate(),
+            }),
+            DomainEvent::ApprovalPresented(ApprovalPresented {
+                approval_id: ApprovalRequestId::generate(),
+                presented_via: Some("oath acp".into()),
             }),
             DomainEvent::ApprovalCancelled(ApprovalCancelled {
                 approval_id: ApprovalRequestId::generate(),
@@ -3562,11 +3597,12 @@ mod tests {
                 DomainEvent::ExtensionPluginStarted(_) => 111,
                 DomainEvent::ExtensionPluginHealthChanged(_) => 112,
                 DomainEvent::ExtensionPluginStopped(_) => 113,
+                DomainEvent::ApprovalPresented(_) => 114,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 114);
+        assert_eq!(listed.len(), 115);
     }
 
     #[test]
@@ -3618,8 +3654,8 @@ mod tests {
         // extension rows and two credential-binding rows, seven routing rows,
         // two pin rows and a verification's withdrawal, four operation rows,
         // two grant-sweep rows, two recovery rows, and an answer's hold and
-        // release three plugin rows.
-        assert_eq!(all_variants().len(), 114);
+        // release three plugin rows and an approval's presentation.
+        assert_eq!(all_variants().len(), 115);
     }
 
     #[test]
@@ -3661,6 +3697,7 @@ mod tests {
                 "approval.denied",
                 "approval.expired",
                 "approval.granted",
+                "approval.presented",
                 "approval.requested",
                 "budget.allocated",
                 "budget.released",

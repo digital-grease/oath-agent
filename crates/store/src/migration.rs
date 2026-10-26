@@ -196,6 +196,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0027_plugin_processes.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 28,
+        name: "approval_resolved_via",
+        sql: include_str!("migrations/0028_approval_resolved_via.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// The schema version this build expects after migrating.

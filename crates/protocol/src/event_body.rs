@@ -64,6 +64,23 @@ pub fn transient_body(
     }
 }
 
+/// The body of the wire frame for `envelope`: its event's [`body`], and for
+/// `operation.completed` the artifacts the operation produced, which its
+/// envelope declares rather than its payload, so a client can fetch a patch's
+/// diff.
+#[must_use]
+pub fn envelope_body(envelope: &oath_core::event::EventEnvelope) -> Option<Value> {
+    let mut data = body(&envelope.payload)?;
+    if let DomainEvent::OperationCompleted(_) = &envelope.payload {
+        data["artifacts"] = envelope
+            .artifact_refs
+            .iter()
+            .map(|reference| json!(reference.artifact_id))
+            .collect();
+    }
+    Some(data)
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending
@@ -155,6 +172,37 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::OperationUnknown(unknown) => Some(json!({
             "operation_id": unknown.operation_id,
             "reason": unknown.reason,
+        })),
+        // A question as a person is shown it, what the snapshot's pending
+        // approval says, but for the extension's record, which a client reads
+        // there; never a principal, a grant or a host path.
+        DomainEvent::ApprovalRequested(requested) => Some(json!({
+            "approval_id": requested.approval_id,
+            "operation_id": requested.operation_id,
+            "agent_id": requested.requesting_agent_id,
+            "task_id": requested.task_id,
+            "capability": requested.capability.to_string(),
+            "resource": crate::dto::describe_resource(&requested.resource_scope, None),
+            "reason": requested.reason,
+            "risk": crate::dto::ApprovalRiskLevel::from(requested.risk),
+            "expires_at": requested.expires_at,
+            "extension_id": requested.extension_id,
+        })),
+        // How it ended, and through which client a person answered it.
+        DomainEvent::ApprovalGranted(granted) => Some(json!({
+            "approval_id": granted.approval_id,
+            "resolution": crate::dto::ApprovalAnswer::from(granted.resolution),
+            "resolved_via": granted.resolved_via,
+        })),
+        DomainEvent::ApprovalDenied(denied) => Some(json!({
+            "approval_id": denied.approval_id,
+            "resolved_via": denied.resolved_via,
+        })),
+        DomainEvent::ApprovalExpired(expired) => Some(json!({
+            "approval_id": expired.approval_id,
+        })),
+        DomainEvent::ApprovalCancelled(cancelled) => Some(json!({
+            "approval_id": cancelled.approval_id,
         })),
         DomainEvent::OperationResolved(resolved) => Some(json!({
             "operation_id": resolved.operation_id,

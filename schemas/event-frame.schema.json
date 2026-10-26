@@ -106,7 +106,12 @@
         "extension.installed",
         "extension.enabled",
         "extension.disabled",
-        "skill.activated"
+        "skill.activated",
+        "approval.requested",
+        "approval.granted",
+        "approval.denied",
+        "approval.expired",
+        "approval.cancelled"
       ]
     },
     "SessionId": {
