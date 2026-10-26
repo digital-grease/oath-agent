@@ -148,6 +148,16 @@ pub enum PublicEvent {
     /// is transient by construction and carries no cursor. **Provisional**,
     /// registry governs durable events and this is not one.
     DaemonStopping,
+    /// The history an attach asked to have replayed has all been sent, and
+    /// what follows is live.
+    ///
+    /// Not a durable event, as [`Self::DaemonStopping`] is not: it marks a
+    /// point in one connection's delivery, which no other client and no
+    /// ledger shares, so it carries no cursor. An editor's `session/load` must
+    /// replay the whole conversation before it answers, and a client cannot
+    /// otherwise tell the replay's end from a quiet session. **Provisional**,
+    /// for the same reason as the stop's notice.
+    SessionCaughtUp,
     /// A name this build does not know.
     ///
     /// Deliberately tolerant, and only in this direction. The schema published
@@ -203,6 +213,7 @@ impl PublicEvent {
             Self::ApprovalExpired => "approval.expired",
             Self::ApprovalCancelled => "approval.cancelled",
             Self::DaemonStopping => "daemon.stopping",
+            Self::SessionCaughtUp => "session.caught_up",
             Self::Unrecognised(name) => name,
         }
     }
@@ -235,6 +246,7 @@ impl PublicEvent {
         Self::InferenceInvocationCompleted,
         Self::AgentOutputDelta,
         Self::DaemonStopping,
+        Self::SessionCaughtUp,
         Self::SessionClosed,
         Self::MemoryScopeQuestionRaised,
         Self::MemoryScopeQuestionAnswered,

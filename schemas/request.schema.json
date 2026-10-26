@@ -395,6 +395,23 @@
       ]
     },
     {
+      "description": "See [`ModelListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "model.list"
+        },
+        "params": {
+          "$ref": "#/$defs/ModelListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -1347,6 +1364,10 @@
         "name",
         "value"
       ]
+    },
+    "ModelListParams": {
+      "description": "Parameters for [`Method::ModelList`]: none, so every client asks alike.",
+      "type": "object"
     },
     "SessionCloseParams": {
       "description": "Parameters for [`Method::SessionClose`].",

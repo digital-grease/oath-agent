@@ -205,6 +205,11 @@ pub enum Method {
     /// place of any it offered before.
     #[serde(rename = "session.offer_servers")]
     SessionOfferServers,
+
+    /// The models the host has recorded and routes to, by the names a pin
+    /// names them.
+    #[serde(rename = "model.list")]
+    ModelList,
 }
 
 impl Method {
@@ -255,6 +260,7 @@ impl Method {
             Self::OperationResolve => "operation.resolve",
             Self::ApprovalPresent => "approval.present",
             Self::SessionOfferServers => "session.offer_servers",
+            Self::ModelList => "model.list",
         }
     }
 
@@ -305,6 +311,7 @@ impl Method {
             Self::OperationResolve,
             Self::ApprovalPresent,
             Self::SessionOfferServers,
+            Self::ModelList,
         ]
     }
 
@@ -340,6 +347,7 @@ impl Method {
                 | Self::OperationResolve
                 | Self::ApprovalPresent
                 | Self::SessionOfferServers
+                | Self::ModelList
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -864,6 +872,32 @@ pub struct OfferedServerEntry {
     pub takes_part: bool,
     /// Why it was not taken, when it was not.
     pub refused: Option<String>,
+}
+
+/// Parameters for [`Method::ModelList`]: none, so every client asks alike.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ModelListParams {}
+
+/// Result of [`Method::ModelList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ModelListResult {
+    /// Every model the host routes to normally, by name: those whose
+    /// lifecycle is active, since a pin to one kept only for replay would
+    /// route nowhere new.
+    pub models: Vec<ModelEntry>,
+}
+
+/// A model, as a person picks one to pin a session to: what its
+/// configuration calls it and what it is, never where it is deployed or
+/// with which credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ModelEntry {
+    /// The name `session.pin_route` names it by.
+    pub name: String,
+    /// Its family, as configured.
+    pub family: String,
+    /// Its version, as configured.
+    pub version: String,
 }
 
 /// Parameters for [`Method::ExtensionList`]: none, so every client asks
@@ -1470,6 +1504,9 @@ pub enum Request {
     /// See [`SessionOfferServersParams`].
     #[serde(rename = "session.offer_servers")]
     SessionOfferServers(SessionOfferServersParams),
+    /// See [`ModelListParams`].
+    #[serde(rename = "model.list")]
+    ModelList(ModelListParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -1542,6 +1579,7 @@ impl Request {
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::ApprovalPresent(_) => Method::ApprovalPresent,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
+            Self::ModelList(_) => Method::ModelList,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -1671,6 +1709,9 @@ pub enum Response {
     /// See [`SessionOfferServersResult`].
     #[serde(rename = "session.offer_servers")]
     SessionOfferServers(SessionOfferServersResult),
+    /// See [`ModelListResult`].
+    #[serde(rename = "model.list")]
+    ModelList(ModelListResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -1741,6 +1782,7 @@ impl Response {
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
+            Self::ModelList(_) => Method::ModelList,
             Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,

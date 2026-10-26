@@ -371,6 +371,23 @@
       ]
     },
     {
+      "description": "See [`ModelListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "model.list"
+        },
+        "result": {
+          "$ref": "#/$defs/ModelListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -1217,6 +1234,21 @@
           "description": "What `approval.resolve` names.",
           "$ref": "#/$defs/ApprovalRequestId"
         },
+        "operation_id": {
+          "description": "The operation it stalls, when it stalls one, as `approval.requested` names\nit, so a client that attaches after the question was raised can show it\nbeside the tool call it is about.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agent_id": {
+          "description": "The agent it is for, as `approval.requested` names it.",
+          "$ref": "#/$defs/AgentId"
+        },
         "capability": {
           "description": "The capability asked for, in its textual form.",
           "type": "string"
@@ -1262,6 +1294,7 @@
       },
       "required": [
         "approval_id",
+        "agent_id",
         "capability",
         "resource",
         "reason",
@@ -1273,6 +1306,11 @@
       "description": "Opaque durable identifier of the form `approval_<uuid>`.",
       "type": "string",
       "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "OperationId": {
+      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
+      "type": "string",
+      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ApprovalRiskLevel": {
       "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
@@ -1770,11 +1808,6 @@
         "operation_id",
         "kind"
       ]
-    },
-    "OperationId": {
-      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
-      "type": "string",
-      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
@@ -2790,6 +2823,45 @@
       "required": [
         "name",
         "takes_part"
+      ]
+    },
+    "ModelListResult": {
+      "description": "Result of [`Method::ModelList`].",
+      "type": "object",
+      "properties": {
+        "models": {
+          "description": "Every model the host routes to normally, by name: those whose\nlifecycle is active, since a pin to one kept only for replay would\nroute nowhere new.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelEntry"
+          }
+        }
+      },
+      "required": [
+        "models"
+      ]
+    },
+    "ModelEntry": {
+      "description": "A model, as a person picks one to pin a session to: what its\nconfiguration calls it and what it is, never where it is deployed or\nwith which credential.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The name `session.pin_route` names it by.",
+          "type": "string"
+        },
+        "family": {
+          "description": "Its family, as configured.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its version, as configured.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "family",
+        "version"
       ]
     },
     "SessionCloseResult": {

@@ -937,6 +937,13 @@ pub struct CurrentRoute {
 pub struct PendingApproval {
     /// What `approval.resolve` names.
     pub approval_id: ApprovalRequestId,
+    /// The operation it stalls, when it stalls one, as `approval.requested`
+    /// names it, so a client that attaches after the question was raised can
+    /// show it beside the tool call it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<oath_core::ids::OperationId>,
+    /// The agent it is for, as `approval.requested` names it.
+    pub agent_id: AgentId,
     /// The capability asked for, in its textual form.
     pub capability: String,
     /// What it would apply to, described.
@@ -1007,6 +1014,8 @@ impl PendingApproval {
         });
         Self {
             approval_id: request.id,
+            operation_id: request.operation_id,
+            agent_id: request.requesting_agent_id,
             capability: request.capability.to_string(),
             resource: describe_resource(&request.resource_scope, extension),
             reason: request.reason.clone(),

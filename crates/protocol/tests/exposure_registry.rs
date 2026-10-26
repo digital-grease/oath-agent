@@ -33,7 +33,11 @@ use oath_protocol::event_name::{PublicEvent, WITHHELD, public_name};
 /// they have no `DomainEvent` and no ledger row. Listed so that the
 /// completeness check below can tell "transient" from "someone forgot", which
 /// is the distinction that makes the check worth having.
-const TRANSIENT: &[PublicEvent] = &[PublicEvent::AgentOutputDelta, PublicEvent::DaemonStopping];
+const TRANSIENT: &[PublicEvent] = &[
+    PublicEvent::AgentOutputDelta,
+    PublicEvent::DaemonStopping,
+    PublicEvent::SessionCaughtUp,
+];
 
 /// One durable event per exposed name.
 ///
@@ -368,6 +372,8 @@ fn every_exposed_event_round_trips_as_a_frame() {
             event: name.clone(),
             session_id: None,
             turn_id: None,
+            agent_id: None,
+
             recorded_at: None,
             data: oath_protocol::event_body(&event).expect("projected"),
         };

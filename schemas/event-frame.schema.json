@@ -47,6 +47,17 @@
         }
       ]
     },
+    "agent_id": {
+      "description": "Which agent's work it records, when it records one's, so a client can tell\nthe agent its person talks to from the children it delegates. An agent's\nidentity is already on the wire in the bodies that name one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "recorded_at": {
       "description": "When the host committed the event.\n\nThe commit time rather than the source time (has both): what a client can\norder and display is when the host recorded it.",
       "anyOf": [
@@ -94,6 +105,7 @@
         "inference.invocation.completed",
         "agent.output.delta",
         "daemon.stopping",
+        "session.caught_up",
         "session.closed",
         "memory.scope_question.raised",
         "memory.scope_question.answered",
@@ -123,6 +135,11 @@
       "description": "Opaque durable identifier of the form `turn_<uuid>`.",
       "type": "string",
       "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "AgentId": {
+      "description": "Opaque durable identifier of the form `agent_<uuid>`.",
+      "type": "string",
+      "pattern": "^agent_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "Timestamp": {
       "description": "UTC instant in RFC 3339 form.",

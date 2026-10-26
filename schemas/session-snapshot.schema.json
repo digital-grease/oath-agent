@@ -500,6 +500,21 @@
           "description": "What `approval.resolve` names.",
           "$ref": "#/$defs/ApprovalRequestId"
         },
+        "operation_id": {
+          "description": "The operation it stalls, when it stalls one, as `approval.requested` names\nit, so a client that attaches after the question was raised can show it\nbeside the tool call it is about.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agent_id": {
+          "description": "The agent it is for, as `approval.requested` names it.",
+          "$ref": "#/$defs/AgentId"
+        },
         "capability": {
           "description": "The capability asked for, in its textual form.",
           "type": "string"
@@ -545,6 +560,7 @@
       },
       "required": [
         "approval_id",
+        "agent_id",
         "capability",
         "resource",
         "reason",
@@ -556,6 +572,11 @@
       "description": "Opaque durable identifier of the form `approval_<uuid>`.",
       "type": "string",
       "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "OperationId": {
+      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
+      "type": "string",
+      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ApprovalRiskLevel": {
       "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
@@ -1053,11 +1074,6 @@
         "operation_id",
         "kind"
       ]
-    },
-    "OperationId": {
-      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
-      "type": "string",
-      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",

@@ -71,6 +71,12 @@ pub trait Renderer: Send {
 
     /// Show one event frame.
     fn event(&mut self, frame: &EventFrame) {
+        // A line-based shell shows an answer whole, when its message
+        // completes; each part streamed as it arrived would be a line of its
+        // own.
+        if frame.event == oath_protocol::event_name::PublicEvent::AgentOutputDelta {
+            return;
+        }
         self.line(&describe(frame));
     }
 }
@@ -164,6 +170,8 @@ pub fn describe(frame: &EventFrame) -> String {
         "approval.denied" => Some("  refused".to_owned()),
         "approval.expired" => Some("  the question expired unanswered".to_owned()),
         "approval.cancelled" => Some("  the question was withdrawn".to_owned()),
+        // The replay an attach asked for is all shown.
+        "session.caught_up" => Some("  (caught up; what follows is live)".to_owned()),
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -226,6 +234,8 @@ mod tests {
             event,
             session_id: None,
             turn_id: None,
+            agent_id: None,
+
             recorded_at: None,
             data,
         }
@@ -343,6 +353,20 @@ mod tests {
             serde_json::json!({ "tool_name": "inspect.file" }),
         ));
         assert_eq!(rendered, "  tool inspect.file");
+    }
+
+    // A line-based shell shows an answer when it completes, not each part as it
+    // streams, and says when a replay ends.
+    #[test]
+    fn a_streamed_part_is_not_a_line_and_a_replays_end_is_said() {
+        let mut lines = Lines(Vec::new());
+        lines.event(&frame(
+            PublicEvent::AgentOutputDelta,
+            serde_json::json!({ "text": "part" }),
+        ));
+        assert!(lines.0.is_empty(), "{:?}", lines.0);
+        lines.event(&frame(PublicEvent::SessionCaughtUp, serde_json::json!({})));
+        assert_eq!(lines.0, ["  (caught up; what follows is live)"]);
     }
 
     #[test]

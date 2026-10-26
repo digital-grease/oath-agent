@@ -526,6 +526,8 @@ impl Daemon {
             event: SHUTDOWN_EVENT,
             session_id: None,
             turn_id: None,
+            agent_id: None,
+
             recorded_at: None,
             data: serde_json::json!({}),
         };
@@ -1122,6 +1124,27 @@ impl Daemon {
                                 .collect(),
                         },
                     ),
+                    None,
+                ))
+            }
+
+            // What a person may pin a session to: the models the host routes
+            // to normally, by name and nothing of where or with what
+            // credential.
+            Request::ModelList(oath_protocol::command::ModelListParams {}) => {
+                let models = oath_store::repository::catalog::list_models(&self.db.reader()?)?
+                    .into_iter()
+                    .filter(|model| {
+                        model.lifecycle_status == oath_core::inference::ModelLifecycle::Active
+                    })
+                    .map(|model| oath_protocol::command::ModelEntry {
+                        name: model.name,
+                        family: model.family,
+                        version: model.version,
+                    })
+                    .collect();
+                Ok((
+                    Response::ModelList(oath_protocol::command::ModelListResult { models }),
                     None,
                 ))
             }
@@ -1790,6 +1813,9 @@ impl Daemon {
                             connection.disconnect.notify_one();
                             break;
                         }
+                        // Said once the replay is sent, by the task that sent
+                        // it, so nothing live comes before it.
+                        connection.send_frame(&caught_up(session_id)).await;
                     }
                     Some(PostResponse::Detach { session_id }) => {
                         attached.remove(&session_id);
@@ -1849,6 +1875,8 @@ impl Daemon {
                                     event,
                                     session_id: Some(delta.session_id()),
                                     turn_id: Some(delta.turn_id()),
+                                    agent_id: Some(delta.agent_id()),
+
                                     recorded_at: None,
                                     data,
                                 })
@@ -2051,9 +2079,28 @@ fn frame_for(envelope: &EventEnvelope) -> Option<EventFrame> {
         event: event.to_owned(),
         session_id: envelope.session_id,
         turn_id: envelope.turn_id,
+        agent_id: envelope.agent_id,
+
         recorded_at: Some(envelope.recorded_at),
         data,
     })
+}
+
+/// The frame that tells a client the replay its attach to `session_id`
+/// asked for has all been sent: transient, with no cursor and nothing in its
+/// body, since it marks a point in this connection's delivery and nothing
+/// the ledger holds.
+fn caught_up(session_id: SessionId) -> EventFrame {
+    EventFrame {
+        protocol: ProtocolVersion::CURRENT.major,
+        cursor: None,
+        event: oath_protocol::event_name::PublicEvent::SessionCaughtUp,
+        session_id: Some(session_id),
+        turn_id: None,
+        agent_id: None,
+        recorded_at: None,
+        data: serde_json::json!({}),
+    }
 }
 
 fn result_of(response: &Response) -> serde_json::Value {

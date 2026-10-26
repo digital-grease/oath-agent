@@ -246,6 +246,11 @@
           "description": "Offer the MCP servers a person's editor configured for a session, in place\nof any it offered before.",
           "type": "string",
           "const": "session.offer_servers"
+        },
+        {
+          "description": "The models the host has recorded and routes to, by the names a pin names\nthem.",
+          "type": "string",
+          "const": "model.list"
         }
       ]
     }

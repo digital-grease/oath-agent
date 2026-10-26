@@ -34,6 +34,14 @@ impl TransientEvent {
             Self::ModelTextDelta(delta) => delta.turn_id,
         }
     }
+
+    /// The agent whose work it is.
+    #[must_use]
+    pub const fn agent_id(&self) -> AgentId {
+        match self {
+            Self::ModelTextDelta(delta) => delta.agent_id,
+        }
+    }
 }
 
 /// Text a model call produced, as it arrives (`ModelTextDelta`).

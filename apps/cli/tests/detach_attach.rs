@@ -220,6 +220,8 @@ fn durable(session_id: oath_core::ids::SessionId, at: u64) -> oath_protocol::env
         event: oath_protocol::event_name::PublicEvent::TurnStarted,
         session_id: Some(session_id),
         turn_id: None,
+        agent_id: None,
+
         recorded_at: None,
         data: Default::default(),
     }

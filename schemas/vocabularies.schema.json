@@ -694,6 +694,7 @@
         "inference.invocation.completed",
         "agent.output.delta",
         "daemon.stopping",
+        "session.caught_up",
         "session.closed",
         "memory.scope_question.raised",
         "memory.scope_question.answered",

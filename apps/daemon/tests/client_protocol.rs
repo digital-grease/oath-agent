@@ -585,6 +585,12 @@ async fn attaching_from_the_beginning_replays_the_whole_session() {
         !without.replay_available,
         "no cursor is a request for no replay"
     );
+    // Nothing replayed, and said so before anything else.
+    let caught_up = tokio::time::timeout(std::time::Duration::from_secs(20), events.next())
+        .await
+        .expect("the attach's end is said")
+        .expect("the stream stayed open");
+    assert_eq!(caught_up.event.as_str(), "session.caught_up");
 
     let from_the_start = attach(&client, session_id, Some(EventCursor::BEGINNING)).await;
     assert!(

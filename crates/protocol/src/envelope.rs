@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use oath_core::ids::{SessionId, TurnId};
+use oath_core::ids::{AgentId, SessionId, TurnId};
 use oath_core::time::Timestamp;
 
 use crate::command::Method;
@@ -201,6 +201,11 @@ pub struct EventFrame {
     /// group by something it is not told.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
+    /// Which agent's work it records, when it records one's, so a client can
+    /// tell the agent its person talks to from the children it delegates. An
+    /// agent's identity is already on the wire in the bodies that name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
     /// When the host committed the event.
     ///
     /// The commit time rather than the source time (has both): what a client
@@ -251,6 +256,8 @@ mod tests {
             event: crate::event_name::PublicEvent::AgentOutputDelta,
             session_id: None,
             turn_id: None,
+            agent_id: None,
+
             recorded_at: None,
             data: serde_json::json!({}),
         };
@@ -277,6 +284,8 @@ mod tests {
             event: crate::event_name::PublicEvent::AgentOutputDelta,
             session_id: None,
             turn_id: None,
+            agent_id: None,
+
             recorded_at: None,
             data: serde_json::json!({ "text": "part" }),
         };
