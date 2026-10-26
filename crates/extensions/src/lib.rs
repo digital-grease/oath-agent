@@ -61,6 +61,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod destination;
 pub mod discovery;
+pub mod editor;
 pub mod enablement;
 pub mod encoding;
 pub mod frontmatter;

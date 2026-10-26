@@ -378,6 +378,23 @@
       ]
     },
     {
+      "description": "See [`SessionOfferServersParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.offer_servers"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionOfferServersParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -1215,6 +1232,120 @@
       },
       "required": [
         "approval_id"
+      ]
+    },
+    "SessionOfferServersParams": {
+      "description": "Parameters for [`Method::SessionOfferServers`].\n\nThe session's person's act, on an identified connection.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "servers": {
+          "description": "Every server the editor configured for it; one offered before and\nabsent here is no longer met.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EditorServer"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "servers"
+      ]
+    },
+    "EditorServer": {
+      "description": "An MCP server a person's editor configured, as ACP's `session/new` passes\nit.",
+      "oneOf": [
+        {
+          "description": "A local server, by its absolute program. It is given no environment,\nso one with any is refused.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Its name, as an integration's.",
+              "type": "string"
+            },
+            "command": {
+              "description": "Its program, an absolute path.",
+              "type": "string"
+            },
+            "args": {
+              "description": "Its arguments.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "env": {
+              "description": "Its environment.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NamedValue"
+              },
+              "default": []
+            },
+            "transport": {
+              "type": "string",
+              "const": "STDIO"
+            }
+          },
+          "required": [
+            "transport",
+            "name",
+            "command"
+          ]
+        },
+        {
+          "description": "A remote server, over streamable HTTP.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Its name, as an integration's.",
+              "type": "string"
+            },
+            "url": {
+              "description": "Its endpoint: `https`, or `http` to loopback.",
+              "type": "string"
+            },
+            "headers": {
+              "description": "Headers sent with every request; their values are held for the\nsession and never recorded.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NamedValue"
+              },
+              "default": []
+            },
+            "transport": {
+              "type": "string",
+              "const": "HTTP"
+            }
+          },
+          "required": [
+            "transport",
+            "name",
+            "url"
+          ]
+        }
+      ]
+    },
+    "NamedValue": {
+      "description": "A header or an environment variable, whose value may be a credential:\nit never appears in a debug rendering.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "value": {
+          "description": "Its value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
       ]
     },
     "SessionCloseParams": {

@@ -2,8 +2,8 @@
 //!
 //! One source and location has one record. An extension found for the first
 //! time, or found again with another identity, is recorded with
-//! `extension.installed`; a project's executable skill or integration whose
-//! digest no longer matches the one a person enabled is disabled in the same
+//! `extension.installed`; a project's executable skill or integration, or an
+//! editor's server, whose digest no longer matches the one a person enabled is disabled in the same
 //! commit, by `extension.disabled` with the cause `DIGEST_CHANGED`, until a
 //! person enables it again. An extension recorded and no longer found keeps
 //! its record, which a later find reuses; it is not offered while absent,
@@ -75,6 +75,23 @@ pub fn sync(
     Ok(report)
 }
 
+/// Record one finding, as [`sync`] records each: an editor's server, which no
+/// discovery finds.
+///
+/// # Errors
+///
+/// Returns the store's error if a record cannot be committed.
+pub fn record(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    found: &Found,
+) -> StoreResult<SyncReport> {
+    let mut report = SyncReport::default();
+    sync_extension(db, writer, clock, found, &mut report)?;
+    Ok(report)
+}
+
 fn sync_extension(
     db: &Database,
     writer: &EventWriter,
@@ -98,7 +115,7 @@ fn sync_extension(
                 location: found.location.clone(),
                 workspace_id: found.workspace_id,
                 status: ExtensionStatus::Available,
-                session_id: None,
+                session_id: found.session_id,
                 enabled_digest: None,
                 installed_identity: None,
                 created_at: now,
@@ -117,8 +134,10 @@ fn sync_extension(
     ) {
         record.installed_identity = None;
     }
-    let digest_changed = record.source == ExtensionSource::Project
-        && record.identity.class != ExtensionClass::DeclarativeSkill
+    let digest_changed = matches!(
+        record.source,
+        ExtensionSource::Project | ExtensionSource::Editor
+    ) && record.identity.class != ExtensionClass::DeclarativeSkill
         && record.status == ExtensionStatus::Enabled
         && record.enabled_digest.as_ref() != Some(&record.identity.digest);
     if digest_changed {

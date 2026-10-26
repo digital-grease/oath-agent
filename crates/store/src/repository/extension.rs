@@ -440,7 +440,9 @@ pub fn get_integration(
 /// The integration with a configured name, the most recently recorded of
 /// them when more than one record holds it: a name is unique among the
 /// integrations found, not among every one recorded. A caller that knows which
-/// was found asks by that instead.
+/// was found asks by that instead. Never an editor's server: its name is its
+/// session's alone, and a rule or a person naming an integration means one the
+/// host was configured.
 ///
 /// # Errors
 ///
@@ -451,6 +453,7 @@ pub fn find_integration(connection: &Connection, name: &str) -> StoreResult<Opti
             &format!(
                 "SELECT {INTEGRATION_COLUMNS} FROM integrations
                  WHERE name = ?1
+                   AND (SELECT source FROM extensions WHERE id = extension_id) <> 'EDITOR'
                  ORDER BY (SELECT updated_at FROM extensions WHERE id = extension_id) DESC,
                           extension_id DESC
                  LIMIT 1"

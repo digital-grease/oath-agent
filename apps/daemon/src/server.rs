@@ -1057,6 +1057,75 @@ impl Daemon {
                 ))
             }
 
+            Request::SessionOfferServers(oath_protocol::command::SessionOfferServersParams {
+                session_id,
+                servers,
+            }) => {
+                let by = identified(connection.principal)?;
+                // A header's or a variable's value is held as a secret from
+                // here, and never recorded.
+                let held = |values: Vec<oath_protocol::command::NamedValue>| {
+                    values
+                        .into_iter()
+                        .map(|v| (v.name, oath_core::secret::Secret::new(v.value)))
+                        .collect()
+                };
+                let servers = servers
+                    .into_iter()
+                    .map(|server| match server {
+                        oath_protocol::command::EditorServer::Stdio {
+                            name,
+                            command,
+                            args,
+                            env,
+                        } => oath_runtime::extensions::EditorServer {
+                            name,
+                            transport: oath_runtime::extensions::EditorTransport::Stdio {
+                                command,
+                                args,
+                                env: held(env),
+                            },
+                        },
+                        oath_protocol::command::EditorServer::Http { name, url, headers } => {
+                            oath_runtime::extensions::EditorServer {
+                                name,
+                                transport: oath_runtime::extensions::EditorTransport::Http {
+                                    url,
+                                    headers: held(headers),
+                                },
+                            }
+                        }
+                    })
+                    .collect();
+                let offered = self.runtime.offer_editor_servers(by, session_id, servers)?;
+                Ok((
+                    Response::SessionOfferServers(
+                        oath_protocol::command::SessionOfferServersResult {
+                            servers: offered
+                                .into_iter()
+                                .map(|server| match server.outcome {
+                                    Ok(record) => oath_protocol::command::OfferedServerEntry {
+                                        name: server.name,
+                                        extension_id: Some(record.id),
+                                        digest: Some(record.identity.digest.to_string()),
+                                        takes_part: record.takes_part(),
+                                        refused: None,
+                                    },
+                                    Err(why) => oath_protocol::command::OfferedServerEntry {
+                                        name: server.name,
+                                        extension_id: None,
+                                        digest: None,
+                                        takes_part: false,
+                                        refused: Some(why),
+                                    },
+                                })
+                                .collect(),
+                        },
+                    ),
+                    None,
+                ))
+            }
+
             Request::SessionCancel(SessionCancelParams {
                 session_id,
                 reason: _,
@@ -2534,6 +2603,8 @@ fn extension_entry(
                 available: tool.available,
             })
             .collect(),
+        session_id: record.session_id,
+        url: listed.url,
     })
 }
 

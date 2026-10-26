@@ -212,6 +212,11 @@
       "description": "Say that this client put a pending approval in front of its person, which\nrecords `approval.presented` and changes nothing about the question.",
       "type": "string",
       "const": "approval.present"
+    },
+    {
+      "description": "Offer the MCP servers a person's editor configured for a session, in place\nof any it offered before.",
+      "type": "string",
+      "const": "session.offer_servers"
     }
   ]
 }

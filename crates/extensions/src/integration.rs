@@ -171,7 +171,8 @@ pub fn cut(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
+/// Refuse a configuration no integration may have.
+pub(crate) fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
     match config.transport {
         IntegrationTransport::Stdio => {
             let Some(program) = config.command.first() else {

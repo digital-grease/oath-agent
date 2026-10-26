@@ -354,6 +354,23 @@
       ]
     },
     {
+      "description": "See [`SessionOfferServersResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.offer_servers"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionOfferServersResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -2716,6 +2733,65 @@
         }
       ]
     },
+    "SessionOfferServersResult": {
+      "description": "Result of [`Method::SessionOfferServers`].",
+      "type": "object",
+      "properties": {
+        "servers": {
+          "description": "What became of each server, in the order offered.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OfferedServerEntry"
+          }
+        }
+      },
+      "required": [
+        "servers"
+      ]
+    },
+    "OfferedServerEntry": {
+      "description": "What became of one server an editor offered.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name, as offered.",
+          "type": "string"
+        },
+        "extension_id": {
+          "description": "Its record, when it was taken: what `extension.enable` names.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtensionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "digest": {
+          "description": "The digest a person enables it at, algorithm-tagged, when taken.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "takes_part": {
+          "description": "Whether it takes part now: enabled at this digest before.",
+          "type": "boolean"
+        },
+        "refused": {
+          "description": "Why it was not taken, when it was not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "takes_part"
+      ]
+    },
     "SessionCloseResult": {
       "description": "Result of [`Method::SessionClose`].",
       "type": "object",
@@ -4349,6 +4425,24 @@
           "items": {
             "$ref": "#/$defs/IntegrationToolEntry"
           }
+        },
+        "session_id": {
+          "description": "The session an editor's server is for.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "description": "An editor's remote server's endpoint, for a person to read before\nenabling it.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

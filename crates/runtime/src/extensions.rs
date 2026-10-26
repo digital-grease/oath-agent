@@ -19,13 +19,14 @@ use oath_cognition::context::fragment::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::{DomainEvent, NewEvent, SkillActivated, SkillReferenceLoaded, StreamRef};
 use oath_core::extension::{Extension, ExtensionClass, SkillActivation};
-use oath_core::ids::{AgentId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, SessionId, TaskId, WorkspaceId};
 use oath_core::time::Clock;
 use oath_execution::capability::integration::{require_catalog_read, require_skill_read};
 use oath_execution::capability::{Authorization, CapabilityContext};
 use oath_execution::{CapabilityError, CapabilityResult};
 use oath_extensions::FoundKind;
 use oath_extensions::catalog::{self, CatalogEntry, Searchable};
+pub use oath_extensions::editor::{Server as EditorServer, Transport as EditorTransport};
 pub use oath_extensions::plugin::{Launch as PluginLaunch, Plugin as PluginManifest};
 pub use oath_extensions::{ExtensionDirectories, ProjectRoot};
 use oath_store::repository::extension as extension_repo;
@@ -55,6 +56,12 @@ const CATALOG_REF: &str = "extensions:catalog";
 pub(crate) type Found =
     std::collections::BTreeMap<Option<WorkspaceId>, Vec<(oath_extensions::Found, Extension)>>;
 
+/// The servers each session's editor offered, as found and recorded: held in
+/// this process only, so a session meets them only once its editor has
+/// offered them to this process.
+pub(crate) type Offered =
+    std::collections::BTreeMap<SessionId, Vec<(oath_extensions::Found, Extension)>>;
+
 /// The host's extensions, shared by every root agent's catalogue.
 #[derive(Debug, Clone)]
 pub struct ExtensionHost {
@@ -63,8 +70,13 @@ pub struct ExtensionHost {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) directories: ExtensionDirectories,
     pub(crate) found: Arc<RwLock<Found>>,
+    /// What each session's editor offered.
+    pub(crate) offered: Arc<RwLock<Offered>>,
     /// The root whose findings this handle reads.
     root: Option<WorkspaceId>,
+    /// The session whose editor's servers this handle reads with its
+    /// root's, when it reads any.
+    session: Option<SessionId>,
     /// The gateway its integrations are reached through, when the host has
     /// one.
     gateway: Option<Arc<crate::gateway::McpGateway>>,
@@ -266,14 +278,37 @@ impl ExtensionHost {
         }
     }
 
-    /// What was found for this handle's root.
+    /// The same host, as `session_id` meets it: its root's findings and
+    /// the servers its editor offered, which no other session meets.
+    #[must_use]
+    pub fn for_session(&self, session_id: SessionId) -> Self {
+        Self {
+            session: Some(session_id),
+            ..self.clone()
+        }
+    }
+
+    /// What was found for this handle's root, and its session's editor's
+    /// servers.
     pub(crate) fn records(&self) -> Vec<(oath_extensions::Found, Extension)> {
-        self.found
+        let mut records = self
+            .found
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&self.root)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(session) = self.session {
+            records.extend(
+                self.offered
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&session)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        records
     }
 
     /// A host over `directories` that has found nothing yet: for a person's
@@ -291,17 +326,149 @@ impl ExtensionHost {
             clock,
             directories,
             found: Arc::default(),
+            offered: Arc::default(),
             root: None,
+            session: None,
             gateway: None,
             skills: Arc::default(),
         }
     }
 
-    /// End `session`'s connections to its servers.
+    /// End `session`'s connections to its servers, and forget what its
+    /// editor offered.
     pub async fn close_session(&self, session: oath_core::ids::SessionId) {
+        self.offered
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session);
         if let Some(gateway) = &self.gateway {
             gateway.close_session(session).await;
         }
+    }
+
+    /// Take the servers `session_id`'s editor offers, in place of any it
+    /// offered before, as this handle's root's session meets them. Each is
+    /// recorded as an editor's extension for the session, and takes part once a
+    /// person enables it at its digest; a header's value is held by the gateway
+    /// for the session and never recorded. One whose name another server the
+    /// session meets already has, or that cannot be taken, is refused, and the
+    /// rest are taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Refused`] for more servers than one
+    /// session is offered, and the store's error if a record cannot be
+    /// committed.
+    pub fn offer_editor_servers(
+        &self,
+        session_id: SessionId,
+        servers: Vec<oath_extensions::editor::Server>,
+    ) -> RuntimeResult<Vec<OfferedServer>> {
+        if servers.len() > oath_extensions::editor::MAX_SERVERS {
+            return Err(crate::RuntimeError::Refused(format!(
+                "a session is offered at most {} servers",
+                oath_extensions::editor::MAX_SERVERS
+            )));
+        }
+        // The names a session already meets: its root's integrations. An
+        // editor's server may not take one, as two sources may not.
+        let taken: std::collections::BTreeSet<String> = Self {
+            session: None,
+            ..self.clone()
+        }
+        .records()
+        .iter()
+        .filter_map(|(found, _)| match &found.kind {
+            FoundKind::Integration { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut taken_now = Vec::new();
+        let mut answers = Vec::new();
+        for server in servers {
+            let name = server.name.clone();
+            let refuse = |answers: &mut Vec<OfferedServer>, why: String| {
+                answers.push(OfferedServer {
+                    name: name.clone(),
+                    outcome: Err(why),
+                });
+            };
+            if !seen.insert(name.clone()) {
+                refuse(
+                    &mut answers,
+                    "the editor offered two servers of this name".into(),
+                );
+                continue;
+            }
+            if taken.contains(&name) {
+                refuse(
+                    &mut answers,
+                    "another integration this session meets has this name".into(),
+                );
+                continue;
+            }
+            let offered = match oath_extensions::editor::offered(session_id, server) {
+                Ok(offered) => offered,
+                Err(refusal) => {
+                    refuse(&mut answers, refusal.to_string());
+                    continue;
+                }
+            };
+            // A URL is recorded and shown, so it carries no credential: one
+            // belongs in a header.
+            if let FoundKind::Integration { config, .. } = &offered.found.kind
+                && let Some(url) = &config.url
+                && let Err(found) = oath_cognition::memory::secret::screen(url)
+            {
+                refuse(
+                    &mut answers,
+                    format!(
+                        "its URL holds {}; an editor sends a credential in a header",
+                        found.reason
+                    ),
+                );
+                continue;
+            }
+            oath_extensions::sync::record(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                &offered.found,
+            )?;
+            let record = extension_repo::find(
+                &self.db.reader()?,
+                offered.found.source,
+                &offered.found.location,
+            )?
+            .ok_or_else(|| {
+                crate::RuntimeError::Configuration("an editor's server was not recorded".into())
+            })?;
+            if let Some(gateway) = &self.gateway {
+                gateway.hold_headers(session_id, record.id, offered.headers);
+            }
+            answers.push(OfferedServer {
+                name,
+                outcome: Ok(record.clone()),
+            });
+            taken_now.push((offered.found, record));
+        }
+        // What the editor no longer offers stops being met, and holds no
+        // header.
+        let before = self
+            .offered
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, taken_now.clone())
+            .unwrap_or_default();
+        if let Some(gateway) = &self.gateway {
+            for (_, record) in before {
+                if !taken_now.iter().any(|(_, now)| now.id == record.id) {
+                    gateway.hold_headers(session_id, record.id, Vec::new());
+                }
+            }
+        }
+        Ok(answers)
     }
 
     /// Stop every local server, as the host stops.
@@ -1324,8 +1491,22 @@ pub struct Listed {
     /// server still lists it.
     pub tools: Vec<oath_core::extension::IntegrationTool>,
     /// A project's local server's resolved directory and command, within the
-    /// project or under `/usr`, for a person to read before enabling it.
+    /// project or under `/usr`, for a person to read before enabling it; an
+    /// editor's local server's command, its program shown under `/usr` or not
+    /// at all.
     pub launch: Option<(Option<String>, Vec<String>)>,
+    /// An editor's remote server's endpoint, for a person to read before
+    /// enabling it: screened for credentials when it was offered.
+    pub url: Option<String>,
+}
+
+/// What became of one server an editor offered.
+#[derive(Debug, Clone)]
+pub struct OfferedServer {
+    /// Its name, as the editor gave it.
+    pub name: String,
+    /// Its record, or why it was refused.
+    pub outcome: Result<Extension, String>,
 }
 
 /// What an enable or a disable did.
@@ -1348,21 +1529,37 @@ impl ExtensionHost {
         let reader = self.db.reader()?;
         // Every root's findings: a person is shown every extension, and one
         // takes part if it does for a session in any root this host opened.
-        let (found, roots) = {
+        let (found, roots, sessions) = {
             let found = self
                 .found
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let offered = self
+                .offered
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let records: std::collections::BTreeMap<_, _> = found
                 .values()
+                .chain(offered.values())
                 .flatten()
                 .map(|(f, record)| (record.id, f.clone()))
                 .collect();
             let mut roots: std::collections::BTreeSet<_> = found.keys().copied().collect();
             roots.insert(self.root);
-            (records, roots)
+            let sessions: Vec<SessionId> = offered.keys().copied().collect();
+            (records, roots, sessions)
         };
         let mut taking_part = std::collections::BTreeSet::new();
+        // An editor's server takes part for the session that offered it, if
+        // for any.
+        for session in sessions {
+            let scoped = Self {
+                root: None,
+                session: Some(session),
+                ..self.clone()
+            };
+            taking_part.extend(scoped.taking_part()?.into_iter().map(|(_, r)| r.id));
+        }
         for root in roots {
             let scoped = Self {
                 root,
@@ -1430,6 +1627,40 @@ impl ExtensionHost {
                         (directory, command)
                     })
             });
+            let editor = record.source == oath_core::extension::ExtensionSource::Editor;
+            let launch = launch.or_else(|| {
+                integration.as_ref().and_then(|i| {
+                    (editor
+                        && i.config.transport == oath_core::extension::IntegrationTransport::Stdio)
+                        .then(|| {
+                            // The editor gave the program by its host path;
+                            // it is shown only under `/usr`, as a project's
+                            // is, its arguments as given.
+                            let command = i
+                                .config
+                                .command
+                                .iter()
+                                .enumerate()
+                                .map(|(index, part)| {
+                                    let usr = std::fs::canonicalize(part)
+                                        .ok()
+                                        .filter(|p| p.starts_with("/usr/"))
+                                        .map(|p| p.to_string_lossy().into_owned());
+                                    if index == 0 || part.starts_with('/') {
+                                        usr.unwrap_or_else(|| HIDDEN_PATH.to_owned())
+                                    } else {
+                                        part.clone()
+                                    }
+                                })
+                                .collect();
+                            (None, command)
+                        })
+                })
+            });
+            let url = integration
+                .as_ref()
+                .filter(|_| editor)
+                .and_then(|i| i.config.url.clone());
             let tools = match &integration {
                 Some(_) => extension_repo::tools(&reader, record.id, false)?,
                 None => Vec::new(),
@@ -1446,6 +1677,7 @@ impl ExtensionHost {
                 shown_as,
                 tools,
                 launch,
+                url,
                 extension: record,
             });
         }

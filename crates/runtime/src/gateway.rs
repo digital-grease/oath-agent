@@ -18,7 +18,9 @@
 //! A remote server's credential is resolved at each request, and
 //! only while the `IntegrationSession` holds `secrets.use` for it, which the
 //! gateway mints for the session from the binding the integration's
-//! configuration names. No model ever holds or sees it.
+//! configuration names. No model ever holds or sees it. An editor's remote
+//! server's headers are held here for its session, never recorded, and sent as
+//! given at each request under the same `secrets.use`.
 //!
 //! A call's result is external evidence: its text items joined, its structured
 //! content kept as JSON, and its images, audio and embedded binary resources
@@ -41,7 +43,7 @@ use oath_core::extension::{
 };
 use oath_core::ids::{ArtifactId, ExtensionId, GrantId, PrincipalId, SessionId};
 use oath_core::process::CommandLine;
-use oath_core::secret::CredentialResolver;
+use oath_core::secret::{CredentialResolver, Secret};
 use oath_core::time::Clock;
 use oath_execution::background::ChannelControl;
 use oath_execution::sandbox::ExtensionMount;
@@ -180,7 +182,13 @@ pub struct McpGateway {
     launcher: std::sync::RwLock<Option<LocalLauncher>>,
     slots: std::sync::Mutex<HashMap<(SessionId, ExtensionId), Slot>>,
     seats: Seats,
+    /// An editor's servers' headers, by session and server, held in this
+    /// process alone and never stored.
+    held: HeldHeaders,
 }
+
+/// An editor's servers' headers, shared with each request's supplier.
+type HeldHeaders = Arc<std::sync::Mutex<HashMap<(SessionId, ExtensionId), Vec<(String, Secret)>>>>;
 
 impl std::fmt::Debug for McpGateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -306,6 +314,27 @@ impl McpGateway {
             launcher: std::sync::RwLock::new(None),
             slots: std::sync::Mutex::default(),
             seats: Arc::default(),
+            held: Arc::default(),
+        }
+    }
+
+    /// Hold `headers` for `session_id`'s editor server `extension_id`,
+    /// replacing what was held, to be sent with its every request from now
+    /// on. Nothing holding none is held.
+    pub fn hold_headers(
+        &self,
+        session_id: SessionId,
+        extension_id: ExtensionId,
+        headers: Vec<(String, Secret)>,
+    ) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if headers.is_empty() {
+            held.remove(&(session_id, extension_id));
+        } else {
+            held.insert((session_id, extension_id), headers);
         }
     }
 
@@ -755,6 +784,9 @@ impl McpGateway {
             .url
             .clone()
             .ok_or_else(|| RuntimeError::Configuration("a remote integration has a url".into()))?;
+        if extension.source == ExtensionSource::Editor {
+            return self.editor_remote(session_id, principal_id, extension, url, http);
+        }
         let credential = match &config.credential {
             None => None,
             Some(binding) => {
@@ -762,7 +794,12 @@ impl McpGateway {
                     integration_id: extension.id,
                     session_id,
                 };
-                self.grant_secrets_use(subject, principal_id, extension.id)?;
+                self.grant_secrets_use(
+                    subject,
+                    principal_id,
+                    extension.id,
+                    "the integration's configuration names this credential binding",
+                )?;
                 let db = Arc::clone(&self.db);
                 let resolver = Arc::clone(&self.resolver);
                 let binding = binding.clone();
@@ -790,13 +827,73 @@ impl McpGateway {
         Ok(Arc::new(HttpTransport::new(url, http, credential)))
     }
 
+    /// The transport to an editor's remote server, sending the headers held
+    /// for its session at each request while the session's
+    /// `IntegrationSession` holds `secrets.use` for it, as a configured
+    /// credential is sent. A server whose headers this process does not hold
+    /// sends none.
+    fn editor_remote(
+        &self,
+        session_id: SessionId,
+        principal_id: PrincipalId,
+        extension: &Extension,
+        url: String,
+        http: Arc<dyn HttpClient>,
+    ) -> RuntimeResult<Arc<dyn Transport>> {
+        let key = (session_id, extension.id);
+        let holds_any = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key);
+        let transport = HttpTransport::new(url, http, None);
+        if !holds_any {
+            return Ok(Arc::new(transport));
+        }
+        let subject = GrantSubject::IntegrationSession {
+            integration_id: extension.id,
+            session_id,
+        };
+        self.grant_secrets_use(
+            subject,
+            principal_id,
+            extension.id,
+            "the person's editor gave this server's headers for the session",
+        )?;
+        let db = Arc::clone(&self.db);
+        let held = Arc::clone(&self.held);
+        let integration_id = extension.id;
+        let supplier: oath_extensions::mcp::http::HeaderSupplier = Arc::new(move || {
+            if !holds_secrets_use(&db, subject, integration_id) {
+                return Err(McpError::Credential(
+                    "the session no longer holds secrets.use for this integration".into(),
+                ));
+            }
+            Ok(held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .map(|headers| {
+                    headers
+                        .iter()
+                        .map(|(name, value)| {
+                            (name.clone(), Secret::new(value.expose_to_send().to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default())
+        });
+        Ok(Arc::new(transport.with_headers(supplier)))
+    }
+
     /// Mint `secrets.use` for `subject`, over its integration, unless it
-    /// already holds it.
+    /// already holds it, saying `why`.
     fn grant_secrets_use(
         &self,
         subject: GrantSubject,
         principal_id: PrincipalId,
         integration_id: ExtensionId,
+        why: &str,
     ) -> RuntimeResult<()> {
         if holds_secrets_use(&self.db, subject, integration_id) {
             return Ok(());
@@ -814,7 +911,7 @@ impl McpGateway {
             issued_by: GrantIssuer::Policy {
                 rule_id: BUILT_IN_CREDENTIAL_RULE,
             },
-            reason: "the integration's configuration names this credential binding".into(),
+            reason: why.to_owned(),
             parent_grant_id: None,
             lifetime: GrantLifetime::Session,
             delegation_policy: DelegationPolicy::default(),
@@ -966,6 +1063,10 @@ impl McpGateway {
     /// End the session's connections and stop its local servers, as the
     /// session closes. Returns once each server's end is recorded.
     pub async fn close_session(&self, session_id: SessionId) {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| *session != session_id);
         let slots: Vec<Slot> = {
             let mut slots = self
                 .slots

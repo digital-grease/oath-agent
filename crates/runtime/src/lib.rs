@@ -118,6 +118,9 @@
 //! [`editor`] takes what an editor attaches to a prompt: a file inside the session's
 //! folder, checked as the agent's read, screened for credentials, stored and named
 //! by the message, and compiled as editor context below the person's instruction.
+//! [`extensions`] takes the MCP servers an editor offers for a session, met by that
+//! session alone once a person enables each at its digest, their headers held by the
+//! gateway and never recorded.
 //!
 //! # What is deliberately absent
 //!

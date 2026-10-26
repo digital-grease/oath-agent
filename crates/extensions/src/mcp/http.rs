@@ -14,7 +14,8 @@
 //! Resolved at each request, by a function the gateway gives, which is where
 //! `secrets.use` is checked, and sent in its header and nowhere else: as a
 //! bearer token in `Authorization` unless the configuration names another
-//! header. Nothing here keeps it past the request.
+//! header. Nothing here keeps it past the request. An editor's server's
+//! headers are supplied the same way, at each request, and sent as given.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -84,11 +85,16 @@ pub trait HttpClient: Send + Sync + std::fmt::Debug {
 /// Resolves the integration's credential for one request.
 pub type CredentialSupplier = Arc<dyn Fn() -> Result<Secret, McpError> + Send + Sync>;
 
+/// Supplies an editor's server's headers for one request, each sent as
+/// given.
+pub type HeaderSupplier = Arc<dyn Fn() -> Result<Vec<(String, Secret)>, McpError> + Send + Sync>;
+
 /// The transport to a remote server.
 pub struct HttpTransport {
     url: String,
     client: Arc<dyn HttpClient>,
     credential: Option<(String, CredentialSupplier)>,
+    held: Option<HeaderSupplier>,
     session: Mutex<Option<String>>,
     revision: Mutex<Option<String>>,
 }
@@ -116,9 +122,19 @@ impl HttpTransport {
             client,
             credential: credential
                 .map(|(header, supply)| (header.unwrap_or_else(|| "authorization".into()), supply)),
+            held: None,
             session: Mutex::new(None),
             revision: Mutex::new(None),
         }
+    }
+
+    /// The same transport, sending the headers `held` supplies with every
+    /// request, each as given: an editor's server's, whose values the host
+    /// holds for its session.
+    #[must_use]
+    pub fn with_headers(mut self, held: HeaderSupplier) -> Self {
+        self.held = Some(held);
+        self
     }
 
     fn headers(&self) -> Result<Vec<(String, String)>, McpError> {
@@ -143,6 +159,11 @@ impl HttpTransport {
                 secret.expose_to_send().to_owned()
             };
             headers.push((header.clone(), value));
+        }
+        if let Some(supply) = &self.held {
+            for (name, value) in supply()? {
+                headers.push((name, value.expose_to_send().to_owned()));
+            }
         }
         Ok(headers)
     }

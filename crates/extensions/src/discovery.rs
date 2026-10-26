@@ -119,6 +119,8 @@ pub struct Found {
     pub location: String,
     /// A project's root, for [`ExtensionSource::Project`].
     pub workspace_id: Option<WorkspaceId>,
+    /// The session an editor's server is for, for [`ExtensionSource::Editor`].
+    pub session_id: Option<oath_core::ids::SessionId>,
     /// How a person is shown where it is: a project's path within its root,
     /// a system or user extension's name, never a host path.
     pub display: String,
@@ -239,6 +241,7 @@ fn read_host_dir(
                 source,
                 location: canonical_location(&path),
                 workspace_id: None,
+                session_id: None,
                 display,
                 identity: plugin.identity.clone(),
                 kind: FoundKind::Plugin(Box::new(plugin)),
@@ -549,6 +552,7 @@ fn push_skill(
             source,
             location: canonical_location(path),
             workspace_id,
+            session_id: None,
             display,
             identity: skill.identity.clone(),
             kind: FoundKind::Skill(Box::new(skill)),
@@ -574,6 +578,7 @@ fn push_integration(
             source,
             location: canonical_location(path),
             workspace_id,
+            session_id: None,
             display,
             identity,
             kind: FoundKind::Integration {

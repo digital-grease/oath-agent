@@ -200,6 +200,11 @@ pub enum Method {
     /// question.
     #[serde(rename = "approval.present")]
     ApprovalPresent,
+
+    /// Offer the MCP servers a person's editor configured for a session, in
+    /// place of any it offered before.
+    #[serde(rename = "session.offer_servers")]
+    SessionOfferServers,
 }
 
 impl Method {
@@ -249,6 +254,7 @@ impl Method {
             Self::GrantRevoke => "grant.revoke",
             Self::OperationResolve => "operation.resolve",
             Self::ApprovalPresent => "approval.present",
+            Self::SessionOfferServers => "session.offer_servers",
         }
     }
 
@@ -298,6 +304,7 @@ impl Method {
             Self::GrantRevoke,
             Self::OperationResolve,
             Self::ApprovalPresent,
+            Self::SessionOfferServers,
         ]
     }
 
@@ -332,6 +339,7 @@ impl Method {
                 | Self::GrantRevoke
                 | Self::OperationResolve
                 | Self::ApprovalPresent
+                | Self::SessionOfferServers
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -764,6 +772,100 @@ pub struct ApprovalPresentParams {
     pub approval_id: ApprovalRequestId,
 }
 
+/// Parameters for [`Method::SessionOfferServers`].
+///
+/// The session's person's act, on an identified connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionOfferServersParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Every server the editor configured for it; one offered before and
+    /// absent here is no longer met.
+    pub servers: Vec<EditorServer>,
+}
+
+/// An MCP server a person's editor configured, as ACP's `session/new`
+/// passes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "transport", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EditorServer {
+    /// A local server, by its absolute program. It is given no environment,
+    /// so one with any is refused.
+    Stdio {
+        /// Its name, as an integration's.
+        name: String,
+        /// Its program, an absolute path.
+        command: String,
+        /// Its arguments.
+        #[serde(default)]
+        args: Vec<String>,
+        /// Its environment.
+        #[serde(default)]
+        env: Vec<NamedValue>,
+    },
+    /// A remote server, over streamable HTTP.
+    Http {
+        /// Its name, as an integration's.
+        name: String,
+        /// Its endpoint: `https`, or `http` to loopback.
+        url: String,
+        /// Headers sent with every request; their values are held for the
+        /// session and never recorded.
+        #[serde(default)]
+        headers: Vec<NamedValue>,
+    },
+}
+
+impl EditorServer {
+    /// Its name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Http { name, .. } => name,
+        }
+    }
+}
+
+/// A header or an environment variable, whose value may be a credential:
+/// it never appears in a debug rendering.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedValue {
+    /// Its name.
+    pub name: String,
+    /// Its value.
+    pub value: String,
+}
+
+impl std::fmt::Debug for NamedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamedValue")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of [`Method::SessionOfferServers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionOfferServersResult {
+    /// What became of each server, in the order offered.
+    pub servers: Vec<OfferedServerEntry>,
+}
+
+/// What became of one server an editor offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OfferedServerEntry {
+    /// Its name, as offered.
+    pub name: String,
+    /// Its record, when it was taken: what `extension.enable` names.
+    pub extension_id: Option<ExtensionId>,
+    /// The digest a person enables it at, algorithm-tagged, when taken.
+    pub digest: Option<String>,
+    /// Whether it takes part now: enabled at this digest before.
+    pub takes_part: bool,
+    /// Why it was not taken, when it was not.
+    pub refused: Option<String>,
+}
+
 /// Parameters for [`Method::ExtensionList`]: none, so every client asks
 /// alike; a field may be added later without breaking one.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -819,6 +921,13 @@ pub struct ExtensionEntry {
     pub launch: Option<ExtensionLaunch>,
     /// An integration's tools.
     pub tools: Vec<IntegrationToolEntry>,
+    /// The session an editor's server is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// An editor's remote server's endpoint, for a person to read before
+    /// enabling it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// What a project's local server runs.
@@ -1358,6 +1467,9 @@ pub enum Request {
     /// See [`ApprovalPresentParams`].
     #[serde(rename = "approval.present")]
     ApprovalPresent(ApprovalPresentParams),
+    /// See [`SessionOfferServersParams`].
+    #[serde(rename = "session.offer_servers")]
+    SessionOfferServers(SessionOfferServersParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -1429,6 +1541,7 @@ impl Request {
             Self::GrantRevoke(_) => Method::GrantRevoke,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::ApprovalPresent(_) => Method::ApprovalPresent,
+            Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -1464,6 +1577,9 @@ impl Request {
                 // Not an act on authority, but the person's: presenting
                 // their question is their client's account of them.
                 | Self::ApprovalPresent(_)
+                // Offering servers is the session's person's act, whose
+                // headers they hold.
+                | Self::SessionOfferServers(_)
                 | Self::SessionClose(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
@@ -1552,6 +1668,9 @@ pub enum Response {
     /// Presenting returns nothing; the record says what happened.
     #[serde(rename = "approval.present")]
     ApprovalPresent,
+    /// See [`SessionOfferServersResult`].
+    #[serde(rename = "session.offer_servers")]
+    SessionOfferServers(SessionOfferServersResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -1621,6 +1740,7 @@ impl Response {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
+            Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,

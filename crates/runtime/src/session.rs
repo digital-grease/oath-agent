@@ -277,6 +277,29 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         self.prompt(session_id, instruction, cancellation).await
     }
 
+    /// Take the MCP servers `session_id`'s editor offers, as `by`, the
+    /// session's person, in place of any it offered before: each recorded for
+    /// the session, taking part once a person enables it at its digest, its
+    /// headers' values held in this process for the session alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session,
+    /// [`RuntimeError::Refused`] for another person's session, one that has
+    /// ended, or a runtime that reads no extensions, and as
+    /// [`crate::extensions::ExtensionHost::offer_editor_servers`] otherwise.
+    fn offer_editor_servers(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        servers: Vec<crate::extensions::EditorServer>,
+    ) -> RuntimeResult<Vec<crate::extensions::OfferedServer>> {
+        let _ = (by, session_id, servers);
+        Err(RuntimeError::Refused(
+            "this runtime reads no extensions".to_owned(),
+        ))
+    }
+
     /// Resume the session's waiting turn, once every question it raised has
     /// been answered.
     ///
@@ -2473,6 +2496,35 @@ impl InProcessSessionRuntime {
         Arc::clone(&self.roots)
     }
 
+    /// As [`SessionRuntime::offer_editor_servers`].
+    fn offer_servers(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        servers: Vec<oath_extensions::editor::Server>,
+    ) -> RuntimeResult<Vec<crate::extensions::OfferedServer>> {
+        let session = session_repo::get(&self.db.reader()?, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another person's".to_owned(),
+            ));
+        }
+        if session.status != SessionStatus::Active {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {:?}; only an active session is offered servers",
+                session.status
+            )));
+        }
+        let identity = self.identity(session_id)?;
+        let root = self.roots.get(identity.workspace_id)?;
+        let extensions = root
+            .extensions
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Refused("this host reads no extensions".to_owned()))?;
+        extensions.offer_editor_servers(session_id, servers)
+    }
+
     /// What finding the host's extensions refused or warned about, for the
     /// person running it: each names the extension and why, never quoting
     /// what it says.
@@ -3043,9 +3095,15 @@ impl InProcessSessionRuntime {
         // The folder the session works in, opened in this process if it was
         // not yet.
         let root = self.roots.get(identity.workspace_id)?;
-        let catalog = self.catalog_rooted(root.root.clone(), true, root.extensions.as_ref());
+        // Its root's extensions, and the servers its own editor offered,
+        // which no other session meets.
+        let extensions = root
+            .extensions
+            .as_ref()
+            .map(|extensions| extensions.for_session(identity.session_id));
+        let catalog = self.catalog_rooted(root.root.clone(), true, extensions.as_ref());
         // The root agent alone meets the host's extensions in this milestone.
-        Ok(match &root.extensions {
+        Ok(match &extensions {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(
                     oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
@@ -3400,6 +3458,15 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
         self.extensions.as_ref()
+    }
+
+    fn offer_editor_servers(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        servers: Vec<crate::extensions::EditorServer>,
+    ) -> RuntimeResult<Vec<crate::extensions::OfferedServer>> {
+        self.offer_servers(by, session_id, servers)
     }
 
     async fn shutdown(&self) {
