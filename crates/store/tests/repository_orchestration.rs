@@ -138,7 +138,9 @@ fn verifier(h: &Harness, b: Bootstrap) -> (AgentInstance, AgentResult) {
     };
     let result = AgentResult {
         id: h.world.next_id(),
-        agent_id: instance.id,
+        agent_id: Some(instance.id),
+        remote_task_id: None,
+        authority: oath_core::agent::AgentResult::CHILD_AUTHORITY,
         task_id: b.task_id,
         status: AgentResultStatus::Completed,
         summary: "the tests pass".into(),
@@ -324,8 +326,9 @@ fn message(
 ) -> AgentMessage {
     AgentMessage {
         id: h.world.next_id(),
-        from_agent_id: from,
-        to_agent_id: to,
+        from_agent_id: Some(from),
+        to_agent_id: Some(to),
+        remote_task_id: None,
         task_id: b.task_id,
         r#type,
         body: format!("{type:?} at {priority:?}"),
@@ -340,8 +343,8 @@ fn message(
 fn send(h: &Harness, message: &AgentMessage) -> Result<(), StoreError> {
     commit(
         h,
-        StreamRef::agent(message.to_agent_id),
-        DomainEvent::AgentMessageSent(AgentMessageSent::from(message)),
+        StreamRef::agent(message.to_agent_id.expect("between agents")),
+        DomainEvent::AgentMessageSent(AgentMessageSent::try_from(message).unwrap()),
         vec![StateMutation::InsertAgentMessage(Box::new(message.clone()))],
     )
 }
@@ -349,7 +352,7 @@ fn send(h: &Harness, message: &AgentMessage) -> Result<(), StoreError> {
 fn mark_read(h: &Harness, message: &AgentMessage) -> Result<(), StoreError> {
     commit(
         h,
-        StreamRef::agent(message.to_agent_id),
+        StreamRef::agent(message.to_agent_id.expect("between agents")),
         DomainEvent::AgentMessageRead(AgentMessageRead {
             message_id: message.id,
         }),
@@ -507,7 +510,7 @@ fn a_malformed_message_is_refused_before_it_is_stored() {
         MessageType::Status,
         MessagePriority::Low,
     );
-    to_self.to_agent_id = child.id;
+    to_self.to_agent_id = Some(child.id);
     assert!(matches!(send(&h, &to_self), Err(StoreError::Domain(_))));
     // A message from an agent nobody recorded names nothing.
     let stranger = message(

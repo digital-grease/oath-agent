@@ -1,9 +1,10 @@
 //! The agent-message store.
 //!
 //! Owns `agent_messages`: messages between a parent and one of its own
-//! children, keyed by recipient, with their read state. A message is immutable
-//! once sent except for `read_at`, which is set once, when it first enters a
-//! context sent to its recipient's model.
+//! children, between a remote task and the agent that delegated it, keyed by
+//! recipient, with their read state. A message is immutable once sent except
+//! for `read_at`, which is set once, when it first enters a context sent to its
+//! recipient's model.
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -21,27 +22,29 @@ const TABLE: &str = "agent_messages";
 const ENTITY: &str = "agent message";
 
 const COLUMNS: &str = "id, from_agent_id, to_agent_id, task_id, type, body, refs, in_reply_to, \
-                       priority, read_at, created_at";
+                       priority, read_at, created_at, remote_task_id";
 
-/// Record a message. Commits with `agent.message.sent`.
+/// Record a message. Commits with `agent.message.sent`, or for one with a
+/// remote task at an end `remote_task.message.received` or
+/// `remote_task.message.sent`.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::Domain`] for a malformed message,
 /// [`StoreError::AlreadyExists`] if it is recorded, and
-/// [`StoreError::MissingReference`] if an agent, its task or the question it
-/// answers is not.
+/// [`StoreError::MissingReference`] if an agent, the remote task, its task or
+/// the question it answers is not.
 pub(crate) fn insert(tx: &Transaction<'_>, message: &AgentMessage) -> StoreResult<()> {
     message.validate()?;
     tx.execute(
         &format!(
             "INSERT INTO agent_messages ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
         ),
         params![
             message.id.to_string(),
-            message.from_agent_id.to_string(),
-            message.to_agent_id.to_string(),
+            message.from_agent_id.map(|id| id.to_string()),
+            message.to_agent_id.map(|id| id.to_string()),
             message.task_id.to_string(),
             enum_to_sql(&message.r#type)?,
             message.body,
@@ -50,6 +53,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, message: &AgentMessage) -> StoreResul
             enum_to_sql(&message.priority)?,
             message.read_at.map(|at| at.to_rfc3339()),
             message.created_at.to_rfc3339(),
+            message.remote_task_id.map(|id| id.to_string()),
         ],
     )
     .map(|_| ())
@@ -123,6 +127,28 @@ pub fn unread_for(connection: &Connection, recipient: AgentId) -> StoreResult<Ve
     Ok(out)
 }
 
+/// The messages between the remote task `remote_task_id` and the agent that
+/// delegated it, oldest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn with_remote_task(
+    connection: &Connection,
+    remote_task_id: oath_core::ids::RemoteTaskId,
+) -> StoreResult<Vec<AgentMessage>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM agent_messages
+         WHERE remote_task_id = ?1 ORDER BY created_at, rowid"
+    ))?;
+    let mut rows = statement.query([remote_task_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The answers to a question, oldest first.
 ///
 /// # Errors
@@ -147,8 +173,9 @@ pub fn answers_to(
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentMessage> {
     let message = AgentMessage {
         id: id_from_sql::<AgentMessageId>(TABLE, "id", &column::<String>(row, 0)?)?,
-        from_agent_id: id_from_sql::<AgentId>(TABLE, "from_agent_id", &column::<String>(row, 1)?)?,
-        to_agent_id: id_from_sql::<AgentId>(TABLE, "to_agent_id", &column::<String>(row, 2)?)?,
+        from_agent_id: opt_id_from_sql::<AgentId>(TABLE, "from_agent_id", opt_text(row, 1)?)?,
+        to_agent_id: opt_id_from_sql::<AgentId>(TABLE, "to_agent_id", opt_text(row, 2)?)?,
+        remote_task_id: opt_id_from_sql(TABLE, "remote_task_id", opt_text(row, 11)?)?,
         task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 3)?)?,
         r#type: enum_from_sql(TABLE, "type", &column::<String>(row, 4)?)?,
         body: column(row, 5)?,

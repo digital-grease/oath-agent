@@ -365,7 +365,14 @@ impl ToolCatalog {
     /// `agents.message`'s descriptor.
     #[must_use]
     pub fn message_descriptor() -> ToolDescriptor {
-        ToolDescriptor {
+        Self::message_descriptor_for(false)
+    }
+
+    /// `agents.message`'s descriptor, which for an agent with remote agents
+    /// to delegate to also answers a remote task's question.
+    #[must_use]
+    pub fn message_descriptor_for(remote: bool) -> ToolDescriptor {
+        let mut descriptor = ToolDescriptor {
             name: "agents.message".into(),
             description: "Send a short, typed message to your parent or one of your own \
                           children; a sibling is reached through your parent. It is shown to \
@@ -394,7 +401,81 @@ impl ToolCatalog {
                                       "description": "A delegated agent's QUESTION only: wait for your parent's ANSWER before going on." }
                 }
             }),
+        };
+        if remote {
+            descriptor.description.push_str(
+                " To answer a remote task's QUESTION, name it in `to_remote_task` in place of \
+                 `to`, as an ANSWER with `in_reply_to`: it is sent to the remote agent, as a \
+                 delegation is, and nothing else of this session goes with it.",
+            );
+            descriptor.input_schema["required"] = serde_json::json!(["type", "body"]);
+            descriptor.input_schema["properties"]["to_remote_task"] = serde_json::json!({
+                "type": "string",
+                "description": "A remote task you delegated that asked you a QUESTION."
+            });
         }
+        descriptor
+    }
+
+    /// `agents.delegate_remote`'s descriptor, naming the remote agents that
+    /// take part now, or `None` when none does. What each says of itself is its
+    /// card's, a stranger's words, cut and stripped when the card was read.
+    #[must_use]
+    pub fn remote_descriptor(&self) -> Option<ToolDescriptor> {
+        // A remote task is waited for by a join, as a child is.
+        self.agents.as_ref()?;
+        let (_, host) = self.extensions.as_ref()?;
+        let agents = host.remote_agents_taking_part().ok()?;
+        if agents.is_empty() {
+            return None;
+        }
+        let mut listed = String::new();
+        for target in &agents {
+            let said = target
+                .agent
+                .config
+                .description
+                .clone()
+                .or_else(|| {
+                    target
+                        .agent
+                        .card
+                        .as_ref()
+                        .map(|card| card.description.clone())
+                })
+                .unwrap_or_default();
+            listed.push_str(&format!("\n- {}: {}", target.agent.name, said));
+        }
+        Some(ToolDescriptor {
+            name: crate::remote_tasks::TOOL.into(),
+            description: format!(
+                "Delegate a task to a remote agent another host runs, which a person configured \
+                 and enabled. It is sent the objective and criteria you write, and the text of \
+                 the files and artifacts you name, and nothing else; a person is asked first \
+                 unless they have answered for it. It returns a remote task to wait for with \
+                 agents.join. What it reports is its assertion, never verified by this host: \
+                 weigh it as a claim. Remote agents you may delegate to, in their own \
+                 words:{listed}"
+            ),
+            input_schema: serde_json::json!({
+                "type": "object", "required": ["agent", "objective"], "additionalProperties": false,
+                "properties": {
+                    "agent": { "type": "string", "enum": agents.iter().map(|a| a.agent.name.clone()).collect::<Vec<_>>() },
+                    "objective": { "type": "string", "maxLength": crate::remote_tasks::MAX_TEXT_BYTES },
+                    "deliverable": { "type": "string", "maxLength": crate::remote_tasks::MAX_TEXT_BYTES },
+                    "success_criteria": { "type": "array", "maxItems": crate::remote_tasks::MAX_CRITERIA,
+                                          "items": { "type": "string" } },
+                    "files": { "type": "array", "maxItems": crate::remote_tasks::MAX_FILES,
+                               "items": { "type": "string" },
+                               "description": "Workspace paths whose whole text is sent." },
+                    "artifacts": { "type": "array", "maxItems": crate::remote_tasks::MAX_ARTIFACTS,
+                                   "items": { "type": "string" },
+                                   "description": "Artifacts of this session whose text is sent." },
+                    "max_wall_time_ms": { "type": "integer", "minimum": 1000,
+                                          "maximum": crate::remote_tasks::MAX_WALL_TIME_MS }
+                }
+            }),
+        })
     }
 
     /// Of `targets`, the children whose result is not yet recorded.
@@ -405,8 +486,8 @@ impl ToolCatalog {
     /// where the catalogue offers no delegation.
     pub fn pending_children(
         &self,
-        targets: &[oath_core::ids::AgentId],
-    ) -> Result<Vec<oath_core::ids::AgentId>, CapabilityError> {
+        targets: &crate::agents::JoinTargets,
+    ) -> Result<crate::agents::JoinTargets, CapabilityError> {
         match &self.agents {
             Some((_, host)) => host.pending(targets),
             None => Err(CapabilityError::UnsupportedOperation {
@@ -540,6 +621,27 @@ impl ToolCatalog {
         ]
     }
 
+    /// The agent tools' descriptors, whose join for an agent with remote
+    /// agents to delegate to also waits for remote tasks.
+    #[must_use]
+    pub fn agent_descriptors_for(remote: bool) -> Vec<ToolDescriptor> {
+        let mut descriptors = Self::agent_descriptors();
+        if remote {
+            for descriptor in &mut descriptors {
+                if descriptor.name == "agents.join" {
+                    descriptor.description.push_str(
+                        " It waits for the remote tasks you delegated as for children: name \
+                         them in `remote_task_ids`, or name nothing to wait for every one still \
+                         followed. A remote task's QUESTION ends it early as a child's does.",
+                    );
+                    descriptor.input_schema["properties"]["remote_task_ids"] =
+                        serde_json::json!({ "type": "array", "items": { "type": "string" } });
+                }
+            }
+        }
+        descriptors
+    }
+
     /// The same catalogue, with the `history.*` tools, authorized by
     /// `capability` and reading `history`.
     #[must_use]
@@ -565,14 +667,15 @@ impl ToolCatalog {
         self
     }
 
-    /// How an interruption to `tool` may be recovered: `recovery_for`'s answer,
-    /// except for an MCP tool, whose classification decides.
+    /// How an interruption to a call of `tool` with `arguments` may be
+    /// recovered: `recovery_for_call`'s answer, except for an MCP tool,
+    /// whose classification decides.
     #[must_use]
-    pub fn recovery_of(&self, tool: &str) -> RecoveryStrategy {
+    pub fn recovery_of(&self, tool: &str, arguments: &str) -> RecoveryStrategy {
         match &self.extensions {
             Some((_, host)) if tool.starts_with("mcp.") => host.recovery_of(tool),
             Some((_, host)) if tool.starts_with("skill.") => host.skill_recovery_of(tool),
-            _ => recovery_for(tool),
+            _ => recovery_for_call(tool, arguments),
         }
     }
 
@@ -1115,7 +1218,11 @@ impl ToolCatalog {
                             });
                         }
                         let authorization = capability.authorize_spawn(context)?;
-                        let targets = host.join_targets(context.agent_id, &request.agent_ids)?;
+                        let targets = host.join_targets(
+                            context.agent_id,
+                            &request.agent_ids,
+                            &request.remote_task_ids,
+                        )?;
                         // What ends it early: its children's unread questions
                         // and blocks, which the host's own join never shows.
                         let wake = if request.at_turn_end {
@@ -1173,6 +1280,55 @@ impl ToolCatalog {
                     detail: "this agent has no children to cancel".to_owned(),
                 }),
             },
+            // An answer to a remote task's question is a send to its remote
+            // agent, authorized as a delegation to it is.
+            "agents.message" if crate::messages::addresses_remote_task(&call.arguments) => {
+                match (&self.messages, &self.extensions) {
+                    (Some((_, messages)), Some((capability, host))) => {
+                        serde_json::from_str::<crate::messages::MessageRequest>(&call.arguments)
+                            .map_err(|_| CapabilityError::InvalidArguments {
+                                detail: "agents.message to a remote task takes to_remote_task, \
+                                         type ANSWER, body and in_reply_to"
+                                    .to_owned(),
+                            })
+                            .and_then(|request| {
+                                let answer = messages.check_remote(
+                                    context.agent_id,
+                                    context.session_id,
+                                    &request,
+                                )?;
+                                // Answering is sending to the remote agent,
+                                // which only one taking part now is sent.
+                                let taking_part = host
+                                    .remote_agents_taking_part()
+                                    .map_err(|e| CapabilityError::ProcessFailed {
+                                        detail: e.to_string(),
+                                    })?
+                                    .iter()
+                                    .any(|t| t.extension.id == answer.remote.integration_id);
+                                if !taking_part {
+                                    return Err(CapabilityError::InvalidArguments {
+                                        detail: format!(
+                                            "remote task {}'s agent no longer takes part, so \
+                                             nothing is sent to it",
+                                            answer.remote.id
+                                        ),
+                                    });
+                                }
+                                Ok((
+                                    capability.authorize_remote_delegation(
+                                        context,
+                                        answer.remote.integration_id,
+                                    )?,
+                                    PreparedRequest::RemoteAnswer(Box::new(answer)),
+                                ))
+                            })
+                    }
+                    _ => Err(CapabilityError::UnsupportedOperation {
+                        detail: "this agent delegated nothing to a remote agent".to_owned(),
+                    }),
+                }
+            }
             // Its words are screened before anything records them; the
             // recipient, the question an answer answers and each reference
             // are checked before it is authorized.
@@ -1256,6 +1412,35 @@ impl ToolCatalog {
                     }),
                 }
             }
+            // A delegation to a remote agent, the root's alone, asked about
+            // first; the files and artifacts it names are read under the
+            // caller's own grants.
+            crate::remote_tasks::TOOL => match (&self.extensions, &self.agents) {
+                (Some((capability, host)), Some(_)) => {
+                    parse::<crate::remote_tasks::DelegateRemoteRequest>(&call.arguments)
+                        .and_then(crate::remote_tasks::DelegateRemoteRequest::checked)
+                        .and_then(|request| {
+                            let target = host.remote_agent_named(&request.agent)?;
+                            let mut authorization = capability
+                                .authorize_remote_delegation(context, target.extension.id)?;
+                            if !request.files.is_empty() {
+                                authorization = authorization
+                                    .joined(self.filesystem.authorize_read(context)?)?;
+                            }
+                            if !request.artifacts.is_empty() {
+                                authorization = authorization
+                                    .joined(self.artifacts.authorize_read(context)?)?;
+                            }
+                            Ok((
+                                authorization,
+                                PreparedRequest::DelegateRemote(Box::new((target, request))),
+                            ))
+                        })
+                }
+                _ => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent delegates to no remote agent".to_owned(),
+                }),
+            },
             // A selected MCP tool, by its local name.
             name if name.starts_with("mcp.") => match &self.extensions {
                 Some((capability, host)) => host
@@ -1335,7 +1520,7 @@ impl ToolCatalog {
             Ok(success) => ToolOutcome {
                 operation_id,
                 kind: call.name.clone(),
-                recovery_strategy: self.recovery_of(&call.name),
+                recovery_strategy: self.recovery_of(&call.name, &call.arguments),
                 status: OperationStatus::Completed,
                 observation: truncate(&success.observation),
                 error: None,
@@ -1367,7 +1552,7 @@ impl ToolCatalog {
             authorization,
             request,
         } = prepared;
-        let recovery_strategy = self.recovery_of(&call.name);
+        let recovery_strategy = self.recovery_of(&call.name, &call.arguments);
         let ran = match (request, &self.extensions) {
             (PreparedRequest::Skill(skill), Some((_, host))) => {
                 host.invoke_skill(&authorization, *skill, calls, cancel)
@@ -1522,7 +1707,46 @@ impl ToolCatalog {
     /// what this host's own store records, a memory, a note, a message, a
     /// child's admission or cancellation, a publish and a selection, is
     /// marked here, before the call that records it. `mark` leaves a read
-    /// unmarked by its strategy.
+    /// unmarked by its strategy. What a delegation sends besides its words:
+    /// each file and artifact it names, read whole under the caller's own
+    /// grants, a protected path refused, each past the secret gate, together
+    /// within [`crate::remote_tasks::MAX_SENT_BYTES`].
+    fn files_to_send(
+        &self,
+        authorization: &Authorization,
+        request: &crate::remote_tasks::DelegateRemoteRequest,
+    ) -> Result<Vec<oath_extensions::a2a::OutboundFile>, CapabilityError> {
+        let mut left = crate::remote_tasks::MAX_SENT_BYTES;
+        let mut files = Vec::new();
+        let gate = |name: &str, text: &str| match oath_cognition::memory::secret::screen(text) {
+            Ok(()) => Ok(()),
+            Err(refused) => Err(CapabilityError::InvalidArguments {
+                detail: format!("{name} holds {}, so nothing was sent", refused.reason),
+            }),
+        };
+        for path in &request.files {
+            let file = self.filesystem.read_to_send(authorization, path, left)?;
+            gate(path, &file.text)?;
+            left = left.saturating_sub(file.text.len() as u64);
+            files.push(oath_extensions::a2a::OutboundFile {
+                name: file.path,
+                media_type: "text/plain".to_owned(),
+                bytes: file.text.into_bytes(),
+            });
+        }
+        for id in &request.artifacts {
+            let artifact = self.artifacts.read_to_send(authorization, *id, left)?;
+            gate(&format!("artifact {id}"), &artifact.text)?;
+            left = left.saturating_sub(artifact.text.len() as u64);
+            files.push(oath_extensions::a2a::OutboundFile {
+                name: id.to_string(),
+                media_type: artifact.media_type,
+                bytes: artifact.text.into_bytes(),
+            });
+        }
+        Ok(files)
+    }
+
     async fn run(
         &self,
         authorization: Authorization,
@@ -1747,6 +1971,27 @@ impl ToolCatalog {
                     detail: "this host offers no extensions".to_owned(),
                 }),
             },
+            PreparedRequest::DelegateRemote(delegation) => match &self.extensions {
+                Some((_, host)) => {
+                    let (target, request) = *delegation;
+                    let files = self.files_to_send(&authorization, &request)?;
+                    host.delegate_remote(&authorization, &target, &request, files, mark)
+                        .await
+                        .map(Success::from_extension)
+                }
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent delegates to no remote agent".to_owned(),
+                }),
+            },
+            PreparedRequest::RemoteAnswer(answer) => match &self.extensions {
+                Some((_, host)) => host
+                    .answer_remote(&authorization, &answer, mark)
+                    .await
+                    .map(Success::from_extension),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this agent delegated nothing to a remote agent".to_owned(),
+                }),
+            },
             PreparedRequest::Mcp(call) => match &self.extensions {
                 Some((_, host)) => host
                     .call_mcp(&authorization, *call, mark)
@@ -1916,11 +2161,22 @@ impl PreparedCall {
 
     /// The children a join waits for, when the call is `agents.join`.
     #[must_use]
-    pub fn join_targets(&self) -> Option<&[oath_core::ids::AgentId]> {
+    pub fn join_targets(&self) -> Option<&crate::agents::JoinTargets> {
         match &self.request {
             PreparedRequest::Join { targets, .. } => Some(targets),
             _ => None,
         }
+    }
+
+    /// Whether the call sends to a remote agent: a delegation, or an answer
+    /// to a remote task's question, which the turn's external-call budget
+    /// counts.
+    #[must_use]
+    pub const fn sends_to_remote_agent(&self) -> bool {
+        matches!(
+            self.request,
+            PreparedRequest::DelegateRemote(_) | PreparedRequest::RemoteAnswer(_)
+        )
     }
 
     /// The messages that end a join early, when the call is a model's
@@ -2015,9 +2271,18 @@ enum PreparedRequest {
     /// `agents.join`: the children it waits for, and the messages that end
     /// it early, none for the host's own join at a turn's end.
     Join {
-        targets: Vec<oath_core::ids::AgentId>,
+        targets: crate::agents::JoinTargets,
         wake: Vec<oath_core::agent::AgentMessage>,
     },
+    /// `agents.delegate_remote`: the remote agent and what is sent it.
+    DelegateRemote(
+        Box<(
+            crate::remote_tasks::RemoteTarget,
+            crate::remote_tasks::DelegateRemoteRequest,
+        )>,
+    ),
+    /// `agents.message` answering a remote task's question, checked.
+    RemoteAnswer(Box<crate::remote_tasks::RemoteAnswer>),
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
     /// `agents.restart`, of the caller's own lost child.
@@ -2059,7 +2324,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
     ToolOutcome {
         operation_id,
         kind: call.name.clone(),
-        recovery_strategy: recovery_for(&call.name),
+        recovery_strategy: recovery_for_call(&call.name, &call.arguments),
         status: outcome_status(error),
         observation: truncate(&render_error(&call.name, error)),
         error: Some(truncate(&error.to_string())),
@@ -2164,6 +2429,17 @@ const fn outcome_status(error: &CapabilityError) -> OperationStatus {
         | CapabilityError::Interrupted { .. } => OperationStatus::Unknown,
         _ => OperationStatus::Failed,
     }
+}
+
+/// How an interruption to a call of `tool` with `arguments` may be
+/// recovered: as [`recovery_for`] says for the tool, except that a message to
+/// a remote task is a send to a remote agent, `NON_IDEMPOTENT_AMBIGUOUS`,
+/// where one between agents is this host's own record.
+pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy {
+    if tool == "agents.message" && crate::messages::addresses_remote_task(arguments) {
+        return RecoveryStrategy::NonIdempotentAmbiguous;
+    }
+    recovery_for(tool)
 }
 
 /// How an interruption to this tool may be recovered.

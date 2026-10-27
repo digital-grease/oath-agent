@@ -702,14 +702,18 @@ impl InProcessSessionRuntime {
             .await?;
         // A turn that stopped to join its children: run them, then resume it.
         // What the person sees is the root's last word.
-        let outcome = if outcome.waiting_on_agents.is_empty() {
-            outcome
-        } else {
-            self.advance(session_id, after.clone())
-                .await?
-                .0
-                .unwrap_or(outcome)
-        };
+        let outcome =
+            if outcome.waiting_on_agents.is_empty() && outcome.waiting_on_remote.is_empty() {
+                outcome
+            } else {
+                self.advance(session_id, after.clone())
+                    .await?
+                    .0
+                    .unwrap_or(outcome)
+            };
+        // A turn that ended, rather than waiting, takes the remote tasks it
+        // still followed with it.
+        self.end_remote_of_ended_turns(session_id).await?;
         self.curate_after_turn(session_id, &after).await;
         Ok(outcome)
     }
@@ -1063,6 +1067,27 @@ impl InProcessSessionRuntime {
         // again: retried, it would fail the same way at once, and the loop
         // would never yield.
         let mut gave_up: Vec<AgentId> = Vec::new();
+        // The remote tasks followed, beside the children, each on its own
+        // future and holding no child's slot; a question one records is heard
+        // as a child's message is.
+        type Following<'r> = std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = (oath_core::ids::RemoteTaskId, RuntimeResult<()>)>
+                    + Send
+                    + 'r,
+            >,
+        >;
+        let asked = || {
+            self.messages_sent
+                .send_modify(|sent| *sent = sent.wrapping_add(1))
+        };
+        let asked = &asked;
+        let unanswerable =
+            |remote: &oath_core::remote_agent::RemoteTask| self.question_unanswerable(remote);
+        let unanswerable = &unanswerable;
+        let mut following: FuturesUnordered<Following<'_>> = FuturesUnordered::new();
+        let mut followed: Vec<oath_core::ids::RemoteTaskId> = Vec::new();
+        let mut stopped_following: Vec<oath_core::ids::RemoteTaskId> = Vec::new();
         let finished = |done: (AgentId, RuntimeResult<()>),
                         active: &mut Vec<AgentId>,
                         gave_up: &mut Vec<AgentId>,
@@ -1103,14 +1128,41 @@ impl InProcessSessionRuntime {
                 };
                 running.push(future);
             }
-            if running.is_empty() {
+            if let Some(extensions) = &self.extensions {
+                for remote in extensions.open_remote_tasks(identity.session_id)? {
+                    if followed.contains(&remote.id) || stopped_following.contains(&remote.id) {
+                        continue;
+                    }
+                    moved = true;
+                    followed.push(remote.id);
+                    let cancel = cancellation.watch();
+                    following.push(Box::pin(async move {
+                        let done = extensions
+                            .follow_remote(remote.id, cancel, unanswerable, asked)
+                            .await;
+                        (remote.id, done)
+                    }));
+                }
+            }
+            if running.is_empty() && following.is_empty() {
                 break;
             }
             // A message is heard before another step is taken.
             tokio::select! {
                 biased;
                 Ok(()) = sent.changed() => {}
-                Some(done) = running.next() => finished(done, &mut active, &mut gave_up, &mut first_failure),
+                Some(done) = running.next(), if !running.is_empty() => {
+                    finished(done, &mut active, &mut gave_up, &mut first_failure);
+                }
+                Some((remote, done)) = following.next(), if !following.is_empty() => {
+                    followed.retain(|id| *id != remote);
+                    // One whose following failed even to record its failure
+                    // is not followed again here, as a child's run is not.
+                    if let Err(error) = done {
+                        stopped_following.push(remote);
+                        first_failure.get_or_insert(error);
+                    }
+                }
             }
             // A child's question or block wakes its parent's join: the children
             // pause, each once its step is done, and the parent works.
@@ -1132,9 +1184,10 @@ impl InProcessSessionRuntime {
             {
                 Ok(outcome) => {
                     // A parent's turn that ends, rather than waiting again,
-                    // takes its children with it.
+                    // takes its children with it, and its remote tasks.
                     if outcome.outcome != LoopOutcome::Waiting {
                         self.stop_children(identity, &active)?;
+                        self.end_remote_of_ended_turns(identity.session_id).await?;
                     }
                     root_outcome = Some(outcome);
                 }
@@ -1241,16 +1294,7 @@ impl InProcessSessionRuntime {
         let all = self
             .events
             .read(&oath_store::EventQuery::for_session(identity.session_id))?;
-        let waited_for: Vec<AgentId> = all
-            .iter()
-            .rev()
-            .find_map(|event| match &event.payload {
-                DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn.id => {
-                    Some(waiting.agent_ids.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+        let waited_for = waited_for_of(&all, turn.id);
         let wake: Vec<oath_core::ids::AgentMessageId> =
             crate::messages::wake_messages(&self.db, identity.agent_id, &waited_for)?
                 .into_iter()
@@ -1332,6 +1376,7 @@ impl InProcessSessionRuntime {
                 task_status: TaskStatus::Failed,
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
+                waiting_on_remote: Vec::new(),
             });
         let ended = agent_repo::get_agent(&self.db.reader()?, child_id)?
             .is_none_or(|agent| agent.status.is_terminal());
@@ -1521,6 +1566,7 @@ impl InProcessSessionRuntime {
                 task_status: TaskStatus::Cancelled,
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
+                waiting_on_remote: Vec::new(),
             });
         let host = self.agent_host().ok_or_else(|| {
             RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
@@ -1599,6 +1645,7 @@ impl InProcessSessionRuntime {
                 task_status,
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
+                waiting_on_remote: Vec::new(),
             });
         }
         Ok(last)
@@ -1896,7 +1943,113 @@ impl InProcessSessionRuntime {
                 break;
             }
         }
+        self.end_remote_of_ended_turns(session_id).await?;
         Ok((root_outcome, refusal))
+    }
+
+    /// Ask the remote agents to cancel every remote task `session_id` still
+    /// follows, each recorded as an operation and ended `CANCELLED`: a session
+    /// cancelled or closed takes them with it.
+    async fn cancel_remote_tasks(&self, session_id: SessionId) -> RuntimeResult<()> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(());
+        };
+        for remote in extensions.open_remote_tasks(session_id)? {
+            extensions
+                .cancel_remote(
+                    &remote,
+                    oath_core::remote_agent::RemoteTaskEnding::Cancelled,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// End each remote task `session_id` still follows whose delegating
+    /// agent's turn has ended without waiting for it: cancelled, or
+    /// `UNANSWERED` for one whose question it left unanswered. A turn that
+    /// waits, or runs, keeps its remote tasks.
+    async fn end_remote_of_ended_turns(&self, session_id: SessionId) -> RuntimeResult<()> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(());
+        };
+        for remote in extensions.open_remote_tasks(session_id)? {
+            let latest = session_repo::list_turns(&self.db.reader()?, session_id)?
+                .into_iter()
+                .rfind(|turn| {
+                    turn.agent_id.unwrap_or(turn.root_agent_id) == remote.requested_by_agent_id
+                });
+            let ended = latest.is_none_or(|turn| {
+                !matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting)
+            });
+            if ended {
+                let ending = if remote.state
+                    == Some(oath_core::remote_agent::RemoteTaskState::InputRequired)
+                {
+                    oath_core::remote_agent::RemoteTaskEnding::Unanswered
+                } else {
+                    oath_core::remote_agent::RemoteTaskEnding::Cancelled
+                };
+                extensions.cancel_remote(&remote, ending).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a remote task's question can no longer be answered: its
+    /// delegating agent's turn waits only in the host's own join at its end,
+    /// which a question never ends, or no longer runs at all.
+    fn question_unanswerable(&self, remote: &oath_core::remote_agent::RemoteTask) -> bool {
+        let Ok(reader) = self.db.reader() else {
+            return false;
+        };
+        let Some(turn) = session_repo::list_turns(&reader, remote.session_id)
+            .ok()
+            .and_then(|turns| {
+                turns.into_iter().rfind(|turn| {
+                    turn.agent_id.unwrap_or(turn.root_agent_id) == remote.requested_by_agent_id
+                })
+            })
+        else {
+            return true;
+        };
+        match turn.status {
+            TurnStatus::Running => false,
+            TurnStatus::Waiting => {
+                // Waiting in a model's join, which a question ends, it can
+                // answer; waiting only in the host's own, it cannot.
+                use oath_store::EventStore as _;
+                let Ok(events) = self
+                    .events
+                    .read(&oath_store::EventQuery::for_session(remote.session_id))
+                else {
+                    return false;
+                };
+                let joins: Vec<bool> = events
+                    .iter()
+                    .filter(|event| event.turn_id == Some(turn.id))
+                    .filter_map(|event| match &event.payload {
+                        DomainEvent::ToolCallRequested(requested)
+                            if requested.tool_name == "agents.join" =>
+                        {
+                            let held = oath_store::repository::operation::get(
+                                &reader,
+                                requested.operation_id,
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some_and(|op| {
+                                op.status == oath_core::operation::OperationStatus::Requested
+                            });
+                            held.then(|| crate::messages::join_of(&requested.arguments).1)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                !joins.is_empty() && joins.iter().all(|at_turn_end| *at_turn_end)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -2333,6 +2486,9 @@ impl InProcessSessionRuntime {
             ));
         }
         drop(reader);
+        // Every remote task it still follows is asked to cancel, while the
+        // session still holds the credential to ask.
+        self.cancel_remote_tasks(session_id).await?;
         // A session's servers end with it.
         if let Some(extensions) = &self.extensions {
             extensions.close_session(session_id).await;
@@ -3243,8 +3399,10 @@ impl SessionRuntime for InProcessSessionRuntime {
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
         let identity = self.identity(session_id)?;
         // Its children first, so the turn that waits on them ends last: each
-        // ends `CANCELLED`, with its result.
+        // ends `CANCELLED`, with its result; and so do the remote tasks it
+        // follows, each asked to cancel.
         self.cancel_children(&identity)?;
+        self.cancel_remote_tasks(session_id).await?;
         let Some(turn) = self.waiting_turn(session_id)? else {
             return Ok(None);
         };
@@ -3737,6 +3895,7 @@ impl InProcessSessionRuntime {
             task_status,
             waiting_on: Vec::new(),
             waiting_on_agents: Vec::new(),
+            waiting_on_remote: Vec::new(),
         })
     }
 
@@ -3838,16 +3997,7 @@ impl InProcessSessionRuntime {
         // The children its last wait named: what a held join runs against.
         // Read by the payload's turn, since `turn.waiting` is written on the
         // turn's stream rather than tagged with it.
-        let waited_for: Vec<oath_core::ids::AgentId> = all
-            .iter()
-            .rev()
-            .find_map(|event| match &event.payload {
-                E::TurnWaiting(waiting) if waiting.turn_id == turn.id => {
-                    Some(waiting.agent_ids.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+        let waited_for = waited_for_of(&all, turn.id);
         let events: Vec<_> = all
             .iter()
             .filter(|event| event.turn_id == Some(turn.id))
@@ -3887,10 +4037,21 @@ impl InProcessSessionRuntime {
                         // early.
                         let (_, at_turn_end) = crate::messages::join_of(&requested.arguments);
                         if at_turn_end || wake.is_empty() {
-                            for agent in &waited_for {
+                            for agent in &waited_for.agents {
                                 if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
                                     return Err(RuntimeError::Refused(format!(
                                         "the turn is still waiting on child agent {agent}"
+                                    )));
+                                }
+                            }
+                            // A remote task is waited for until it ends,
+                            // with a result or none.
+                            for remote in &waited_for.remote {
+                                if oath_store::repository::remote_task::get(&reader, *remote)?
+                                    .is_some_and(|task| task.ended_at.is_none())
+                                {
+                                    return Err(RuntimeError::Refused(format!(
+                                        "the turn is still waiting on remote task {remote}"
                                     )));
                                 }
                             }
@@ -3905,7 +4066,8 @@ impl InProcessSessionRuntime {
                                 },
                                 name: requested.tool_name.clone(),
                                 arguments: serde_json::to_string(&crate::agents::JoinRequest {
-                                    agent_ids: waited_for.clone(),
+                                    agent_ids: waited_for.agents.clone(),
+                                    remote_task_ids: waited_for.remote.clone(),
                                     at_turn_end,
                                 })
                                 .map_err(|e| RuntimeError::Refused(e.to_string()))?,
@@ -4008,9 +4170,11 @@ impl InProcessSessionRuntime {
                         .map(|e| e.id);
                     answer = Some(crate::turn::AwaitedAnswer {
                         text: format!(
-                            "your parent, agent {}, answered your question {question} \
+                            "your parent, {}, answered your question {question} \
                              (message {}): {}",
-                            reply.from_agent_id, reply.id, reply.body
+                            crate::agents::sender_of(&reply),
+                            reply.id,
+                            reply.body
                         ),
                         read: Some(reply.id),
                     });
@@ -4064,9 +4228,16 @@ impl InProcessSessionRuntime {
                     .read(&oath_store::EventQuery::for_session(session_id))
                     .ok()?
                     .into_iter()
-                    .filter(|event| {
-                        matches!(&event.payload,
-                            E::AgentResultRecorded(r) if waited_for.contains(&r.agent_id))
+                    .filter(|event| match &event.payload {
+                        E::AgentResultRecorded(r) => {
+                            r.agent_id.is_some_and(|a| waited_for.agents.contains(&a))
+                                || r.remote_task_id
+                                    .is_some_and(|t| waited_for.remote.contains(&t))
+                        }
+                        E::RemoteTaskEnded(ended) => {
+                            waited_for.remote.contains(&ended.remote_task_id)
+                        }
+                        _ => false,
                     })
                     .map(|event| event.id)
                     .next_back()
@@ -4414,6 +4585,27 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
             _ => estimate,
         }
     }
+}
+
+/// What a turn's last wait waited for: the children and remote tasks its
+/// `turn.waiting` named, read by the payload's turn, since `turn.waiting` is
+/// written on the turn's stream rather than tagged with it.
+fn waited_for_of(
+    all: &[oath_core::event::EventEnvelope],
+    turn: oath_core::ids::TurnId,
+) -> crate::agents::JoinTargets {
+    all.iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn => {
+                Some(crate::agents::JoinTargets {
+                    agents: waiting.agent_ids.clone(),
+                    remote: waiting.remote_task_ids.clone(),
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

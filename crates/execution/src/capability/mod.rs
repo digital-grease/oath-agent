@@ -111,6 +111,25 @@ impl Authorization {
         self.granted.iter().map(|(_, g)| *g).collect()
     }
 
+    /// This authorization and `other`, decided for the same context, as one:
+    /// a call that needs more than one capability, each decided on its own
+    /// (a delegation that sends files reading them under the delegating agent's
+    /// grants).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for authorizations
+    /// decided for different contexts, which never describe one call.
+    pub fn joined(mut self, other: Self) -> CapabilityResult<Self> {
+        if self.context != other.context {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "two authorizations for different callers are not one call's".to_owned(),
+            });
+        }
+        self.granted.extend(other.granted);
+        Ok(self)
+    }
+
     /// Refuse unless every one of `needed` was authorized.
     pub(crate) fn require(&self, needed: &[Capability]) -> CapabilityResult<()> {
         for capability in needed {

@@ -85,6 +85,7 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::TurnWaiting(TurnWaiting {
             message_id: None,
             agent_ids: Vec::new(),
+            remote_task_ids: Vec::new(),
             turn_id: TurnId::generate(),
             approval_ids: vec![oath_core::ids::ApprovalRequestId::generate()],
         }),

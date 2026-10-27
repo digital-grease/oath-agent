@@ -36,7 +36,11 @@ pub const fn starting(authority: EvidenceAuthority) -> f64 {
         EvidenceAuthority::MultiAgentInference => 0.5,
         EvidenceAuthority::AgentInference => 0.4,
         EvidenceAuthority::SubagentInference => 0.35,
-        EvidenceAuthority::Speculation => 0.2,
+        // **Provisional**: the lowest, as speculation's. A remote agent's
+        // assertion is never proposed to memory directly, so this is reached
+        // only if that changes; an agent's memory citing one starts at its own
+        // inference's.
+        EvidenceAuthority::Speculation | EvidenceAuthority::ExternalAgentAssertion => 0.2,
     }
 }
 

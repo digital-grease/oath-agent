@@ -5,7 +5,9 @@
 //! load its files. Both are scoped to the session's workspace, as every root
 //! grant is. Calling a selected MCP tool is `integration.mcp.read` or
 //! `integration.mcp.write`, decided per integration and tool where the call
-//! is made; invoking an executable skill is `integration.skill.invoke`.
+//! is made; invoking an executable skill is `integration.skill.invoke`; and
+//! delegating a task to a remote agent, or answering one it delegated, is
+//! `integration.a2a.delegate`, decided per remote agent.
 
 use std::sync::Arc;
 
@@ -37,6 +39,14 @@ pub fn skill_invoke_capability() -> Capability {
     "integration.skill.invoke"
         .parse()
         .expect("integration.skill.invoke is a valid capability")
+}
+
+/// The capability that sends a task, or an answer, to a remote agent.
+#[must_use]
+pub fn remote_delegation_capability() -> Capability {
+    "integration.a2a.delegate"
+        .parse()
+        .expect("integration.a2a.delegate is a valid capability")
 }
 
 /// Deciding the catalog's and skills' authority, behind the broker.
@@ -85,6 +95,21 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
         integration_id: oath_core::ids::ExtensionId,
         tool: &str,
     ) -> CapabilityResult<Authorization>;
+
+    /// Authorize sending to the remote agent `integration_id`: a task it is
+    /// delegated, or an answer to one of its questions, under
+    /// `integration.a2a.delegate` over that integration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses, and
+    /// [`crate::CapabilityError::ApprovalRequired`] naming the integration
+    /// when a person must answer first.
+    fn authorize_remote_delegation(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization>;
 }
 
 /// The capability an MCP tool of `classification` is called under.
@@ -108,6 +133,15 @@ pub fn require_mcp(
     classification: oath_core::extension::ToolClassification,
 ) -> CapabilityResult<()> {
     authorization.require(&[mcp_capability(classification)])
+}
+
+/// Refuse unless `authorization` covers sending to a remote agent.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_remote_delegation(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[remote_delegation_capability()])
 }
 
 /// Refuse unless `authorization` covers the catalog: what the runtime checks
@@ -184,6 +218,21 @@ impl IntegrationCapability for BrokeredIntegration {
             oath_core::capability::ResourceScope::Integration {
                 integration_id,
                 tool: Some(tool.to_owned()),
+            },
+        )
+    }
+
+    fn authorize_remote_delegation(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &remote_delegation_capability(),
+            oath_core::capability::ResourceScope::Integration {
+                integration_id,
+                tool: None,
             },
         )
     }

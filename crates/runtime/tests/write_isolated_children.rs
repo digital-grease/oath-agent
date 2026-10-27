@@ -970,7 +970,7 @@ async fn a_verifiers_pass_reviews_the_change_set_pinned_to_what_it_verified() {
         .iter()
         .find(|e| {
             matches!(&e.payload,
-            DomainEvent::AgentResultRecorded(r) if r.agent_id == verifier.id)
+            DomainEvent::AgentResultRecorded(r) if r.agent_id == Some(verifier.id))
         })
         .expect("the verifier's result");
     assert_eq!(verified.recorded_at, recorded.recorded_at, "one commit");

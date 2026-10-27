@@ -887,6 +887,49 @@ impl McpGateway {
         Ok(Arc::new(transport.with_headers(supplier)))
     }
 
+    /// The credential the remote agent `agent`'s configuration names, if it
+    /// names one, resolved at each request while `session_id`'s
+    /// `IntegrationSession` holds `secrets.use` for it, as an MCP server's is:
+    /// the header it is sent in, and how it is found.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the grant cannot be recorded.
+    pub(crate) fn remote_agent_credential(
+        &self,
+        session_id: SessionId,
+        principal_id: PrincipalId,
+        agent: &oath_core::remote_agent::RemoteAgent,
+    ) -> RuntimeResult<Option<(Option<String>, oath_extensions::a2a::CredentialSupplier)>> {
+        let Some(binding) = agent.config.credential.clone() else {
+            return Ok(None);
+        };
+        let subject = GrantSubject::IntegrationSession {
+            integration_id: agent.extension_id,
+            session_id,
+        };
+        self.grant_secrets_use(
+            subject,
+            principal_id,
+            agent.extension_id,
+            "the remote agent's configuration names this credential binding",
+        )?;
+        let db = Arc::clone(&self.db);
+        let resolver = Arc::clone(&self.resolver);
+        let name = agent.name.clone();
+        let integration_id = agent.extension_id;
+        let supplier: oath_extensions::a2a::CredentialSupplier = Arc::new(move || {
+            if !holds_secrets_use(&db, subject, integration_id) {
+                return Err(
+                    "the session no longer holds secrets.use for this remote agent".to_owned(),
+                );
+            }
+            oath_execution::credential::resolve_stored(&db, resolver.as_ref(), &binding, &name)
+                .map_err(|e| e.to_string())
+        });
+        Ok(Some((agent.config.header.clone(), supplier)))
+    }
+
     /// Mint `secrets.use` for `subject`, over its integration, unless it
     /// already holds it, saying `why`.
     fn grant_secrets_use(

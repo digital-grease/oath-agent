@@ -105,6 +105,10 @@ pub struct TurnSpend {
     pub cost_micros: u64,
     /// Consecutive iterations that changed no task state.
     pub no_progress_iterations: u32,
+    /// Sends to remote agents started: a delegation, or an answer to a
+    /// remote task's question. A child makes none, since children have no
+    /// extensions.
+    pub external_calls: u64,
 }
 
 /// Which bound stopped the turn.
@@ -139,6 +143,7 @@ const NOTHING: TurnSpend = TurnSpend {
     output_tokens: 0,
     cost_micros: 0,
     no_progress_iterations: 0,
+    external_calls: 0,
 };
 
 /// A turn's budget: its limits, and what it has spent.
@@ -239,6 +244,29 @@ impl TurnBudget {
             });
         }
         self.spend.tool_calls += 1;
+        Ok(())
+    }
+
+    /// Account for one send to a remote agent, about to start: refused once
+    /// the turn's external-call limit, its root budget's
+    /// `max_external_calls`, is reached. A remote task's tokens cannot be seen
+    /// and are not charged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetExhausted`] when the external-call limit is reached.
+    pub fn charge_external_call(&mut self) -> Result<(), BudgetExhausted> {
+        let spent = self.spend.external_calls;
+        if let Some(limit) = self.limits.resources.max_external_calls
+            && spent >= limit
+        {
+            return Err(BudgetExhausted {
+                bound: "external calls",
+                limit,
+                spent,
+            });
+        }
+        self.spend.external_calls += 1;
         Ok(())
     }
 

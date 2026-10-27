@@ -2057,10 +2057,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             for unread in oath_runtime::inspect::unread_results(&db, &events, *session)
                 .map_err(CliError::Runtime)?
             {
-                println!("unread    agent {}", unread.agent_id);
-                print_agent_result(&oath_protocol::dto::AgentResultSummary::from_domain(
-                    &unread,
-                ));
+                if let Some(summary) = oath_protocol::dto::AgentResultSummary::from_domain(&unread)
+                {
+                    println!("unread    agent {}", summary.agent_id);
+                    print_agent_result(&summary);
+                }
             }
             Ok(())
         }

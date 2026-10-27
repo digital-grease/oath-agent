@@ -227,8 +227,8 @@ pub enum StateMutation {
     /// Record a budget. Commits with `budget.allocated`, or with the session
     /// or agent it belongs.
     InsertBudget(Box<oath_core::budget::Budget>),
-    /// Record a child's result and its findings. Commits with
-    /// `agent.result.recorded`.
+    /// Record a child's result, or a remote task's, and its findings.
+    /// Commits with `agent.result.recorded`.
     InsertAgentResult(Box<oath_core::agent::AgentResult>),
     /// Record a working-memory item and the artifact holding its words.
     /// Commits with `working_memory.item.created`.
@@ -244,7 +244,9 @@ pub enum StateMutation {
     /// Record a verifier's verdict, and on a pass move its change set to
     /// `REVIEWED` with the revision pinned. Commits with `changeset.verified`.
     RecordVerification(Box<oath_core::workspace::ChangeSetVerification>),
-    /// Record a message. Commits with `agent.message.sent`.
+    /// Record a message. Commits with `agent.message.sent`, or for one with a
+    /// remote task at an end with `remote_task.message.received` or
+    /// `remote_task.message.sent`.
     InsertAgentMessage(Box<oath_core::agent::AgentMessage>),
     /// Mark a message read. Commits with `agent.message.read`.
     MarkAgentMessageRead(oath_core::ids::AgentMessageId),
@@ -259,6 +261,34 @@ pub enum StateMutation {
     /// with its extension's `extension.installed`, or with
     /// `integration.card.recorded`.
     RecordRemoteAgent(Box<oath_core::remote_agent::RemoteAgent>),
+    /// Record a task delegated to a remote agent, before its send. Commits
+    /// with `remote_task.created`.
+    InsertRemoteTask(Box<oath_core::remote_agent::RemoteTask>),
+    /// Record the state a remote agent reported for a remote task, and its
+    /// identities for it with the answer to its send. Commits with
+    /// `remote_task.updated`.
+    UpdateRemoteTask {
+        /// The remote task.
+        remote_task_id: oath_core::ids::RemoteTaskId,
+        /// The state reported.
+        state: oath_core::remote_agent::RemoteTaskState,
+        /// The remote agent's identity for it, with the answer to its send.
+        remote_id: Option<String>,
+        /// The context it was placed in, with the answer to its send.
+        context_id: Option<String>,
+    },
+    /// Record that a remote task ended. Commits with `remote_task.ended`.
+    EndRemoteTask {
+        /// The remote task.
+        remote_task_id: oath_core::ids::RemoteTaskId,
+        /// How it ended.
+        ending: oath_core::remote_agent::RemoteTaskEnding,
+        /// The state the remote agent reported with its end, if any.
+        state: Option<oath_core::remote_agent::RemoteTaskState>,
+        /// The remote agent's identity for it and its context, when its
+        /// answer to the send already ended it.
+        named: Option<(String, Option<String>)>,
+    },
     /// Replace an integration's catalog with what its server listed. Commits
     /// with `integration.catalog.updated`.
     ReplaceIntegrationCatalog {
@@ -1095,7 +1125,8 @@ fn apply_mutation(
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
         credential, extension, grant, inference, kernel, memory, operation, plugin, policy,
-        principal, process, projection, sandbox, session, task, trust, working_memory, workspace,
+        principal, process, projection, remote_task, sandbox, session, task, trust, working_memory,
+        workspace,
     };
 
     match mutation {
@@ -1403,6 +1434,26 @@ fn apply_mutation(
         StateMutation::RecordExtension(e) => extension::record(tx, e)?,
         StateMutation::RecordIntegration(i) => extension::record_integration(tx, i)?,
         StateMutation::RecordRemoteAgent(a) => extension::record_remote_agent(tx, a)?,
+        StateMutation::InsertRemoteTask(t) => remote_task::insert(tx, t)?,
+        StateMutation::UpdateRemoteTask {
+            remote_task_id,
+            state,
+            remote_id,
+            context_id,
+        } => remote_task::update(
+            tx,
+            *remote_task_id,
+            *state,
+            remote_id.as_deref(),
+            context_id.as_deref(),
+            now,
+        )?,
+        StateMutation::EndRemoteTask {
+            remote_task_id,
+            ending,
+            state,
+            named,
+        } => remote_task::end(tx, *remote_task_id, *ending, *state, named.as_ref(), now)?,
         StateMutation::ReplaceIntegrationCatalog {
             extension_id,
             catalog_version,

@@ -551,12 +551,13 @@ pub struct AgentResultSummary {
 }
 
 impl AgentResultSummary {
-    /// Project a domain result for a client.
+    /// Project a child's result for a client; `None` for a remote task's,
+    /// which names no agent.
     #[must_use]
-    pub fn from_domain(result: &oath_core::agent::AgentResult) -> Self {
-        Self {
+    pub fn from_domain(result: &oath_core::agent::AgentResult) -> Option<Self> {
+        Some(Self {
             result_id: result.id,
-            agent_id: result.agent_id,
+            agent_id: result.agent_id?,
             task_id: result.task_id,
             status: result.status.into(),
             summary: result.summary.clone(),
@@ -573,7 +574,7 @@ impl AgentResultSummary {
             unresolved: result.unresolved.clone(),
             artifact_id: result.artifact_id,
             created_at: result.created_at,
-        }
+        })
     }
 }
 
@@ -1545,6 +1546,8 @@ impl From<MemoryScopeKind> for oath_core::memory::ScopeKind {
 pub enum EvidenceStanding {
     /// `Speculation`.
     Speculation,
+    /// `ExternalAgentAssertion`.
+    ExternalAgentAssertion,
     /// `SubagentInference`.
     SubagentInference,
     /// `AgentInference`.
@@ -1571,6 +1574,9 @@ impl From<oath_core::authority::EvidenceAuthority> for EvidenceStanding {
     fn from(value: oath_core::authority::EvidenceAuthority) -> Self {
         match value {
             oath_core::authority::EvidenceAuthority::Speculation => Self::Speculation,
+            oath_core::authority::EvidenceAuthority::ExternalAgentAssertion => {
+                Self::ExternalAgentAssertion
+            }
             oath_core::authority::EvidenceAuthority::SubagentInference => Self::SubagentInference,
             oath_core::authority::EvidenceAuthority::AgentInference => Self::AgentInference,
             oath_core::authority::EvidenceAuthority::MultiAgentInference => {

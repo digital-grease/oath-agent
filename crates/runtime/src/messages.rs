@@ -41,8 +41,14 @@ pub const SOURCE_REF: &str = "agent:messages";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageRequest {
-    /// The sender's parent, or one of its own children.
-    pub to: AgentId,
+    /// The sender's parent, or one of its own children; absent for a message
+    /// to a remote task.
+    #[serde(default)]
+    pub to: Option<AgentId>,
+    /// A remote task the sender delegated, for an answer to its question: a
+    /// send to the remote agent, under `integration.a2a.delegate`.
+    #[serde(default)]
+    pub to_remote_task: Option<oath_core::ids::RemoteTaskId>,
     /// What it is for.
     #[serde(rename = "type")]
     pub kind: MessageType,
@@ -62,6 +68,16 @@ pub struct MessageRequest {
     /// without answering.
     #[serde(default)]
     pub await_answer: bool,
+}
+
+/// Whether `arguments`, a call of `agents.message`, address a remote task:
+/// a send to a remote agent, recovered as one. Arguments that do not parse
+/// address nothing, and are refused when the call is prepared.
+#[must_use]
+pub fn addresses_remote_task(arguments: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .is_some_and(|value| !value["to_remote_task"].is_null())
 }
 
 /// Why a message was refused, said to the model as the call's failure.
@@ -143,12 +159,18 @@ impl Messages {
                 AgentMessage::MAX_BODY_BYTES
             )));
         }
+        let Some(recipient) = request.to.filter(|_| request.to_remote_task.is_none()) else {
+            return Err(refused(
+                "a message names its recipient in `to`, or a remote task in `to_remote_task`, \
+                 exactly one",
+            ));
+        };
         let reader = self.db.reader()?;
         let from = agent_repo::get_agent(&reader, sender)?
             .ok_or_else(|| refused("the sending agent is not recorded"))?;
-        let to = agent_repo::get_agent(&reader, request.to)?
+        let to = agent_repo::get_agent(&reader, recipient)?
             .filter(|agent| agent.session_id == session_id)
-            .ok_or_else(|| refused(format!("there is no agent {} here", request.to)))?;
+            .ok_or_else(|| refused(format!("there is no agent {recipient} here")))?;
         let parent_of_sender = from.lineage.parent_agent_id == Some(to.id);
         let child_of_sender = to.lineage.parent_agent_id == Some(from.id);
         if !(parent_of_sender || child_of_sender) {
@@ -162,8 +184,8 @@ impl Messages {
                 let asked = agent_message::get(&reader, question)?
                     .ok_or_else(|| refused(format!("there is no message {question}")))?;
                 if asked.r#type != MessageType::Question
-                    || asked.from_agent_id != to.id
-                    || asked.to_agent_id != from.id
+                    || asked.from_agent_id != Some(to.id)
+                    || asked.to_agent_id != Some(from.id)
                 {
                     return Err(refused(format!(
                         "message {question} is not a question {} asked you",
@@ -234,13 +256,19 @@ impl Messages {
                 .and_then(|view| view.owner_agent_id)
                 .and_then(|owner| agent_repo::get_agent(reader, owner).ok().flatten())
                 .is_some_and(|maker| maker.session_id == session_id),
-            MessageReference::Result(id) => agent_repo::get_result(reader, id)?
-                .and_then(|result| {
-                    agent_repo::get_agent(reader, result.agent_id)
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|agent| agent.session_id == session_id),
+            // A child's result, or a remote task's, of this session.
+            MessageReference::Result(id) => match agent_repo::get_result(reader, id)? {
+                Some(result) => match (result.agent_id, result.remote_task_id) {
+                    (Some(agent), _) => agent_repo::get_agent(reader, agent)?
+                        .is_some_and(|agent| agent.session_id == session_id),
+                    (None, Some(remote)) => {
+                        oath_store::repository::remote_task::get(reader, remote)?
+                            .is_some_and(|task| task.session_id == session_id)
+                    }
+                    (None, None) => false,
+                },
+                None => false,
+            },
         };
         if in_session {
             Ok(())
@@ -250,6 +278,92 @@ impl Messages {
                 serde_json::to_string(&reference).unwrap_or_default()
             )))
         }
+    }
+
+    /// Check an answer to a remote task's question before it is authorized: its
+    /// words pass the secret gate and fit; it is an `ANSWER` to the question
+    /// the remote task asked last and nothing has answered, a remote task the
+    /// sender delegated in this session and still follows, waiting for input;
+    /// and it points at nothing, since nothing of the ledger is sent with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] saying which check
+    /// refused, and the store's error otherwise.
+    pub fn check_remote(
+        &self,
+        sender: AgentId,
+        session_id: SessionId,
+        request: &MessageRequest,
+    ) -> Result<crate::remote_tasks::RemoteAnswer, CapabilityError> {
+        let Some(remote_task_id) = request.to_remote_task.filter(|_| request.to.is_none()) else {
+            return Err(refused(
+                "a message names its recipient in `to`, or a remote task in `to_remote_task`, \
+                 exactly one",
+            ));
+        };
+        if let Some(reason) = crate::working_memory::screen(&request.body) {
+            return Err(refused(format!(
+                "the message holds {reason}, so it was not sent"
+            )));
+        }
+        if request.body.trim().is_empty() {
+            return Err(refused("a message has words"));
+        }
+        if request.body.len() > AgentMessage::MAX_BODY_BYTES {
+            return Err(refused(format!(
+                "a message body is at most {} bytes",
+                AgentMessage::MAX_BODY_BYTES
+            )));
+        }
+        if request.kind != MessageType::Answer || request.await_answer {
+            return Err(refused(
+                "a message to a remote task answers the question it asked, as an ANSWER",
+            ));
+        }
+        if !request.references.is_empty() {
+            return Err(refused(
+                "a message to a remote task points at nothing, since nothing of this session is \
+                 sent with it; say what it needs in its words",
+            ));
+        }
+        let reader = self.db.reader()?;
+        let remote = oath_store::repository::remote_task::get(&reader, remote_task_id)?
+            .filter(|task| task.session_id == session_id && task.requested_by_agent_id == sender)
+            .ok_or_else(|| {
+                refused(format!(
+                    "remote task {remote_task_id} is not one this agent delegated"
+                ))
+            })?;
+        if !remote.is_open()
+            || remote.state != Some(oath_core::remote_agent::RemoteTaskState::InputRequired)
+        {
+            return Err(refused(format!(
+                "remote task {remote_task_id} is not waiting for an answer"
+            )));
+        }
+        let thread = agent_message::with_remote_task(&reader, remote_task_id)?;
+        let question = thread
+            .iter()
+            .rev()
+            .find(|m| m.r#type == MessageType::Question && m.from_agent_id.is_none())
+            .filter(|asked| !thread.iter().any(|m| m.in_reply_to == Some(asked.id)))
+            .ok_or_else(|| {
+                refused(format!(
+                    "remote task {remote_task_id} asked nothing unanswered"
+                ))
+            })?;
+        if request.in_reply_to != Some(question.id) {
+            return Err(refused(format!(
+                "an answer to remote task {remote_task_id} names its question, {}, in in_reply_to",
+                question.id
+            )));
+        }
+        Ok(crate::remote_tasks::RemoteAnswer {
+            remote,
+            question: question.id,
+            body: request.body.clone(),
+        })
     }
 
     /// Send a checked message under `authorization`: recorded as
@@ -266,10 +380,14 @@ impl Messages {
     ) -> Result<(String, serde_json::Value), CapabilityError> {
         let context = authorization.context();
         oath_execution::capability::agents::require_message(authorization)?;
+        let to = request
+            .to
+            .ok_or_else(|| refused("a message between agents names its recipient in `to`"))?;
         let message = AgentMessage {
             id: self.writer.ids().next(),
-            from_agent_id: context.agent_id,
-            to_agent_id: request.to,
+            from_agent_id: Some(context.agent_id),
+            to_agent_id: Some(to),
+            remote_task_id: None,
             task_id: context.task_id,
             r#type: request.kind,
             body: request.body.clone(),
@@ -282,10 +400,12 @@ impl Messages {
         message
             .validate()
             .map_err(|e| refused(format!("the message is malformed: {e}")))?;
+        let sent = AgentMessageSent::try_from(&message)
+            .map_err(|e| refused(format!("the message is malformed: {e}")))?;
         let mut event = NewEvent::builder(
-            StreamRef::agent(message.to_agent_id),
+            StreamRef::agent(to),
             message.created_at,
-            DomainEvent::AgentMessageSent(AgentMessageSent::from(&message)),
+            DomainEvent::AgentMessageSent(sent),
         )
         .principal(context.principal_id)
         .session(context.session_id)
@@ -314,10 +434,7 @@ impl Messages {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
         Ok((
-            format!(
-                "sent {kind} {} to agent {}",
-                message.id, message.to_agent_id
-            ),
+            format!("sent {kind} {} to agent {}", message.id, to),
             serde_json::json!({
                 "message_id": message.id,
                 "to": message.to_agent_id,
@@ -352,9 +469,9 @@ pub fn fragment(
     for message in &shown {
         let word = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();
         text.push_str(&format!(
-            "- {} from agent {} [{}, {}]",
+            "- {} from {} [{}, {}]",
             message.id,
-            message.from_agent_id,
+            crate::agents::sender_of(message),
             word(serde_json::to_value(message.r#type).unwrap_or_default()),
             word(serde_json::to_value(message.priority).unwrap_or_default()),
         ));
@@ -456,13 +573,17 @@ pub fn mark_read(
 pub fn wake_messages(
     db: &Database,
     recipient: AgentId,
-    from: &[AgentId],
+    from: &crate::agents::JoinTargets,
 ) -> oath_store::StoreResult<Vec<AgentMessage>> {
     Ok(agent_message::unread_for(&db.reader()?, recipient)?
         .into_iter()
         .filter(|message| {
             matches!(message.r#type, MessageType::Question | MessageType::Blocked)
-                && from.contains(&message.from_agent_id)
+                && match (message.from_agent_id, message.remote_task_id) {
+                    (Some(sender), _) => from.agents.contains(&sender),
+                    (None, Some(remote)) => from.remote.contains(&remote),
+                    (None, None) => false,
+                }
         })
         .collect())
 }
@@ -503,7 +624,11 @@ pub fn answer_wait(
     {
         return Ok(AnswerWait::Answered(Box::new(answer)));
     }
-    let (parent, asker) = (asked.to_agent_id, asked.from_agent_id);
+    // A child's question to its parent; one a remote task asked is answered
+    // through its own send, and no agent waits on it.
+    let (Some(parent), Some(asker)) = (asked.to_agent_id, asked.from_agent_id) else {
+        return Ok(AnswerWait::Unanswered("the question is not between agents"));
+    };
     let at = |found: &dyn Fn(&DomainEvent) -> bool| all.iter().position(|e| found(&e.payload));
     let Some(sent) =
         at(&|p| matches!(p, DomainEvent::AgentMessageSent(m) if m.message_id == question))

@@ -208,6 +208,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0029_remote_agents.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 30,
+        name: "remote_tasks",
+        sql: include_str!("migrations/0030_remote_tasks.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// The schema version this build expects after migrating.

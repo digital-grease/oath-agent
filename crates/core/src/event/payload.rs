@@ -331,18 +331,23 @@ pub struct AgentEnded {
     pub status: crate::agent::AgentResultStatus,
 }
 
-/// A child's result was recorded.
+/// A child's result was recorded a remote task's.
 ///
-/// On the agent's stream, caused by its `agent.ended`; a joined parent turn's
-/// `turn.resumed` is caused by this. The result itself is a row and an
-/// artifact.
+/// A child's is on the agent's stream, caused by its `agent.ended`; a remote
+/// task's on its local task's, with its `remote_task.ended`. A joined parent
+/// turn's `turn.resumed` is caused by this. The result itself is a row and
+/// an artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AgentResultRecorded {
     /// The result.
     pub result_id: crate::ids::AgentResultId,
-    /// The child.
-    pub agent_id: crate::ids::AgentId,
+    /// The child, for a child's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<crate::ids::AgentId>,
+    /// The remote task, for a remote agent's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_task_id: Option<crate::ids::RemoteTaskId>,
     /// Its task.
     pub task_id: crate::ids::TaskId,
     /// How it ended.
@@ -468,19 +473,30 @@ pub struct AgentMessageSent {
     pub priority: crate::agent::MessagePriority,
 }
 
-impl From<&crate::agent::AgentMessage> for AgentMessageSent {
-    fn from(message: &crate::agent::AgentMessage) -> Self {
-        Self {
+impl TryFrom<&crate::agent::AgentMessage> for AgentMessageSent {
+    type Error = crate::error::DomainError;
+
+    /// A message between two agents; one with a remote task at an end is
+    /// told by [`RemoteTaskMessageReceived`] or [`RemoteTaskMessageSent`].
+    fn try_from(message: &crate::agent::AgentMessage) -> Result<Self, Self::Error> {
+        let (Some(from_agent_id), Some(to_agent_id)) = (message.from_agent_id, message.to_agent_id)
+        else {
+            return Err(crate::error::DomainError::Malformed {
+                field: "agent_message.remote_task_id",
+                reason: "a message with a remote task is not sent between agents",
+            });
+        };
+        Ok(Self {
             message_id: message.id,
-            from_agent_id: message.from_agent_id,
-            to_agent_id: message.to_agent_id,
+            from_agent_id,
+            to_agent_id,
             task_id: message.task_id,
             r#type: message.r#type,
             body: message.body.clone(),
             references: message.references.clone(),
             in_reply_to: message.in_reply_to,
             priority: message.priority,
-        }
+        })
     }
 }
 
@@ -662,6 +678,107 @@ pub struct IntegrationCardRecorded {
     pub card: crate::remote_agent::RemoteAgentCard,
     /// How many different cards have now been recorded for it.
     pub card_version: u64,
+}
+
+/// A task was delegated to a remote agent and recorded, before its send
+/// left the host. On the stream of the local task carrying its contract,
+/// committed with that task's `task.created` and its budget's
+/// `budget.allocated`; the send's own `operation.dispatched` follows in a
+/// commit of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RemoteTaskCreated {
+    /// The record as created: sent, with nothing yet heard.
+    pub remote_task: crate::remote_agent::RemoteTask,
+}
+
+/// A remote agent reported a remote task's state, or named it in answer to
+/// its send. On the local task's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RemoteTaskUpdated {
+    /// The remote task.
+    pub remote_task_id: crate::ids::RemoteTaskId,
+    /// The state it reported.
+    pub state: crate::remote_agent::RemoteTaskState,
+    /// The remote agent's identity for it, when this is the answer to its
+    /// send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    /// The context the remote agent placed it in, when this is the answer to
+    /// its send and it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+}
+
+/// A remote task ended, as this host records it. On the local task's stream,
+/// committed with the local task's end and, for one taken as a task or answered
+/// with a message, its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RemoteTaskEnded {
+    /// The remote task.
+    pub remote_task_id: crate::ids::RemoteTaskId,
+    /// How it ended.
+    pub ending: crate::remote_agent::RemoteTaskEnding,
+    /// The state the remote agent last reported, if it reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::remote_agent::RemoteTaskState>,
+    /// What the remote agent sent with its end, each stored as an artifact
+    /// of this host's, which its result names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactId>,
+    /// The remote agent's identity for the task, when its answer to the send
+    /// already ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    /// The context it placed the task in, with that answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+}
+
+/// A remote task asked the agent that delegated it something, and the
+/// question was recorded as a message to that agent. On the receiving agent's
+/// stream; its words are the remote agent's, past the secret gate, and never
+/// instruct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RemoteTaskMessageReceived {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+    /// The remote task it came from.
+    pub remote_task_id: crate::ids::RemoteTaskId,
+    /// The agent it is to: the one that delegated the remote task.
+    pub to_agent_id: AgentId,
+    /// The local task carrying the remote task's contract.
+    pub task_id: crate::ids::TaskId,
+    /// What it is for.
+    pub r#type: crate::agent::MessageType,
+    /// Its words.
+    pub body: String,
+}
+
+/// The agent that delegated a remote task answered its question, and the
+/// remote agent took the answer. On the sending agent's stream, after the
+/// answer's own `operation.dispatched`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RemoteTaskMessageSent {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+    /// The agent that sent it.
+    pub from_agent_id: AgentId,
+    /// The remote task it went to.
+    pub remote_task_id: crate::ids::RemoteTaskId,
+    /// The sender's task.
+    pub task_id: crate::ids::TaskId,
+    /// What it is for.
+    pub r#type: crate::agent::MessageType,
+    /// Its words.
+    pub body: String,
+    /// The question it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<crate::ids::AgentMessageId>,
 }
 
 /// A credential binding declared in configuration was stored or changed. On the
@@ -1904,6 +2021,9 @@ pub struct TurnWaiting {
     /// wait has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<crate::ids::AgentMessageId>,
+    /// The remote tasks a join waits for. Additive, as `agent_ids` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_task_ids: Vec<crate::ids::RemoteTaskId>,
 }
 
 /// A Python kernel announced itself and is `RUNNING`.
@@ -2421,6 +2541,21 @@ pub enum DomainEvent {
     /// See [`IntegrationCardRecorded`].
     #[serde(rename = "integration.card.recorded")]
     IntegrationCardRecorded(IntegrationCardRecorded),
+    /// See [`RemoteTaskCreated`].
+    #[serde(rename = "remote_task.created")]
+    RemoteTaskCreated(RemoteTaskCreated),
+    /// See [`RemoteTaskUpdated`].
+    #[serde(rename = "remote_task.updated")]
+    RemoteTaskUpdated(RemoteTaskUpdated),
+    /// See [`RemoteTaskEnded`].
+    #[serde(rename = "remote_task.ended")]
+    RemoteTaskEnded(RemoteTaskEnded),
+    /// See [`RemoteTaskMessageReceived`].
+    #[serde(rename = "remote_task.message.received")]
+    RemoteTaskMessageReceived(RemoteTaskMessageReceived),
+    /// See [`RemoteTaskMessageSent`].
+    #[serde(rename = "remote_task.message.sent")]
+    RemoteTaskMessageSent(RemoteTaskMessageSent),
     /// See [`CredentialBindingRecorded`].
     #[serde(rename = "credential.binding.recorded")]
     CredentialBindingRecorded(CredentialBindingRecorded),
@@ -2607,6 +2742,11 @@ impl DomainEvent {
             Self::SkillReferenceLoaded(_) => "skill.reference.loaded",
             Self::IntegrationCatalogUpdated(_) => "integration.catalog.updated",
             Self::IntegrationCardRecorded(_) => "integration.card.recorded",
+            Self::RemoteTaskCreated(_) => "remote_task.created",
+            Self::RemoteTaskUpdated(_) => "remote_task.updated",
+            Self::RemoteTaskEnded(_) => "remote_task.ended",
+            Self::RemoteTaskMessageReceived(_) => "remote_task.message.received",
+            Self::RemoteTaskMessageSent(_) => "remote_task.message.sent",
             Self::CredentialBindingRecorded(_) => "credential.binding.recorded",
             Self::CredentialBindingRevoked(_) => "credential.binding.revoked",
             Self::InferenceModelRecorded(_) => "inference.model.recorded",
@@ -2664,6 +2804,7 @@ impl DomainEvent {
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
             Self::IntegrationCardRecorded(e) => return vec![e.card.artifact_id],
+            Self::RemoteTaskEnded(e) => return e.artifacts.clone(),
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryCreated(e) => return vec![e.body_artifact_id],
             Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
@@ -3001,6 +3142,7 @@ mod tests {
             DomainEvent::TurnWaiting(TurnWaiting {
                 message_id: None,
                 agent_ids: Vec::new(),
+                remote_task_ids: Vec::new(),
                 turn_id: TurnId::generate(),
                 approval_ids: vec![ApprovalRequestId::generate()],
             }),
@@ -3191,7 +3333,8 @@ mod tests {
             }),
             DomainEvent::AgentResultRecorded(AgentResultRecorded {
                 result_id: crate::ids::AgentResultId::generate(),
-                agent_id: crate::ids::AgentId::generate(),
+                agent_id: Some(crate::ids::AgentId::generate()),
+                remote_task_id: None,
                 task_id: crate::ids::TaskId::generate(),
                 status: crate::agent::AgentResultStatus::Failed,
                 artifact_id: ArtifactId::generate(),
@@ -3312,6 +3455,54 @@ mod tests {
                     fetched_at: Timestamp::from_unix_nanos(0).expect("in range"),
                 },
                 card_version: 1,
+            }),
+            DomainEvent::RemoteTaskCreated(RemoteTaskCreated {
+                remote_task: crate::remote_agent::RemoteTask {
+                    id: crate::ids::RemoteTaskId::generate(),
+                    integration_id: crate::ids::ExtensionId::generate(),
+                    task_id: crate::ids::TaskId::generate(),
+                    operation_id: crate::ids::OperationId::generate(),
+                    requested_by_agent_id: AgentId::generate(),
+                    session_id: crate::ids::SessionId::generate(),
+                    remote_id: None,
+                    context_id: None,
+                    state: None,
+                    ending: None,
+                    created_at: Timestamp::from_unix_nanos(0).expect("in range"),
+                    updated_at: Timestamp::from_unix_nanos(0).expect("in range"),
+                    ended_at: None,
+                },
+            }),
+            DomainEvent::RemoteTaskUpdated(RemoteTaskUpdated {
+                remote_task_id: crate::ids::RemoteTaskId::generate(),
+                state: crate::remote_agent::RemoteTaskState::Working,
+                remote_id: Some("task-1".into()),
+                context_id: Some("context-1".into()),
+            }),
+            DomainEvent::RemoteTaskEnded(RemoteTaskEnded {
+                remote_task_id: crate::ids::RemoteTaskId::generate(),
+                ending: crate::remote_agent::RemoteTaskEnding::Finished,
+                state: Some(crate::remote_agent::RemoteTaskState::Completed),
+                artifacts: vec![ArtifactId::generate()],
+                remote_id: None,
+                context_id: None,
+            }),
+            DomainEvent::RemoteTaskMessageReceived(RemoteTaskMessageReceived {
+                message_id: crate::ids::AgentMessageId::generate(),
+                remote_task_id: crate::ids::RemoteTaskId::generate(),
+                to_agent_id: AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                r#type: crate::agent::MessageType::Question,
+                body: "which branch?".into(),
+            }),
+            DomainEvent::RemoteTaskMessageSent(RemoteTaskMessageSent {
+                message_id: crate::ids::AgentMessageId::generate(),
+                from_agent_id: AgentId::generate(),
+                remote_task_id: crate::ids::RemoteTaskId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                r#type: crate::agent::MessageType::Answer,
+                body: "main".into(),
+                in_reply_to: Some(crate::ids::AgentMessageId::generate()),
             }),
             DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
                 binding: crate::inference::CredentialBinding {
@@ -3638,11 +3829,16 @@ mod tests {
                 DomainEvent::ExtensionPluginStopped(_) => 113,
                 DomainEvent::ApprovalPresented(_) => 114,
                 DomainEvent::IntegrationCardRecorded(_) => 115,
+                DomainEvent::RemoteTaskCreated(_) => 116,
+                DomainEvent::RemoteTaskUpdated(_) => 117,
+                DomainEvent::RemoteTaskEnded(_) => 118,
+                DomainEvent::RemoteTaskMessageReceived(_) => 119,
+                DomainEvent::RemoteTaskMessageSent(_) => 120,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 116);
+        assert_eq!(listed.len(), 121);
     }
 
     #[test]
@@ -3694,9 +3890,9 @@ mod tests {
         // extension rows and two credential-binding rows, seven routing rows,
         // two pin rows and a verification's withdrawal, four operation rows,
         // two grant-sweep rows, two recovery rows, and an answer's hold and
-        // release three plugin rows, an approval's presentation and a remote
-        // agent's card.
-        assert_eq!(all_variants().len(), 116);
+        // release three plugin rows, an approval's presentation, a remote
+        // agent's card and five remote task rows.
+        assert_eq!(all_variants().len(), 121);
     }
 
     #[test]
@@ -3821,6 +4017,11 @@ mod tests {
                 "process.started",
                 "recovery.completed",
                 "recovery.started",
+                "remote_task.created",
+                "remote_task.ended",
+                "remote_task.message.received",
+                "remote_task.message.sent",
+                "remote_task.updated",
                 "sandbox.denied",
                 "session.assistant_message.completed",
                 "session.closed",
@@ -3892,6 +4093,9 @@ mod tests {
                         // A host's recovery at start is an object of its own,
                         // on the system stream.
                         | "recovery"
+                        // A task delegated to a remote agent is a durable
+                        // object of its own, not an agent's.
+                        | "remote_task"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

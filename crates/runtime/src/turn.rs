@@ -99,6 +99,8 @@ pub struct TurnOutcome {
     pub waiting_on: Vec<oath_core::ids::ApprovalRequestId>,
     /// The child agents it waits for, when it stopped to join them.
     pub waiting_on_agents: Vec<oath_core::ids::AgentId>,
+    /// The remote tasks it waits for, when it stopped to join them.
+    pub waiting_on_remote: Vec<oath_core::ids::RemoteTaskId>,
 }
 
 /// A cooperative cancellation signal.
@@ -266,8 +268,9 @@ struct TurnProgress {
     /// the operation each holds: what `turn.waiting` names, and what is
     /// withdrawn if the turn ends instead.
     held: Vec<(oath_core::ids::ApprovalRequestId, OperationId)>,
-    /// Joins held until their children end, with the children each waits for.
-    held_joins: Vec<(OperationId, Vec<oath_core::ids::AgentId>)>,
+    /// Joins held until their children and remote tasks end, with what each
+    /// waits for.
+    held_joins: Vec<(OperationId, crate::agents::JoinTargets)>,
     /// The question this turn asked its parent and waits to have answered: what
     /// `turn.waiting` names.
     awaiting: Option<oath_core::ids::AgentMessageId>,
@@ -515,14 +518,11 @@ impl TurnRunner<'_> {
             .iter()
             .map(|(approval, _)| *approval)
             .collect();
-        let mut waiting_on_agents: Vec<oath_core::ids::AgentId> = Vec::new();
-        for (_, agents) in &progress.held_joins {
-            for agent in agents {
-                if !waiting_on_agents.contains(agent) {
-                    waiting_on_agents.push(*agent);
-                }
-            }
-        }
+        let waited = progress.held_joins.iter().fold(
+            crate::agents::JoinTargets::default(),
+            |all, (_, targets)| all.union(targets),
+        );
+        let waiting_on_agents = waited.agents.clone();
         if outcome == LoopOutcome::Waiting {
             // Not an ending: `turn.waiting` names what the turn waits for, and
             // `turn.completed` waits for the real end.
@@ -533,6 +533,7 @@ impl TurnRunner<'_> {
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
                         message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
+                        remote_task_ids: waited.remote.clone(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
                     }),
@@ -629,6 +630,11 @@ impl TurnRunner<'_> {
             },
             waiting_on_agents: if outcome == LoopOutcome::Waiting {
                 waiting_on_agents
+            } else {
+                Vec::new()
+            },
+            waiting_on_remote: if outcome == LoopOutcome::Waiting {
+                waited.remote
             } else {
                 Vec::new()
             },
@@ -750,7 +756,9 @@ impl TurnRunner<'_> {
             .iter()
             .filter_map(|e| match &e.payload {
                 DomainEvent::ToolCallRequested(r)
-                    if r.tool_name == "exec" && e.agent_id == Some(result.agent_id) =>
+                    if r.tool_name == "exec"
+                        && result.agent_id.is_some()
+                        && e.agent_id == result.agent_id =>
                 {
                     Some(r.operation_id)
                 }
@@ -784,15 +792,15 @@ impl TurnRunner<'_> {
                     ContextPriority::WorkingSet,
                     format!("handed:{result_id}:{operation_id}"),
                     format!(
-                        "what a command agent {} ran printed (operation {operation_id}):\n{text}",
-                        result.agent_id
+                        "what a command {} ran printed (operation {operation_id}):\n{text}",
+                        crate::agents::source_of(&result)
                     ),
                 )
                 .with_rendering(
                     Fidelity::Pointer,
                     format!(
-                        "agent {} ran a command (operation {operation_id})",
-                        result.agent_id
+                        "{} ran a command (operation {operation_id})",
+                        crate::agents::source_of(&result)
                     ),
                 ),
             );
@@ -807,13 +815,17 @@ impl TurnRunner<'_> {
         let conclusions = match reasoning {
             SiblingReasoning::Hidden => None,
             SiblingReasoning::Summary => Some(format!(
-                "agent {} reported, as its own inference: {}",
-                result.agent_id, result.summary
+                "{} reported, {}: {}",
+                crate::agents::source_of(&result),
+                crate::agents::standing_of(&result),
+                result.summary
             )),
             SiblingReasoning::Full => {
                 let mut text = format!(
-                    "agent {} reported, as its own inference: {}\n",
-                    result.agent_id, result.summary
+                    "{} reported, {}: {}\n",
+                    crate::agents::source_of(&result),
+                    crate::agents::standing_of(&result),
+                    result.summary
                 );
                 for finding in &result.findings {
                     text.push_str(&format!(
@@ -848,8 +860,9 @@ impl TurnRunner<'_> {
                 .with_rendering(
                     Fidelity::Pointer,
                     format!(
-                        "agent {}'s result is artifact {}",
-                        result.agent_id, result.artifact_id
+                        "{}'s result is artifact {}",
+                        crate::agents::source_of(&result),
+                        result.artifact_id
                     ),
                 ),
             );
@@ -962,15 +975,17 @@ impl TurnRunner<'_> {
         }
     }
 
+    /// The caller's children still running and the remote tasks it still
+    /// follows: what the host's own join at a turn's end waits for.
     fn running_children(
         &self,
         handle: &SessionHandle,
-    ) -> Result<Option<Vec<oath_core::ids::AgentId>>, StopReason> {
+    ) -> Result<Option<crate::agents::JoinTargets>, StopReason> {
         let Some(host) = self.catalog.agent_host() else {
             return Ok(None);
         };
         let running = host
-            .join_targets(handle.agent_id, &[])
+            .join_targets(handle.agent_id, &[], &[])
             .map_err(|e| StopReason::Failed(e.to_string()))?;
         Ok((!running.is_empty()).then_some(running))
     }
@@ -1234,6 +1249,7 @@ impl TurnRunner<'_> {
                         handle,
                         turn_id,
                         &mut progress,
+                        &mut budget,
                         call.operation_id,
                         &call.call,
                     )
@@ -1265,7 +1281,9 @@ impl TurnRunner<'_> {
                 let refused = ToolOutcome {
                     operation_id: call.operation_id,
                     kind: call.call.name.clone(),
-                    recovery_strategy: self.catalog.recovery_of(&call.call.name),
+                    recovery_strategy: self
+                        .catalog
+                        .recovery_of(&call.call.name, &call.call.arguments),
                     status,
                     observation: format!("{} was not run: {why}", call.call.name),
                     error: Some(why),
@@ -1295,12 +1313,21 @@ impl TurnRunner<'_> {
         if stop.is_none() {
             for (operation_id, call) in joins.by_ref() {
                 if self.cancellation.is_cancelled() {
-                    progress.held_joins.push((operation_id, Vec::new()));
+                    progress
+                        .held_joins
+                        .push((operation_id, crate::agents::JoinTargets::default()));
                     stop = Some(Ok(LoopOutcome::Cancelled));
                     break;
                 }
                 match self
-                    .authorize_and_run(handle, turn_id, &mut progress, operation_id, &call)
+                    .authorize_and_run(
+                        handle,
+                        turn_id,
+                        &mut progress,
+                        &mut budget,
+                        operation_id,
+                        &call,
+                    )
                     .await
                 {
                     Ok(Some(_)) => {}
@@ -1325,14 +1352,19 @@ impl TurnRunner<'_> {
             // And the joins not reached likewise.
             progress
                 .held_joins
-                .extend(joins.map(|(operation_id, _)| (operation_id, Vec::new())));
+                .extend(joins.map(|(operation_id, _)| {
+                    (operation_id, crate::agents::JoinTargets::default())
+                }));
         } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
             // A new wait carries the joins not reached, with the children
             // each waits for, so the next `turn.waiting` still names them and
             // the next resumption shows their results.
             for (operation_id, call) in joins {
                 let targets = serde_json::from_str::<crate::agents::JoinRequest>(&call.arguments)
-                    .map(|request| request.agent_ids)
+                    .map(|request| crate::agents::JoinTargets {
+                        agents: request.agent_ids,
+                        remote: request.remote_task_ids,
+                    })
                     .unwrap_or_default();
                 progress.held_joins.push((operation_id, targets));
             }
@@ -2271,14 +2303,15 @@ impl TurnRunner<'_> {
                         call_id: crate::tools::HOST_JOIN.to_owned(),
                         name: "agents.join".to_owned(),
                         arguments: serde_json::to_string(&crate::agents::JoinRequest {
-                            agent_ids: running,
+                            agent_ids: running.agents,
+                            remote_task_ids: running.remote,
                             at_turn_end: true,
                         })
                         .map_err(|e| StopReason::Failed(e.to_string()))?,
                     };
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     if self
-                        .run_tool(handle, turn_id, progress, &call)
+                        .run_tool(handle, turn_id, progress, budget, &call)
                         .await?
                         .is_none()
                     {
@@ -2364,7 +2397,9 @@ impl TurnRunner<'_> {
                     // calls are journaled as operations each, and a budget on
                     // them waits for the budgets later milestones.
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
-                    let Some(outcome) = self.run_tool(handle, turn_id, progress, call).await?
+                    let Some(outcome) = self
+                        .run_tool(handle, turn_id, progress, budget, call)
+                        .await?
                     else {
                         // Held for an answer, not refused: the other calls of
                         // this response still run, and the turn then waits.
@@ -2448,11 +2483,12 @@ impl TurnRunner<'_> {
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
         call: &oath_inference::contract::ToolCall,
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let caused_by = progress.last_event;
         let operation_id = self.request_operation(handle, turn_id, progress, call, caused_by)?;
-        self.authorize_and_run(handle, turn_id, progress, operation_id, call)
+        self.authorize_and_run(handle, turn_id, progress, budget, operation_id, call)
             .await
     }
 
@@ -2469,10 +2505,13 @@ impl TurnRunner<'_> {
         let operation_id: OperationId = self.writer.ids().next();
         let (arguments, input_ref) = if call.name == "memory.note" {
             note_arguments(self.artifacts, &call.arguments).map_err(StopReason::Host)?
-        } else if let Some(reason) = (call.name == "agents.message")
-            .then(|| crate::working_memory::screen(&call.arguments))
-            .flatten()
-        {
+        } else if let Some(reason) = match call.name.as_str() {
+            "agents.message" => crate::working_memory::screen(&call.arguments),
+            // A delegation's words pass the secret gate before anything
+            // records them, as a message's do.
+            crate::remote_tasks::TOOL => crate::remote_tasks::screen(&call.arguments),
+            _ => None,
+        } {
             // A message's words pass the secret gate before anything records
             // them, its call included; the tool then refuses it.
             (
@@ -2518,7 +2557,7 @@ impl TurnRunner<'_> {
                     task_id: Some(progress.task.id),
                     status: OperationStatus::Requested,
                     idempotency_key: None,
-                    recovery_strategy: self.catalog.recovery_of(&call.name),
+                    recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
                     input_ref,
                     output_ref: None,
                     requested_at: self.clock.now(),
@@ -2550,6 +2589,7 @@ impl TurnRunner<'_> {
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
     ) -> Result<Option<ToolOutcome>, StopReason> {
@@ -2594,11 +2634,27 @@ impl TurnRunner<'_> {
                 .pending_children(targets)
                 .map_err(|e| StopReason::Failed(e.to_string()))?;
             if !pending.is_empty() && prepared.join_wake().is_empty() {
-                progress.held_joins.push((operation_id, targets.to_vec()));
+                progress.held_joins.push((operation_id, targets.clone()));
                 return Ok(None);
             }
         }
 
+        // A send to a remote agent counts against the turn's external-call
+        // budget once it is authorized, before it starts; one past the limit is
+        // refused, and the turn stops.
+        if prepared.sends_to_remote_agent()
+            && let Err(exhausted) = budget.charge_external_call()
+        {
+            let refused = ToolCatalog::failed(
+                operation_id,
+                call,
+                &oath_execution::CapabilityError::UnsupportedOperation {
+                    detail: format!("the turn's {exhausted}, so nothing was sent"),
+                },
+            );
+            self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
+            return Err(StopReason::Budget(exhausted));
+        }
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
 
         let outcome = if prepared.python().is_some() {
@@ -2704,7 +2760,7 @@ impl TurnRunner<'_> {
                     DomainEvent::OperationStarted(oath_core::event::OperationStarted {
                         operation_id,
                         kind: call.name.clone(),
-                        recovery_strategy: self.catalog.recovery_of(&call.name),
+                        recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
                     }),
                 )
                 .principal(handle.principal_id)
@@ -2789,12 +2845,16 @@ impl TurnRunner<'_> {
         if self.catalog.offers_notes() {
             tools.push(ToolCatalog::note_descriptor());
         }
+        // A root with remote agents to delegate to is offered the delegation,
+        // and joins and answers its remote tasks.
+        let remote = self.catalog.remote_descriptor();
         if self.catalog.offers_messages() {
-            tools.push(ToolCatalog::message_descriptor());
+            tools.push(ToolCatalog::message_descriptor_for(remote.is_some()));
         }
         if self.catalog.offers_agents() {
-            tools.extend(ToolCatalog::agent_descriptors());
+            tools.extend(ToolCatalog::agent_descriptors_for(remote.is_some()));
         }
+        tools.extend(remote);
         if let Some(extensions) = self.catalog.extensions() {
             tools.extend(crate::extensions::descriptors());
             // The tools this agent selected for its task, by their local
@@ -3001,7 +3061,7 @@ impl TurnRunner<'_> {
             execution_started: started,
             dispatching: Some(Dispatching::new(
                 operation_id,
-                self.catalog.recovery_of(&call.name),
+                self.catalog.recovery_of(&call.name, &call.arguments),
             )),
             failure: None,
         };
@@ -3062,7 +3122,7 @@ impl TurnRunner<'_> {
                         execution_started: started,
                         dispatching: Some(Dispatching::new(
                             operation_id,
-                            self.catalog.recovery_of(&call.name),
+                            self.catalog.recovery_of(&call.name, &call.arguments),
                         )),
                         failure: None,
                     };
@@ -3124,11 +3184,18 @@ impl TurnRunner<'_> {
             operation: None,
         };
         // The question names the extension whose tool it is, for an MCP
-        // tool's or a skill's.
+        // tool's or a skill's, and the remote agent a delegation or an answer
+        // goes to, whose integration its scope names.
         let extension_id = self
             .catalog
             .extensions()
-            .and_then(|host| host.extension_of(&call.name));
+            .and_then(|host| host.extension_of(&call.name))
+            .or(match resource_scope {
+                oath_core::capability::ResourceScope::Integration { integration_id, .. } => {
+                    Some(*integration_id)
+                }
+                _ => None,
+            });
         let raised = self
             .approvals
             .raise_for(
@@ -4612,7 +4679,10 @@ impl<'r, 'a> Marker<'r, 'a> {
             handle,
             turn_id,
             progress,
-            dispatching: Dispatching::new(operation_id, runner.catalog.recovery_of(&call.name)),
+            dispatching: Dispatching::new(
+                operation_id,
+                runner.catalog.recovery_of(&call.name, &call.arguments),
+            ),
             failure: None,
         }
     }

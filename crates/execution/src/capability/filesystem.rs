@@ -84,6 +84,17 @@ pub struct FileLine {
     pub text: String,
 }
 
+/// A whole text file read to be sent beyond the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileText {
+    /// Its workspace-relative path, as named.
+    pub path: String,
+    /// Its text.
+    pub text: String,
+    /// Its content hash, as a read reports it.
+    pub content_hash: String,
+}
+
 /// What `inspect.file` returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileContent {
@@ -299,6 +310,30 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         request: &PatchRequest,
         mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<PatchOutcome>;
+
+    /// Read the whole of a text file to send it beyond the host, under an
+    /// authorization covering reading: refused for a protected path, named
+    /// or reached through a link, as well as anything a read refuses, and for a
+    /// file larger than `max_bytes`. Reading in the workspace is not refused a
+    /// protected path; sending one away is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does
+    /// not cover reading, [`CapabilityError::ProtectedPath`] for a protected
+    /// path, [`CapabilityError::UnsupportedOperation`] for a file too large
+    /// or not UTF-8 text, and the path and IO variants otherwise.
+    fn read_to_send(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+        max_bytes: u64,
+    ) -> CapabilityResult<FileText> {
+        let _ = (authorization, path, max_bytes);
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this filesystem sends no file away".to_owned(),
+        })
+    }
 
     /// The current content hash of a workspace-relative `path`, the hash a
     /// read of it would report, or `None` when it no longer exists or cannot
@@ -605,6 +640,35 @@ impl FilesystemCapability for LocalFilesystem {
             self.broker.as_ref(),
             &required_capabilities(&request.operations),
         )
+    }
+
+    fn read_to_send(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+        max_bytes: u64,
+    ) -> CapabilityResult<FileText> {
+        authorization.require(&[read_capability()])?;
+        if WorkspaceRoot::is_protected(path) || self.resolves_protected(path)? {
+            return Err(CapabilityError::ProtectedPath {
+                path: path.to_owned(),
+            });
+        }
+        let resolved = self.root.resolve(path)?;
+        let text = self.read_text(&resolved, path)?;
+        if text.len() as u64 > max_bytes {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!(
+                    "{path} is {} bytes, above the {max_bytes} bytes a file sent away may be",
+                    text.len()
+                ),
+            });
+        }
+        Ok(FileText {
+            path: path.to_owned(),
+            content_hash: content_hash(text.as_bytes()),
+            text,
+        })
     }
 
     async fn read_authorized(

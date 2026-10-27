@@ -1296,3 +1296,389 @@ fn a_change_of_protocol_leaves_nothing_of_the_other() {
         .unwrap();
     assert_eq!(mcp.catalog_version, 0, "the card count is not a catalog's");
 }
+
+/// A remote task delegated to `agent` by the bootstrap's root agent: its
+/// local task, the operation that sends it, and the record, as one commit
+/// each, before anything is sent.
+fn delegated(h: &Harness, b: Bootstrap, agent: &Extension) -> oath_core::remote_agent::RemoteTask {
+    let task = oath_core::task::Task {
+        id: h.world.next_id(),
+        session_id: b.session_id,
+        parent_task_id: Some(b.task_id),
+        assigned_agent_id: None,
+        objective: "review the parser change".into(),
+        deliverable: None,
+        success_criteria: Vec::new(),
+        initial_constraints: Vec::new(),
+        context_spec: oath_core::task::ContextSpec::default(),
+        capability_request: Vec::new(),
+        workspace_spec: oath_core::task::WorkspaceSpec::default(),
+        budget_id: None,
+        result_schema: None,
+        contract_version: 1,
+        created_at: h.now(),
+        amended_at: None,
+        continues_task_id: None,
+    };
+    let operation = oath_core::operation::Operation {
+        id: h.world.next_id(),
+        kind: "agents.delegate_remote".into(),
+        principal_id: b.principal_id,
+        agent_id: Some(b.agent_id),
+        task_id: Some(b.task_id),
+        status: oath_core::operation::OperationStatus::Requested,
+        idempotency_key: None,
+        recovery_strategy: oath_core::operation::RecoveryStrategy::NonIdempotentAmbiguous,
+        input_ref: None,
+        output_ref: None,
+        requested_at: h.now(),
+        started_at: None,
+        finished_at: None,
+        error: None,
+        dispatched_at: None,
+        resolution: None,
+        resolved_by: None,
+        resolved_at: None,
+    };
+    commit(
+        h,
+        StreamRef::operation(operation.id),
+        DomainEvent::OperationStarted(oath_core::event::OperationStarted {
+            operation_id: operation.id,
+            kind: operation.kind.clone(),
+            recovery_strategy: operation.recovery_strategy,
+        }),
+        vec![StateMutation::InsertOperation(Box::new(operation.clone()))],
+    )
+    .unwrap();
+    let remote = oath_core::remote_agent::RemoteTask {
+        id: h.world.next_id(),
+        integration_id: agent.id,
+        task_id: task.id,
+        operation_id: operation.id,
+        requested_by_agent_id: b.agent_id,
+        session_id: b.session_id,
+        remote_id: None,
+        context_id: None,
+        state: None,
+        ending: None,
+        created_at: h.now(),
+        updated_at: h.now(),
+        ended_at: None,
+    };
+    commit(
+        h,
+        StreamRef::task(task.id),
+        DomainEvent::RemoteTaskCreated(oath_core::event::RemoteTaskCreated {
+            remote_task: remote.clone(),
+        }),
+        vec![
+            StateMutation::InsertTask(Box::new(task)),
+            StateMutation::InsertRemoteTask(Box::new(remote.clone())),
+        ],
+    )
+    .unwrap();
+    remote
+}
+
+fn update_remote(
+    h: &Harness,
+    remote: &oath_core::remote_agent::RemoteTask,
+    state: oath_core::remote_agent::RemoteTaskState,
+    remote_id: Option<&str>,
+) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::task(remote.task_id),
+        DomainEvent::RemoteTaskUpdated(oath_core::event::RemoteTaskUpdated {
+            remote_task_id: remote.id,
+            state,
+            remote_id: remote_id.map(str::to_owned),
+            context_id: None,
+        }),
+        vec![StateMutation::UpdateRemoteTask {
+            remote_task_id: remote.id,
+            state,
+            remote_id: remote_id.map(str::to_owned),
+            context_id: None,
+        }],
+    )
+}
+
+fn end_remote(
+    h: &Harness,
+    remote: &oath_core::remote_agent::RemoteTask,
+    ending: oath_core::remote_agent::RemoteTaskEnding,
+    state: Option<oath_core::remote_agent::RemoteTaskState>,
+) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::task(remote.task_id),
+        DomainEvent::RemoteTaskEnded(oath_core::event::RemoteTaskEnded {
+            remote_task_id: remote.id,
+            ending,
+            state,
+            artifacts: Vec::new(),
+            remote_id: None,
+            context_id: None,
+        }),
+        vec![StateMutation::EndRemoteTask {
+            remote_task_id: remote.id,
+            ending,
+            state,
+            named: None,
+        }],
+    )
+}
+
+// A remote task is recorded before its send, named by the remote agent with the
+// answer and never renamed, followed while it is open, and changes no more once
+// it has ended.
+#[test]
+fn a_remote_task_is_recorded_before_its_send_and_changes_no_more_once_ended() {
+    use oath_core::remote_agent::{RemoteTaskEnding as E, RemoteTaskState as S};
+    use oath_store::repository::remote_task;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reviewer = remote_agent(&h, "reviewer");
+    let remote = delegated(&h, b, &reviewer);
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        remote_task::get(&reader, remote.id).unwrap(),
+        Some(remote.clone())
+    );
+    assert_eq!(
+        remote_task::for_task(&reader, remote.task_id).unwrap(),
+        Some(remote.clone())
+    );
+    assert_eq!(
+        remote_task::for_operation(&reader, remote.operation_id).unwrap(),
+        Some(remote.clone())
+    );
+    assert_eq!(remote_task::unended(&reader).unwrap(), vec![remote.clone()]);
+    assert!(!remote.is_open(), "sent, and not yet answered");
+    drop(reader);
+
+    update_remote(&h, &remote, S::Submitted, Some("task-1")).unwrap();
+    update_remote(&h, &remote, S::Working, None).unwrap();
+    assert!(
+        matches!(
+            update_remote(&h, &remote, S::Working, Some("task-2")),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "the remote agent's identity for a task never changes"
+    );
+    let reader = h.db.reader().unwrap();
+    let followed = remote_task::get(&reader, remote.id).unwrap().unwrap();
+    assert_eq!(followed.remote_id.as_deref(), Some("task-1"));
+    assert_eq!(followed.state, Some(S::Working));
+    assert!(followed.is_open());
+    assert_eq!(
+        remote_task::for_session(&reader, b.session_id).unwrap(),
+        vec![followed]
+    );
+    drop(reader);
+
+    assert!(
+        matches!(
+            end_remote(&h, &remote, E::Finished, Some(S::Working)),
+            Err(StoreError::Domain(_))
+        ),
+        "finished in a state that does not end it"
+    );
+    end_remote(&h, &remote, E::Finished, Some(S::Completed)).unwrap();
+    assert!(matches!(
+        update_remote(&h, &remote, S::Working, None),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    assert!(matches!(
+        end_remote(&h, &remote, E::Cancelled, None),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    let reader = h.db.reader().unwrap();
+    let ended = remote_task::get(&reader, remote.id).unwrap().unwrap();
+    assert_eq!(ended.ending, Some(E::Finished));
+    assert_eq!(ended.state, Some(S::Completed));
+    assert!(ended.ended_at.is_some() && !ended.is_open());
+    assert!(remote_task::unended(&reader).unwrap().is_empty());
+}
+
+// A send whose answer was lost never learned the remote agent's identity, so it
+// ends `UNKNOWN` with none, and the table holds the same rule as the domain
+// whoever writes it.
+#[test]
+fn a_lost_send_ends_with_no_remote_identity_and_the_table_refuses_one() {
+    use oath_core::remote_agent::{RemoteTaskEnding as E, RemoteTaskState as S};
+    use oath_store::repository::remote_task;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reviewer = remote_agent(&h, "reviewer");
+    let lost = delegated(&h, b, &reviewer);
+    end_remote(&h, &lost, E::Unknown, None).unwrap();
+    let taken = delegated(&h, b, &reviewer);
+    update_remote(&h, &taken, S::Working, Some("task-9")).unwrap();
+    assert!(
+        matches!(
+            end_remote(&h, &taken, E::NotTaken, None),
+            Err(StoreError::Domain(_))
+        ),
+        "a task the remote agent took was taken"
+    );
+    let reader = h.db.reader().unwrap();
+    let ended = remote_task::get(&reader, lost.id).unwrap().unwrap();
+    assert_eq!((ended.remote_id, ended.state), (None, None));
+    drop(reader);
+
+    // Past the domain: the table's own checks.
+    let writer = rusqlite::Connection::open(h.dir.path().join("state.db")).unwrap();
+    for sql in [
+        "UPDATE remote_tasks SET remote_id = 'x', state = 'WORKING' WHERE id = ?1",
+        "UPDATE remote_tasks SET ending = NULL WHERE id = ?1",
+        "UPDATE remote_tasks SET remote_id = NULL WHERE id = ?2",
+        "UPDATE remote_tasks SET context_id = 'c', remote_id = NULL, state = NULL WHERE id = ?2",
+    ] {
+        assert!(
+            writer
+                .execute(sql, [lost.id.to_string(), taken.id.to_string()])
+                .is_err(),
+            "{sql}"
+        );
+    }
+}
+
+// A remote task's result names it in place of a child and carries a remote
+// agent's assertion and nothing above it; its question to the agent that
+// delegated it is a message with the remote task at one end.
+#[test]
+fn a_remote_tasks_result_and_question_name_it_in_place_of_a_child() {
+    use oath_core::agent::{
+        AgentMessage, AgentResult, AgentResultStatus, MessagePriority, MessageType,
+    };
+    use oath_store::repository::{agent, agent_message};
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let reviewer = remote_agent(&h, "reviewer");
+    let remote = delegated(&h, b, &reviewer);
+    update_remote(
+        &h,
+        &remote,
+        oath_core::remote_agent::RemoteTaskState::InputRequired,
+        Some("task-1"),
+    )
+    .unwrap();
+
+    let question = AgentMessage {
+        id: h.world.next_id(),
+        from_agent_id: None,
+        to_agent_id: Some(b.agent_id),
+        remote_task_id: Some(remote.id),
+        task_id: remote.task_id,
+        r#type: MessageType::Question,
+        body: "which branch?".into(),
+        references: Vec::new(),
+        in_reply_to: None,
+        priority: MessagePriority::High,
+        read_at: None,
+        created_at: h.now(),
+    };
+    commit(
+        &h,
+        StreamRef::agent(b.agent_id),
+        DomainEvent::RemoteTaskMessageReceived(oath_core::event::RemoteTaskMessageReceived {
+            message_id: question.id,
+            remote_task_id: remote.id,
+            to_agent_id: b.agent_id,
+            task_id: remote.task_id,
+            r#type: question.r#type,
+            body: question.body.clone(),
+        }),
+        vec![StateMutation::InsertAgentMessage(Box::new(
+            question.clone(),
+        ))],
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        agent_message::unread_for(&reader, b.agent_id).unwrap(),
+        vec![question.clone()]
+    );
+    assert_eq!(
+        agent_message::with_remote_task(&reader, remote.id).unwrap(),
+        vec![question]
+    );
+    drop(reader);
+
+    let stored = h
+        .artifacts
+        .put(
+            b"{\"summary\":\"looks right\"}",
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Report,
+                "application/json",
+            ),
+        )
+        .unwrap()
+        .id;
+    let mut result = AgentResult {
+        id: h.world.next_id(),
+        agent_id: None,
+        remote_task_id: Some(remote.id),
+        authority: AgentResult::CHILD_AUTHORITY,
+        task_id: remote.task_id,
+        status: AgentResultStatus::Completed,
+        summary: "looks right".into(),
+        findings: Vec::new(),
+        evidence: Vec::new(),
+        artifacts: Vec::new(),
+        changesets: Vec::new(),
+        unresolved: Vec::new(),
+        memory_proposals: Vec::new(),
+        usage: oath_core::agent::AgentUsage::default(),
+        artifact_id: stored,
+        created_at: h.now(),
+    };
+    let record = |result: &AgentResult| {
+        commit(
+            &h,
+            StreamRef::task(remote.task_id),
+            DomainEvent::AgentResultRecorded(oath_core::event::AgentResultRecorded {
+                result_id: result.id,
+                agent_id: None,
+                remote_task_id: Some(remote.id),
+                task_id: remote.task_id,
+                status: result.status,
+                artifact_id: stored,
+            }),
+            vec![StateMutation::InsertAgentResult(Box::new(result.clone()))],
+        )
+    };
+    assert!(
+        matches!(record(&result), Err(StoreError::Domain(_))),
+        "a remote agent's result is never a child's inference"
+    );
+    result.authority = AgentResult::REMOTE_AUTHORITY;
+    record(&result).unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        agent::result_for_remote_task(&reader, remote.id).unwrap(),
+        Some(result.clone())
+    );
+    assert_eq!(agent::get_result(&reader, result.id).unwrap(), Some(result));
+    drop(reader);
+
+    // The table refuses a result with both a child and a remote task, and a
+    // remote task's result claiming a child's authority.
+    let writer = rusqlite::Connection::open(h.dir.path().join("state.db")).unwrap();
+    for sql in [
+        "UPDATE agent_results SET agent_id = ?1",
+        "UPDATE agent_results SET authority = 'SUBAGENT_INFERENCE'",
+        "UPDATE agent_results SET authority = 'USER_EXPLICIT'",
+    ] {
+        let outcome = if sql.contains("?1") {
+            writer.execute(sql, [b.agent_id.to_string()])
+        } else {
+            writer.execute(sql, [])
+        };
+        assert!(outcome.is_err(), "{sql}");
+    }
+}

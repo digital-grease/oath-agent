@@ -16,6 +16,6 @@ pub mod record;
 
 pub use card::{Card, CardError};
 pub use client::{
-    A2aClient, A2aError, ArtifactView, MessageView, Outbound, OutboundFile, PartView, Sent,
-    TaskView, Update, Updates,
+    A2aClient, A2aError, ArtifactView, CredentialSupplier, MessageView, Outbound, OutboundFile,
+    PartView, Sent, TaskView, Update, Updates,
 };

@@ -62,6 +62,10 @@ pub use payload::{
     MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn, MemorySuperseded, MemoryVerified,
     RecallChannel, RecallPath, SessionClosed,
 };
+pub use payload::{
+    RemoteTaskCreated, RemoteTaskEnded, RemoteTaskMessageReceived, RemoteTaskMessageSent,
+    RemoteTaskUpdated,
+};
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use transient::{ModelTextDelta, TransientEvent};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

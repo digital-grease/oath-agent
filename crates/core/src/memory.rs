@@ -424,6 +424,7 @@ impl Memory {
     /// a superseded memory with no end to its validity, or a retracted memory
     /// with confidence.
     pub fn validate(&self) -> Result<(), DomainError> {
+        refuse_remote_assertion("Memory.authority", self.authority)?;
         if self.forgotten_at.is_some() {
             if !self.content.is_empty() || !self.entities.is_empty() || !self.tags.is_empty() {
                 return Err(DomainError::Malformed {
@@ -571,6 +572,28 @@ pub struct MemoryEvidence {
     pub weight: Option<UnitInterval>,
 }
 
+/// Refuse a remote agent's assertion as a memory's, a proposal's or an
+/// evidence edge's authority: it is never proposed to memory directly, and a
+/// memory that cites a remote task's result carries the proposing agent's
+/// own inference.
+///
+/// # Errors
+///
+/// Returns [`DomainError::Malformed`] for
+/// [`EvidenceAuthority::ExternalAgentAssertion`].
+pub fn refuse_remote_assertion(
+    field: &'static str,
+    authority: EvidenceAuthority,
+) -> Result<(), DomainError> {
+    if authority == EvidenceAuthority::ExternalAgentAssertion {
+        return Err(DomainError::Malformed {
+            field,
+            reason: "a remote agent's assertion is never memory's authority",
+        });
+    }
+    Ok(())
+}
+
 /// The family every inference belongs to, by any agent or curator in any
 /// session: inference never corroborates inference.
 pub const INFERENCE_FAMILY: &str = "inference";
@@ -695,6 +718,7 @@ impl MemoryProposal {
     /// proposal with no decision time or an undecided one with one, or an
     /// accepted or merged proposal naming no memory.
     pub fn validate(&self) -> Result<(), DomainError> {
+        refuse_remote_assertion("MemoryProposal.authority", self.authority)?;
         if self.forgotten_at.is_some() {
             if !self.proposed_content.is_empty()
                 || !self.proposed_entities.is_empty()
@@ -1267,6 +1291,20 @@ mod tests {
             serde_json::from_value::<MemoryEvidence>(json).unwrap(),
             evidence
         );
+    }
+
+    // A remote agent's assertion is never memory's authority; a memory citing a
+    // remote task's result carries the proposer's inference.
+    #[test]
+    fn a_remote_agents_assertion_is_never_a_memorys_or_a_proposals_authority() {
+        let mut held = memory();
+        held.authority = EvidenceAuthority::ExternalAgentAssertion;
+        assert!(held.validate().is_err());
+        let mut proposed = proposal();
+        proposed.authority = EvidenceAuthority::ExternalAgentAssertion;
+        assert!(proposed.validate().is_err());
+        proposed.authority = EvidenceAuthority::AgentInference;
+        assert!(proposed.validate().is_ok());
     }
 
     fn proposal() -> MemoryProposal {

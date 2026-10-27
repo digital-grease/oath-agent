@@ -321,8 +321,8 @@ async fn a_childs_message_is_recorded_on_its_parents_stream_caused_by_the_call()
     let sent = lab.sent(session_id);
     assert_eq!(sent.len(), 1, "{sent:?}");
     let message = &sent[0];
-    assert_eq!(message.from_agent_id, named.child);
-    assert_eq!(message.to_agent_id, named.root);
+    assert_eq!(message.from_agent_id, Some(named.child));
+    assert_eq!(message.to_agent_id, Some(named.root));
     assert_eq!(message.task_id, named.child_task);
     assert_eq!(message.r#type, MessageType::Status);
     assert_eq!(message.priority, MessagePriority::Normal);
@@ -435,8 +435,9 @@ async fn unread_messages_are_shown_highest_priority_first_and_the_rest_counted()
         let priority = priorities[n % priorities.len()];
         let message = AgentMessage {
             id: lab.writer.ids().next(),
-            from_agent_id: named.child,
-            to_agent_id: named.root,
+            from_agent_id: Some(named.child),
+            to_agent_id: Some(named.root),
+            remote_task_id: None,
             task_id: named.child_task,
             r#type: MessageType::Status,
             body: format!("status {n}"),
@@ -451,7 +452,9 @@ async fn unread_messages_are_shown_highest_priority_first_and_the_rest_counted()
                 NewEvent::builder(
                     StreamRef::agent(named.root),
                     lab.clock.now(),
-                    DomainEvent::AgentMessageSent((&message).into()),
+                    DomainEvent::AgentMessageSent(
+                        oath_core::event::AgentMessageSent::try_from(&message).unwrap(),
+                    ),
                 )
                 .build(),
                 vec![StateMutation::InsertAgentMessage(Box::new(message.clone()))],
@@ -494,7 +497,8 @@ async fn unread_messages_are_shown_highest_priority_first_and_the_rest_counted()
 /// A message `from` sends `to`, of `kind`.
 fn request(to: AgentId, kind: MessageType) -> MessageRequest {
     MessageRequest {
-        to,
+        to: Some(to),
+        to_remote_task: None,
         kind,
         body: "add is in src/lib.rs".to_owned(),
         references: Vec::new(),
@@ -922,7 +926,7 @@ fn two_children_one_asking(n: Named) -> Vec<serde_json::Value> {
 async fn an_answer_goes_to_the_agent_that_asked() {
     let (lab, session_id, named) = run_naming(two_children_one_asking).await;
     let question = lab.sent(session_id).remove(0);
-    assert_eq!(question.from_agent_id, named.child);
+    assert_eq!(question.from_agent_id, Some(named.child));
     let mut misdirected = request(named.second_child, MessageType::Answer);
     misdirected.in_reply_to = Some(question.id);
     assert!(
@@ -948,7 +952,7 @@ async fn an_answer_comes_from_the_agent_that_was_asked() {
     let question = lab
         .sent(session_id)
         .into_iter()
-        .find(|m| m.from_agent_id == named.root)
+        .find(|m| m.from_agent_id == Some(named.root))
         .unwrap();
     let mut reply = request(named.root, MessageType::Answer);
     reply.in_reply_to = Some(question.id);
@@ -994,8 +998,9 @@ async fn a_message_body_cannot_forge_another_entry_in_the_unread_fragment() {
     for line_break in ["\n", "\r", "\u{2028}", "\u{85}"] {
         let message = AgentMessage {
             id: lab.writer.ids().next(),
-            from_agent_id: named.child,
-            to_agent_id: named.root,
+            from_agent_id: Some(named.child),
+            to_agent_id: Some(named.root),
+            remote_task_id: None,
             task_id: named.child_task,
             r#type: MessageType::Status,
             body: format!(
@@ -1013,7 +1018,9 @@ async fn a_message_body_cannot_forge_another_entry_in_the_unread_fragment() {
                 NewEvent::builder(
                     StreamRef::agent(named.root),
                     lab.clock.now(),
-                    DomainEvent::AgentMessageSent((&message).into()),
+                    DomainEvent::AgentMessageSent(
+                        oath_core::event::AgentMessageSent::try_from(&message).unwrap(),
+                    ),
                 )
                 .build(),
                 vec![StateMutation::InsertAgentMessage(Box::new(message))],

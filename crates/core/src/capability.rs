@@ -397,6 +397,15 @@ pub const BUILT_IN_INTEGRATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid
     0x6f61_7468_0000_4000_8000_6d63_7000_0001,
 ));
 
+/// The host's built-in rule that every delegation to a remote agent is asked
+/// about: `REQUIRE_APPROVAL` for `integration.a2a.delegate` at the profile
+/// layer, as [`BUILT_IN_INTEGRATION_RULE`] is for an MCP tool's call, so a
+/// person's standing answer for a remote agent waives it and a policy file's
+/// `DENY` still denies.
+pub const BUILT_IN_REMOTE_DELEGATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
+    uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_6132_6100_0001),
+);
+
 /// The host's built-in issuance of `secrets.use` to a remote integration's
 /// `IntegrationSession`, for the credential binding its configuration names:
 /// what a grant the gateway holds names as its issuer. Not a rule the broker
@@ -407,13 +416,15 @@ pub const BUILT_IN_CREDENTIAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid:
 
 /// The rules the host evaluates for `capability` without storing them:
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
-/// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities, and nothing
-/// else.
+/// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
+/// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`, and
+/// nothing else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
     let id = match capability.to_string().as_str() {
         "workspace.publish" => BUILT_IN_PUBLISH_RULE,
         "integration.mcp.read" | "integration.mcp.write" => BUILT_IN_INTEGRATION_RULE,
+        "integration.a2a.delegate" => BUILT_IN_REMOTE_DELEGATION_RULE,
         _ => return Vec::new(),
     };
     vec![PolicyRule {

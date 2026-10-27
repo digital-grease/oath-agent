@@ -98,6 +98,39 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
         authorization: Authorization,
         request: &ArtifactSearchRequest,
     ) -> CapabilityResult<Vec<ArtifactLine>>;
+
+    /// The whole of a text artifact this session's events reference, to send
+    /// it beyond the host, with its media type: refused for one classed to
+    /// stay on the host, `SENSITIVE` or `SECRET_ADJACENT` (artifact store), one
+    /// larger than `max_bytes`, and one that is not UTF-8 text, which the
+    /// secret gate could not screen.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArtifactCapability::read_authorized`], and
+    /// [`CapabilityError::UnsupportedOperation`] for one that may not be sent.
+    fn read_to_send(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+        max_bytes: u64,
+    ) -> CapabilityResult<ArtifactText> {
+        let _ = (authorization, artifact_id, max_bytes);
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this host sends no artifact away".to_owned(),
+        })
+    }
+}
+
+/// A whole text artifact read to be sent beyond the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactText {
+    /// The artifact.
+    pub artifact_id: ArtifactId,
+    /// Its media type.
+    pub media_type: String,
+    /// Its text.
+    pub text: String,
 }
 
 /// The local implementation.
@@ -149,6 +182,47 @@ impl LocalArtifacts {
 impl ArtifactCapability for LocalArtifacts {
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[read_capability()])
+    }
+
+    fn read_to_send(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+        max_bytes: u64,
+    ) -> CapabilityResult<ArtifactText> {
+        use oath_store::artifact::ArtifactCatalog as _;
+        authorization.require(&[read_capability()])?;
+        self.readable(authorization.context(), artifact_id)?;
+        let refused = |why: String| CapabilityError::UnsupportedOperation {
+            detail: format!("artifact {artifact_id} {why}"),
+        };
+        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
+            .get(artifact_id)?
+            .ok_or_else(|| CapabilityError::InvalidArguments {
+                detail: format!("no artifact {artifact_id} in this session"),
+            })?;
+        if record.sensitivity > oath_core::sensitivity::Sensitivity::Normal {
+            return Err(refused("is classed to stay on this host".to_owned()));
+        }
+        if record.size > max_bytes {
+            return Err(refused(format!(
+                "is {} bytes, above the {max_bytes} bytes an artifact sent away may be",
+                record.size
+            )));
+        }
+        let bytes = self.artifacts.get(artifact_id)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(refused(format!(
+                "is above the {max_bytes} bytes an artifact sent away may be"
+            )));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| refused("is not UTF-8 text, which could not be screened".to_owned()))?;
+        Ok(ArtifactText {
+            artifact_id,
+            media_type: record.mime_type,
+            text,
+        })
     }
 
     fn read_authorized(

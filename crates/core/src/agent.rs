@@ -338,8 +338,17 @@ pub struct AgentUsage {
 pub struct AgentResult {
     /// Stable identity.
     pub id: AgentResultId,
-    /// The child.
-    pub agent_id: AgentId,
+    /// The child, for a child's result; absent for a remote task's.
+    pub agent_id: Option<AgentId>,
+    /// The remote task, for a remote agent's result; absent for a child's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_task_id: Option<crate::ids::RemoteTaskId>,
+    /// The evidence authority its findings carry: a child's inference, or a
+    /// remote agent's assertion, never more whatever the findings call
+    /// themselves. Read as a child's from a result stored, which only a child's
+    /// could be.
+    #[serde(default = "child_authority")]
+    pub authority: crate::authority::EvidenceAuthority,
     /// Its task.
     pub task_id: TaskId,
     /// How it ended.
@@ -365,6 +374,45 @@ pub struct AgentResult {
     pub artifact_id: ArtifactId,
     /// When it was recorded.
     pub created_at: crate::time::Timestamp,
+}
+
+const fn child_authority() -> crate::authority::EvidenceAuthority {
+    crate::authority::EvidenceAuthority::SubagentInference
+}
+
+impl AgentResult {
+    /// The authority a result of a child carries.
+    pub const CHILD_AUTHORITY: crate::authority::EvidenceAuthority = child_authority();
+
+    /// The authority a result of a remote task carries.
+    pub const REMOTE_AUTHORITY: crate::authority::EvidenceAuthority =
+        crate::authority::EvidenceAuthority::ExternalAgentAssertion;
+
+    /// Refuse a result that names both a child and a remote task, or
+    /// neither, or carries an authority other than its source's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`].
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let authority = match (self.agent_id, self.remote_task_id) {
+            (Some(_), None) => Self::CHILD_AUTHORITY,
+            (None, Some(_)) => Self::REMOTE_AUTHORITY,
+            _ => {
+                return Err(crate::error::DomainError::Malformed {
+                    field: "agent_result.agent_id",
+                    reason: "a result is a child's or a remote task's, exactly one",
+                });
+            }
+        };
+        if self.authority != authority {
+            return Err(crate::error::DomainError::Malformed {
+                field: "agent_result.authority",
+                reason: "a child's result is its inference, and a remote task's an assertion",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// What an agent message is for. Closed.
@@ -426,7 +474,7 @@ pub enum MessageReference {
 }
 
 /// Structured communication between a parent and one of its own children,
-/// either way round.
+/// either way round, or between a remote task and the agent that delegated it.
 ///
 /// Its words are its sender's and never instruct; it is not placed in its
 /// recipient's context until compiled there, at most ten at a time.
@@ -435,10 +483,14 @@ pub enum MessageReference {
 pub struct AgentMessage {
     /// Stable identity.
     pub id: AgentMessageId,
-    /// The sender.
-    pub from_agent_id: AgentId,
-    /// The recipient.
-    pub to_agent_id: AgentId,
+    /// The sender; absent for a message from a remote task.
+    pub from_agent_id: Option<AgentId>,
+    /// The recipient; absent for a message to a remote task.
+    pub to_agent_id: Option<AgentId>,
+    /// The remote task at the other end, for a message between a remote
+    /// task and the agent that delegated it, in place of a child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_task_id: Option<crate::ids::RemoteTaskId>,
     /// The sender's task.
     pub task_id: TaskId,
     /// What it is for.
@@ -493,8 +545,17 @@ impl AgentMessage {
                 "a message carries at most 16 references",
             );
         }
-        if self.from_agent_id == self.to_agent_id {
-            return malformed("agent_message", "an agent does not message itself");
+        match (self.from_agent_id, self.to_agent_id, self.remote_task_id) {
+            (Some(from), Some(to), None) if from == to => {
+                return malformed("agent_message", "an agent does not message itself");
+            }
+            (Some(_), Some(_), None) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {}
+            _ => {
+                return malformed(
+                    "agent_message.remote_task_id",
+                    "a message is between two agents, or between an agent and a remote task",
+                );
+            }
         }
         if (self.r#type == MessageType::Answer) != self.in_reply_to.is_some() {
             return malformed(
@@ -519,8 +580,9 @@ mod tests {
     fn message(r#type: MessageType) -> AgentMessage {
         AgentMessage {
             id: AgentMessageId::generate(),
-            from_agent_id: AgentId::generate(),
-            to_agent_id: AgentId::generate(),
+            from_agent_id: Some(AgentId::generate()),
+            to_agent_id: Some(AgentId::generate()),
+            remote_task_id: None,
             task_id: TaskId::generate(),
             r#type,
             body: "which test fixture covers the parser?".into(),
@@ -566,6 +628,25 @@ mod tests {
         let mut question = message(MessageType::Question);
         question.to_agent_id = question.from_agent_id;
         assert!(question.validate().is_err());
+    }
+
+    // A remote task stands in for one end, the delegating agent is the other,
+    // and nothing else is a message.
+    #[test]
+    fn a_message_with_a_remote_task_has_an_agent_at_its_other_end() {
+        let mut from_remote = message(MessageType::Question);
+        from_remote.from_agent_id = None;
+        assert!(from_remote.validate().is_err(), "no sender at all");
+        from_remote.remote_task_id = Some(crate::ids::RemoteTaskId::generate());
+        assert!(from_remote.validate().is_ok());
+        from_remote.to_agent_id = None;
+        assert!(
+            from_remote.validate().is_err(),
+            "a remote task at both ends"
+        );
+        let mut both = message(MessageType::Status);
+        both.remote_task_id = Some(crate::ids::RemoteTaskId::generate());
+        assert!(both.validate().is_err(), "two agents and a remote task");
     }
 
     #[test]

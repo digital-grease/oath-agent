@@ -134,7 +134,10 @@ fn agent(
             output_tokens: found.spent.output_tokens,
             cost_micros: found.spent.cost_micros,
         },
-        result: found.result.as_ref().map(AgentResultSummary::from_domain),
+        result: found
+            .result
+            .as_ref()
+            .and_then(AgentResultSummary::from_domain),
     })
 }
 

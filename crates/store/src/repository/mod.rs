@@ -36,6 +36,7 @@ pub mod policy;
 pub mod principal;
 pub mod process;
 pub mod projection;
+pub mod remote_task;
 pub mod sandbox;
 pub mod session;
 pub mod task;

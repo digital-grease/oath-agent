@@ -122,7 +122,9 @@ fn a_result_keeps_its_findings_in_order_with_their_evidence() {
     let cited = artifact(&h, b"evidence");
     let result = AgentResult {
         id: h.world.next_id(),
-        agent_id: instance.id,
+        agent_id: Some(instance.id),
+        remote_task_id: None,
+        authority: AgentResult::CHILD_AUTHORITY,
         task_id: b.task_id,
         status: AgentResultStatus::Completed,
         summary: "the parser drops trailing commas".into(),

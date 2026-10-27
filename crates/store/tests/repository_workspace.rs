@@ -731,6 +731,7 @@ fn only_a_waiting_turn_resumes() {
             DomainEvent::TurnWaiting(TurnWaiting {
                 message_id: None,
                 agent_ids: Vec::new(),
+                remote_task_ids: Vec::new(),
                 turn_id: turn.id,
                 approval_ids: Vec::new(),
             }),

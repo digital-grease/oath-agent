@@ -148,7 +148,7 @@ pub fn build(
         pending_memory_questions: pending_memory_questions(db, session_id)?,
         unread_results: oath_runtime::inspect::unread_results(db, events, session_id)?
             .iter()
-            .map(oath_protocol::dto::AgentResultSummary::from_domain)
+            .filter_map(oath_protocol::dto::AgentResultSummary::from_domain)
             .collect(),
         changesets: oath_runtime::inspect::session_changesets(db, session_id)?
             .into_iter()

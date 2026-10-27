@@ -232,6 +232,8 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "agent_ids": waiting.agent_ids,
             // The question a child's turn waits to have answered.
             "message_id": waiting.message_id,
+            // The remote tasks a join waits for, additive.
+            "remote_task_ids": waiting.remote_task_ids,
         })),
         DomainEvent::SessionClosed(closed) => Some(json!({
             "session_id": closed.session_id,

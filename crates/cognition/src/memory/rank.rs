@@ -225,7 +225,9 @@ pub fn scope_proximity(scope: &MemoryScope) -> f64 {
 pub fn authority(authority: EvidenceAuthority) -> f64 {
     use EvidenceAuthority::*;
     let place = match authority {
-        Speculation => 0,
+        // **Provisional**: a remote agent's assertion weighs the least, as
+        // speculation does.
+        Speculation | ExternalAgentAssertion => 0,
         SubagentInference => 1,
         AgentInference => 2,
         MultiAgentInference => 3,

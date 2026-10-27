@@ -212,15 +212,25 @@ pub fn load(
     // host found is the one meant, and without a host the most recently
     // recorded.
     let reader = db.reader()?;
-    let integration = |name: &str| -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
-        if let Some(host) = extensions {
-            return Ok(host.found_integration(name));
-        }
-        Ok(
-            oath_store::repository::extension::find_integration(&reader, name)?
-                .map(|i| i.extension_id),
-        )
-    };
+    // A remote agent is named for `integration.a2a.delegate`, an MCP server
+    // for the MCP capabilities.
+    let integration =
+        |name: &str, remote: bool| -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
+            if let Some(host) = extensions {
+                return Ok(if remote {
+                    host.found_remote_agent(name)
+                } else {
+                    host.found_integration(name)
+                });
+            }
+            Ok(if remote {
+                oath_store::repository::extension::find_remote_agent(&reader, name)?
+                    .map(|agent| agent.extension_id)
+            } else {
+                oath_store::repository::extension::find_integration(&reader, name)?
+                    .map(|i| i.extension_id)
+            })
+        };
     for source in &sources {
         for file in policy_files(source)? {
             loaded.extend(parse_file(
@@ -391,7 +401,7 @@ fn parse_file(
     source: &Source,
     writer: &EventWriter,
     clock: &dyn Clock,
-    integration: &dyn Fn(&str) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     warnings: &mut Vec<String>,
 ) -> RuntimeResult<Vec<PolicyRule>> {
     let shown = shown(&path.display().to_string());
@@ -632,7 +642,7 @@ enum Scoped {
 fn integration_scope(
     rule: &toml::Table,
     capability: &Capability,
-    resolve: &dyn Fn(&str) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    resolve: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     fail: &dyn Fn(&str) -> RuntimeError,
 ) -> RuntimeResult<Scoped> {
     let name = match rule.get("integration") {
@@ -642,14 +652,20 @@ fn integration_scope(
             .as_str()
             .ok_or_else(|| fail("`integration` must be a string"))?,
     };
-    if !matches!(
-        capability.to_string().as_str(),
-        "integration.mcp.read" | "integration.mcp.write"
-    ) {
-        return Err(fail(
-            "only integration.mcp.read and integration.mcp.write name an integration",
-        ));
-    }
+    let remote = match capability.to_string().as_str() {
+        "integration.mcp.read" | "integration.mcp.write" => false,
+        // A remote agent, delegated to as a whole: it has no tools.
+        "integration.a2a.delegate" if rule.contains_key("tool") => {
+            return Err(fail("a remote agent has no tools for a rule to name"));
+        }
+        "integration.a2a.delegate" => true,
+        _ => {
+            return Err(fail(
+                "only integration.mcp.read, integration.mcp.write and integration.a2a.delegate \
+                 name an integration",
+            ));
+        }
+    };
     let tool = match rule.get("tool") {
         None => None,
         Some(value) => Some(
@@ -660,7 +676,7 @@ fn integration_scope(
                 .to_owned(),
         ),
     };
-    Ok(match resolve(name)? {
+    Ok(match resolve(name, remote)? {
         Some(integration_id) => Scoped::To(oath_core::capability::ResourceScope::Integration {
             integration_id,
             tool,

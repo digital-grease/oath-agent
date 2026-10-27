@@ -693,7 +693,8 @@ async fn only_a_childs_question_waits_for_an_answer() {
         lab.clock.clone(),
     );
     let request = |to: AgentId, kind: MessageType| oath_runtime::messages::MessageRequest {
-        to,
+        to: Some(to),
+        to_remote_task: None,
         kind,
         body: "which file?".to_owned(),
         references: Vec::new(),
@@ -902,7 +903,7 @@ async fn an_early_join_with_a_long_question_still_shows_an_ended_siblings_result
     let first = lab
         .children(session_id)
         .into_iter()
-        .find(|c| c.id != asker)
+        .find(|c| Some(c.id) != asker)
         .unwrap()
         .id;
     assert!(

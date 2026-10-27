@@ -547,6 +547,33 @@ pub fn find_integration(connection: &Connection, name: &str) -> StoreResult<Opti
         .transpose()
 }
 
+/// The remote agent configured under `name`, the most recently recorded
+/// where more than one record has it: what a policy rule naming one resolves to.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn find_remote_agent(connection: &Connection, name: &str) -> StoreResult<Option<RemoteAgent>> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT extension_id FROM integrations
+             WHERE name = ?1 AND protocol = 'A2A'
+             ORDER BY (SELECT updated_at FROM extensions WHERE id = extension_id) DESC,
+                      extension_id DESC
+             LIMIT 1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => get_remote_agent(
+            connection,
+            id_from_sql("integrations", "extension_id", &id)?,
+        ),
+        None => Ok(None),
+    }
+}
+
 /// One remote agent; `None` for an MCP integration, as for no integration.
 ///
 /// # Errors

@@ -441,6 +441,11 @@ define_id!(
     AgentResultId => "result"
 );
 define_id!(
+    /// A task delegated to a remote agent, as this host records it: this host's
+    /// identity for it, never the remote agent's own.
+    RemoteTaskId => "remote_task"
+);
+define_id!(
     /// A session worker instance (daemon topology).
     WorkerId => "worker"
 );

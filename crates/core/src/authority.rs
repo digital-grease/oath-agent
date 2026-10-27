@@ -29,6 +29,13 @@ use serde::{Deserialize, Serialize};
 pub enum EvidenceAuthority {
     /// Unsupported conjecture.
     Speculation,
+    /// What a remote agent reported: an assertion of an agent this host
+    /// does not run and cannot inspect. Above speculation, since an agent did
+    /// work to produce it, and below every inference of this host's own agents,
+    /// whose reasoning and evidence are in the ledger. Never observational,
+    /// whatever the remote agent called its claim, and never proposed to memory
+    /// directly.
+    ExternalAgentAssertion,
     /// A child agent's reasoning.
     SubagentInference,
     /// This agent's reasoning.
@@ -136,12 +143,17 @@ mod tests {
         assert!(EvidenceAuthority::ToolDirectObservation > EvidenceAuthority::AgentInference);
         assert!(EvidenceAuthority::AgentInference > EvidenceAuthority::SubagentInference);
         assert!(EvidenceAuthority::SubagentInference > EvidenceAuthority::Speculation);
+        // A remote agent's assertion sits above speculation and below every
+        // inference of the host's own agents.
+        assert!(EvidenceAuthority::SubagentInference > EvidenceAuthority::ExternalAgentAssertion);
+        assert!(EvidenceAuthority::ExternalAgentAssertion > EvidenceAuthority::Speculation);
     }
 
     #[test]
     fn observation_and_inference_are_disjoint() {
         for a in [
             EvidenceAuthority::Speculation,
+            EvidenceAuthority::ExternalAgentAssertion,
             EvidenceAuthority::SubagentInference,
             EvidenceAuthority::AgentInference,
             EvidenceAuthority::MultiAgentInference,
@@ -158,6 +170,15 @@ mod tests {
                 "{a:?} must not be both observational and inferential"
             );
         }
+    }
+
+    // A remote agent's assertion is never observational, and it is not this
+    // host's reasoning either, so it is not curated as an inference would be:
+    // it is not proposed to memory at all.
+    #[test]
+    fn a_remote_agents_assertion_is_neither_observed_nor_this_hosts_inference() {
+        assert!(!EvidenceAuthority::ExternalAgentAssertion.is_observational());
+        assert!(!EvidenceAuthority::ExternalAgentAssertion.is_inferential());
     }
 
     #[test]

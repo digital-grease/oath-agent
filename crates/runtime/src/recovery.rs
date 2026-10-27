@@ -241,8 +241,12 @@ impl HostRecovery {
         self.counts.children_lost = count(runtime.recover_children(&self.cause)?.len());
         // 8. Turns.
         self.interrupt_turns()?;
-        // 9. Operations.
+        // 9. Operations, and then the remote tasks whose sends they were,
+        //    when no remote agent ever named them.
         self.settle_operations(runtime)?;
+        if let Some(extensions) = runtime.extensions() {
+            crate::remote_tasks::settle_unanswered(extensions, &self.cause)?;
+        }
         // 10. Inference invocations.
         self.end_invocations()?;
         // 11. Grants.

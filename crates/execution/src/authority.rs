@@ -123,6 +123,8 @@ impl SupportedCapabilities {
             "integration.skill.invoke",
             "integration.mcp.read",
             "integration.mcp.write",
+            // Delegating a task to a remote agent, asked about first.
+            "integration.a2a.delegate",
         ])
     }
 

@@ -392,7 +392,7 @@ async fn an_unjoined_childs_result_is_unread_and_an_agent_is_inspected_with_its_
 
     let unread = oath_runtime::inspect::unread_results(&lab.db, &events, session_id).unwrap();
     assert_eq!(unread.len(), 1, "no turn joined it");
-    assert_eq!(unread[0].agent_id, child);
+    assert_eq!(unread[0].agent_id, Some(child));
     assert_eq!(unread[0].status, AgentResultStatus::Cancelled);
 
     let inspected = oath_runtime::inspect::agent(&lab.db, &events, session_id, child)

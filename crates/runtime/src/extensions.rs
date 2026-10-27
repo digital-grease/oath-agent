@@ -80,7 +80,7 @@ pub struct ExtensionHost {
     session: Option<SessionId>,
     /// The gateway its integrations are reached through, when the host has
     /// one.
-    gateway: Option<Arc<crate::gateway::McpGateway>>,
+    pub(crate) gateway: Option<Arc<crate::gateway::McpGateway>>,
     /// Where its executable skills run, once the host says; shared by every
     /// clone, as what was found is.
     pub(crate) skills: Arc<RwLock<Option<crate::skills::SkillLauncher>>>,
@@ -553,6 +553,18 @@ impl ExtensionHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(project.map(|project| project.workspace_id), records);
         Ok(notices)
+    }
+
+    /// The remote agent found with the configured name `name`, if one was: what
+    /// a policy rule naming it for `integration.a2a.delegate` scopes to.
+    #[must_use]
+    pub fn found_remote_agent(&self, name: &str) -> Option<oath_core::ids::ExtensionId> {
+        self.records()
+            .iter()
+            .find_map(|(found, record)| match &found.kind {
+                FoundKind::RemoteAgent { name: n, .. } if n == name => Some(record.id),
+                _ => None,
+            })
     }
 
     /// The integration found with the configured name `name`, if one was:

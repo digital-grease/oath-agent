@@ -2240,7 +2240,17 @@ fn classify(
         }
         _ => {}
     }
+    // What a join, a message's answer or a delegation to a remote agent
+    // shows is another agent's words, a child's inference or a remote
+    // agent's assertion,
+    // never a tool's observation: a memory citing it carries the proposer's
+    // own inference.
+    let relays_an_agent = matches!(
+        source.operation_kind.as_deref(),
+        Some("agents.join" | "agents.message" | crate::remote_tasks::TOOL)
+    );
     if source.stream_kind == oath_core::event::StreamKind::Operation.label()
+        && !relays_an_agent
         && let Ok(operation) = source.stream_id.parse()
     {
         return (
@@ -2353,4 +2363,64 @@ fn clip_to_bound(content: &str) -> String {
         end -= 1;
     }
     format!("{}…", &content[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::memory::{MemoryType, ProposalStatus};
+
+    fn proposal(by: Proposer) -> MemoryProposal {
+        MemoryProposal {
+            id: oath_core::ids::MemoryProposalId::generate(),
+            proposed_by: by,
+            source_events: Vec::new(),
+            proposed_type: MemoryType::Fact,
+            proposed_content: "the parser drops trailing commas".into(),
+            proposed_scope: None,
+            proposed_entities: Vec::new(),
+            authority: EvidenceAuthority::AgentInference,
+            rationale: "a review said so".into(),
+            status: ProposalStatus::Proposed,
+            memory_id: None,
+            created_at: oath_core::Timestamp::UNIX_EPOCH,
+            decided_at: None,
+            forgotten_at: None,
+        }
+    }
+
+    fn on_operation(kind: &str) -> memory_repo::SourceEvent {
+        memory_repo::SourceEvent {
+            id: oath_core::ids::EventId::generate(),
+            event_type: "operation.completed".into(),
+            stream_kind: oath_core::event::StreamKind::Operation.label().into(),
+            stream_id: oath_core::ids::OperationId::generate().to_string(),
+            principal_id: None,
+            session_id: None,
+            operation_kind: Some(kind.into()),
+        }
+    }
+
+    // A tool's observation cited by a memory is the tool's; a join's, a
+    // delegation's or a message's is another agent's words, a child's inference
+    // or a remote agent's assertion, which a memory citing it carries only as
+    // the proposer's own inference.
+    #[test]
+    fn evidence_relayed_from_another_agent_is_never_a_tools_observation() {
+        let origin = Origin {
+            principal_id: oath_core::principal::LOCAL_USER,
+            project: None,
+            session_id: None,
+            task_id: None,
+            agent_id: None,
+        };
+        let proposal = proposal(Proposer::Agent);
+        let (read, _) = classify(&on_operation("inspect.file"), &proposal, &origin);
+        assert_eq!(read, EvidenceAuthority::ToolDirectObservation);
+        for kind in ["agents.join", "agents.message", crate::remote_tasks::TOOL] {
+            let (relayed, from) = classify(&on_operation(kind), &proposal, &origin);
+            assert_eq!(relayed, EvidenceAuthority::AgentInference, "{kind}");
+            assert_eq!(from, EvidenceOrigin::Inference, "{kind}");
+        }
+    }
 }

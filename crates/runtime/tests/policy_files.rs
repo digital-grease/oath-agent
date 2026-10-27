@@ -900,3 +900,71 @@ fn an_integration_on_the_wrong_rule_refuses_the_file() {
         assert!(message.contains("bad.toml"), "{message}");
     }
 }
+
+// A rule for `integration.a2a.delegate` names a remote agent by its configured
+// name, scoped to it as a whole, and a rule naming a tool of one is refused,
+// since a remote agent has none.
+#[test]
+fn a_rule_naming_a_remote_agent_is_scoped_to_it() {
+    use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("extensions/integrations")).unwrap();
+    lab.write(
+        "extensions/integrations/reviewer.toml",
+        "schema_version = 1\nprotocol = \"a2a\"\n\
+         card = \"https://agent.example/.well-known/agent-card.json\"\n",
+    );
+    let (host, notices) = oath_runtime::extensions::ExtensionHost::load(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+        oath_extensions::ExtensionDirectories {
+            system: None,
+            user: Some(lab.path("extensions")),
+            project: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let reviewer = host.found_remote_agent("reviewer").unwrap();
+    assert_eq!(
+        host.found_integration("reviewer"),
+        None,
+        "not an MCP server"
+    );
+    lab.write(
+        "user/remote.toml",
+        "schema_version = 1\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"integration.a2a.delegate\"\nintegration = \"reviewer\"\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let scopes: Vec<ResourceScope> = lab
+        .in_force()
+        .into_iter()
+        .filter_map(|rule| match rule.matcher {
+            PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope },
+                ..
+            } => Some(resource_scope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scopes,
+        [ResourceScope::Integration {
+            integration_id: reviewer,
+            tool: None
+        }]
+    );
+
+    lab.write(
+        "user/remote.toml",
+        "schema_version = 1\n\
+         [[rule]]\neffect = \"deny\"\ncapability = \"integration.a2a.delegate\"\nintegration = \"reviewer\"\ntool = \"review\"\n",
+    );
+    let refused = lab.load(&root).unwrap_err().to_string();
+    assert!(refused.contains("no tools"), "{refused}");
+}

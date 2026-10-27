@@ -1424,6 +1424,11 @@
           "const": "SPECULATION"
         },
         {
+          "description": "`ExternalAgentAssertion`.",
+          "type": "string",
+          "const": "EXTERNAL_AGENT_ASSERTION"
+        },
+        {
           "description": "`SubagentInference`.",
           "type": "string",
           "const": "SUBAGENT_INFERENCE"

@@ -424,7 +424,14 @@ pub fn unread_results(
         .filter_map(|line| line.strip_prefix(crate::agents::JOINED_HEADER))
         .flat_map(|ids| ids.split(", "))
         .collect();
-    results.retain(|result| !joined.contains(&result.agent_id.to_string().as_str()));
+    results.retain(|result| {
+        let source = result
+            .agent_id
+            .map(|id| id.to_string())
+            .or_else(|| result.remote_task_id.map(|id| id.to_string()))
+            .unwrap_or_default();
+        !joined.contains(&source.as_str())
+    });
     results.sort_by_key(|result| result.created_at);
     Ok(results)
 }

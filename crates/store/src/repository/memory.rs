@@ -333,6 +333,7 @@ pub(crate) fn add_evidence(
                 reason: "evidence names the memory it is added to",
             }));
         }
+        oath_core::memory::refuse_remote_assertion("MemoryEvidence.authority", edge.authority)?;
         let (kind, evidence_id) = match edge.evidence {
             EvidenceRef::Event(e) => ("EVENT", e.to_string()),
             EvidenceRef::Artifact(a) => ("ARTIFACT", a.to_string()),
@@ -1559,6 +1560,9 @@ pub struct SourceEvent {
     pub principal_id: Option<oath_core::ids::PrincipalId>,
     /// The session it belongs to, if any.
     pub session_id: Option<SessionId>,
+    /// For an event on an operation's stream, the operation's kind: what
+    /// says whether its observation is a tool's or another agent's words.
+    pub operation_kind: Option<String>,
 }
 
 /// The events `ids` name, in the order given; one not in the ledger is left
@@ -1585,6 +1589,17 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
             })
             .optional()?;
         if let Some((event_type, stream_kind, stream_id, principal, session)) = row {
+            let operation_kind = if stream_kind == "OPERATION" {
+                connection
+                    .query_row(
+                        "SELECT kind FROM operations WHERE id = ?1",
+                        [&stream_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
             out.push(SourceEvent {
                 id: *id,
                 event_type,
@@ -1592,6 +1607,7 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
                 stream_id,
                 principal_id: opt_id_from_sql("events", "principal_id", principal)?,
                 session_id: opt_id_from_sql("events", "session_id", session)?,
+                operation_kind,
             });
         }
     }

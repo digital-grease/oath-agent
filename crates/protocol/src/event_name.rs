@@ -511,6 +511,17 @@ pub const WITHHELD: &[&str] = &[
     // client has no use for it, and it changes nothing about the question,
     // whose end is exposed.
     "approval.presented",
+    // A task delegated to a remote agent: its record names the remote agent's
+    // own identities for it, and its question and the answer to it carry the
+    // remote agent's words and the agent's to it, which the session's tool
+    // calls already show the person through the operations that sent and joined
+    // them. Withheld, as a child's result and its working are; exposing one
+    // later is additive.
+    "remote_task.created",
+    "remote_task.updated",
+    "remote_task.ended",
+    "remote_task.message.received",
+    "remote_task.message.sent",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
