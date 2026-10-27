@@ -1048,6 +1048,16 @@ impl Editor {
             .collect()
     }
 
+    /// How many `kind` updates were seen.
+    fn chunks(&self, kind: &str) -> usize {
+        self.seen
+            .iter()
+            .filter(|m| {
+                m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == kind
+            })
+            .count()
+    }
+
     /// Close the editor: its input ends, and the adapter with it.
     fn close(mut self) {
         drop(self.input.take());
@@ -1120,6 +1130,8 @@ fn an_editor_runs_a_session_through_acp_and_closing_it_leaves_the_session_runnin
         editor.said("agent_message_chunk"),
         "I will change the notes"
     );
+    // In the pieces the model sent, as it sent them, not once complete.
+    assert!(editor.chunks("agent_message_chunk") > 1);
 
     // It sees the question, and answers once, as the person.
     let asked_for = editor.ask("session/prompt", prompt("change them"));

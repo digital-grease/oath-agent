@@ -471,7 +471,8 @@ impl ToolCatalog {
                     "artifacts": { "type": "array", "maxItems": crate::remote_tasks::MAX_ARTIFACTS,
                                    "items": { "type": "string" },
                                    "description": "Artifacts of this session whose text is sent." },
-                    "max_wall_time_ms": { "type": "integer", "minimum": 1000,
+                    "max_wall_time_ms": { "type": "integer",
+                                          "minimum": crate::remote_tasks::MIN_WALL_TIME_MS,
                                           "maximum": crate::remote_tasks::MAX_WALL_TIME_MS }
                 }
             }),

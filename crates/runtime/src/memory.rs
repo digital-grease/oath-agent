@@ -31,11 +31,11 @@ use oath_cognition::memory::secret;
 use oath_core::artifact::ArtifactKind;
 use oath_core::authority::EvidenceAuthority;
 use oath_core::event::{
-    DomainEvent, EventEnvelope, MemoryConsolidationCompleted, MemoryConsolidationStarted,
-    MemoryCreated, MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten,
-    MemoryProposalCreated, MemoryProposalRefused, MemoryRelationAdded, MemoryRetentionChanged,
-    MemoryScopeQuestionAnswered, MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn,
-    MemorySuperseded, NewEvent, StreamRef,
+    ContentRef, DomainEvent, EventEnvelope, MemoryConsolidationCompleted,
+    MemoryConsolidationStarted, MemoryCreated, MemoryCurated, MemoryEvidenceAdded, MemoryExpired,
+    MemoryForgotten, MemoryProposalCreated, MemoryProposalRefused, MemoryRelationAdded,
+    MemoryRetentionChanged, MemoryScopeQuestionAnswered, MemoryScopeQuestionRaised,
+    MemoryScopeQuestionWithdrawn, MemorySuperseded, NewEvent, StreamRef,
 };
 use oath_core::ids::{
     AgentId, ArtifactId, EventId, MemoryId, MemoryProposalId, MemoryScopeQuestionId, PrincipalId,
@@ -1085,20 +1085,68 @@ impl MemoryHost {
     ) -> RuntimeResult<Vec<MemoryEvidence>> {
         let reader = self.db.reader()?;
         let sources = memory_repo::source_events(&reader, &proposal.source_events)?;
-        Ok(sources
+        sources
             .iter()
             .map(|source| {
-                let (authority, from) = classify(source, proposal, origin);
-                MemoryEvidence {
+                let relayed = self.relays_another_agent(source)?;
+                let (authority, from) = classify(source, relayed, proposal, origin);
+                Ok(MemoryEvidence {
                     memory_id,
                     evidence: EvidenceRef::Event(source.id),
                     relation: EvidenceRelation::DerivedFrom,
                     authority,
                     independent_family_id: confidence::family(from),
                     weight: None,
-                }
+                })
             })
-            .collect())
+            .collect()
+    }
+
+    /// Whether `source`, an event a memory cites, may show another agent's
+    /// words rather than what a tool observed: a join's, a message's or a
+    /// delegation's, which relay a child's or a remote agent's words; an
+    /// `artifact.read` of an artifact a child's or a remote task's result
+    /// names; and what reads back what was recorded before, the `history.*`
+    /// tools and `artifact.search`, which may show either and cannot be told
+    /// apart.
+    fn relays_another_agent(&self, source: &memory_repo::SourceEvent) -> RuntimeResult<bool> {
+        let Some(kind) = source.operation_kind.as_deref() else {
+            return Ok(false);
+        };
+        if RELAYING_TOOLS.contains(&kind) {
+            return Ok(true);
+        }
+        if kind != "artifact.read" {
+            return Ok(false);
+        }
+        // The artifact the read named, from its call's arguments.
+        let Ok(operation) = source.stream_id.parse() else {
+            return Ok(false);
+        };
+        let reader = self.db.reader()?;
+        let Some(request) = oath_store::repository::operation::request_event(&reader, operation)?
+        else {
+            return Ok(false);
+        };
+        let events = SqliteEventStore::from_writer(&self.writer);
+        let read = match events.read_one(request)? {
+            Some(EventEnvelope {
+                payload: DomainEvent::ToolCallRequested(requested),
+                ..
+            }) => match &requested.arguments {
+                ContentRef::Inline { text, .. } => serde_json::from_str::<serde_json::Value>(text)
+                    .ok()
+                    .and_then(|v| v["artifact_id"].as_str().and_then(|id| id.parse().ok())),
+                // An argument too large to be inline names no artifact the
+                // host can check, so it is read as relayed.
+                ContentRef::Artifact { .. } => return Ok(true),
+            },
+            _ => None,
+        };
+        Ok(match read {
+            Some(artifact) => agent_repo::result_names_artifact(&reader, artifact)?,
+            None => false,
+        })
     }
 
     // ── The memory's own records ───────────────────────────────────────────
@@ -2217,9 +2265,21 @@ fn record_event(
     builder.build()
 }
 
-/// The authority and family of an evidence edge citing `source`.
+/// The authority and family of an evidence edge citing `source`. The tools
+/// whose results may be another agent's words, read whatever they were given.
+const RELAYING_TOOLS: &[&str] = &[
+    "agents.join",
+    "agents.message",
+    crate::remote_tasks::TOOL,
+    "history.search",
+    "history.read",
+    "history.event",
+    "artifact.search",
+];
+
 fn classify(
     source: &memory_repo::SourceEvent,
+    relays_an_agent: bool,
     proposal: &MemoryProposal,
     origin: &Origin,
 ) -> (EvidenceAuthority, EvidenceOrigin) {
@@ -2240,15 +2300,9 @@ fn classify(
         }
         _ => {}
     }
-    // What a join, a message's answer or a delegation to a remote agent
-    // shows is another agent's words, a child's inference or a remote
-    // agent's assertion,
-    // never a tool's observation: a memory citing it carries the proposer's
-    // own inference.
-    let relays_an_agent = matches!(
-        source.operation_kind.as_deref(),
-        Some("agents.join" | "agents.message" | crate::remote_tasks::TOOL)
-    );
+    // What may be another agent's words, a child's inference or a remote
+    // agent's assertion, is never a tool's observation: a memory citing it
+    // carries the proposer's own inference.
     if source.stream_kind == oath_core::event::StreamKind::Operation.label()
         && !relays_an_agent
         && let Ok(operation) = source.stream_id.parse()
@@ -2415,10 +2469,10 @@ mod tests {
             agent_id: None,
         };
         let proposal = proposal(Proposer::Agent);
-        let (read, _) = classify(&on_operation("inspect.file"), &proposal, &origin);
+        let (read, _) = classify(&on_operation("inspect.file"), false, &proposal, &origin);
         assert_eq!(read, EvidenceAuthority::ToolDirectObservation);
-        for kind in ["agents.join", "agents.message", crate::remote_tasks::TOOL] {
-            let (relayed, from) = classify(&on_operation(kind), &proposal, &origin);
+        for kind in RELAYING_TOOLS {
+            let (relayed, from) = classify(&on_operation(kind), true, &proposal, &origin);
             assert_eq!(relayed, EvidenceAuthority::AgentInference, "{kind}");
             assert_eq!(from, EvidenceOrigin::Inference, "{kind}");
         }

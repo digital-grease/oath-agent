@@ -19,7 +19,7 @@ use oath_protocol::command::{
     SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{RouteTarget, SessionSnapshot, SessionState};
+use oath_protocol::dto::{RouteTarget, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::error::ProtocolErrorCode;
 use serde::Deserialize;
@@ -460,23 +460,19 @@ impl Adapter {
                 principal_id: None,
                 limit: Some(LIST_LIMIT),
                 workspace: request.cwd,
+                // A session that has ended is history, read with `oath`; one
+                // an editor opens is one that can still take a turn, and the
+                // host chooses those before the limit applies.
+                open: true,
             }))
             .await
             .map_err(host_error)?
         else {
             return Err(mismatched("session.list"));
         };
-        // A session that has ended is history, read with `oath`; one an
-        // editor opens is one that can still take a turn.
         let sessions = listed
             .sessions
             .into_iter()
-            .filter(|summary| {
-                matches!(
-                    summary.status,
-                    SessionState::Created | SessionState::Active | SessionState::Paused
-                )
-            })
             .filter_map(|summary| {
                 Some(SessionInfo {
                     session_id: summary.session_id.to_string(),
@@ -647,6 +643,7 @@ impl Adapter {
         }
         let client = self.host(None).await?;
         let (done, ended) = oneshot::channel();
+        let serial;
         {
             let mut state = self.state();
             let Some(session) = state.sessions.get_mut(&session_id) else {
@@ -657,7 +654,9 @@ impl Adapter {
                     "a prompt is already running in this session",
                 ));
             }
-            session.prompt = Some(Prompt::new(text.clone(), done));
+            let prompt = Prompt::new(text.clone(), done);
+            serial = prompt.serial;
+            session.prompt = Some(prompt);
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -671,7 +670,12 @@ impl Adapter {
                 }))
                 .await;
             let mut state = me.state();
-            if let Some(session) = state.sessions.get_mut(&session_id) {
+            // The answer is this prompt's only while this prompt is the
+            // session's: one that arrives after the turn ended it and the
+            // editor sent another belongs to no prompt now.
+            if let Some(session) = state.sessions.get_mut(&session_id)
+                && session.prompt.as_ref().is_some_and(|p| p.serial == serial)
+            {
                 match sent {
                     Ok(Response::SessionPrompt(result)) => session.prompt_recorded(result.cursor),
                     Ok(_) => session.finish_prompt(Err(mismatched("session.prompt"))),

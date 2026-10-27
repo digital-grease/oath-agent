@@ -95,6 +95,9 @@ pub(crate) struct Replay {
 /// A prompt the editor sent, until its turn ends.
 #[derive(Debug)]
 pub(crate) struct Prompt {
+    /// Which prompt it is, so an answer that arrives for another, late, is
+    /// not taken as its own.
+    pub(crate) serial: u64,
     /// What the person said, to know its message when it is recorded.
     pub(crate) text: String,
     /// Its message, once known.
@@ -111,7 +114,9 @@ pub(crate) struct Prompt {
 impl Prompt {
     /// A prompt saying `text`, whose ending goes to `done`.
     pub(crate) fn new(text: String, done: oneshot::Sender<Ending>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text,
             message: None,
             turn: None,

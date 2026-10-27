@@ -2282,7 +2282,8 @@ impl InProcessSessionRuntime {
             }
             extensions = Some(host);
         }
-        // No folder but the host's own may hold its data or configuration.
+        // No folder but the host's own may hold its data or configuration,
+        // or its client socket.
         let reserved = [
             config.python_data_dir.clone(),
             config.state_dir.clone(),
@@ -2293,6 +2294,7 @@ impl InProcessSessionRuntime {
         ]
         .into_iter()
         .flatten()
+        .chain(config.reserved_paths.iter().cloned())
         .collect();
         let roots = Arc::new(crate::roots::WorkspaceRoots::new(
             Arc::clone(&db),
@@ -4138,6 +4140,11 @@ impl InProcessSessionRuntime {
                         sources: Vec::new(),
                         failed: true,
                     });
+                }
+                // A send to a remote agent this turn already made, before it
+                // waited: a resumed turn counts it.
+                E::OperationStarted(started) if crate::agents::is_external_send(started) => {
+                    history.spend.external_calls += 1;
                 }
                 E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
                 E::InferenceInvocationCompleted(completed) => {

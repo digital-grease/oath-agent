@@ -812,6 +812,10 @@
             "string",
             "null"
           ]
+        },
+        "open": {
+          "description": "Only the sessions that can still take a turn, chosen before the limit\napplies, as an editor lists them. Absent or false: every session, ended ones\nincluded.",
+          "type": "boolean"
         }
       }
     },

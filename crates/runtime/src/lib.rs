@@ -122,6 +122,15 @@
 //! session alone once a person enables each at its digest, their headers held by the
 //! gateway and never recorded.
 //!
+//! For remote agents, [`remote_agents`] reads a remote agent's card on a
+//! person's word and keeps it, and [`remote_tasks`] is
+//! `agents.delegate_remote`: a task sent to a remote agent only while it
+//! takes part, its record committed before the send is marked dispatched,
+//! followed by its stream or by asking, its question answered with
+//! `agents.message`, cancelled through the remote agent when its time or its
+//! turn runs out, settled at start when its send was never answered, and its
+//! result an `EXTERNAL_AGENT_ASSERTION` that no memory holds.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

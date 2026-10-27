@@ -544,6 +544,27 @@ pub fn result_for_agent(
     Ok(Some(result))
 }
 
+/// Whether an agent's result, a child's or a remote task's, names
+/// `artifact_id`: as the result's whole, or among the artifacts it holds.
+/// What such an artifact says is that agent's words.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn result_names_artifact(
+    connection: &Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+) -> StoreResult<bool> {
+    let id = artifact_id.to_string();
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM agent_results r
+                        WHERE r.artifact_id = ?1
+                           OR EXISTS (SELECT 1 FROM json_each(r.artifacts) WHERE value = ?1))",
+        [&id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 /// The result of the remote task `remote_task_id`, once it has one.
 ///
 /// # Errors

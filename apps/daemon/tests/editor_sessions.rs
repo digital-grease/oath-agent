@@ -15,8 +15,8 @@ use common::{Harness, wait_for};
 use oath_core::ids::SessionId;
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
-    Request, Response, SessionAttachParams, SessionCreateParams, SessionListParams,
-    SessionPromptParams,
+    Request, Response, SessionAttachParams, SessionCloseParams, SessionCreateParams,
+    SessionListParams, SessionPromptParams,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::error::ProtocolErrorCode;
@@ -176,6 +176,7 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
                     principal_id: None,
                     limit: None,
                     workspace,
+                    open: false,
                 }))
                 .await
                 .unwrap()
@@ -212,6 +213,36 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
     let all = list(None).await;
     assert_eq!(all.len(), 3);
     assert!(all.iter().all(|s| s.workspace.is_some()));
+
+    // Sweep: an editor lists the sessions that can still take a turn, chosen
+    // before the limit applies, so ended ones newer than an open one never
+    // crowd it out.
+    client
+        .call(Request::SessionClose(SessionCloseParams {
+            session_id: third,
+        }))
+        .await
+        .unwrap();
+    match client
+        .call(Request::SessionList(SessionListParams {
+            principal_id: None,
+            limit: Some(1),
+            workspace: Some(one.to_str().unwrap().to_owned()),
+            open: true,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::SessionList(listed) => assert_eq!(
+            listed
+                .sessions
+                .iter()
+                .map(|s| s.session_id)
+                .collect::<Vec<_>>(),
+            vec![first]
+        ),
+        other => panic!("{other:?}"),
+    }
     harness.stop().await;
 }
 
@@ -436,4 +467,47 @@ async fn a_folders_extensions_reach_its_own_sessions_and_its_trust_finds_them_ag
     activate(in_plain).await;
     assert_eq!(ended_as(&mut events, in_plain).await, "operation.failed");
     harness.stop().await;
+}
+
+// Sweep: a daemon's own socket is no session's folder, nor within one, wherever
+// it is: a sandbox given the folder that holds it could connect to it and act
+// as the person. A folder beside it, that does not hold it, is a folder like
+// any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_never_works_in_the_folder_that_holds_the_daemons_socket() {
+    use oath_runtime::InitialTask;
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let workspace = dir.path().join("workspace");
+    let beside = sockets.path().join("project");
+    for made in [&data_dir, &workspace, &beside] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    let runtime = oath_runtime::RuntimeConfig::new(
+        &workspace,
+        oath_runtime::ModelSource::Scripted {
+            script: r#"{ "turns": [] }"#.to_owned(),
+        },
+    )
+    .with_state_dir(&data_dir);
+    let config = oath_daemon::DaemonConfig::new(
+        oath_protocol::transport::Endpoint::unix(sockets.path().join("s")),
+        data_dir,
+        runtime,
+    );
+    let daemon = oath_daemon::Daemon::open(&config).unwrap();
+    let open_in = |folder: &Path| {
+        daemon
+            .runtime()
+            .create_session_in(None, InitialTask::new("x"), Some(folder.to_path_buf()))
+    };
+    let refused = open_in(sockets.path()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("holds the host's"),
+        "{refused}"
+    );
+    open_in(&beside)
+        .await
+        .expect("a folder beside it is one like any other");
 }

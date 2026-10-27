@@ -25,6 +25,10 @@ use tokio::io::AsyncReadExt;
 const STARTUP: Duration = Duration::from_secs(60);
 
 /// How much of a failed daemon's standard error the editor is told.
+///
+/// **Provisional.** Two kibibytes: the end of a daemon's error output says
+/// why it stopped, and an editor shows the message in a line or a pop-up,
+/// not a log.
 const ERROR_TAIL_BYTES: usize = 2 * 1024;
 
 /// Reaches the daemon at `endpoint`, starting one if none serves.

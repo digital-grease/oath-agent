@@ -123,6 +123,9 @@ pub struct PluginHost {
     pacing: Pacing,
     delivery: Option<Delivery>,
     runs: tokio::sync::Mutex<HashMap<ExtensionId, Running>>,
+    /// Set once the host stops, under the `runs` lock: no run starts after,
+    /// so none outlives the host that started it unstopped.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 /// A run the host is supervising.
@@ -213,6 +216,7 @@ impl PluginHost {
             pacing,
             delivery,
             runs: tokio::sync::Mutex::new(HashMap::new()),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -244,6 +248,9 @@ impl PluginHost {
     /// Returns the store's error if its record or its rules cannot be read.
     pub async fn reconcile(self: &Arc<Self>, extension_id: ExtensionId) -> RuntimeResult<bool> {
         let mut runs = self.runs.lock().await;
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
         let record = extension_repo::get(&self.db.reader()?, extension_id)?;
         let takes_part = record
             .as_ref()
@@ -268,9 +275,15 @@ impl PluginHost {
         }
     }
 
-    /// Stop every run, as its host stops. Returns once each is recorded.
+    /// Stop every run, as its host stops, and start none after. Returns
+    /// once each is recorded.
     pub async fn stop_all(&self) {
-        let runs: Vec<Running> = self.runs.lock().await.drain().map(|(_, r)| r).collect();
+        let runs: Vec<Running> = {
+            let mut held = self.runs.lock().await;
+            self.stopping
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            held.drain().map(|(_, r)| r).collect()
+        };
         for running in runs {
             stop(running, "its host stopped").await;
         }

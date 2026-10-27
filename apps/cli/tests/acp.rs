@@ -361,6 +361,11 @@ async fn an_editor_prompts_and_sees_its_answer_stream() {
         .expect("the prompt ends");
     assert_eq!(ended["stopReason"], "end_turn");
     assert_eq!(said(&seen, "agent_message_chunk"), "first answer");
+    // As it streamed, in the pieces the model sent, not once complete.
+    assert!(
+        updates(&seen, "agent_message_chunk").count() > 1,
+        "{seen:?}"
+    );
     assert_eq!(
         updates(&seen, "user_message_chunk").count(),
         0,

@@ -416,6 +416,11 @@ pub struct SessionListParams {
     /// folder no session has worked in lists none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Only the sessions that can still take a turn, chosen before the limit
+    /// applies, as an editor lists them. Absent or false: every session, ended
+    /// ones included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
 }
 
 /// Result of [`Method::SessionList`].

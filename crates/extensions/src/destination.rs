@@ -18,7 +18,7 @@
 //! sends what the plugin renders here; the plugin never sees the URL or the
 //! credential.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use crate::discovery::ExtensionDirectories;
 use crate::refusal::Refusal;
@@ -158,19 +158,31 @@ fn destination(plugin: &str, entry: &toml::Value) -> Result<Destination, Refusal
 }
 
 /// Destinations from the system's and the person's files together. A plugin
-/// both name is refused in both.
+/// both name is refused in both, whether or not either file's entry for it
+/// was itself refused: a name in one file is never the other's to supply.
 #[must_use]
 pub fn merge(system: Destinations, user: Destinations) -> Destinations {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for destination in system.destinations.iter().chain(&user.destinations) {
-        *counts.entry(destination.plugin.clone()).or_default() += 1;
-    }
+    // The plugins a file names, its refused entries included; a refusal of
+    // the whole file names none.
+    let named = |file: &Destinations| -> BTreeSet<String> {
+        file.destinations
+            .iter()
+            .map(|d| d.plugin.clone())
+            .chain(
+                file.refused
+                    .iter()
+                    .filter(|(name, _)| name != "plugins.toml")
+                    .map(|(name, _)| name.clone()),
+            )
+            .collect()
+    };
+    let (by_system, by_user) = (named(&system), named(&user));
     let mut out = Destinations {
         destinations: Vec::new(),
         refused: system.refused.into_iter().chain(user.refused).collect(),
     };
     for destination in system.destinations.into_iter().chain(user.destinations) {
-        if counts[&destination.plugin] > 1 {
+        if by_system.contains(&destination.plugin) && by_user.contains(&destination.plugin) {
             out.refused.push((
                 destination.plugin,
                 refuse("the system's and the person's plugins.toml both name this exporter"),
@@ -266,6 +278,14 @@ mod tests {
         let merged = merge(read(ONE).unwrap(), read(ONE).unwrap());
         assert!(merged.destinations.is_empty());
         assert_eq!(merged.refused.len(), 2);
+        // Even when one file's entry is itself refused.
+        let broken = read(
+            "schema_version = 1\n[exporters.otel]\nurl = \"https://a.example/v1\"\ntoken = \"x\"\n",
+        )
+        .unwrap();
+        assert!(broken.of("otel").is_none());
+        let merged = merge(broken, read(ONE).unwrap());
+        assert!(merged.destinations.is_empty(), "{merged:?}");
     }
 
     #[test]

@@ -109,6 +109,10 @@ pub struct RuntimeConfig {
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
     pub state_dir: Option<PathBuf>,
+    /// Paths of the host's own no session may work in or above, beside its
+    /// data and configuration: a daemon's client socket, which a sandbox
+    /// given the folder that holds it could connect to as the person.
+    pub reserved_paths: Vec<PathBuf>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -163,10 +167,18 @@ impl RuntimeConfig {
             extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
             state_dir: None,
+            reserved_paths: Vec::new(),
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
         }
+    }
+
+    /// Keep every session out of `path` and any folder that holds it.
+    #[must_use]
+    pub fn reserving(mut self, path: impl Into<PathBuf>) -> Self {
+        self.reserved_paths.push(path.into());
+        self
     }
 
     /// Curate memory with `model` as well as the rules.

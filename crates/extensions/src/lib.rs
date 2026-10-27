@@ -56,7 +56,10 @@
 //!   person and never a project, and enabled at its card's digest;
 //! - [`http`]: the HTTP an MCP server, a remote agent and an exporter's
 //!   destination are reached over, which says whether a failed request may
-//!   have reached its server.
+//!   have reached its server;
+//! - [`editor`]: the MCP servers an editor offers for one session, recorded
+//!   with source `EDITOR`, each met by that session alone once a person
+//!   enables it at its digest.
 //!
 //! Nothing here grants authority. A skill's text, a manifest's ceiling and a
 //! server's annotations are what an extension says about itself; what it may do

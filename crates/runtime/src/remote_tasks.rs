@@ -118,12 +118,39 @@ pub const POLL_MAX: Duration = Duration::from_secs(30);
 /// in the stored artifacts.
 pub const MAX_SUMMARY_CHARS: usize = 2_000;
 
-/// The longest claim a finding keeps, in characters. **Provisional**.
+/// The longest claim a finding keeps, in characters. **Provisional**: a
+/// claim is the artifact's name and its first line, a sentence, and the
+/// whole of what the remote agent sent is in the stored artifact it cites.
 pub const MAX_CLAIM_CHARS: usize = 400;
 
 /// The most of a remote task's artifacts its result keeps. **Provisional**:
 /// beyond it the rest are named in the stored result and not kept.
 pub const MAX_KEPT_ARTIFACTS: usize = 32;
+
+/// The most file parts one ending keeps, across all its artifacts, each
+/// stored as an artifact of its own. **Provisional**: every one kept is
+/// named in `remote_task.ended`, whose payload the ledger bounds; sixty-four
+/// identities beside the artifacts' own fit well within it, and a remote agent
+/// that sends more has the rest named, not kept, in the stored result.
+pub const MAX_KEPT_FILES: usize = 64;
+
+/// The most of a stream's artifact parts a follower holds, in bytes, until
+/// the task ends and they are stored. **Provisional**: sixteen mebibytes,
+/// far more than a review or a report needs; a part past it is dropped and
+/// the result says so, so a remote agent that streams without end cannot
+/// grow the host's memory without end.
+pub const MAX_STREAMED_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most of a failed cancel's error its operation keeps, in bytes.
+/// **Provisional**: an operation's error is a line a person reads in
+/// `oath operation show`, and the remote agent's own words in it are not
+/// the host's to keep at length.
+const MAX_CANCEL_ERROR_BYTES: usize = 1_000;
+
+/// The shortest wall time a delegation may ask for, in milliseconds.
+/// **Provisional**: a second, the least in which a send and one asking
+/// can be answered; a shorter one would end before it could be followed.
+pub const MIN_WALL_TIME_MS: u64 = 1_000;
 
 /// A delegation to a remote agent, as the model asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -187,10 +214,10 @@ impl DelegateRemoteRequest {
             return invalid(format!("the delegation holds {reason}, so it was not sent"));
         }
         if let Some(wall) = self.max_wall_time_ms
-            && !(1_000..=MAX_WALL_TIME_MS).contains(&wall)
+            && !(MIN_WALL_TIME_MS..=MAX_WALL_TIME_MS).contains(&wall)
         {
             return invalid(format!(
-                "max_wall_time_ms is from 1000 to {MAX_WALL_TIME_MS}"
+                "max_wall_time_ms is from {MIN_WALL_TIME_MS} to {MAX_WALL_TIME_MS}"
             ));
         }
         Ok(self)
@@ -335,7 +362,10 @@ impl ExtensionHost {
     }
 
     /// The client of `agent`'s interface for `remote`'s session, sending
-    /// its credential where its configuration names one.
+    /// its credential where its configuration names one: only while it
+    /// takes part, enabled at the digest of the card it has, so a card that
+    /// changed, or an agent a person disabled, is sent nothing, its
+    /// credential least of all.
     fn client_for(
         &self,
         agent: &RemoteAgent,
@@ -346,6 +376,15 @@ impl ExtensionHost {
             .remote
             .as_ref()
             .ok_or_else(|| RuntimeError::Refused("this host reaches no remote agent".to_owned()))?;
+        let takes_part = extension_repo::get(&self.db.reader()?, agent.extension_id)?
+            .is_some_and(|extension| agent.takes_part(&extension));
+        if !takes_part {
+            return Err(RuntimeError::Refused(format!(
+                "remote agent {} no longer takes part: its card changed since a person enabled \
+                 it, or a person disabled it, so nothing is sent to it",
+                agent.name
+            )));
+        }
         let card = agent.card.as_ref().ok_or_else(|| {
             RuntimeError::Refused(format!(
                 "remote agent {} has no card, since its configuration changed",
@@ -475,7 +514,15 @@ impl ExtensionHost {
                         },
                         caused_by,
                     )
-                    .map_err(|e| failed(format!("its answer could not be recorded: {e}")))?;
+                    // Taken and answered: an answer not recorded is an
+                    // effect whose outcome is lost, never a send not taken.
+                    .map_err(|e| {
+                        self.lost_answer(
+                            &remote,
+                            &format!("its answer could not be recorded: {e}"),
+                            caused_by,
+                        )
+                    })?;
                 let summary = result
                     .as_ref()
                     .map_or_else(String::new, |r| r.summary.clone());
@@ -977,6 +1024,7 @@ impl ExtensionHost {
         let mut findings = Vec::new();
         let mut links = Vec::new();
         let mut kept = Vec::new();
+        let (mut files_kept, mut files_left) = (0_usize, 0_usize);
         for artifact in ending.artifacts.iter().take(MAX_KEPT_ARTIFACTS) {
             let mut text = String::new();
             for part in &artifact.parts {
@@ -990,7 +1038,25 @@ impl ExtensionHost {
                         name,
                         media_type,
                         bytes,
+                    } if files_kept >= MAX_KEPT_FILES => {
+                        files_left += 1;
+                        push_paragraph(
+                            &mut text,
+                            &format!(
+                                "[file {}, {} bytes, not kept: past the {MAX_KEPT_FILES} files \
+                                 one result keeps; its media type {}]",
+                                name.as_deref().unwrap_or("unnamed"),
+                                bytes.len(),
+                                media_type.as_deref().unwrap_or("unknown")
+                            ),
+                        );
+                    }
+                    PartView::File {
+                        name,
+                        media_type,
+                        bytes,
                     } => {
+                        files_kept += 1;
                         let file = reach.artifacts.put(
                             bytes,
                             PutRequest::new(
@@ -1084,6 +1150,12 @@ impl ExtensionHost {
                 "{left} more artifact(s) the remote agent sent were not kept"
             ));
         }
+        if files_left > 0 {
+            unresolved.push(format!(
+                "{files_left} more file(s) the remote agent sent were not kept"
+            ));
+        }
+
         let evidence: Vec<EvidenceRef> = findings
             .iter()
             .flat_map(|f| f.evidence_refs.iter().copied())
@@ -1237,6 +1309,15 @@ impl ExtensionHost {
                 )));
             }
         };
+        // Taken: from here, a failure to record it leaves an effect whose
+        // outcome is lost, `UNKNOWN`, never a send that failed and may be
+        // made again.
+        let failed = |detail: String| CapabilityError::Interrupted {
+            detail: format!(
+                "the remote agent took the answer, and it could not be recorded ({detail}); it \
+                 is not sent again, and a person settles what happened"
+            ),
+        };
         let at = self.clock.now();
         let message = AgentMessage {
             id: self.writer.ids().next(),
@@ -1305,11 +1386,9 @@ impl ExtensionHost {
             Sent::Task(_) => {}
             Sent::Message(reply) => said = screened(&words_of(&reply), MAX_SUMMARY_CHARS),
         }
-        self.writer.commit_all(batch).map_err(|e| {
-            failed(format!(
-                "the answer was taken and could not be recorded: {e}"
-            ))
-        })?;
+        self.writer
+            .commit_all(batch)
+            .map_err(|e| failed(e.to_string()))?;
         if let Some(view) = &view {
             let current = self
                 .remote_task(remote.id)
@@ -1410,25 +1489,41 @@ impl ExtensionHost {
                 match client.subscribe(&remote_id).await {
                     Ok(mut updates) => {
                         delay = POLL_FIRST;
-                        loop {
+                        let gave_out = loop {
                             let next = tokio::select! {
                                 next = tokio::time::timeout(left, updates.next()) => next,
-                                _ = cancel.changed() => break,
+                                _ = cancel.changed() => break false,
                             };
                             let update = match next {
                                 // Quiet past the bound: go round, to look at
                                 // the time and the question again.
-                                Err(_) => break,
-                                Ok(None) => break,
+                                Err(_) => break false,
+                                Ok(None) => break true,
                                 Ok(Some(Err(error))) => {
                                     tracing::debug!(%error, "a remote task's stream broke");
-                                    break;
+                                    break true;
                                 }
                                 Ok(Some(Ok(update))) => update,
                             };
                             if self.streamed(&remote, update, &mut streamed, asked)? {
                                 return Ok(());
                             }
+                            // A stream that goes on talking is left once the
+                            // task's time is out, or it asks a question, so
+                            // the time and the question are looked at again
+                            // above: an update never holds them off.
+                            if self.clock.now().unix_nanos() >= deadline
+                                || self.remote_task(remote.id)?.state
+                                    == Some(RemoteTaskState::InputRequired)
+                            {
+                                break false;
+                            }
+                        };
+                        // Ended or broken before its task: asking takes
+                        // over, at its own pace, rather than subscribing
+                        // again at once and without end.
+                        if gave_out {
+                            streaming = false;
                         }
                         continue;
                     }
@@ -1508,14 +1603,7 @@ impl ExtensionHost {
             Update::Artifact {
                 artifact, append, ..
             } => {
-                match streamed
-                    .iter_mut()
-                    .find(|kept| kept.artifact_id == artifact.artifact_id)
-                {
-                    Some(kept) if append => kept.parts.extend(artifact.parts),
-                    Some(kept) => *kept = artifact,
-                    None => streamed.push(artifact),
-                }
+                hold_streamed(streamed, artifact, append);
                 return Ok(false);
             }
             // A message with no task belongs to no task followed.
@@ -1692,7 +1780,7 @@ impl ExtensionHost {
                 ),
             ),
             Err(error) => {
-                let error = cut_bytes(error, 1_000);
+                let error = cut_bytes(error, MAX_CANCEL_ERROR_BYTES);
                 (
                     DomainEvent::OperationFailed(OperationFailed {
                         operation_id: operation.id,
@@ -1802,6 +1890,70 @@ pub fn settle_unanswered(
         settled += 1;
     }
     Ok(settled)
+}
+
+/// Hold a streamed artifact, or more of one, within [`MAX_STREAMED_BYTES`]
+/// across all a follower holds: what would pass it is dropped, and the
+/// artifact says so in a part of its own, once, so its stored text and the
+/// result's finding name what was not kept.
+fn hold_streamed(streamed: &mut Vec<ArtifactView>, mut artifact: ArtifactView, append: bool) {
+    let held: usize = streamed
+        .iter()
+        .filter(|kept| !(kept.artifact_id == artifact.artifact_id && !append))
+        .flat_map(|kept| &kept.parts)
+        .map(part_bytes)
+        .sum();
+    let mut room = MAX_STREAMED_BYTES.saturating_sub(held);
+    let before = artifact.parts.len();
+    artifact.parts.retain(|part| {
+        let size = part_bytes(part);
+        let fits = size <= room;
+        if fits {
+            room -= size;
+        }
+        fits
+    });
+    let dropped = before - artifact.parts.len();
+    let slot = match streamed
+        .iter_mut()
+        .position(|kept| kept.artifact_id == artifact.artifact_id)
+    {
+        Some(at) if append => {
+            let parts = std::mem::take(&mut artifact.parts);
+            streamed[at].parts.extend(parts);
+            at
+        }
+        Some(at) => {
+            streamed[at] = artifact;
+            at
+        }
+        None => {
+            streamed.push(artifact);
+            streamed.len() - 1
+        }
+    };
+    let note =
+        format!("[parts the remote agent streamed past {MAX_STREAMED_BYTES} bytes were not kept]");
+    let parts = &mut streamed[slot].parts;
+    let noted = parts
+        .iter()
+        .any(|part| matches!(part, PartView::Text { text, .. } if *text == note));
+    if dropped > 0 && !noted {
+        parts.push(PartView::Text {
+            text: note,
+            media_type: None,
+        });
+    }
+}
+
+/// About how many bytes a part holds.
+fn part_bytes(part: &PartView) -> usize {
+    match part {
+        PartView::Text { text, .. } => text.len(),
+        PartView::Data { data, .. } => data.to_string().len(),
+        PartView::File { bytes, name, .. } => bytes.len() + name.as_ref().map_or(0, String::len),
+        PartView::Link { url, name, .. } => url.len() + name.as_ref().map_or(0, String::len),
+    }
 }
 
 /// A remote agent's identity for a task or a context, if it is one the host

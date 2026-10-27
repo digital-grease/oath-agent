@@ -268,12 +268,18 @@ impl Daemon {
             Arc::clone(&clock),
         )?;
         recovery.before_runtime(&config.data_dir, &artifacts)?;
+        // Its own socket is no session's folder, nor within one: a sandbox
+        // given the folder that holds it could connect to it as the person.
+        let mut runtime_config = config.runtime.clone();
+        if let oath_protocol::transport::Endpoint::UnixSocket(socket) = &config.endpoint {
+            runtime_config = runtime_config.reserving(resolved(socket));
+        }
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
             artifacts.clone(),
             Arc::clone(&clock),
-            config.runtime.clone(),
+            runtime_config,
         )?;
         // Before the resumptions `resume_what_waited` starts.
         recovery.finish(&runtime)?;
@@ -926,6 +932,7 @@ impl Daemon {
                 principal_id,
                 limit,
                 workspace,
+                open,
             }) => {
                 let reader = self.db.reader()?;
                 // **Provisional.** Declares `session.list` and gives it no
@@ -933,10 +940,10 @@ impl Daemon {
                 // Fifty is a person asking what is running; a client that wants
                 // a different number says so.
                 let limit = limit.unwrap_or(50);
-                let sessions = match (workspace, principal_id) {
+                let sessions = match workspace {
                     // A folder no session has worked in, or none at all, has
                     // no root, and so no sessions.
-                    (Some(path), principal) => {
+                    Some(path) => {
                         let root = std::fs::canonicalize(absolute(&path)?)
                             .ok()
                             .and_then(|dir| dir.to_str().map(str::to_owned))
@@ -944,16 +951,17 @@ impl Daemon {
                             .transpose()?
                             .flatten();
                         match root {
-                            Some(root) => {
-                                session_repo::list_in_workspace(&reader, root.id, principal, limit)?
-                            }
+                            Some(root) => session_repo::list_where(
+                                &reader,
+                                Some(root.id),
+                                principal_id,
+                                open,
+                                limit,
+                            )?,
                             None => Vec::new(),
                         }
                     }
-                    (None, Some(principal)) => {
-                        session_repo::list_for_principal(&reader, principal, limit)?
-                    }
-                    (None, None) => session_repo::list_recent(&reader, limit)?,
+                    None => session_repo::list_where(&reader, None, principal_id, open, limit)?,
                 };
                 let mut summaries = Vec::with_capacity(sessions.len());
                 for session in &sessions {
@@ -995,7 +1003,11 @@ impl Daemon {
                         snapshot,
                         replay_available,
                     })),
-                    Some(PostResponse::Attach { session_id, from }),
+                    Some(PostResponse::Attach {
+                        session_id,
+                        from,
+                        resumed: cursor.is_some(),
+                    }),
                 ))
             }
 
@@ -1818,8 +1830,9 @@ impl Daemon {
         loop {
             tokio::select! {
                 action = attach.recv() => match action {
-                    Some(PostResponse::Attach { session_id, from }) => {
-                        let through = from.to_global_seq().unwrap_or(GlobalSeq::new(0));
+                    Some(PostResponse::Attach { session_id, from, resumed }) => {
+                        let through =
+                            attach_position(attached.get(&session_id).copied(), from, resumed);
                         attached.insert(session_id, through);
                         if !self.catch_up(&connection, &mut attached, session_id).await {
                             connection.disconnect.notify_one();
@@ -1952,10 +1965,34 @@ enum PostResponse {
     Attach {
         session_id: SessionId,
         from: EventCursor,
+        /// Whether the client named a position to replay from.
+        resumed: bool,
     },
     Detach {
         session_id: SessionId,
     },
+}
+
+/// `path` with its directory's links resolved, as a session's folder is, so
+/// the two compare; the socket itself may not exist yet.
+fn resolved(path: &std::path::Path) -> std::path::PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map_or_else(|_| path.to_path_buf(), |parent| parent.join(name)),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Where a connection's delivery of a session stands once it attaches from
+/// `from`: a connection already attached that names no position keeps its
+/// own, so an attach made only to read the snapshot neither skips what was
+/// committed and not yet sent nor sends again what was. One that names a
+/// position, or attaches anew, starts there.
+fn attach_position(held: Option<GlobalSeq>, from: EventCursor, resumed: bool) -> GlobalSeq {
+    match held {
+        Some(position) if !resumed => position,
+        _ => from.to_global_seq().unwrap_or(GlobalSeq::new(0)),
+    }
 }
 
 /// One client's outbound side.
@@ -2812,4 +2849,27 @@ fn explain(explanation: &oath_runtime::host_commands::PolicyExplanation) -> Poli
 /// `agent.cancel`.
 const fn arrival(_method: Method) -> &'static str {
     "a later milestone"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An attach to read a snapshot, from a connection that already follows the
+    // session, leaves its delivery where it was, so nothing committed and
+    // unsent is skipped and nothing sent is sent again; a replay asked for, or
+    // a first attach, starts where it says.
+    #[test]
+    fn an_attach_without_a_position_keeps_the_one_a_connection_holds() {
+        let at = |seq: u64| EventCursor::from_global_seq(GlobalSeq::new(seq));
+        assert_eq!(
+            attach_position(Some(GlobalSeq::new(7)), at(12), false),
+            GlobalSeq::new(7)
+        );
+        assert_eq!(
+            attach_position(Some(GlobalSeq::new(7)), at(3), true),
+            GlobalSeq::new(3)
+        );
+        assert_eq!(attach_position(None, at(12), false), GlobalSeq::new(12));
+    }
 }

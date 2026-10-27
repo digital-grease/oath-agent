@@ -264,27 +264,33 @@ pub fn list_recent(connection: &Connection, limit: u32) -> StoreResult<Vec<Sessi
     Ok(out)
 }
 
-/// The sessions whose root agent works in the root `workspace_id`, a
-/// principal's alone when `principal_id` names one, newest first.
+/// The newest `limit` sessions, newest first: those whose root agent works
+/// in the root `workspace_id` when it names one, a principal's alone when
+/// `principal_id` names one, and only those that can still take a turn,
+/// `CREATED`, `ACTIVE` or `PAUSED`, when `open_only`, chosen before the
+/// limit applies.
 ///
 /// # Errors
 ///
 /// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
-pub fn list_in_workspace(
+pub fn list_where(
     connection: &Connection,
-    workspace_id: WorkspaceId,
+    workspace_id: Option<WorkspaceId>,
     principal_id: Option<PrincipalId>,
+    open_only: bool,
     limit: u32,
 ) -> StoreResult<Vec<Session>> {
     let mut statement = connection.prepare(&format!(
         "SELECT {COLUMNS} FROM sessions
-         WHERE root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1)
+         WHERE (?1 IS NULL OR root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1))
            AND (?2 IS NULL OR principal_id = ?2)
-         ORDER BY created_at DESC, id DESC LIMIT ?3"
+           AND (?3 = 0 OR status IN ('CREATED', 'ACTIVE', 'PAUSED'))
+         ORDER BY created_at DESC, id DESC LIMIT ?4"
     ))?;
     let mut rows = statement.query(params![
-        workspace_id.to_string(),
+        workspace_id.map(|id| id.to_string()),
         principal_id.map(|id| id.to_string()),
+        open_only,
         limit
     ])?;
     let mut out = Vec::new();

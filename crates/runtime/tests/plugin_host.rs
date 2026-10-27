@@ -1675,3 +1675,16 @@ async fn a_python_plugin_on_the_sdk_exports_through_the_host() {
         "a print goes to standard error"
     );
 }
+
+// A host that has stopped starts no run, so an enabling reconciled as it stops
+// leaves no run, grant or process behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_stopped_starts_no_run() {
+    let lab = Lab::new();
+    let id = lab.plugin("late", "well", &[], ExportVisibility::Metadata);
+    let host = lab.host(quick());
+    host.stop_all().await;
+    assert!(!host.reconcile(id).await.unwrap());
+    assert!(host.running().await.is_empty());
+    assert!(lab.runs(id).is_empty());
+}

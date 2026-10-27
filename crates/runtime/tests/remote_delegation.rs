@@ -65,6 +65,9 @@ impl Received {
 /// nothing, the connection closed unanswered.
 enum Answer {
     Reply(&'static str, &'static str, String),
+    /// An event stream that sends `0` every twentieth of a second and never
+    /// ends, until the host lets go of it.
+    Endless(String),
     Hang,
 }
 
@@ -94,14 +97,27 @@ impl Agent {
                     };
                     seen.lock().unwrap().push(request.clone());
                     let reply = (script.lock().unwrap())(&request);
-                    if let Answer::Reply(status, content_type, body) = reply {
-                        let head = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n\
-                             content-length: {}\r\nconnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes()).await;
-                        let _ = stream.write_all(body.as_bytes()).await;
+                    match reply {
+                        Answer::Reply(status, content_type, body) => {
+                            let head = format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(body.as_bytes()).await;
+                        }
+                        Answer::Endless(event) => {
+                            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                        connection: close\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            while stream.write_all(event.as_bytes()).await.is_ok() {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                        }
+                        Answer::Hang => {}
                     }
                 });
             }
@@ -266,6 +282,17 @@ impl Lab {
     }
 
     fn runtime(&self, turns: &[Value], max_external_calls: Option<u64>) -> InProcessSessionRuntime {
+        self.runtime_curating(turns, max_external_calls, None)
+    }
+
+    /// A runtime whose memory a model curator also curates, answering
+    /// `curator` in turn, when it is given.
+    fn runtime_curating(
+        &self,
+        turns: &[Value],
+        max_external_calls: Option<u64>,
+        curator: Option<&[&str]>,
+    ) -> InProcessSessionRuntime {
         let mut config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
@@ -281,6 +308,12 @@ impl Lab {
             project: false,
         });
         config.limits.resources.max_external_calls = max_external_calls;
+        if let Some(decisions) = curator {
+            config = config.with_curator(ModelSource::Scripted {
+                script: json!({ "turns": decisions.iter().map(|d| text(d)).collect::<Vec<_>>() })
+                    .to_string(),
+            });
+        }
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -988,4 +1021,309 @@ async fn a_send_past_the_external_call_budget_is_refused_and_stops_the_turn() {
     // The first remote task, its turn ended, was asked to cancel.
     let remote = lab.remote_tasks(session_id).remove(0);
     assert!(remote.ended_at.is_some(), "{remote:?}");
+}
+
+/// One event of a stream answering `request`.
+fn sse(request: &Received, result: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})
+    )
+}
+
+/// The remote agent's identity in `lab`'s store.
+fn reviewer_id(lab: &Lab) -> oath_core::ids::ExtensionId {
+    extension::remote_agents(&lab.db.reader().unwrap())
+        .unwrap()
+        .first()
+        .unwrap()
+        .extension_id
+}
+
+// A remote task is followed only while its remote agent takes part. Once its
+// card is read again and has changed, the agent no longer takes part and its
+// new endpoint was never enabled, so the follower sends it nothing, its
+// credential least of all, and ends the task `LOST`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_sends_nothing_once_its_remote_agents_card_changed() {
+    let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flip = Arc::clone(&changed);
+    let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+        "card" if flip.load(std::sync::atomic::Ordering::SeqCst) => {
+            let port = port_of(request);
+            let Answer::Reply(status, kind, body) = card(port, false) else {
+                unreachable!()
+            };
+            Answer::Reply(status, kind, body.replace("/a2a", "/elsewhere"))
+        }
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "GetTask" => {
+            flip.store(true, std::sync::atomic::Ordering::SeqCst);
+            rpc(request, task_in("TASK_STATE_WORKING"))
+        }
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let rt = lab.runtime(&[delegate(&[]), join(), text("it was lost")], None);
+    lab.enable_reviewer(&rt).await;
+    let session_id = rt.create_session("review").await.unwrap();
+    let waited = rt
+        .prompt(session_id, "review it", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    lab.answer(session_id, ApprovalResolution::AllowedSession);
+    let host = rt.extensions().unwrap();
+    // A person reads the card again once the task is followed, and it has
+    // changed.
+    let reread = async {
+        while !changed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let fetched = host.fetch_card(reviewer_id(&lab)).await.unwrap();
+        assert!(fetched.recorded.changed && fetched.recorded.disabled);
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(rt.resume(session_id, Cancellation::new()), reread)
+    })
+    .await
+    .expect("the follower stopped");
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Lost), "{remote:?}");
+    let elsewhere: Vec<String> = agent
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.starts_with("/elsewhere"))
+        .map(|r| r.method().to_owned())
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "sent to an endpoint no person enabled: {elsewhere:?}"
+    );
+}
+
+// A remote task's wall time holds while its stream keeps talking: a stream that
+// sends an update every twentieth of a second is let go once the time is out,
+// and the task is cancelled `OUT_OF_TIME`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_never_stops_talking_does_not_hold_off_its_wall_time() {
+    let clock: Arc<Mutex<Option<Arc<FixedClock>>>> = Arc::default();
+    let advance = Arc::clone(&clock);
+    let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+        "card" => card(port_of(request), true),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "SubscribeToTask" => {
+            if let Some(clock) = advance.lock().unwrap().as_ref() {
+                clock.advance(std::time::Duration::from_secs(7_200));
+            }
+            Answer::Endless(sse(
+                request,
+                json!({"statusUpdate": {"taskId": "task-1", "contextId": "ctx-1",
+                                        "status": {"state": "TASK_STATE_WORKING"}}}),
+            ))
+        }
+        "CancelTask" => rpc(request, task_in("TASK_STATE_CANCELED")),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    *clock.lock().unwrap() = Some(lab.clock.clone());
+    let (_rt, session_id, outcome) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run(
+            &lab,
+            &[delegate(&[]), join(), text("it ran out of time")],
+            None,
+        ),
+    )
+    .await
+    .expect("the stream did not hold the follower past its wall time");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    assert_eq!(
+        remote.ending,
+        Some(RemoteTaskEnding::OutOfTime),
+        "{remote:?}"
+    );
+    assert_eq!(agent.calls("CancelTask").len(), 1);
+}
+
+// A stream that ends before its task does gives way to asking, at asking's
+// pace, rather than being subscribed to again at once and without end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_ends_before_its_task_gives_way_to_asking() {
+    let agent = Agent::start(Box::new(|request: &Received| match request.method() {
+        "card" => card(port_of(request), true),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "SubscribeToTask" => Answer::Reply(
+            "200 OK",
+            "text/event-stream",
+            sse(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        ),
+        "GetTask" => rpc(request, completed()),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let (_rt, session_id, outcome) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run(&lab, &[delegate(&[]), join(), text("reviewed")], None),
+    )
+    .await
+    .expect("the follower ended");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    assert_eq!(agent.calls("SubscribeToTask").len(), 1);
+    assert!(!agent.calls("GetTask").is_empty());
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Finished));
+}
+
+// A remote agent that sends more files than a result keeps has the rest named,
+// not kept, so its ending fits the ledger and is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_keeps_a_bounded_number_of_files_and_names_the_rest() {
+    let sent = oath_runtime::remote_tasks::MAX_KEPT_FILES + 40;
+    let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "GetTask" => {
+            let parts: Vec<Value> = (0..sent)
+                .map(|n| {
+                    json!({"raw": "aGk=", "filename": format!("f{n}.txt"),
+                                "mediaType": "text/plain"})
+                })
+                .collect();
+            rpc(
+                request,
+                json!({"id": "task-1", "contextId": "ctx-1",
+                       "status": {"state": "TASK_STATE_COMPLETED"},
+                       "artifacts": [{"artifactId": "a-1", "name": "files", "parts": parts}]}),
+            )
+        }
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let (_rt, session_id, outcome) =
+        run(&lab, &[delegate(&[]), join(), text("reviewed")], None).await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Finished));
+    let result = lab.result_of(remote.id).unwrap();
+    // The files kept, and the artifact's own text.
+    assert_eq!(
+        result.artifacts.len(),
+        oath_runtime::remote_tasks::MAX_KEPT_FILES + 1
+    );
+    assert!(
+        result
+            .unresolved
+            .iter()
+            .any(|u| u.contains("40 more file(s)")),
+        "{:?}",
+        result.unresolved
+    );
+}
+
+// A turn that waited counts the sends it made before the wait, so the budget
+// holds across it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_waited_still_counts_the_sends_it_made_before() {
+    let agent = Agent::start(Box::new(|request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "GetTask" => rpc(request, completed()),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let (_rt, session_id, outcome) = run(
+        &lab,
+        &[delegate(&[]), join(), delegate(&[]), text("never")],
+        Some(1),
+    )
+    .await;
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(
+        agent.calls("SendMessage").len(),
+        1,
+        "the second was not sent"
+    );
+    let refused = lab.observed(session_id, "agents.delegate_remote");
+    assert!(
+        !refused[1].0 && refused[1].1.contains("external calls"),
+        "{refused:?}"
+    );
+}
+
+// What a remote agent sent stays its assertion when it is read back: a memory
+// citing an `artifact.read` of an artifact its result names rests on the
+// proposer's inference, never on a tool's observation of the remote agent's
+// words.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_remote_result_back_never_makes_it_a_tools_observation() {
+    let agent = Agent::start(Box::new(|request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+        "GetTask" => rpc(request, completed()),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let (_rt, session_id, outcome) =
+        run(&lab, &[delegate(&[]), join(), text("reviewed")], None).await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    let result = lab.result_of(remote.id).unwrap();
+
+    // The root reads the remote agent's artifact back, as the join invites.
+    let read = call(
+        "artifact.read",
+        json!({ "artifact_id": result.artifacts[0].to_string() }),
+    );
+    let rt = lab.runtime(&[read, text("read it")], None);
+    rt.prompt(session_id, "read the review", Cancellation::new())
+        .await
+        .unwrap();
+    let reading = lab.operations(session_id, "artifact.read").pop().unwrap();
+    assert_eq!(reading.status, OperationStatus::Completed);
+
+    // And proposes what it says, citing that read; a curator promotes it.
+    let propose = call(
+        "memory.propose",
+        json!({ "content": "the parser drops trailing commas", "type": "OBSERVATION",
+                "cites": [reading.id.to_string()] }),
+    );
+    let rt = lab.runtime_curating(
+        &[propose, text("noted")],
+        None,
+        Some(&[r#"{"action":"PROMOTE","stated_by_person":false,"reason":"plausible"}"#]),
+    );
+    rt.prompt(session_id, "remember it", Cancellation::new())
+        .await
+        .unwrap();
+    let reader = lab.db.reader().unwrap();
+    let memory = oath_store::repository::memory::ids_newest_first(&reader)
+        .unwrap()
+        .into_iter()
+        .find(|id| {
+            oath_store::repository::memory::get(&reader, *id)
+                .unwrap()
+                .is_some_and(|m| m.content.contains("trailing commas"))
+        })
+        .expect("the curator promoted it");
+    let evidence = oath_store::repository::memory::evidence(&reader, memory).unwrap();
+    assert!(!evidence.is_empty());
+    assert!(
+        evidence.iter().all(|edge| {
+            edge.authority != EvidenceAuthority::ToolDirectObservation
+                && edge.authority != EvidenceAuthority::ExternalAgentAssertion
+        }),
+        "{evidence:?}"
+    );
 }
