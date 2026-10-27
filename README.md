@@ -41,7 +41,10 @@ any point starts again from what it recorded: it settles everything its
 predecessor left by what the store, the files and the journals show, never
 sending an effect twice, says plainly when an outcome cannot be known, and
 continues the interrupted task without asking a person again what they had
-already answered.
+already answered. A person runs plugins that export its trace without being
+able to stop or reach past the host, works with it from an editor that speaks
+ACP, and lets it hand a task to a remote agent over A2A, whose answer it keeps
+as that agent's claim and never as fact.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -175,6 +178,25 @@ What works today:
   would do, and with `--repair` runs that recovery and rebuilds memory's
   index. The fault injection matrix kills the real binary at named points,
   compiled in only for tests, and checks every row's declared outcome;
+- runtime plugins and interop: a person installs a telemetry exporter and
+  enables it at its digest and at `METADATA` or `SAFE` visibility, and the
+  daemon runs it in a sandboxed process of its own, with no network and no
+  workspace, over JSON-RPC; a crash, a hang or a malformed answer is the
+  plugin's, recorded, and it is launched again. Its trace is given to it at
+  least once from a watermark over the ledger, and the host sends what it
+  renders to the destination `plugins.toml` names, holding the credential
+  itself. Answers stream to clients as the model writes them. `oath acp`
+  lets an editor run sessions on the folder it is open on: prompts with the
+  files it attaches, the answer as it streams, each tool call, a patch as a
+  diff, each question answered once or for the task as the person, and the
+  editor's MCP servers offered to its session; closing the editor leaves the
+  session running. A person configures a remote agent, reads its card with
+  `oath extension fetch` and enables it at the card's digest, and the root
+  agent then delegates to it with `agents.delegate_remote`, asked about
+  first: only the words and files it named are sent, its task followed by
+  stream or by asking, its questions answered, cancelled when its time runs
+  out, a send cut short recorded `UNKNOWN` and never repeated, and its result
+  an `EXTERNAL_AGENT_ASSERTION` that no memory holds;
 - working memory: each agent keeps tentative, private notes with
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
@@ -202,18 +224,20 @@ What works today:
   the session running, and reopening it replays what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
-  `context`, `agent`, `changeset`, `model`, `operation`, `doctor`, `python`
-  and `extension` subcommands,
+  `context`, `agent`, `changeset`, `model`, `operation`, `doctor`, `python`,
+  `extension` and `acp` subcommands,
   running each session either in process or through the daemon.
 
 What deliberately does not exist yet: project instructions, and skills and MCP
 tools for child agents; MCP resources, prompts and OAuth; credential pools and
-quotas, providers beyond the three, streaming on the wire, a local inference
-server the harness manages, and learned routing; workers in processes of
-their own with heartbeats, processes that outlive their host, a tool a person
-declares safe to query or retry, resuming from a runtime checkpoint, pausing
-and archiving a session, and a file system shim for store faults; and runtime
-plugins, ACP and A2A, which are..
+quotas, providers beyond the three, a local inference server the harness
+manages, and learned routing; workers in processes of their own with
+heartbeats, processes that outlive their host, a tool a person declares safe
+to query or retry, resuming from a runtime checkpoint, pausing and archiving
+a session, and a file system shim for store faults; plugin interfaces other
+than the telemetry exporter, push notifications from a remote agent, and the
+editor's own file and terminal methods; and the evaluation and optimization
+loop, which is..
 
 ## Building
 
@@ -248,6 +272,10 @@ $ cargo test -p oath-cli --features fault-injection --test fault_matrix
 
 ## Milestone records
 
+- Runtime plugins and interop: the plugin host and telemetry delivery,
+  streaming, editors' folders, context, approvals and servers, `oath acp`, the
+  A2A client and remote delegation, the acceptance tests and fault rows, and
+  what its sweep found.
 - Recovery hardening: the dispatch mark, recovery at start, `UNKNOWN` in front
   of a person, the grant sweep and answers held for their calls, continuing an
   interrupted task, a lost child's restart, `oath doctor`, the fault injection
@@ -288,7 +316,7 @@ canonical; `AGENTS.md` at the repository root explains how to work here.
 ```text
 crates/    core, store, cognition, inference, execution, extensions,
            runtime, protocol, telemetry
-apps/      cli (the installed `oath` binary), daemon, tui
+apps/      cli (the installed `oath` binary), daemon, tui, acp (`oath acp`)
 python/    the oath runtime SDK and the kernel, embedded in the binary
 sdk/       generated client SDKs                 (+)
 schemas/   generated protocol JSON Schemas
