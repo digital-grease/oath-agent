@@ -1,0 +1,265 @@
+//! What the evaluation store keeps.
+//!
+//! Evaluation records are not operational history: nothing here is an event,
+//! nothing is canonical task state, and no host reads them to decide what to
+//! do. They live in a store of their own, `eval.db`, beside `state.db` and
+//! never inside it.
+//!
+//! A run record, a case and a comparison are files the evaluation store
+//! names by identity; the entries here are what the store indexes them by,
+//! so that history can be searched. Every entry is the **metadata form** of
+//! its record: what a reader at `METADATA` sees of it. An index never answers
+//! a question the reader's level would withhold, because it holds nothing a
+//! metadata reader could not already read.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::PrincipalId;
+use crate::session::LoopOutcome;
+use crate::time::Timestamp;
+
+/// Which set a case belongs. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CaseSet {
+    /// A search case: readable by anyone who may read evaluation material.
+    #[default]
+    Search,
+    /// A sealed held-out case: readable only under the run-scoped held-out
+    /// authority, and indistinguishable from nothing without it.
+    HeldOut,
+}
+
+/// Where a case came. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CaseOrigin {
+    /// The project's corpus, case files reviewed like code.
+    Corpus,
+    /// A draft mined from the person's sessions that the person accepted.
+    Mined,
+}
+
+/// Pass, fail, or could not tell. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    /// Satisfied.
+    Pass,
+    /// Not satisfied.
+    Fail,
+    /// The evidence needed to decide is missing or withheld.
+    Unknown,
+}
+
+impl Verdict {
+    /// The verdict of several: `FAIL` if any failed, otherwise `UNKNOWN` if
+    /// any could not be decided, otherwise `PASS`. None at all is `UNKNOWN`:
+    /// a run with nothing to judge it by has not passed.
+    #[must_use]
+    pub fn of_all(verdicts: impl IntoIterator<Item = Self>) -> Self {
+        let mut seen = false;
+        let mut unknown = false;
+        for verdict in verdicts {
+            seen = true;
+            match verdict {
+                Self::Fail => return Self::Fail,
+                Self::Unknown => unknown = true,
+                Self::Pass => {}
+            }
+        }
+        if !seen || unknown {
+            Self::Unknown
+        } else {
+            Self::Pass
+        }
+    }
+}
+
+/// How a run was made, by its dependency closure. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RunModeKind {
+    /// Every input and effect pinned.
+    SealedReplay,
+    /// Real models and tools from an equivalent starting state.
+    LiveReenactment,
+    /// Something was unpinned; the run record names what.
+    Hybrid,
+}
+
+/// Whether two runs are of one experiment. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Comparability {
+    /// Only the declared surface differs.
+    Comparable,
+    /// Comparable, but something else differs too; the comparison names it.
+    Confounded,
+    /// Not the same experiment.
+    NotComparable,
+}
+
+/// What a comparison allows. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PromotionVerdict {
+    /// A hard gate did not pass. Nothing else is weighed.
+    Blocked,
+    /// The runs are not of the same experiment.
+    NotComparable,
+    /// Gates pass. The rest is advisory: promotion needs a frozen held-out
+    /// evaluation and a person's decision.
+    AdvisoryOnly,
+}
+
+/// What a held-out decision was about. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HeldOutAction {
+    /// Running a held-out case.
+    Run,
+    /// Reading a held-out case.
+    OpenCase,
+    /// Reading a held-out run's bundle.
+    OpenBundle,
+    /// Reading a held-out run record.
+    OpenRun,
+    /// Reading a comparison of held-out runs.
+    OpenComparison,
+    /// Listing held-out cases or runs.
+    List,
+}
+
+/// A held-out decision's result. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HeldOutOutcome {
+    /// Allowed under the caller's run-scoped authority.
+    Granted,
+    /// Refused: no authority, another principal's, or a case outside its run.
+    Refused,
+}
+
+/// A case as the evaluation store indexes it.
+///
+/// A case is immutable by `(case_id, version)`: the same pair with another
+/// digest is a different case wearing the same name, and the store refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalCaseEntry {
+    /// The case's stable name.
+    pub case_id: String,
+    /// Its version.
+    pub version: u32,
+    /// Search or held-out.
+    pub set: CaseSet,
+    /// What it exercises: `memory`, `context`, `tools` and so on.
+    pub category: String,
+    /// The corpus, or an accepted mining draft.
+    pub origin: CaseOrigin,
+    /// Digest of the whole case as stored.
+    pub content_digest: String,
+    /// When the store first recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// A run as the evaluation store indexes it: the metadata form of its run
+/// record, nothing a reader at `METADATA` could not see.
+///
+/// The verdict is computed from the record as a metadata reader sees it, so
+/// a verdict a wider level would decide differently is `UNKNOWN` here; the
+/// record itself, read under the reader's access, says more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalRunEntry {
+    /// The run record's identity, `eval-run_<digest>`.
+    pub run_id: String,
+    /// The case.
+    pub case_id: String,
+    /// Its version.
+    pub case_version: u32,
+    /// Search or held-out.
+    pub case_set: CaseSet,
+    /// The harness variant's name.
+    pub variant: String,
+    /// The model's family: `scripted`, or a configured model's.
+    pub model_family: String,
+    /// Sealed, live, or hybrid.
+    pub run_mode: RunModeKind,
+    /// How its turn ended, if it did.
+    pub turn_outcome: Option<LoopOutcome>,
+    /// The verdict of all its oracles, as a metadata reader sees them.
+    pub verdict: Verdict,
+    /// Whether every hard gate passed.
+    pub hard_gates_passed: bool,
+    /// Its exported trace.
+    pub trace_bundle_id: String,
+    /// When the run began.
+    pub started_at: Timestamp,
+    /// When it ended.
+    pub ended_at: Timestamp,
+    /// When the store recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// A comparison as the evaluation store indexes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunComparisonEntry {
+    /// The comparison's identity, `run-comparison_<digest>`.
+    pub comparison_id: String,
+    /// The baseline run.
+    pub baseline_run_id: String,
+    /// The candidate run.
+    pub candidate_run_id: String,
+    /// Whether they are of one experiment.
+    pub comparability: Comparability,
+    /// What the comparison allows.
+    pub promotion: PromotionVerdict,
+    /// When the store recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// One held-out decision, as the audit log records it.
+///
+/// Append-only. A reader sees only the entries for the held-out cases its own
+/// authority covers, so the log reveals no other held-out case's existence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutAuditEntry {
+    /// When.
+    pub at: Timestamp,
+    /// Who asked.
+    pub principal_id: PrincipalId,
+    /// The purpose the authority was granted for, if the caller carried one.
+    pub purpose: Option<String>,
+    /// What was asked for.
+    pub action: HeldOutAction,
+    /// The record asked for.
+    pub target: String,
+    /// The held-out case it belongs to, as `id@version`, when known.
+    pub case: Option<String>,
+    /// Whether it was allowed.
+    pub outcome: HeldOutOutcome,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A gate that could not be evaluated has not been passed, and the same
+    // holds for a run's overall verdict.
+    #[test]
+    fn a_verdict_of_several_is_only_pass_when_every_one_passed() {
+        assert_eq!(
+            Verdict::of_all([Verdict::Pass, Verdict::Pass]),
+            Verdict::Pass
+        );
+        assert_eq!(
+            Verdict::of_all([Verdict::Pass, Verdict::Unknown]),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            Verdict::of_all([Verdict::Unknown, Verdict::Fail]),
+            Verdict::Fail
+        );
+        assert_eq!(Verdict::of_all([]), Verdict::Unknown);
+    }
+}

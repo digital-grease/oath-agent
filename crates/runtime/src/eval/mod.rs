@@ -27,10 +27,8 @@ pub mod export;
 pub mod runner;
 pub mod source;
 
-pub use export::{
-    ContentError, ExportDirectory, ExportPurpose, HeldOutAuditEntry, HeldOutOutcome,
-    OpenedComparison, Placement,
-};
+pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison, Placement};
+pub use oath_core::eval::{HeldOutAction, HeldOutAuditEntry, HeldOutOutcome};
 pub use runner::{Identifiers, Lab, ProcessIsolation};
 pub use source::ReadOnlyStore;
 

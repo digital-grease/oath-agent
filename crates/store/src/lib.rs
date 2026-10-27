@@ -7,6 +7,10 @@
 //! makes of them ([`doctor`]). It depends on `oath-core` and nothing else in the
 //! workspace.
 //!
+//! It also owns the evaluation store, `eval.db` ([`eval`]): another database
+//! beside `state.db`, with migrations of its own, holding no operational
+//! history.
+//!
 //! # The shape of the thing
 //!
 //! This is **not** pure event sourcing and **not** plain mutable tables. It is
@@ -43,6 +47,7 @@ pub mod artifact;
 pub mod db;
 pub mod doctor;
 pub mod error;
+pub mod eval;
 pub mod event;
 pub mod migration;
 pub mod paths;

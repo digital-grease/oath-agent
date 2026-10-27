@@ -216,10 +216,54 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// The schema version this build expects after migrating.
+/// Every migration of the evaluation store, `eval.db`, in ascending version
+/// order.
+///
+/// Numbered on their own: the evaluation store is another database, not
+/// another part of this one, and neither's version says anything about the
+/// other's.
+pub const EVAL_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "evaluation_store",
+    sql: include_str!("migrations/eval/0001_evaluation_store.sql"),
+    rebuilds_tables: false,
+}];
+
+/// Which database a file is: the operational store or the evaluation store.
+///
+/// Each has its own migrations and its own version. Opening one as the other
+/// fails, since each refuses a version it does not know and a table it
+/// expects is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Schema {
+    /// `state.db`: the ledger and current state.
+    #[default]
+    Operational,
+    /// `eval.db`: evaluation records, never operational history.
+    Evaluation,
+}
+
+impl Schema {
+    /// This schema's migrations.
+    #[must_use]
+    pub const fn migrations(self) -> &'static [Migration] {
+        match self {
+            Self::Operational => MIGRATIONS,
+            Self::Evaluation => EVAL_MIGRATIONS,
+        }
+    }
+
+    /// The version this build migrates this schema to.
+    #[must_use]
+    pub fn target_version(self) -> i64 {
+        self.migrations().last().map_or(0, |m| m.version)
+    }
+}
+
+/// The operational schema version this build expects after migrating.
 #[must_use]
 pub fn target_version() -> i64 {
-    MIGRATIONS.last().map_or(0, |m| m.version)
+    Schema::Operational.target_version()
 }
 
 /// Apply every pending migration.
@@ -234,6 +278,17 @@ pub fn target_version() -> i64 {
 /// is ahead of this build, or when a previously applied migration's checksum no
 /// longer matches the one compiled in.
 pub fn apply_all(connection: &Connection) -> StoreResult<()> {
+    apply_schema(connection, Schema::Operational)
+}
+
+/// Apply every pending migration of `schema`, as [`apply_all`] does the
+/// operational one's.
+///
+/// # Errors
+///
+/// As [`apply_all`].
+pub fn apply_schema(connection: &Connection, schema: Schema) -> StoreResult<()> {
+    let migrations = schema.migrations();
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version    INTEGER PRIMARY KEY,
@@ -246,7 +301,7 @@ pub fn apply_all(connection: &Connection) -> StoreResult<()> {
     let applied = applied_migrations(connection)?;
 
     if let Some((version, _, _)) = applied.last()
-        && *version > target_version()
+        && *version > schema.target_version()
     {
         return Err(StoreError::Migration {
             version: *version,
@@ -254,17 +309,27 @@ pub fn apply_all(connection: &Connection) -> StoreResult<()> {
             message: format!(
                 "the database is at schema version {version} but this build only knows up to {}; \
                  downgrading is not supported",
-                target_version()
+                schema.target_version()
             ),
         });
     }
 
-    for migration in MIGRATIONS {
+    for migration in migrations {
         let checksum = checksum(migration.sql);
         if let Some((_, name, recorded)) = applied
             .iter()
             .find(|(version, _, _)| *version == migration.version)
         {
+            if name != migration.name {
+                return Err(StoreError::Migration {
+                    version: migration.version,
+                    name: name.clone(),
+                    message: format!(
+                        "the database holds another schema's migrations, not the {schema:?} \
+                         store's"
+                    ),
+                });
+            }
             if recorded != &checksum {
                 return Err(StoreError::Migration {
                     version: migration.version,

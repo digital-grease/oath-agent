@@ -1,18 +1,22 @@
 //! Where bundles, run records and comparisons are kept, and how they are read.
 //!
-//! # Provisional storage
+//! # The evaluation store
 //!
-//! Leaves the storage and index backend for bundles open, derived experiment metadata
-//! goes to "the separate evaluation store", which does not exist yet. This slice keeps
-//! them as files in a directory the caller names, **outside** `state.db` and the
-//! artifact store: a bundle is not canonical history, so it must not sit where
-//! canonical history does, and it must not become an artifact, because an artifact is
-//! created by an event and an exporter may not append one. The choice as provisional.
+//! A bundle is not canonical history, so it must not sit where canonical
+//! history does, and it must not become an artifact, because an artifact is
+//! created by an event and an exporter may not append one. Records are files in a
+//! directory the caller names, **outside** `state.db` and the artifact store, and the
+//! directory's `eval.db` is the evaluation store calls for: it indexes every case, run
+//! and comparison by its metadata form, so history can be searched, and it holds the
+//! held-out audit.
 //!
 //! ```text
+//! <root>/eval.db
+//! <root>/cases/<case id>@<version>.json
 //! <root>/bundles/<trace-bundle id>.json
 //! <root>/runs/<eval-run id>.json
 //! <root>/comparisons/<run-comparison id>.json
+//! <root>/heldout/...                  the same, per held-out case
 //! ```
 //!
 //! Every identity is the digest of the record's metadata-only form, which any
@@ -31,15 +35,21 @@
 //! comparison from bundles opened that way. That is "at query and content-read time,
 //! not just when the bundle is created".
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use oath_core::eval::{
+    CaseOrigin, EvalCaseEntry, EvalRunEntry, HeldOutAction, HeldOutAuditEntry, HeldOutOutcome,
+    RunComparisonEntry, Verdict,
+};
 use oath_core::event::{ContentRef, DomainEvent};
 use oath_core::sensitivity::RetentionClass;
 use oath_core::time::Clock;
 use oath_store::artifact::content_digest;
+use oath_store::eval::{CoveredCase, EvalStore};
 use oath_telemetry::compare::{ComparisonId, RunComparison, RunSide, compare};
 use oath_telemetry::eval::{CaseDescriptor, CaseSet, EvalCase, EvalRunId, EvalRunRecord};
 use oath_telemetry::trace::bundle::Completeness;
@@ -47,7 +57,6 @@ use oath_telemetry::trace::{
     ArtifactState, ContentHandle, ContentLocator, Evidence, Gap, TraceAccess, TraceBundle,
     TraceBundleId,
 };
-use std::collections::BTreeSet;
 
 use super::EvalError;
 use super::source::ReadOnlyStore;
@@ -126,6 +135,7 @@ pub struct ExportDirectory {
     root: PathBuf,
     descriptor: Descriptor,
     clock: std::sync::Arc<dyn Clock>,
+    index: std::sync::Arc<EvalStore>,
 }
 
 /// Where a record is kept: the search partition, or held-out material under
@@ -162,40 +172,6 @@ impl Placement {
     }
 }
 
-/// One held-out decision, as the audit log records it.
-///
-/// The log is append-only and lives with the held-out material. A reader
-/// sees only the entries for the cases its own authority covers, so the log
-/// reveals no other held-out case's existence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub struct HeldOutAuditEntry {
-    /// When.
-    pub at: oath_core::time::Timestamp,
-    /// Who asked.
-    pub principal_id: oath_core::ids::PrincipalId,
-    /// The purpose the authority was granted for, if the caller carried one.
-    pub purpose: Option<String>,
-    /// What was asked for: `run`, `open_case`, `open_bundle`, `open_run`,
-    /// `open_comparison`, `list_cases`.
-    pub action: String,
-    /// The record asked for.
-    pub target: String,
-    /// The held-out case it belongs to, as `id@version`, when known.
-    pub case: Option<String>,
-    /// Whether it was allowed.
-    pub outcome: HeldOutOutcome,
-}
-
-/// A held-out decision's result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum HeldOutOutcome {
-    /// Allowed under the caller's run-scoped authority.
-    Granted,
-    /// Refused: no authority, another principal's, or a case outside its run.
-    Refused,
-}
-
 const HELD_OUT: &str = "heldout";
 
 fn digest_of<T: Serialize>(value: &T) -> Result<String, EvalError> {
@@ -208,6 +184,11 @@ fn io(path: &Path, source: std::io::Error) -> EvalError {
         path: path.display().to_string(),
         source,
     }
+}
+
+/// The held-out cases `access`'s run-scoped authority covers.
+fn covered(access: &TraceAccess) -> BTreeSet<CoveredCase> {
+    access.held_out_cases().into_iter().collect()
 }
 
 /// A case's file key: its id and version.
@@ -262,7 +243,8 @@ impl ExportDirectory {
     ///
     /// # Errors
     ///
-    /// Returns [`EvalError::Io`] if the layout cannot be created, and
+    /// Returns [`EvalError::Io`] if the layout cannot be created,
+    /// [`EvalError::Store`] if its evaluation store cannot be opened, and
     /// [`EvalError::PurposeMismatch`] if the directory was created for another
     /// purpose: a lab's temporary exports must not quietly become a user's
     /// kept ones, or the reverse.
@@ -299,10 +281,12 @@ impl ExportDirectory {
             }
             Err(e) => return Err(io(&path, e)),
         };
+        let index = std::sync::Arc::new(EvalStore::open(&root)?);
         Ok(Self {
             root,
             descriptor,
             clock: std::sync::Arc::new(oath_core::time::SystemClock),
+            index,
         })
     }
 
@@ -313,36 +297,25 @@ impl ExportDirectory {
         self
     }
 
-    /// Append one held-out decision to the audit log.
+    /// Append one held-out decision to the evaluation store's audit.
     fn audit(
         &self,
         access: &TraceAccess,
-        action: &str,
+        action: HeldOutAction,
         target: &str,
         case: Option<String>,
         outcome: HeldOutOutcome,
     ) -> Result<(), EvalError> {
-        use std::io::Write as _;
-        let entry = HeldOutAuditEntry {
+        self.index.audit(&HeldOutAuditEntry {
             at: self.clock.now(),
             principal_id: access.principal_id(),
             purpose: access.held_out_purpose().map(str::to_owned),
-            action: action.to_owned(),
+            action,
             target: target.to_owned(),
             case,
             outcome,
-        };
-        let path = self.root.join(HELD_OUT).join("audit.jsonl");
-        let mut line =
-            serde_json::to_vec(&entry).map_err(|e| EvalError::Encoding(e.to_string()))?;
-        line.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| io(&path, e))?;
-        file.write_all(&line).map_err(|e| io(&path, e))?;
-        file.sync_all().map_err(|e| io(&path, e))
+        })?;
+        Ok(())
     }
 
     /// The audit entries for the held-out cases `access`'s authority covers.
@@ -350,7 +323,7 @@ impl ExportDirectory {
     /// # Errors
     ///
     /// Returns [`EvalError::NotFound`] without held-out authority, and
-    /// [`EvalError::Io`] or [`EvalError::Encoding`] if the log cannot be read.
+    /// [`EvalError::Store`] if the audit cannot be read.
     pub fn held_out_audit(
         &self,
         access: &TraceAccess,
@@ -358,26 +331,13 @@ impl ExportDirectory {
         if !access.may_read_held_out() {
             return Err(EvalError::NotFound);
         }
-        let covered: BTreeSet<String> = access
-            .held_out_cases()
-            .iter()
-            .map(|(id, version)| case_key(id, *version))
-            .collect();
-        let path = self.root.join(HELD_OUT).join("audit.jsonl");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(io(&path, e)),
-        };
-        let mut out = Vec::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let entry: HeldOutAuditEntry =
-                serde_json::from_str(line).map_err(|e| EvalError::Encoding(e.to_string()))?;
-            if entry.case.as_ref().is_some_and(|c| covered.contains(c)) {
-                out.push(entry);
-            }
-        }
-        Ok(out)
+        Ok(self.index.audit_for(&covered(access))?)
+    }
+
+    /// The evaluation store this directory indexes its records in.
+    #[must_use]
+    pub fn index(&self) -> &EvalStore {
+        &self.index
     }
 
     /// The retention class this directory is kept under.
@@ -435,7 +395,7 @@ impl ExportDirectory {
     fn read<T: DeserializeOwned>(
         &self,
         access: &TraceAccess,
-        action: &str,
+        action: HeldOutAction,
         dir: &str,
         id: &str,
     ) -> Result<(T, Placement), EvalError> {
@@ -504,12 +464,47 @@ impl ExportDirectory {
         Err(EvalError::NotFound)
     }
 
-    /// Store a case in the corpus, in its set's partition.
+    /// Store a case of the project's corpus, in its set's partition, and
+    /// index it.
     ///
     /// # Errors
     ///
-    /// Returns [`EvalError::Io`] or [`EvalError::Encoding`].
+    /// Returns [`EvalError::Case`] if another case already has its id and
+    /// version, and [`EvalError::Io`], [`EvalError::Encoding`] or
+    /// [`EvalError::Store`] if it cannot be kept.
     pub fn save_case(&self, case: &EvalCase) -> Result<(), EvalError> {
+        self.save_case_from(case, CaseOrigin::Corpus)
+    }
+
+    /// Store a case from `origin`, in its set's partition, and index it.
+    ///
+    /// The index is written first: a case is immutable by its id and version,
+    /// and the index is what refuses a second case under the same pair, so a
+    /// refused case leaves no file behind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::save_case`].
+    pub fn save_case_from(&self, case: &EvalCase, origin: CaseOrigin) -> Result<(), EvalError> {
+        let entry = EvalCaseEntry {
+            case_id: case.id.clone(),
+            version: case.version,
+            set: case.set,
+            category: case.category.clone(),
+            origin,
+            content_digest: digest_of(case)?,
+            recorded_at: self.clock.now(),
+        };
+        match self.index.record_case(&entry) {
+            Ok(_) => {}
+            Err(oath_store::StoreError::AlreadyExists { .. }) => {
+                return Err(EvalError::Case(format!(
+                    "another case is already recorded as {}",
+                    case_key(&case.id, case.version)
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
         self.write(
             &Placement::of(case),
             "cases",
@@ -543,9 +538,12 @@ impl ExportDirectory {
         // Held-out cases only as far as the caller's run-scoped authority
         // reaches, each lookup audited.
         for (id, version) in access.held_out_cases() {
-            if let Ok((case, _)) =
-                self.read::<EvalCase>(access, "list_cases", "cases", &case_key(&id, version))
-            {
+            if let Ok((case, _)) = self.read::<EvalCase>(
+                access,
+                HeldOutAction::List,
+                "cases",
+                &case_key(&id, version),
+            ) {
                 out.push(case.descriptor());
             }
         }
@@ -568,8 +566,12 @@ impl ExportDirectory {
         if access.visibility() == oath_telemetry::redaction::TraceVisibility::Off {
             return Err(EvalError::NotFound);
         }
-        let (case, _): (EvalCase, _) =
-            self.read(access, "open_case", "cases", &case_key(id, version))?;
+        let (case, _): (EvalCase, _) = self.read(
+            access,
+            HeldOutAction::OpenCase,
+            "cases",
+            &case_key(id, version),
+        )?;
         // The file is named by the key, but the case is what it says it is.
         if case.id != id || case.version != version {
             return Err(EvalError::Integrity {
@@ -610,7 +612,7 @@ impl ExportDirectory {
     ) -> Result<(), EvalError> {
         self.audit(
             access,
-            "run",
+            HeldOutAction::Run,
             run_name,
             Some(case_key(&case.id, case.version)),
             if granted {
@@ -652,7 +654,7 @@ impl ExportDirectory {
         id: &TraceBundleId,
     ) -> Result<TraceBundle, EvalError> {
         let (bundle, _): (TraceBundle, _) =
-            self.read(access, "open_bundle", "bundles", id.as_str())?;
+            self.read(access, HeldOutAction::OpenBundle, "bundles", id.as_str())?;
         let expected = TraceBundleId::from_digest(&digest_of(&bundle.identity_form())?);
         let body = digest_of(&bundle.unsealed())?;
         if &bundle.id != id || expected != *id || bundle.body_digest.present() != Some(&body) {
@@ -814,7 +816,8 @@ impl ExportDirectory {
     ///
     /// # Errors
     ///
-    /// Returns [`EvalError::Io`] or [`EvalError::Encoding`].
+    /// Returns [`EvalError::Io`] or [`EvalError::Encoding`], and
+    /// [`EvalError::Store`] if its case was never saved here.
     pub fn save_run(
         &self,
         run: &EvalRunRecord,
@@ -826,7 +829,31 @@ impl ExportDirectory {
         let placement =
             Placement::from_parts(sealed.case_set, &sealed.case_id, sealed.case_version);
         self.write(&placement, "runs", sealed.id.as_str(), &sealed)?;
+        self.index.record_run(&self.run_entry(&sealed, bundle))?;
         Ok(sealed)
+    }
+
+    /// A run's index entry: the run as a metadata-only reader of its bundle
+    /// sees it, so the index holds no verdict a narrower reader would be
+    /// refused.
+    fn run_entry(&self, run: &EvalRunRecord, bundle: &TraceBundle) -> EvalRunEntry {
+        let seen = run.view(&metadata_view(bundle));
+        EvalRunEntry {
+            run_id: run.id.as_str().to_owned(),
+            case_id: run.case_id.clone(),
+            case_version: run.case_version,
+            case_set: run.case_set,
+            variant: run.variant.name.clone(),
+            model_family: run.model.family.clone(),
+            run_mode: run.run_mode.kind(),
+            turn_outcome: run.turn_outcome,
+            verdict: Verdict::of_all(seen.oracle_results.iter().map(|r| r.verdict)),
+            hard_gates_passed: run.hard_gates.iter().all(|g| g.verdict == Verdict::Pass),
+            trace_bundle_id: run.trace_bundle_id.as_str().to_owned(),
+            started_at: run.started_at,
+            ended_at: run.ended_at,
+            recorded_at: self.clock.now(),
+        }
     }
 
     /// A run record as `access` may see it now.
@@ -863,7 +890,8 @@ impl ExportDirectory {
     /// A stored run record exactly as written, after checking it matches its
     /// name. Not public, for the same reason as [`Self::load_bundle`].
     fn load_run(&self, access: &TraceAccess, id: &EvalRunId) -> Result<EvalRunRecord, EvalError> {
-        let (run, _): (EvalRunRecord, _) = self.read(access, "open_run", "runs", id.as_str())?;
+        let (run, _): (EvalRunRecord, _) =
+            self.read(access, HeldOutAction::OpenRun, "runs", id.as_str())?;
         let bundle = self.load_bundle(access, &run.trace_bundle_id)?;
         let expected =
             EvalRunId::from_digest(&digest_of(&run.identity_form(&metadata_view(&bundle)))?);
@@ -891,6 +919,14 @@ impl ExportDirectory {
     ) -> Result<RunComparison, EvalError> {
         let (comparison, set) = self.recompute(store, access, baseline, candidate)?;
         self.write(&set, "comparisons", comparison.id.as_str(), &comparison)?;
+        self.index.record_comparison(&RunComparisonEntry {
+            comparison_id: comparison.id.as_str().to_owned(),
+            baseline_run_id: baseline.as_str().to_owned(),
+            candidate_run_id: candidate.as_str().to_owned(),
+            comparability: comparison.comparability.verdict.kind(),
+            promotion: comparison.promotion.verdict,
+            recorded_at: self.clock.now(),
+        })?;
         Ok(comparison)
     }
 
@@ -962,8 +998,12 @@ impl ExportDirectory {
         access: &TraceAccess,
         id: &ComparisonId,
     ) -> Result<OpenedComparison, EvalError> {
-        let (stored, _): (RunComparison, _) =
-            self.read(access, "open_comparison", "comparisons", id.as_str())?;
+        let (stored, _): (RunComparison, _) = self.read(
+            access,
+            HeldOutAction::OpenComparison,
+            "comparisons",
+            id.as_str(),
+        )?;
         let body = digest_of(&stored.unsealed())?;
         if &stored.id != id || stored.body_digest.present() != Some(&body) {
             return Err(EvalError::Integrity {

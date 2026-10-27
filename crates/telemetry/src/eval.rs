@@ -40,17 +40,7 @@ pub const EVAL_RUN_FORMAT_VERSION: u32 = 1;
 /// and nothing passes it on by delegation.
 pub const HELD_OUT_READ_CAPABILITY: &str = "artifact.read_heldout";
 
-/// Which set a case belongs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum CaseSet {
-    /// A search case: readable by anyone who may read evaluation material.
-    #[default]
-    Search,
-    /// A sealed held-out case: readable only under
-    /// [`HELD_OUT_READ_CAPABILITY`].
-    HeldOut,
-}
+pub use oath_core::eval::CaseSet;
 
 /// One evaluation case, immutable by `(id, version)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +337,18 @@ pub enum RunMode {
     },
 }
 
+impl RunMode {
+    /// The mode without what was unpinned: what the evaluation store indexes.
+    #[must_use]
+    pub const fn kind(&self) -> oath_core::eval::RunModeKind {
+        match self {
+            Self::SealedReplay => oath_core::eval::RunModeKind::SealedReplay,
+            Self::LiveReenactment => oath_core::eval::RunModeKind::LiveReenactment,
+            Self::Hybrid { .. } => oath_core::eval::RunModeKind::Hybrid,
+        }
+    }
+}
+
 /// What a run meant to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -445,17 +447,7 @@ pub struct ModelIdentity {
     pub script_digest: String,
 }
 
-/// Pass, fail, or could not tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Verdict {
-    /// Satisfied.
-    Pass,
-    /// Not satisfied.
-    Fail,
-    /// The evidence needed to decide is missing or withheld.
-    Unknown,
-}
+pub use oath_core::eval::Verdict;
 
 /// One oracle's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

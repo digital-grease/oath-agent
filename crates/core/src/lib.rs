@@ -34,7 +34,8 @@
 //! kills the host at, compiled in only under the `fault-injection` feature. Added
 //! [`plugin`]: the interfaces a runtime plugin implements, its runs, and what a
 //! telemetry exporter may; and [`remote_agent`]: an agent another host runs, its
-//! card, and the states a task it was given reports.
+//! card, and the states a task it was given reports. Added [`eval`]: what the
+//! evaluation store indexes cases, runs and comparisons by, and its held-out audit.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +47,7 @@ pub mod capability;
 pub mod checkpoint;
 pub mod context;
 pub mod error;
+pub mod eval;
 pub mod event;
 pub mod extension;
 pub mod failpoint;

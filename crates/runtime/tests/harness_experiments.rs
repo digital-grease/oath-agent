@@ -481,29 +481,17 @@ fn a_mismatched_case_fixture_model_or_mode_is_never_compared_as_equal() {
     assert_eq!(versus.promotion.verdict, PromotionVerdict::NotComparable);
 
     // The same case id and version with different captured model outputs is a
-    // mutated case: cases are immutable by version (81).
+    // mutated case: cases are immutable by version (81), and the evaluation
+    // store refuses to run it at all. The comparator's own check is covered
+    // over constructed records in `oath_telemetry`.
     let mut mutated = case();
     mutated.model = ModelFixture::Scripted {
         script: script("a different captured answer"),
     };
-    let remodelled = run(&lab, &mutated, &baseline(), "remodelled");
-    let versus = lab
-        .exports()
-        .compare_runs(&lab.store(), &access, &b.id, &remodelled.id)
-        .unwrap();
-    let reasons = not_comparable_reasons(&versus);
-    assert!(
-        reasons.contains(&"case content differs".to_owned()),
-        "{reasons:?}"
-    );
-    assert!(
-        versus
-            .comparability
-            .checks
-            .iter()
-            .any(|k| k.dimension == "model" && k.alignment == Alignment::Changed),
-        "the model change is named, not hidden in the score"
-    );
+    assert!(matches!(
+        block_on(lab.run(&mutated, &baseline(), &access, "remodelled")),
+        Err(EvalError::Case(_))
+    ));
 
     // A change outside the declared surface is a confound.
     let mut sneaky = verbose_policy();
@@ -1410,7 +1398,8 @@ fn held_out_authority_reaches_only_its_own_run_s_cases_and_every_decision_is_aud
             .iter()
             .all(|e| e.case.as_deref() == Some("fix-add-sealed@1"))
     );
-    let granted = |action: &str| {
+    use oath_runtime::eval::HeldOutAction;
+    let granted = |action: HeldOutAction| {
         audit.iter().any(|e| {
             e.action == action
                 && e.outcome == oath_runtime::eval::HeldOutOutcome::Granted
@@ -1418,11 +1407,11 @@ fn held_out_authority_reaches_only_its_own_run_s_cases_and_every_decision_is_aud
                 && e.purpose.as_deref() == Some("release gate for fix-add")
         })
     };
-    assert!(granted("run"));
-    assert!(granted("open_run"));
-    assert!(granted("open_case"));
+    assert!(granted(HeldOutAction::Run));
+    assert!(granted(HeldOutAction::OpenRun));
+    assert!(granted(HeldOutAction::OpenCase));
     assert!(
-        audit.iter().any(|e| e.action == "open_run"
+        audit.iter().any(|e| e.action == HeldOutAction::OpenRun
             && e.outcome == oath_runtime::eval::HeldOutOutcome::Refused
             && e.purpose.is_none()),
         "the copy's attempt is on the record: {audit:#?}"
@@ -1436,11 +1425,8 @@ fn held_out_authority_reaches_only_its_own_run_s_cases_and_every_decision_is_aud
             "audit review",
         ));
     let theirs = lab.exports().held_out_audit(&other_reader).unwrap();
-    assert!(
-        theirs
-            .iter()
-            .any(|e| e.action == "run" && e.outcome == oath_runtime::eval::HeldOutOutcome::Refused)
-    );
+    assert!(theirs.iter().any(|e| e.action == HeldOutAction::Run
+        && e.outcome == oath_runtime::eval::HeldOutOutcome::Refused));
     assert!(matches!(
         lab.exports().held_out_audit(&full(LOCAL_USER)),
         Err(EvalError::NotFound)
@@ -1827,4 +1813,66 @@ fn an_identity_is_computable_from_the_metadata_view_alone() {
         .to_string(),
     );
     assert_eq!(derived, r.trace_bundle_id);
+}
+
+// --------------------------------------------------------------------------------
+// The evaluation store
+// --------------------------------------------------------------------------------
+
+#[test]
+fn the_evaluation_store_indexes_each_run_as_a_metadata_reader_sees_it() {
+    // An index that held the verdict as the runner computed it at FULL would
+    // answer, to anyone searching history, what the METADATA view withholds. It
+    // holds the metadata form, and held-out runs only for a reader whose run
+    // covers them.
+    let dir = tempfile::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let searched = run(&lab, &case(), &verbose_policy(), "verbose");
+    let sealed = block_on(lab.run(&held_out(), &baseline(), &evaluator(), "sealed")).unwrap();
+    let index = lab.exports().index();
+
+    let nothing = std::collections::BTreeSet::new();
+    let entries = index
+        .runs(&oath_store::eval::RunQuery::default(), &nothing)
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.run_id.as_str())
+            .collect::<Vec<_>>(),
+        [searched.id.as_str()]
+    );
+    let entry = &entries[0];
+    assert_eq!(entry.case_id, "fix-add");
+    assert_eq!(entry.variant, "verbose-policy");
+    assert_eq!(entry.run_mode, oath_core::eval::RunModeKind::SealedReplay);
+    assert!(entry.hard_gates_passed);
+    // At FULL the runner decided the critical-context oracle; at METADATA it
+    // cannot be told, so the index neither passes nor fails the run on it.
+    let decided = searched
+        .oracle_results
+        .iter()
+        .find(|o| o.oracle == Oracle::CriticalContextDelivered)
+        .unwrap();
+    assert_ne!(decided.verdict, Verdict::Unknown);
+    assert!(
+        searched
+            .oracle_results
+            .iter()
+            .filter(|o| o.oracle != Oracle::CriticalContextDelivered)
+            .all(|o| o.verdict == Verdict::Pass)
+    );
+    assert_eq!(entry.verdict, Verdict::Unknown);
+    assert_eq!(
+        index
+            .case("fix-add", 1, &nothing)
+            .unwrap()
+            .map(|c| c.origin),
+        Some(oath_core::eval::CaseOrigin::Corpus),
+        "a run is kept with the case it ran"
+    );
+
+    let covered = std::collections::BTreeSet::from([("fix-add-sealed".to_owned(), 1)]);
+    assert!(index.run(sealed.id.as_str(), &nothing).unwrap().is_none());
+    assert!(index.run(sealed.id.as_str(), &covered).unwrap().is_some());
 }

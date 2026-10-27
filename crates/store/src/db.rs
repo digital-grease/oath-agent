@@ -57,6 +57,8 @@ pub struct DatabaseConfig {
     pub synchronous: SynchronousMode,
     /// Whether to run `PRAGMA quick_check` at open.
     pub check_integrity_on_open: bool,
+    /// Which database this is: the operational store or the evaluation store.
+    pub schema: migration::Schema,
 }
 
 impl DatabaseConfig {
@@ -68,6 +70,16 @@ impl DatabaseConfig {
             busy_timeout: std::time::Duration::from_secs(5),
             synchronous: SynchronousMode::Full,
             check_integrity_on_open: false,
+            schema: migration::Schema::Operational,
+        }
+    }
+
+    /// The same, for the evaluation store.
+    #[must_use]
+    pub fn evaluation(path: impl Into<PathBuf>) -> Self {
+        Self {
+            schema: migration::Schema::Evaluation,
+            ..Self::new(path)
         }
     }
 }
@@ -116,7 +128,7 @@ impl Database {
             }
         }
 
-        migration::apply_all(&connection)?;
+        migration::apply_schema(&connection, config.schema)?;
 
         Ok(Self {
             path: config.path.clone(),
@@ -147,7 +159,7 @@ impl Database {
         )?;
         configure(&connection, &config, true)?;
         let found = migration::current_version(&connection)?;
-        let expected = migration::target_version();
+        let expected = config.schema.target_version();
         if found != expected {
             return Err(StoreError::SchemaMismatch { found, expected });
         }

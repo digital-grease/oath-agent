@@ -600,6 +600,19 @@ pub enum ComparabilityVerdict {
     },
 }
 
+impl ComparabilityVerdict {
+    /// The verdict without its reasons: what the evaluation store indexes,
+    /// since a reason may name what a metadata reader may not see.
+    #[must_use]
+    pub const fn kind(&self) -> oath_core::eval::Comparability {
+        match self {
+            Self::Comparable => oath_core::eval::Comparability::Comparable,
+            Self::Confounded { .. } => oath_core::eval::Comparability::Confounded,
+            Self::NotComparable { .. } => oath_core::eval::Comparability::NotComparable,
+        }
+    }
+}
+
 /// One identity dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityCheck {
@@ -798,18 +811,7 @@ pub struct PromotionDecision {
     pub regressions: Vec<String>,
 }
 
-/// The promotion conclusion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum PromotionVerdict {
-    /// A hard gate did not pass. Nothing else is weighed.
-    Blocked,
-    /// The runs are not of the same experiment.
-    NotComparable,
-    /// Gates pass. The rest is advisory: promotion needs a sealed held-out
-    /// evaluation and review this slice does not provide.
-    AdvisoryOnly,
-}
+pub use oath_core::eval::PromotionVerdict;
 
 /// Compare two runs of one case.
 #[must_use]
@@ -1622,6 +1624,46 @@ mod tests {
 
     fn status_of(bundle: &TraceBundle) -> SourceStatus {
         run_context(bundle).status(KEY).0
+    }
+
+    #[test]
+    fn the_same_case_id_and_version_with_other_content_is_never_comparable() {
+        // 81: a case is immutable by version. The evaluation store refuses a
+        // second case under one id and version, and runs brought together from
+        // other stores are still told apart here.
+        let w = world();
+        let bundle = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(KEY)],
+            Vec::new(),
+        )]);
+        let baseline = w.run("baseline", false);
+        let mut mutated = w.run("baseline", false);
+        mutated.id = EvalRunId::from_digest("mutated");
+        mutated.case_digest = "another case".to_owned();
+        let comparison = compare(
+            RunSide {
+                run: &baseline,
+                bundle: &bundle,
+            },
+            RunSide {
+                run: &mutated,
+                bundle: &bundle,
+            },
+        );
+        match comparison.comparability.verdict {
+            ComparabilityVerdict::NotComparable { reasons } => {
+                assert!(
+                    reasons.contains(&"case content differs".to_owned()),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("a mutated case was compared: {other:?}"),
+        }
+        assert_eq!(
+            comparison.promotion.verdict,
+            PromotionVerdict::NotComparable
+        );
     }
 
     #[test]

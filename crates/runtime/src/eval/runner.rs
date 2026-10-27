@@ -246,6 +246,10 @@ impl Lab {
                     .to_owned(),
             ));
         }
+        // A run is kept with the case it ran, which the evaluation store
+        // indexes; another case under the same id and version is refused
+        // here, before anything runs.
+        self.exports.save_case(case)?;
         // From here the session is built from the execution view alone: no
         // oracle, critical-context list or protected path reaches it.
         let execution = case.execution();
