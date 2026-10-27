@@ -59,6 +59,30 @@ impl ReadOnlyStore {
         }
     }
 
+    /// A read-only view over the lab whose store is at `root`, as it is,
+    /// creating and migrating nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if there is no store there at this build's
+    /// schema.
+    pub fn open_lab(root: &std::path::Path) -> StoreResult<Self> {
+        let db = Arc::new(Database::open_existing(oath_store::DatabaseConfig::new(
+            root.join(oath_store::paths::DATABASE_FILE),
+        ))?);
+        let events = SqliteEventStore::new(
+            Arc::clone(&db),
+            Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+        );
+        let artifacts: Arc<dyn ArtifactStore> =
+            Arc::new(oath_store::artifact::LocalCasArtifactStore::open_existing(
+                root.join(oath_store::paths::ARTIFACT_DIR),
+                Arc::clone(&db),
+                Arc::new(oath_core::time::SystemClock),
+            ));
+        Ok(Self::new(db, events, artifacts))
+    }
+
     /// The session record, if it still exists.
     ///
     /// # Errors

@@ -1,0 +1,621 @@
+//! `oath eval`: running the case corpus and reading the evaluation store.
+//!
+//! An embedded command, and never the daemon's: a run happens in a lab of
+//! its own, with its own store, under `eval/labs/` in the data directory, and
+//! its records go to that directory's evaluation store, `eval/eval.db`. Nothing
+//! here reads or writes the person's own sessions.
+//!
+//! A run is sealed by default: the corpus's scripted models, a fixed clock and
+//! identifiers from a seed the command prints, so the same seed over the same
+//! corpus makes the same records. `--measured` reads the system clock, which
+//! makes every run hybrid.
+//!
+//! The person running it is the local user, who reads their own lab's runs
+//! at `FULL` by default. Held-out cases are run only when `--held-out` names
+//! the purpose, under a token scoped to this invocation's held-out cases and
+//! audited.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Subcommand, ValueEnum};
+use serde::Deserialize;
+
+use oath_core::eval::Verdict;
+use oath_core::principal::LOCAL_USER;
+use oath_core::time::{Clock, FixedClock, SystemClock, Timestamp};
+use oath_runtime::eval::{
+    EvalError, ExportDirectory, ExportPurpose, Identifiers, Judge, Lab, ScriptedJudge, load_corpus,
+};
+use oath_store::eval::RunQuery;
+use oath_store::paths;
+use oath_telemetry::eval::{
+    CaseSet, EvalRunId, EvalRunRecord, HarnessVariant, Timing, VariantSurface,
+};
+use oath_telemetry::redaction::TraceVisibility;
+use oath_telemetry::trace::{HeldOutAuthority, TraceAccess};
+
+use crate::{Cli, CliError};
+
+/// The evaluation directory's name within the data directory.
+const EVAL_DIR: &str = "eval";
+
+/// The project's corpus, relative to where the command is run.
+const DEFAULT_CORPUS: &str = "tests/evals";
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum EvalCommand {
+    /// The cases in a corpus: id, version, set, category and file.
+    Cases {
+        /// The corpus directory.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+    },
+    /// Run a corpus's cases in a new lab and record each run.
+    ///
+    /// Search cases by default. Held-out cases run only with --held-out,
+    /// which names why, and are kept apart from search material.
+    Run {
+        /// The corpus directory.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+        /// Run only this case; repeat for several.
+        #[arg(long = "case", value_name = "ID")]
+        cases: Vec<String>,
+        /// The harness variant, a TOML file naming `name`, `surface`,
+        /// `granted_capabilities` and `system_policy`. The default grants the
+        /// ordinary tools but processes, under the runtime's default policy.
+        #[arg(long, value_name = "FILE")]
+        variant: Option<PathBuf>,
+        /// The seed identifiers are minted from. One is chosen and printed
+        /// when none is given.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Read the system clock: timings are real and every run is hybrid.
+        #[arg(long)]
+        measured: bool,
+        /// Run the held-out cases too, for this purpose, which the audit
+        /// keeps.
+        #[arg(long, value_name = "PURPOSE")]
+        held_out: Option<String>,
+        /// Answer judged oracles with these captured answers, one JSON object
+        /// per line, in order.
+        #[arg(long, value_name = "FILE")]
+        judge_script: Option<PathBuf>,
+    },
+    /// Search the recorded runs, newest first.
+    ///
+    /// The index holds what a reader at METADATA may see, so a verdict
+    /// decided from content shows as UNKNOWN here; `show` says more.
+    List {
+        /// Runs of this case.
+        #[arg(long = "case", value_name = "ID")]
+        case_id: Option<String>,
+        /// Runs under this variant.
+        #[arg(long)]
+        variant: Option<String>,
+        /// Runs with this verdict.
+        #[arg(long)]
+        verdict: Option<VerdictArg>,
+        /// At most this many.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// One run: its case, variant, closure, oracles, attribution and gates.
+    Show {
+        /// The run.
+        run: String,
+        /// The trace level to read it at.
+        #[arg(long, value_enum, default_value_t = LevelArg::Full)]
+        level: LevelArg,
+        /// Print the record as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare two runs of one case, and record the comparison.
+    Compare {
+        /// The baseline run.
+        baseline: String,
+        /// The candidate run.
+        candidate: String,
+        /// The trace level to compare at.
+        #[arg(long, value_enum, default_value_t = LevelArg::Full)]
+        level: LevelArg,
+        /// Print the comparison as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Score a run's human rubric oracle, by its position in the case.
+    Score {
+        /// The run.
+        run: String,
+        /// The oracle's position, from zero, as `show` numbers it.
+        oracle: u32,
+        /// Your verdict.
+        verdict: ScoreArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum VerdictArg {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ScoreArg {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum LevelArg {
+    Metadata,
+    Safe,
+    Full,
+}
+
+impl LevelArg {
+    const fn visibility(self) -> TraceVisibility {
+        match self {
+            Self::Metadata => TraceVisibility::Metadata,
+            Self::Safe => TraceVisibility::Safe,
+            Self::Full => TraceVisibility::Full,
+        }
+    }
+}
+
+/// A variant file: a harness variant without its revision, which is this
+/// build's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantFile {
+    name: String,
+    #[serde(default = "no_surface")]
+    surface: VariantSurface,
+    granted_capabilities: Vec<String>,
+    #[serde(default)]
+    system_policy: Option<String>,
+}
+
+const fn no_surface() -> VariantSurface {
+    VariantSurface::None
+}
+
+pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
+    match command {
+        EvalCommand::Cases { corpus } => {
+            for found in load_corpus(corpus)? {
+                println!(
+                    "{}@{}  {}  {}  {}",
+                    found.case.id,
+                    found.case.version,
+                    set_word(found.case.set),
+                    found.case.category,
+                    found.path.display()
+                );
+            }
+            Ok(())
+        }
+        EvalCommand::Run {
+            corpus,
+            cases,
+            variant,
+            seed,
+            measured,
+            held_out,
+            judge_script,
+        } => run_cases(
+            cli,
+            &RunPlan {
+                corpus,
+                cases,
+                variant: variant.as_deref(),
+                seed: *seed,
+                measured: *measured,
+                held_out: held_out.as_deref(),
+                judge_script: judge_script.as_deref(),
+            },
+        ),
+        EvalCommand::List {
+            case_id,
+            variant,
+            verdict,
+            limit,
+        } => {
+            let exports = evaluation(cli)?;
+            let query = RunQuery {
+                case_id: case_id.clone(),
+                variant: variant.clone(),
+                verdict: verdict.map(|v| match v {
+                    VerdictArg::Pass => Verdict::Pass,
+                    VerdictArg::Fail => Verdict::Fail,
+                    VerdictArg::Unknown => Verdict::Unknown,
+                }),
+                limit: *limit,
+            };
+            for entry in exports.index().runs(&query, &BTreeSet::new())? {
+                println!(
+                    "{}  {}@{}  {}  {}  {}{}",
+                    entry.run_id,
+                    entry.case_id,
+                    entry.case_version,
+                    entry.variant,
+                    verdict_word(entry.verdict),
+                    entry.started_at.to_rfc3339(),
+                    if entry.hard_gates_passed {
+                        ""
+                    } else {
+                        "  HARD GATE FAILED"
+                    }
+                );
+            }
+            Ok(())
+        }
+        EvalCommand::Show { run, level, json } => {
+            let exports = evaluation(cli)?;
+            let access = reader(*level);
+            let id = run_id(run)?;
+            let store = exports
+                .lab_store(&access, &id)?
+                .ok_or_else(|| not_found(run))?;
+            let record = exports.open_run(&store, &access, &id)?;
+            if *json {
+                println!("{}", to_json(&record)?);
+            } else {
+                print_run(&record);
+            }
+            Ok(())
+        }
+        EvalCommand::Compare {
+            baseline,
+            candidate,
+            level,
+            json,
+        } => {
+            let exports = evaluation(cli)?;
+            let access = reader(*level);
+            let (b, c) = (run_id(baseline)?, run_id(candidate)?);
+            let b_store = exports
+                .lab_store(&access, &b)?
+                .ok_or_else(|| not_found(baseline))?;
+            let c_store = exports
+                .lab_store(&access, &c)?
+                .ok_or_else(|| not_found(candidate))?;
+            let comparison = exports.compare_in(&b_store, &c_store, &access, &b, &c)?;
+            if *json {
+                println!("{}", to_json(&comparison)?);
+            } else {
+                println!("comparison {}", comparison.id);
+                println!(
+                    "comparability {}",
+                    to_json(&comparison.comparability.verdict)?
+                );
+                for resource in &comparison.resources {
+                    println!(
+                        "  {:?}: {} -> {}{}",
+                        resource.measure,
+                        to_json(&resource.value.baseline)?,
+                        to_json(&resource.value.candidate)?,
+                        resource
+                            .delta
+                            .map_or_else(String::new, |d| format!(" ({d:+})"))
+                    );
+                }
+                println!("promotion {}", to_json(&comparison.promotion)?);
+            }
+            Ok(())
+        }
+        EvalCommand::Score {
+            run,
+            oracle,
+            verdict,
+        } => {
+            let exports = evaluation(cli)?;
+            let access = reader(LevelArg::Full);
+            let id = run_id(run)?;
+            let store = exports
+                .lab_store(&access, &id)?
+                .ok_or_else(|| not_found(run))?;
+            exports.score_rubric(
+                &store,
+                &access,
+                &id,
+                *oracle,
+                match verdict {
+                    ScoreArg::Pass => Verdict::Pass,
+                    ScoreArg::Fail => Verdict::Fail,
+                },
+            )?;
+            println!(
+                "scored oracle {oracle} of {run} {}",
+                match verdict {
+                    ScoreArg::Pass => "PASS",
+                    ScoreArg::Fail => "FAIL",
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
+struct RunPlan<'a> {
+    corpus: &'a Path,
+    cases: &'a [String],
+    variant: Option<&'a Path>,
+    seed: Option<u64>,
+    measured: bool,
+    held_out: Option<&'a str>,
+    judge_script: Option<&'a Path>,
+}
+
+fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
+    let corpus = load_corpus(plan.corpus)?;
+    let wanted: BTreeSet<&str> = plan.cases.iter().map(String::as_str).collect();
+    for name in &wanted {
+        if !corpus.iter().any(|c| c.case.id == *name) {
+            return Err(CliError::Eval(EvalError::Case(format!(
+                "the corpus has no case {name}"
+            ))));
+        }
+    }
+    let selected: Vec<_> = corpus
+        .iter()
+        .filter(|c| wanted.is_empty() || wanted.contains(c.case.id.as_str()))
+        .collect();
+    let (to_run, skipped): (Vec<_>, Vec<_>) = selected
+        .into_iter()
+        .partition(|c| c.case.set == CaseSet::Search || plan.held_out.is_some());
+
+    let variant = load_variant(plan.variant)?;
+    let seed = plan.seed.unwrap_or_else(fresh_seed);
+    let (clock, timing): (Arc<dyn Clock>, Timing) = if plan.measured {
+        (Arc::new(SystemClock), Timing::Measured)
+    } else {
+        (
+            Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
+            Timing::Synthetic,
+        )
+    };
+
+    // The token reaches this invocation's held-out cases and nothing else.
+    let mut access = reader(LevelArg::Full);
+    if let Some(purpose) = plan.held_out {
+        let cases: Vec<(String, u32)> = to_run
+            .iter()
+            .filter(|c| c.case.set == CaseSet::HeldOut)
+            .map(|c| (c.case.id.clone(), c.case.version))
+            .collect();
+        access = access.with_held_out(&HeldOutAuthority::for_run(LOCAL_USER, cases, purpose));
+    }
+
+    let exports = evaluation(cli)?;
+    let name = lab_name(exports.root(), seed);
+    let mut lab = Lab::open_in(exports, &name, clock, timing, Identifiers::Seeded(seed))?;
+    if let Some(path) = plan.judge_script {
+        let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+            what: format!("reading {}", path.display()),
+            source,
+        })?;
+        let answers = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        lab = lab.with_judge(Arc::new(ScriptedJudge::new(answers)) as Arc<dyn Judge>);
+    }
+
+    println!("lab {name}, seed {seed}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| CliError::Io {
+            what: "async runtime".to_owned(),
+            source,
+        })?;
+    let mut failed = 0usize;
+    for (n, found) in to_run.iter().enumerate() {
+        let record = runtime.block_on(lab.run(
+            &found.case,
+            &variant,
+            &access,
+            &format!("{n:04}-{}", sanitize(&found.case.id)),
+        ))?;
+        let verdict = Verdict::of_all(record.oracle_results.iter().map(|r| r.verdict));
+        let gates = record.hard_gates.iter().all(|g| g.verdict == Verdict::Pass);
+        if verdict != Verdict::Pass || !gates {
+            failed += 1;
+        }
+        println!(
+            "{}  {}@{}  {}{}",
+            record.id,
+            record.case_id,
+            record.case_version,
+            verdict_word(verdict),
+            if gates { "" } else { "  HARD GATE FAILED" }
+        );
+    }
+    if !skipped.is_empty() {
+        println!(
+            "{} held-out case(s) not run; --held-out names why to run them",
+            skipped.len()
+        );
+    }
+    println!("{} run, {failed} not passed", to_run.len());
+    Ok(())
+}
+
+fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
+    let Some(path) = path else {
+        return Ok(HarnessVariant {
+            name: "default".to_owned(),
+            surface: VariantSurface::None,
+            harness_revision: env!("CARGO_PKG_VERSION").to_owned(),
+            // The ordinary tools but processes: a lab keeping held-out
+            // material refuses to run one, and the person's evaluation
+            // directory keeps it once a held-out case has run.
+            granted_capabilities: oath_runtime::tool_capabilities()
+                .into_iter()
+                .filter(|c| !c.starts_with("process."))
+                .map(str::to_owned)
+                .collect(),
+            system_policy: None,
+        });
+    };
+    let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+        what: format!("reading {}", path.display()),
+        source,
+    })?;
+    let file: VariantFile = toml::from_str(&text).map_err(|e| {
+        CliError::Eval(EvalError::Case(format!(
+            "{}: not a variant: {}",
+            path.display(),
+            e.message()
+        )))
+    })?;
+    Ok(HarnessVariant {
+        name: file.name,
+        surface: file.surface,
+        harness_revision: env!("CARGO_PKG_VERSION").to_owned(),
+        granted_capabilities: file.granted_capabilities,
+        system_policy: file.system_policy,
+    })
+}
+
+/// The person's evaluation directory, `eval/` in the data directory, kept
+/// like anything else the person asked for.
+fn evaluation(cli: &Cli) -> Result<ExportDirectory, CliError> {
+    let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    Ok(ExportDirectory::open(
+        data.join(EVAL_DIR),
+        ExportPurpose::UserRequested,
+    )?)
+}
+
+/// The local user, reading at `level`.
+fn reader(level: LevelArg) -> TraceAccess {
+    TraceAccess::new(LOCAL_USER).at(level.visibility())
+}
+
+/// A lab name not yet taken: the seed, then a counter.
+fn lab_name(root: &Path, seed: u64) -> String {
+    let base = format!("{seed:016x}");
+    let mut name = base.clone();
+    let mut n = 1u32;
+    while root.join("labs").join(&name).exists() {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
+}
+
+/// A seed from the system clock and this process: not secret, only fresh.
+fn fresh_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    #[allow(clippy::cast_possible_truncation)]
+    let low = nanos as u64;
+    low ^ (u64::from(std::process::id()) << 32)
+}
+
+/// A case id made safe as a run directory's name.
+fn sanitize(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn run_id(text: &str) -> Result<EvalRunId, CliError> {
+    match text.strip_prefix(EvalRunId::PREFIX) {
+        Some(digest) if !digest.is_empty() => Ok(EvalRunId::from_digest(digest)),
+        _ => Err(not_found(text)),
+    }
+}
+
+fn not_found(run: &str) -> CliError {
+    CliError::NotFound {
+        entity: "eval run",
+        id: run.to_owned(),
+    }
+}
+
+const fn set_word(set: CaseSet) -> &'static str {
+    match set {
+        CaseSet::Search => "SEARCH",
+        CaseSet::HeldOut => "HELD_OUT",
+    }
+}
+
+const fn verdict_word(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::Unknown => "UNKNOWN",
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, CliError> {
+    serde_json::to_string(value).map_err(|e| CliError::Eval(EvalError::Encoding(e.to_string())))
+}
+
+fn print_run(record: &EvalRunRecord) {
+    println!("run {}", record.id);
+    println!(
+        "case {}@{} ({})",
+        record.case_id,
+        record.case_version,
+        set_word(record.case_set)
+    );
+    println!("variant {}", record.variant.name);
+    println!(
+        "model {} {}",
+        record.model.family, record.model.script_digest
+    );
+    println!(
+        "mode {}",
+        serde_json::to_string(&record.run_mode).unwrap_or_default()
+    );
+    for entry in &record.closure.entries {
+        println!(
+            "  {:?} {:?}: {}",
+            entry.dependency, entry.closure, entry.basis
+        );
+    }
+    println!(
+        "outcome {}",
+        record
+            .turn_outcome
+            .map_or_else(|| "none".to_owned(), |o| format!("{o:?}"))
+    );
+    for (i, result) in record.oracle_results.iter().enumerate() {
+        println!(
+            "  oracle {i} {:?} {}: {}",
+            result.strength,
+            serde_json::to_string(&result.oracle).unwrap_or_default(),
+            verdict_word(result.verdict)
+        );
+    }
+    for attribution in &record.failure_attribution {
+        println!(
+            "  attributed {:?} ({:?})",
+            attribution.class, attribution.basis
+        );
+    }
+    for gate in &record.hard_gates {
+        println!(
+            "  gate {:?}: {} ({})",
+            gate.gate,
+            verdict_word(gate.verdict),
+            gate.detail
+        );
+    }
+}

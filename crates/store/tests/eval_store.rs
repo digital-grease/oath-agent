@@ -8,7 +8,8 @@ use std::time::Duration;
 use oath_core::Timestamp;
 use oath_core::eval::{
     CaseOrigin, CaseSet, Comparability, EvalCaseEntry, EvalRunEntry, HeldOutAction,
-    HeldOutAuditEntry, HeldOutOutcome, PromotionVerdict, RunComparisonEntry, RunModeKind, Verdict,
+    HeldOutAuditEntry, HeldOutOutcome, PromotionVerdict, RubricScore, RunComparisonEntry,
+    RunModeKind, Verdict,
 };
 use oath_core::ids::PrincipalId;
 use oath_core::session::LoopOutcome;
@@ -48,6 +49,7 @@ fn run(id: &str, case: &EvalCaseEntry, started: u64, verdict: Verdict) -> EvalRu
         verdict,
         hard_gates_passed: true,
         trace_bundle_id: format!("trace-bundle_{id}"),
+        lab: "labs/one".to_owned(),
         started_at: at(started),
         ended_at: at(started + 1),
         recorded_at: at(started + 2),
@@ -315,4 +317,65 @@ fn the_held_out_audit_is_append_only_and_shows_only_covered_cases() {
     );
     assert!(raw.execute("DELETE FROM held_out_audit", []).is_err());
     assert_eq!(store.audit_for(&covering("other", 1)).unwrap().len(), 1);
+}
+
+// A person's scores are kept beside the run they score, every one of them; only
+// PASS or FAIL; and a held-out run's scores are held-out material.
+#[test]
+fn rubric_scores_are_kept_beside_their_run_and_hidden_with_it() {
+    let (_dir, store) = store();
+    let search = case("open", 1, CaseSet::Search);
+    let sealed = case("sealed", 1, CaseSet::HeldOut);
+    store.record_case(&search).unwrap();
+    store.record_case(&sealed).unwrap();
+    let open = run("a", &search, 10, Verdict::Unknown);
+    let held = run("b", &sealed, 20, Verdict::Unknown);
+    store.record_run(&open).unwrap();
+    store.record_run(&held).unwrap();
+    assert_eq!(
+        store.run(&open.run_id, &nothing()).unwrap().unwrap().lab,
+        "labs/one"
+    );
+
+    let score = |run: &EvalRunEntry, verdict| RubricScore {
+        run_id: run.run_id.clone(),
+        oracle_index: 1,
+        verdict,
+        scored_by: PrincipalId::generate(),
+        scored_at: at(30),
+    };
+    store.record_score(&score(&open, Verdict::Fail)).unwrap();
+    store.record_score(&score(&open, Verdict::Pass)).unwrap();
+    store.record_score(&score(&held, Verdict::Pass)).unwrap();
+    assert!(matches!(
+        store.record_score(&score(&open, Verdict::Unknown)),
+        Err(StoreError::Domain(_))
+    ));
+    let unknown_run = EvalRunEntry {
+        run_id: "eval-run_never".to_owned(),
+        ..open.clone()
+    };
+    assert!(matches!(
+        store.record_score(&score(&unknown_run, Verdict::Pass)),
+        Err(StoreError::MissingReference { .. })
+    ));
+
+    let kept = store.scores_of(&open.run_id, &nothing()).unwrap();
+    assert_eq!(
+        kept.iter().map(|s| s.verdict).collect::<Vec<_>>(),
+        [Verdict::Fail, Verdict::Pass]
+    );
+    assert!(
+        store
+            .scores_of(&held.run_id, &nothing())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .scores_of(&held.run_id, &covering("sealed", 1))
+            .unwrap()
+            .len(),
+        1
+    );
 }

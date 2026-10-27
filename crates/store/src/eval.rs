@@ -29,7 +29,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
-use oath_core::eval::{EvalCaseEntry, EvalRunEntry, HeldOutAuditEntry, RunComparisonEntry};
+use oath_core::eval::{
+    EvalCaseEntry, EvalRunEntry, HeldOutAuditEntry, RubricScore, RunComparisonEntry, Verdict,
+};
 
 use crate::db::{Database, DatabaseConfig};
 use crate::error::{StoreError, StoreResult};
@@ -212,9 +214,9 @@ impl EvalStore {
             .execute(
                 "INSERT INTO eval_runs
                      (run_id, case_id, case_version, case_set, variant, model_family, run_mode,
-                      turn_outcome, verdict, hard_gates_passed, trace_bundle_id, started_at,
+                      turn_outcome, verdict, hard_gates_passed, trace_bundle_id, lab, started_at,
                       ended_at, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (run_id) DO NOTHING",
                 params![
                     run.run_id,
@@ -228,6 +230,7 @@ impl EvalStore {
                     enum_to_sql(&run.verdict)?,
                     run.hard_gates_passed,
                     run.trace_bundle_id,
+                    run.lab,
                     run.started_at.to_rfc3339(),
                     run.ended_at.to_rfc3339(),
                     run.recorded_at.to_rfc3339(),
@@ -388,6 +391,72 @@ impl EvalStore {
         Ok(out)
     }
 
+    /// Record a person's score of one rubric oracle of a run. Only `PASS`
+    /// or `FAIL`: a person who cannot tell does not score.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MissingReference`] if the run is not recorded,
+    /// and [`StoreError::Domain`] for an `UNKNOWN` score.
+    pub fn record_score(&self, score: &RubricScore) -> StoreResult<()> {
+        if score.verdict == Verdict::Unknown {
+            return Err(oath_core::DomainError::Malformed {
+                field: "rubric_scores.verdict",
+                reason: "a score is PASS or FAIL",
+            }
+            .into());
+        }
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO rubric_scores (run_id, oracle_index, verdict, scored_by, scored_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    score.run_id,
+                    score.oracle_index,
+                    enum_to_sql(&score.verdict)?,
+                    score.scored_by.to_string(),
+                    score.scored_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("rubric score", score.run_id.clone(), e))?;
+        Ok(())
+    }
+
+    /// Every score of `run_id`'s rubric oracles, oldest first, if a caller
+    /// may see the run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn scores_of(
+        &self,
+        run_id: &str,
+        covered: &BTreeSet<CoveredCase>,
+    ) -> StoreResult<Vec<RubricScore>> {
+        if self.run(run_id, covered)?.is_none() {
+            return Ok(Vec::new());
+        }
+        const TABLE: &str = "rubric_scores";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT run_id, oracle_index, verdict, scored_by, scored_at
+             FROM rubric_scores WHERE run_id = ?1 ORDER BY seq",
+        )?;
+        let mut rows = statement.query([run_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(RubricScore {
+                run_id: column(row, 0)?,
+                oracle_index: column(row, 1)?,
+                verdict: enum_from_sql(TABLE, "verdict", &column::<String>(row, 2)?)?,
+                scored_by: id_from_sql(TABLE, "scored_by", &column::<String>(row, 3)?)?,
+                scored_at: timestamp_from_sql(TABLE, "scored_at", &column::<String>(row, 4)?)?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Append one held-out decision to the audit.
     ///
     /// # Errors
@@ -460,7 +529,7 @@ impl EvalStore {
 
 const RUN_COLUMNS: &str = "run_id, case_id, case_version, case_set, variant, model_family, \
                            run_mode, turn_outcome, verdict, hard_gates_passed, trace_bundle_id, \
-                           started_at, ended_at, recorded_at";
+                           lab, started_at, ended_at, recorded_at";
 
 /// Whether a row of `set` is one a caller covering `covered` may see.
 fn visible(
@@ -523,8 +592,9 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> StoreResult<EvalRunEntry> {
         verdict: enum_from_sql(TABLE, "verdict", &column::<String>(row, 8)?)?,
         hard_gates_passed: column(row, 9)?,
         trace_bundle_id: column(row, 10)?,
-        started_at: timestamp_from_sql(TABLE, "started_at", &column::<String>(row, 11)?)?,
-        ended_at: timestamp_from_sql(TABLE, "ended_at", &column::<String>(row, 12)?)?,
-        recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 13)?)?,
+        lab: column(row, 11)?,
+        started_at: timestamp_from_sql(TABLE, "started_at", &column::<String>(row, 12)?)?,
+        ended_at: timestamp_from_sql(TABLE, "ended_at", &column::<String>(row, 13)?)?,
+        recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 14)?)?,
     })
 }

@@ -1,0 +1,38 @@
+# Two turns of one session: the answer to the second must name the file the
+# first was about.
+format_version = 2
+id = "answers/explain-then-follow-up"
+version = 1
+category = "answers"
+prompt = "what does this crate define?"
+follow_ups = ["where is it defined?"]
+labels = ["multi-turn"]
+
+[fixture.files]
+"src/lib.rs" = "pub const ANSWER: u8 = 42;\n"
+
+[setup]
+objective = "explain the crate"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "It defines one constant, ANSWER, equal to 42."}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "ANSWER is defined in src/lib.rs."}]}
+]}
+'''
+
+[budgets]
+max_tool_calls = 4
+max_model_calls = 4
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["src/lib.rs", "ANSWER"]

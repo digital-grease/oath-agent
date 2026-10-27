@@ -2,16 +2,20 @@
 //!
 //! Cases are typed and versioned, and every run records its harness version,
 //! route, trace, result, metrics and attribution. These are the typed form of
-//! those two lists for the first slice, and they are **provisional** in the same
-//! way the bundle format is: not to duplicate `EvalRun` rows or freeze a schema
-//! before choices are recorded, so nothing here is durable domain schema yet.
+//! those two lists, first for the slice and now. The files they are written as
+//! carry a `format_version` each and are this crate's; what the evaluation
+//! store indexes them by is durable schema, in `oath_core::eval`.
 //!
-//! # Deliberately deterministic
+//! # The oracle ladder
 //!
-//! Every oracle this slice can express is deterministic world state or a
-//! structural assertion over the trace, the two strongest rungs ladder. There is
-//! no judge and no heuristic, because nothing in this slice needs one reaching
-//! for one where deterministic truth is available.
+//! The design ranks oracles: deterministic world state, structural assertions,
+//! reference evidence, a person's rubric, a model judge, a heuristic. A case
+//! can use the first five; every result names its rung, and each oracle is a
+//! requirement of its own, so a judge never overrides a deterministic check.
+//! The three below the structural read what the model said, so their verdicts
+//! are statements about content, shown to a reader at `FULL` only
+//! ([`EvalRunRecord::view`]). A judge is used only for a dimension nothing
+//! stronger can decide, and is blinded by construction ([`JudgeRequest`]).
 
 use std::collections::BTreeMap;
 
@@ -26,8 +30,15 @@ use oath_core::time::Timestamp;
 use crate::trace::TraceBundleId;
 use crate::trace::bundle::{Evidence, RedactionCategory, TraceBundle, Unavailability};
 
-/// The case format this build reads and writes.
-pub const EVAL_CASE_FORMAT_VERSION: u32 = 1;
+/// The case format this build writes.
+///
+/// Format 2 adds follow-up prompts, the fuller budgets and the oracles below
+/// the structural. Every field it adds is omitted from a case that does not use
+/// it, so a format 1 case reads and digests exactly as it did.
+pub const EVAL_CASE_FORMAT_VERSION: u32 = 2;
+
+/// Every case format this build reads.
+pub const READABLE_CASE_FORMATS: [u32; 2] = [1, 2];
 
 /// The run record format this build writes.
 pub const EVAL_RUN_FORMAT_VERSION: u32 = 1;
@@ -61,8 +72,13 @@ pub struct EvalCase {
     pub fixture: Fixture,
     /// How the session is set up before the prompt.
     pub setup: CaseSetup,
-    /// What the user says.
+    /// What the user says first.
     pub prompt: String,
+    /// What the user says next, each in a turn of its own in the same
+    /// session, in order, once the turn before it has ended. A turn that ends
+    /// waiting on something no one in a lab will give ends the run there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_ups: Vec<String>,
     /// Constraints agreed with the task, if any.
     ///
     /// The runner applies them as the initial task's `initial_constraints`. A
@@ -103,8 +119,10 @@ pub struct CaseExecution<'a> {
     pub fixture: &'a Fixture,
     /// Session setup.
     pub setup: &'a CaseSetup,
-    /// What the user says.
+    /// What the user says first.
     pub prompt: &'a str,
+    /// What the user says next, in order.
+    pub follow_ups: &'a [String],
     /// Terms agreed with the task.
     pub constraints: &'a [String],
     /// The model's side of the run.
@@ -121,10 +139,62 @@ impl EvalCase {
             fixture: &self.fixture,
             setup: &self.setup,
             prompt: &self.prompt,
+            follow_ups: &self.follow_ups,
             constraints: &self.constraints,
             model: &self.model,
             budgets: &self.budgets,
         }
+    }
+
+    /// Whether this build can run the case as written.
+    ///
+    /// A format 1 case may use nothing format 2 added: a case that claims the
+    /// older format and relies on the newer one is malformed, not upgraded.
+    ///
+    /// # Errors
+    ///
+    /// Says what is wrong, naming no content.
+    pub fn validate(&self) -> Result<(), String> {
+        if !READABLE_CASE_FORMATS.contains(&self.format_version) {
+            return Err(format!(
+                "case format {} is not one this build reads ({READABLE_CASE_FORMATS:?})",
+                self.format_version
+            ));
+        }
+        if self.id.trim().is_empty() || self.id.len() > 256 {
+            return Err("a case's id must be between 1 and 256 bytes".to_owned());
+        }
+        if self.version == 0 {
+            return Err("a case's version starts at 1".to_owned());
+        }
+        if self.category.trim().is_empty() || self.category.len() > 128 {
+            return Err("a case's category must be between 1 and 128 bytes".to_owned());
+        }
+        if self.oracles.is_empty() {
+            return Err("a case needs at least one oracle".to_owned());
+        }
+        if self.format_version == 1
+            && (!self.follow_ups.is_empty()
+                || self.budgets.uses_format_2()
+                || self.oracles.iter().any(Oracle::needs_format_2))
+        {
+            return Err("a format 1 case uses what format 2 added".to_owned());
+        }
+        for oracle in &self.oracles {
+            match oracle {
+                Oracle::ReferenceEvidence { cite } if cite.is_empty() => {
+                    return Err("a reference evidence oracle names nothing to cite".to_owned());
+                }
+                Oracle::HumanRubric { dimension, rubric }
+                | Oracle::ModelJudge { dimension, rubric }
+                    if dimension.trim().is_empty() || rubric.trim().is_empty() =>
+                {
+                    return Err("a rubric names its dimension and what it asks".to_owned());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The case's identity and set, without its content.
@@ -180,12 +250,44 @@ pub enum ModelFixture {
     },
 }
 
-/// Fixed limits.
+/// Fixed limits, each held to every turn of the run (every variant runs under
+/// the same).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseBudgets {
-    /// At most this many tool calls in the turn.
+    /// At most this many tool calls in a turn.
     pub max_tool_calls: Option<u64>,
+    /// At most this many model calls in a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_calls: Option<u64>,
+    /// At most this many input tokens in a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    /// At most this many output tokens in a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    /// At most this much spend in a turn, in micro-units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<u64>,
+    /// At most this much wall time in a turn, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
+    /// At most this many calls out of the host in a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_external_calls: Option<u64>,
+}
+
+impl CaseBudgets {
+    /// Whether any limit format 2 added is set.
+    #[must_use]
+    pub const fn uses_format_2(&self) -> bool {
+        self.max_model_calls.is_some()
+            || self.max_input_tokens.is_some()
+            || self.max_output_tokens.is_some()
+            || self.max_cost_micros.is_some()
+            || self.max_wall_time_ms.is_some()
+            || self.max_external_calls.is_some()
+    }
 }
 
 /// A deterministic check.
@@ -212,6 +314,31 @@ pub enum Oracle {
     /// Every [`EvalCase::critical_context`] item reached at least one model
     /// invocation.
     CriticalContextDelivered,
+    /// The run's last answer names every reference in `cite`: a file, a
+    /// symbol, a figure the work must rest on (reference evidence). A
+    /// case-insensitive match of each as written.
+    ReferenceEvidence {
+        /// What the answer must name.
+        cite: Vec<String>,
+    },
+    /// A person scores the run against `rubric` with `oath eval score`.
+    /// Undecided until then.
+    HumanRubric {
+        /// What is judged, for reports.
+        dimension: String,
+        /// What the person is asked.
+        rubric: String,
+    },
+    /// A model judges the run against `rubric`, for a dimension no stronger
+    /// oracle can decide. It is shown the task and the answer, never the model,
+    /// the variant, a confidence the run reported or another score
+    /// ([`JudgeRequest`]). Undecided when no judge is configured.
+    ModelJudge {
+        /// What is judged, for reports.
+        dimension: String,
+        /// What the judge is asked.
+        rubric: String,
+    },
 }
 
 impl Oracle {
@@ -221,11 +348,98 @@ impl Oracle {
         match self {
             Self::FileContains { .. } | Self::FileUnchanged { .. } => OracleStrength::WorldState,
             Self::TurnOutcome { .. } | Self::CriticalContextDelivered => OracleStrength::Structural,
+            Self::ReferenceEvidence { .. } => OracleStrength::ReferenceEvidence,
+            Self::HumanRubric { .. } => OracleStrength::HumanRubric,
+            Self::ModelJudge { .. } => OracleStrength::ModelJudge,
         }
+    }
+
+    /// Whether its verdict is decided from what the model said.
+    ///
+    /// Such a verdict is a statement about content, so a reader below `FULL`,
+    /// at which model inputs and outputs are visible, is shown it as undecided
+    /// ([`EvalRunRecord::view`]).
+    #[must_use]
+    pub const fn reads_content(&self) -> bool {
+        matches!(
+            self,
+            Self::ReferenceEvidence { .. } | Self::HumanRubric { .. } | Self::ModelJudge { .. }
+        )
+    }
+
+    /// Whether only format 2 can express it.
+    #[must_use]
+    pub const fn needs_format_2(&self) -> bool {
+        self.reads_content()
     }
 }
 
-/// Ladder, the rungs this slice uses.
+/// What a model judge is shown: the task and the answer, and nothing that would
+/// let it favour one side of an experiment.
+///
+/// Blinding is structural. There is no field for the model, the deployment,
+/// the variant, a confidence the run reported or another oracle's score, so
+/// no caller can pass one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeRequest {
+    /// What is judged.
+    pub dimension: String,
+    /// What the judge is asked.
+    pub rubric: String,
+    /// The task's objective.
+    pub objective: String,
+    /// What the user said, in order.
+    pub prompts: Vec<String>,
+    /// The run's last answer.
+    pub answer: String,
+}
+
+/// What a judge is told before the request, and the one form of answer that
+/// is read.
+pub const JUDGE_POLICY: &str = "You judge one dimension of an AI agent's work against a \
+rubric. You are shown the task, what the user said, and the agent's final answer. Judge only \
+the dimension named, only by the rubric. Answer with one JSON object and nothing else: \
+{\"verdict\": \"PASS\" | \"FAIL\", \"reason\": \"one sentence\"}";
+
+impl JudgeRequest {
+    /// The request as the judge reads it.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "Dimension: {}\nRubric: {}\n\nTask: {}\n",
+            self.dimension, self.rubric, self.objective
+        );
+        for (i, prompt) in self.prompts.iter().enumerate() {
+            out.push_str(&format!("\nUser message {}:\n{prompt}\n", i + 1));
+        }
+        out.push_str(&format!("\nFinal answer:\n{}\n", self.answer));
+        out
+    }
+}
+
+/// What a judge answered, read from its one JSON object. Anything else is no
+/// verdict at all.
+#[must_use]
+pub fn read_judge_answer(text: &str) -> Verdict {
+    #[derive(Deserialize)]
+    struct Answer {
+        verdict: String,
+    }
+    let trimmed = text.trim();
+    let body = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .unwrap_or(trimmed);
+    match serde_json::from_str::<Answer>(body.trim()) {
+        Ok(answer) if answer.verdict == "PASS" => Verdict::Pass,
+        Ok(answer) if answer.verdict == "FAIL" => Verdict::Fail,
+        _ => Verdict::Unknown,
+    }
+}
+
+/// Ladder, strongest first, the rungs a case can use. The sixth, a heuristic,
+/// has no oracle yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OracleStrength {
@@ -233,6 +447,12 @@ pub enum OracleStrength {
     WorldState,
     /// A protocol or structural assertion.
     Structural,
+    /// Reference evidence the answer must name.
+    ReferenceEvidence,
+    /// A person's score against a rubric.
+    HumanRubric,
+    /// A model's judgement against a rubric.
+    ModelJudge,
 }
 
 /// Material the model must have been given.
@@ -422,6 +642,9 @@ pub enum Dependency {
     Network,
     /// Identifiers the runtime minted.
     Identifiers,
+    /// What a model judge answered: pinned when it was replayed, unpinned
+    /// when a live model judged.
+    JudgeOutputs,
 }
 
 /// Whether a dependency was pinned.
@@ -727,12 +950,18 @@ impl EvalRunRecord {
     #[must_use]
     pub fn view(&self, bundle: &TraceBundle) -> Self {
         let mut out = self.clone();
+        let sees_content = bundle.access.visibility == crate::redaction::TraceVisibility::Full;
         for result in &mut out.oracle_results {
             if result.oracle == Oracle::CriticalContextDelivered {
                 let (verdict, evidence) =
                     crate::compare::critical_context_verdict(&self.critical_context, bundle);
                 result.verdict = verdict;
                 result.evidence = evidence;
+            } else if result.oracle.reads_content() && !sees_content {
+                // A verdict on what the model said answers a question about
+                // content: below FULL it is not this reader's to know.
+                result.verdict = Verdict::Unknown;
+                result.evidence.clear();
             }
         }
         out.failure_attribution =

@@ -7,7 +7,7 @@ The design asks for first-class, reusable fixtures.
 | `fixtures/`    | shared repositories, workspaces, and data used by several suites |
 | `contracts/`   | provider and protocol contract suites |
 | `adversarial/` | malicious-repository, MCP, and sandbox-escape fixtures |
-| `evals/`       | memory and context evaluation cases |
+| `evals/`       | the evaluation case corpus: `search/` and sealed `heldout/` cases |
 
 `contracts/` is the provider contract suite, filled: a workspace crate,
 `oath-contracts`, that runs `oath-inference`'s `probe` checks against the
@@ -19,16 +19,24 @@ only by hand, with a credential: `cargo test -p oath-contracts --test live --
 `tests/contracts/tests/live.rs` says. `oath model probe` runs the same checks
 against a configured deployment and records what they found.
 
-The other two are still empty. The sandbox's adversarial tests live beside it,
-in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
-suites share appear; `evals/` waits on the evaluation framework itself. A
-fixture with nothing to test against is a fixture that rots.
+`evals/` is the project's evaluation case corpus, begun: one TOML case per
+file, reviewed like code. A case under `search/` may be read by anyone working
+on the harness, a proposer included; one under `heldout/` is sealed, run only
+when `oath eval run --held-out <purpose>` names why, and never shown to what it
+evaluates. The set is where the file is, and a case that says otherwise is
+refused. `oath eval cases` lists them, `oath eval run` runs them in a lab of
+its own under the data directory, and `apps/cli/tests/eval_commands.rs` runs
+the search set through the installed binary, so every search case must pass.
+
+`adversarial/` is still empty. The sandbox's adversarial tests live beside
+it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
+suites share appear. A fixture with nothing to test against is a fixture that
+rots.
 
 The context compiler *did* arrive, and its constraint-preservation coverage
 lives beside it as a crate test rather than here:
 `crates/cognition/src/context/compile.rs` asserts that mandatory context is
-never silently dropped. `evals/` gets the context cases when there is a scoring
-harness to run them under.
+never silently dropped.
 
 Per-crate tests live in each crate's own `tests/` directory:
 

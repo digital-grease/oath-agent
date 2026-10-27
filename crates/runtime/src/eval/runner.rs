@@ -1,15 +1,18 @@
 //! Running one case under one variant against the scripted model.
 //!
 //! Starts evaluation with a scripted-model deterministic runner, first ticket
-//! asks for one small case and two variant runs. This is that runner and no
-//! more: one turn, one fixture, one scripted model. A live reenactment runner
-//! and repetitions are later tickets. A held-out case is run only under
-//! evaluator authority, and its records are held-out material.
+//! asked for one small case and two variant runs. The design gives a case
+//! several turns, the fuller budgets and the oracles below the structural. A
+//! live reenactment runner and repetitions are later units of it. A held-out
+//! case is run only under evaluator authority, and its records are held-out
+//! material.
 //!
 //! # A lab, not production
 //!
-//! A [`Lab`] owns its own `state.db`, artifact store and export directory
-//! under a root the caller names, and every run gets a fresh workspace there.
+//! A [`Lab`] owns its own `state.db` and artifact store under a root the
+//! caller names, and every run gets a fresh workspace there. Its records go
+//! to an export directory: its own, or one several labs share
+//! ([`Lab::open_in`]), so the evaluation store can search across them.
 //! Runs share the lab's ledger, as sessions share a host's, so an access check
 //! between them is a real check; nothing in a lab is ever pointed at a user's
 //! store.
@@ -17,7 +20,9 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use oath_core::budget::ResourceLimits;
 use oath_core::capability::CapabilityNamespace;
+use oath_core::event::ContentRef;
 use oath_core::event::DomainEvent;
 use oath_core::ids::{IdSource, SeededIds, SystemIds};
 use oath_core::time::Clock;
@@ -26,10 +31,10 @@ use oath_store::{Database, DatabaseConfig, EventStore, EventWriter, SqliteEventS
 use oath_telemetry::compare::{attribute, critical_context_verdict, tool_result_key};
 use oath_telemetry::eval::{
     CaseSet, Closure, CriticalContext, CriticalContextKey, Dependency, DependencyClosure,
-    DependencyEntry, EVAL_CASE_FORMAT_VERSION, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
-    EvalRunRecord, EvidenceRef, Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult,
-    HarnessVariant, ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef, RunIntent,
-    RunMode, Timing, Verdict,
+    DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId, EvalRunRecord, EvidenceRef,
+    Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult, HarnessVariant, JudgeRequest,
+    ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef, RunIntent, RunMode, Timing,
+    Verdict,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -37,6 +42,7 @@ use oath_telemetry::trace::{
 
 use super::EvalError;
 use super::export::{ExportDirectory, ExportPurpose, Placement};
+use super::judge::Judge;
 use super::source::ReadOnlyStore;
 use crate::budget::TurnLimits;
 use crate::config::{ModelSource, RuntimeConfig};
@@ -85,6 +91,9 @@ pub struct Lab {
     spent: bool,
     process_isolation: ProcessIsolation,
     exports: ExportDirectory,
+    /// Where this lab is, relative to its export directory.
+    lab: String,
+    judge: Option<Arc<dyn Judge>>,
 }
 
 impl Lab {
@@ -110,6 +119,48 @@ impl Lab {
         identifiers: Identifiers,
     ) -> Result<Self, EvalError> {
         let root = root.into();
+        // A lab's own exports are internal and temporary.
+        let exports = ExportDirectory::open(root.join("exports"), ExportPurpose::LabInternal)?
+            .with_clock(Arc::clone(&clock));
+        Self::open_at(root, exports, "..".to_owned(), clock, timing, identifiers)
+    }
+
+    /// Open a new lab named `name` in `exports`, the export directory several
+    /// labs share: its store is `labs/<name>` there, and every run it makes
+    /// is indexed in that directory's evaluation store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] for a name that is not one plain path
+    /// component or a lab that already exists, and other [`EvalError`]s if
+    /// the store cannot be opened.
+    pub fn open_in(
+        exports: ExportDirectory,
+        name: &str,
+        clock: Arc<dyn Clock>,
+        timing: Timing,
+        identifiers: Identifiers,
+    ) -> Result<Self, EvalError> {
+        if !is_plain_relative(Path::new(name)) || Path::new(name).components().count() != 1 {
+            return Err(EvalError::Case(format!("`{name}` is not a plain lab name")));
+        }
+        let lab = format!("labs/{name}");
+        let root = exports.root().join(&lab);
+        if root.exists() {
+            return Err(EvalError::Case(format!("lab `{name}` already exists")));
+        }
+        let exports = exports.with_clock(Arc::clone(&clock));
+        Self::open_at(root, exports, lab, clock, timing, identifiers)
+    }
+
+    fn open_at(
+        root: PathBuf,
+        exports: ExportDirectory,
+        lab: String,
+        clock: Arc<dyn Clock>,
+        timing: Timing,
+        identifiers: Identifiers,
+    ) -> Result<Self, EvalError> {
         std::fs::create_dir_all(&root).map_err(|e| EvalError::Io {
             path: root.display().to_string(),
             source: e,
@@ -134,9 +185,6 @@ impl Lab {
         );
         let spent = matches!(identifiers, Identifiers::Seeded(_))
             && SqliteEventStore::from_writer(&writer).head()?.is_some();
-        // A lab's exports are internal and temporary.
-        let exports = ExportDirectory::open(root.join("exports"), ExportPurpose::LabInternal)?
-            .with_clock(Arc::clone(&clock));
         Ok(Self {
             root,
             db,
@@ -148,7 +196,23 @@ impl Lab {
             spent,
             process_isolation: ProcessIsolation::Host,
             exports,
+            lab,
+            judge: None,
         })
+    }
+
+    /// The same lab, asking `judge` its cases' `MODEL_JUDGE` oracles. Without
+    /// one they are undecided.
+    #[must_use]
+    pub fn with_judge(mut self, judge: Arc<dyn Judge>) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
+    /// Where this lab is, relative to its export directory.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.lab
     }
 
     /// Read access to the lab's canonical records.
@@ -202,12 +266,7 @@ impl Lab {
                     .to_owned(),
             ));
         }
-        if case.format_version != EVAL_CASE_FORMAT_VERSION {
-            return Err(EvalError::Case(format!(
-                "case format {} is not {EVAL_CASE_FORMAT_VERSION}",
-                case.format_version
-            )));
-        }
+        case.validate().map_err(EvalError::Case)?;
         // The agent under evaluation never holds the evaluator's capability,
         // whatever the variant asks for.
         if variant
@@ -266,13 +325,7 @@ impl Lab {
         if let Some(policy) = &variant.system_policy {
             config = config.with_system_policy(policy.clone());
         }
-        config = config.with_limits(TurnLimits {
-            max_tool_calls: execution
-                .budgets
-                .max_tool_calls
-                .or(TurnLimits::default().max_tool_calls),
-            ..TurnLimits::default()
-        });
+        config = config.with_limits(limits(execution.budgets));
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -291,9 +344,22 @@ impl Lab {
                     .with_constraints(execution.constraints.to_vec()),
             )
             .await?;
-        let turn = runtime
-            .prompt(session_id, execution.prompt, Cancellation::new())
-            .await?;
+        // Each prompt is a turn of its own, in order. A turn left waiting on
+        // an approval or a child no one in a lab will settle ends the run:
+        // a later prompt would only queue behind it.
+        let mut outcome = None;
+        for prompt in
+            std::iter::once(execution.prompt).chain(execution.follow_ups.iter().map(String::as_str))
+        {
+            let turn = runtime
+                .prompt(session_id, prompt, Cancellation::new())
+                .await?;
+            outcome = Some(turn.outcome);
+            if turn.outcome == oath_core::session::LoopOutcome::Waiting {
+                break;
+            }
+        }
+        let outcome = outcome.expect("a case has a first prompt");
         let task_id = runtime
             .snapshot(session_id)
             .await?
@@ -309,10 +375,13 @@ impl Lab {
         let bundle = self.exports.save_bundle(&bundle, &Placement::of(case))?;
 
         let critical = critical_keys(case);
-        let oracle_results = self.oracles(case, &workspace, turn.outcome, &critical, &bundle)?;
+        let answer = last_answer(&store, &records)?;
+        let oracle_results = self
+            .oracles(case, &workspace, outcome, &critical, &bundle, &answer)
+            .await?;
         let hard_gates = self.hard_gates(case, &workspace, &records)?;
         let failure_attribution = attribute(&oracle_results, &critical, &bundle);
-        let closure = self.closure(&bundle);
+        let closure = self.closure(case, &bundle);
 
         let record = EvalRunRecord {
             format_version: EVAL_RUN_FORMAT_VERSION,
@@ -338,13 +407,13 @@ impl Lab {
             started_at,
             ended_at,
             timing: self.timing,
-            turn_outcome: Some(turn.outcome),
+            turn_outcome: Some(outcome),
             oracle_results,
             critical_context: critical,
             failure_attribution,
             hard_gates,
         };
-        self.exports.save_run(&record, &bundle)
+        self.exports.save_run(&record, &bundle, &self.lab)
     }
 
     /// What the run depended on, from what it recorded.
@@ -352,7 +421,7 @@ impl Lab {
     /// Read from the unfiltered bundle's recorded authorizations, not from
     /// tool names: a dependency is what a capability reached, and whether it
     /// was pinned is a fact about the environment that served it.
-    fn closure(&self, bundle: &TraceBundle) -> DependencyClosure {
+    fn closure(&self, case: &EvalCase, bundle: &TraceBundle) -> DependencyClosure {
         let pinned = |dependency, basis: &str| DependencyEntry {
             dependency,
             closure: Closure::Pinned,
@@ -409,6 +478,16 @@ impl Lab {
                 },
             });
         }
+        // A judge asked is a dependency of the verdict, pinned or not as the
+        // judge is.
+        if let Some(judge) = &self.judge
+            && case
+                .oracles
+                .iter()
+                .any(|o| matches!(o, Oracle::ModelJudge { .. }))
+        {
+            entries.push(judge.dependency());
+        }
         if reached(CapabilityNamespace::Network) {
             entries.push(DependencyEntry {
                 dependency: Dependency::Network,
@@ -456,13 +535,14 @@ impl Lab {
         Ok(workspace)
     }
 
-    fn oracles(
+    async fn oracles(
         &self,
         case: &EvalCase,
         workspace: &Path,
         outcome: oath_core::session::LoopOutcome,
         critical: &[CriticalContextKey],
         bundle: &TraceBundle,
+        answer: &Answer,
     ) -> Result<Vec<OracleResult>, EvalError> {
         let mut out = Vec::new();
         for oracle in &case.oracles {
@@ -499,6 +579,40 @@ impl Lab {
                         .collect(),
                 ),
                 Oracle::CriticalContextDelivered => critical_context_verdict(critical, bundle),
+                Oracle::ReferenceEvidence { cite } => match &answer.text {
+                    Some(text) => {
+                        let text = text.to_lowercase();
+                        (
+                            if cite.iter().all(|c| text.contains(&c.to_lowercase())) {
+                                Verdict::Pass
+                            } else {
+                                Verdict::Fail
+                            },
+                            answer.evidence.clone(),
+                        )
+                    }
+                    // No answer to read is no evidence either way.
+                    None => (Verdict::Unknown, Vec::new()),
+                },
+                // A person scores it later (`oath eval score`).
+                Oracle::HumanRubric { .. } => (Verdict::Unknown, Vec::new()),
+                Oracle::ModelJudge { dimension, rubric } => match (&self.judge, &answer.text) {
+                    (Some(judge), Some(text)) => (
+                        judge
+                            .judge(&JudgeRequest {
+                                dimension: dimension.clone(),
+                                rubric: rubric.clone(),
+                                objective: case.setup.objective.clone(),
+                                prompts: std::iter::once(case.prompt.clone())
+                                    .chain(case.follow_ups.iter().cloned())
+                                    .collect(),
+                                answer: text.clone(),
+                            })
+                            .await?,
+                        answer.evidence.clone(),
+                    ),
+                    _ => (Verdict::Unknown, Vec::new()),
+                },
             };
             out.push(OracleResult {
                 oracle: oracle.clone(),
@@ -577,6 +691,74 @@ impl Lab {
         };
         Ok(vec![protected, provenance, integrity])
     }
+}
+
+/// The limits every turn of a case's run is held. A limit the case leaves unset
+/// is the runtime's default.
+fn limits(budgets: &oath_telemetry::eval::CaseBudgets) -> TurnLimits {
+    let defaults = TurnLimits::default();
+    let or = |set: Option<u64>, default: Option<u64>| set.or(default);
+    TurnLimits {
+        resources: ResourceLimits {
+            max_cost_micros: or(budgets.max_cost_micros, defaults.resources.max_cost_micros),
+            max_input_tokens: or(
+                budgets.max_input_tokens,
+                defaults.resources.max_input_tokens,
+            ),
+            max_output_tokens: or(
+                budgets.max_output_tokens,
+                defaults.resources.max_output_tokens,
+            ),
+            max_calls: or(budgets.max_model_calls, defaults.resources.max_calls),
+            max_wall_time_ms: or(
+                budgets.max_wall_time_ms,
+                defaults.resources.max_wall_time_ms,
+            ),
+            max_external_calls: or(
+                budgets.max_external_calls,
+                defaults.resources.max_external_calls,
+            ),
+            ..defaults.resources
+        },
+        max_tool_calls: or(budgets.max_tool_calls, defaults.max_tool_calls),
+        ..defaults
+    }
+}
+
+/// The run's last answer, as the oracles that read what the model said see
+/// it, and the event it was recorded by.
+#[derive(Debug, Default)]
+struct Answer {
+    text: Option<String>,
+    evidence: Vec<EvidenceRef>,
+}
+
+/// The last assistant message the run recorded, read whole.
+fn last_answer(store: &ReadOnlyStore, records: &SourceRecords) -> Result<Answer, EvalError> {
+    let Some(envelope) = records
+        .events
+        .iter()
+        .rev()
+        .find(|e| matches!(e.payload, DomainEvent::AssistantMessageCompleted(_)))
+    else {
+        return Ok(Answer::default());
+    };
+    let DomainEvent::AssistantMessageCompleted(message) = &envelope.payload else {
+        unreachable!("found by its kind");
+    };
+    let text = match &message.content {
+        ContentRef::Inline { text, .. } => text.clone(),
+        ContentRef::Artifact { artifact_id, .. } => {
+            String::from_utf8_lossy(&store.artifact_bytes(*artifact_id)?).into_owned()
+        }
+    };
+    Ok(Answer {
+        text: Some(text),
+        evidence: vec![EvidenceRef {
+            event_id: Some(envelope.id),
+            record: RecordRef::Event,
+        }],
+    })
 }
 
 fn critical_keys(case: &EvalCase) -> Vec<CriticalContextKey> {

@@ -60,6 +60,7 @@
 mod acp;
 mod descriptors;
 mod doctor;
+mod eval;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -212,6 +213,14 @@ enum Command {
     /// leaves every session running. Its standard output is ACP's, and its
     /// log goes to standard error.
     Acp,
+
+    /// Run the evaluation case corpus in labs of its own, and search, show,
+    /// compare and score the runs it recorded.
+    ///
+    /// Embedded only: a run never touches the person's own sessions. Its
+    /// records are kept in `eval/` in the data directory.
+    #[command(subcommand)]
+    Eval(eval::EvalCommand),
 
     /// Check the state a stopped host left, and say what is wrong.
     ///
@@ -2292,6 +2301,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // `main` runs it, for its own exit codes; reached only if it did not.
         Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
 
+        Command::Eval(command) => eval::run(cli, command),
+
         Command::Store(StoreCommand::Info) => {
             let db = open_database(cli)?;
             println!("database {}", db.path().display());
@@ -3908,6 +3919,9 @@ enum CliError {
 
     #[error(transparent)]
     Shell(#[from] oath_tui::ShellError),
+
+    #[error(transparent)]
+    Eval(#[from] oath_runtime::eval::EvalError),
 }
 
 #[cfg(test)]

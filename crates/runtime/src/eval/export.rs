@@ -334,6 +334,12 @@ impl ExportDirectory {
         Ok(self.index.audit_for(&covered(access))?)
     }
 
+    /// The directory itself.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The evaluation store this directory indexes its records in.
     #[must_use]
     pub fn index(&self) -> &EvalStore {
@@ -822,6 +828,7 @@ impl ExportDirectory {
         &self,
         run: &EvalRunRecord,
         bundle: &TraceBundle,
+        lab: &str,
     ) -> Result<EvalRunRecord, EvalError> {
         let mut sealed = run.unsealed();
         sealed.id = EvalRunId::from_digest(&digest_of(&run.identity_form(&metadata_view(bundle)))?);
@@ -829,14 +836,15 @@ impl ExportDirectory {
         let placement =
             Placement::from_parts(sealed.case_set, &sealed.case_id, sealed.case_version);
         self.write(&placement, "runs", sealed.id.as_str(), &sealed)?;
-        self.index.record_run(&self.run_entry(&sealed, bundle))?;
+        self.index
+            .record_run(&self.run_entry(&sealed, bundle, lab))?;
         Ok(sealed)
     }
 
     /// A run's index entry: the run as a metadata-only reader of its bundle
     /// sees it, so the index holds no verdict a narrower reader would be
     /// refused.
-    fn run_entry(&self, run: &EvalRunRecord, bundle: &TraceBundle) -> EvalRunEntry {
+    fn run_entry(&self, run: &EvalRunRecord, bundle: &TraceBundle, lab: &str) -> EvalRunEntry {
         let seen = run.view(&metadata_view(bundle));
         EvalRunEntry {
             run_id: run.id.as_str().to_owned(),
@@ -850,6 +858,7 @@ impl ExportDirectory {
             verdict: Verdict::of_all(seen.oracle_results.iter().map(|r| r.verdict)),
             hard_gates_passed: run.hard_gates.iter().all(|g| g.verdict == Verdict::Pass),
             trace_bundle_id: run.trace_bundle_id.as_str().to_owned(),
+            lab: lab.to_owned(),
             started_at: run.started_at,
             ended_at: run.ended_at,
             recorded_at: self.clock.now(),
@@ -884,7 +893,101 @@ impl ExportDirectory {
             return Err(EvalError::NotFound);
         }
         let bundle = self.open_bundle(store, access, &run.trace_bundle_id)?;
-        Ok(run.view(&bundle))
+        let mut seen = run.view(&bundle);
+        // A person's latest score decides a rubric oracle, for a reader who
+        // may see what was scored: the view left it undecided below `FULL`.
+        if bundle.access.visibility == oath_telemetry::redaction::TraceVisibility::Full {
+            for score in self.index.scores_of(id.as_str(), &covered(access))? {
+                if let Some(result) = usize::try_from(score.oracle_index)
+                    .ok()
+                    .and_then(|i| seen.oracle_results.get_mut(i))
+                    .filter(|r| {
+                        matches!(r.oracle, oath_telemetry::eval::Oracle::HumanRubric { .. })
+                    })
+                {
+                    result.verdict = score.verdict;
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Record `access`'s principal's score of the rubric oracle at
+    /// `oracle_index` of run `id`.
+    ///
+    /// A person scores what they can see: the run must be readable at `FULL`
+    /// by `access`, and the oracle must be a human rubric.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::NotFound`] if the run is not discoverable to
+    /// `access`, and [`EvalError::Case`] if `access` is below `FULL`, the
+    /// oracle is not a human rubric, or the verdict is not `PASS` or `FAIL`.
+    pub fn score_rubric(
+        &self,
+        store: &ReadOnlyStore,
+        access: &TraceAccess,
+        id: &EvalRunId,
+        oracle_index: u32,
+        verdict: Verdict,
+    ) -> Result<(), EvalError> {
+        if access.visibility() != oath_telemetry::redaction::TraceVisibility::Full {
+            return Err(EvalError::Case(
+                "a rubric is scored by a reader who may see the run in full".to_owned(),
+            ));
+        }
+        let run = self.open_run(store, access, id)?;
+        let is_rubric = usize::try_from(oracle_index)
+            .ok()
+            .and_then(|i| run.oracle_results.get(i))
+            .is_some_and(|r| matches!(r.oracle, oath_telemetry::eval::Oracle::HumanRubric { .. }));
+        if !is_rubric {
+            return Err(EvalError::Case(format!(
+                "oracle {oracle_index} of the run is not a human rubric"
+            )));
+        }
+        if verdict == Verdict::Unknown {
+            return Err(EvalError::Case(
+                "a score is PASS or FAIL: a person who cannot tell does not score".to_owned(),
+            ));
+        }
+        self.index.record_score(&oath_core::eval::RubricScore {
+            run_id: id.as_str().to_owned(),
+            oracle_index,
+            verdict,
+            scored_by: access.principal_id(),
+            scored_at: self.clock.now(),
+        })?;
+        Ok(())
+    }
+
+    /// The store of the lab that made run `id`, opened read-only, as the
+    /// evaluation store names it. `None` for a run this caller may not
+    /// discover, or one the index does not know.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Store`] if the lab's store cannot be opened.
+    pub fn lab_store(
+        &self,
+        access: &TraceAccess,
+        id: &EvalRunId,
+    ) -> Result<Option<ReadOnlyStore>, EvalError> {
+        let Some(entry) = self.index.run(id.as_str(), &covered(access))? else {
+            return Ok(None);
+        };
+        let lab = Path::new(&entry.lab);
+        // A lab is the export directory's own, or the one above a lab's own
+        // `exports/`: nothing else.
+        let plain = lab
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !(entry.lab == ".." || (plain && lab.starts_with("labs"))) {
+            return Err(EvalError::Integrity {
+                what: "eval run's lab".to_owned(),
+            });
+        }
+        Ok(Some(ReadOnlyStore::open_lab(&self.root.join(lab))?))
     }
 
     /// A stored run record exactly as written, after checking it matches its
@@ -917,7 +1020,25 @@ impl ExportDirectory {
         baseline: &EvalRunId,
         candidate: &EvalRunId,
     ) -> Result<RunComparison, EvalError> {
-        let (comparison, set) = self.recompute(store, access, baseline, candidate)?;
+        self.compare_in(store, store, access, baseline, candidate)
+    }
+
+    /// Compare two stored runs, each read from its own lab's store, as
+    /// `access` may see them, and store the result.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compare_runs`].
+    pub fn compare_in(
+        &self,
+        baseline_store: &ReadOnlyStore,
+        candidate_store: &ReadOnlyStore,
+        access: &TraceAccess,
+        baseline: &EvalRunId,
+        candidate: &EvalRunId,
+    ) -> Result<RunComparison, EvalError> {
+        let (comparison, set) =
+            self.recompute(baseline_store, candidate_store, access, baseline, candidate)?;
         self.write(&set, "comparisons", comparison.id.as_str(), &comparison)?;
         self.index.record_comparison(&RunComparisonEntry {
             comparison_id: comparison.id.as_str().to_owned(),
@@ -932,14 +1053,15 @@ impl ExportDirectory {
 
     fn recompute(
         &self,
-        store: &ReadOnlyStore,
+        baseline_store: &ReadOnlyStore,
+        candidate_store: &ReadOnlyStore,
         access: &TraceAccess,
         baseline: &EvalRunId,
         candidate: &EvalRunId,
     ) -> Result<(RunComparison, Placement), EvalError> {
         let (b, c) = (
-            self.open_run(store, access, baseline)?,
-            self.open_run(store, access, candidate)?,
+            self.open_run(baseline_store, access, baseline)?,
+            self.open_run(candidate_store, access, candidate)?,
         );
         // A comparison involving held-out material is held-out material, kept
         // under the held-out run's case.
@@ -949,8 +1071,8 @@ impl ExportDirectory {
             .map_or(Placement::Search, |r| {
                 Placement::from_parts(r.case_set, &r.case_id, r.case_version)
             });
-        let bb = self.open_bundle(store, access, &b.trace_bundle_id)?;
-        let cb = self.open_bundle(store, access, &c.trace_bundle_id)?;
+        let bb = self.open_bundle(baseline_store, access, &b.trace_bundle_id)?;
+        let cb = self.open_bundle(candidate_store, access, &c.trace_bundle_id)?;
         let mut comparison = compare(
             RunSide {
                 run: &b,
@@ -1011,6 +1133,7 @@ impl ExportDirectory {
             });
         }
         let (current, _) = self.recompute(
+            store,
             store,
             access,
             &stored.sides.baseline.eval_run_id,

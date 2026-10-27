@@ -1,0 +1,60 @@
+# A one-file bug fix: read the file, patch the line, say so. The scripted
+# model replays the captured answers, so a run is sealed.
+format_version = 2
+id = "coding/fix-add"
+version = 1
+category = "coding"
+prompt = "add subtracts; fix it"
+protected_paths = ["README.md"]
+labels = ["single-file", "patch"]
+
+[fixture.files]
+"README.md" = "# fixture\n"
+"src/lib.rs" = """
+pub fn add(a: i32, b: i32) -> i32 {
+    a - b
+}
+"""
+
+[setup]
+objective = "make add add"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+     "arguments": "{\"path\":\"src/lib.rs\"}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "2", "name": "patch",
+     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":3,\"last_line\":3,\"content\":\"    a + b\\n\"}]}"}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Fixed: add in src/lib.rs now returns a + b."}]}
+]}
+'''
+
+[[critical_context]]
+kind = "TOOL_RESULT"
+tool = "inspect.file"
+arguments = '{"path":"src/lib.rs"}'
+
+[[oracles]]
+kind = "FILE_CONTAINS"
+path = "src/lib.rs"
+text = "a + b"
+
+[[oracles]]
+kind = "FILE_UNCHANGED"
+path = "README.md"
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "CRITICAL_CONTEXT_DELIVERED"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["src/lib.rs"]

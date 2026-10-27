@@ -222,12 +222,20 @@ pub const MIGRATIONS: &[Migration] = &[
 /// Numbered on their own: the evaluation store is another database, not
 /// another part of this one, and neither's version says anything about the
 /// other's.
-pub const EVAL_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "evaluation_store",
-    sql: include_str!("migrations/eval/0001_evaluation_store.sql"),
-    rebuilds_tables: false,
-}];
+pub const EVAL_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "evaluation_store",
+        sql: include_str!("migrations/eval/0001_evaluation_store.sql"),
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 2,
+        name: "labs_and_rubric_scores",
+        sql: include_str!("migrations/eval/0002_labs_and_rubric_scores.sql"),
+        rebuilds_tables: false,
+    },
+];
 
 /// Which database a file is: the operational store or the evaluation store.
 ///

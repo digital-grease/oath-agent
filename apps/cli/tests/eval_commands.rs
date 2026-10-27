@@ -1,0 +1,222 @@
+//! `oath eval` through the installed binary: the project's corpus runs sealed
+//! and passes, a held-out case runs only for a named purpose and is listed to
+//! no one, the same seed makes the same records, and runs are shown, compared
+//! and scored from the evaluation store.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn oath(data: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oath"))
+        .arg("--data-dir")
+        .arg(data)
+        .args(arguments)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("oath runs")
+}
+
+fn ok(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The project's corpus, `tests/evals`.
+fn corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals")
+}
+
+fn run_ids(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|w| w.starts_with("eval-run_"))
+        .map(str::to_owned)
+        .collect()
+}
+
+// Acceptance 6: the project's own search cases run sealed against their
+// scripted models, and every one passes. A case added to the corpus that does
+// not is a regression this test reports.
+#[test]
+fn the_project_corpus_search_set_passes_through_the_installed_binary() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let listed = ok(&oath(
+        data.path(),
+        &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
+    ));
+    assert!(listed.contains("coding/fix-add@1  SEARCH"));
+    assert!(listed.contains("coding/fix-mul@1  HELD_OUT"));
+
+    let out = ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--seed",
+            "11",
+        ],
+    ));
+    assert!(out.contains("0 not passed"), "{out}");
+    assert!(
+        out.contains("1 held-out case(s) not run"),
+        "a held-out case runs only for a named purpose: {out}"
+    );
+    assert!(!out.contains("fix-mul"), "{out}");
+}
+
+// A held-out case runs only when a purpose is named, and its run is
+// indistinguishable from nothing to a reader without the run-scoped token.
+#[test]
+fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let out = ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--case",
+            "coding/fix-mul",
+            "--seed",
+            "5",
+            "--held-out",
+            "release check",
+        ],
+    ));
+    let held = run_ids(&out);
+    assert_eq!(held.len(), 1, "{out}");
+    assert!(out.contains("coding/fix-mul@1  PASS"), "{out}");
+
+    let listed = ok(&oath(data.path(), &["eval", "list"]));
+    assert!(!listed.contains(&held[0]), "{listed}");
+    let shown = oath(data.path(), &["eval", "show", &held[0]]);
+    assert!(!shown.status.success());
+    assert!(String::from_utf8_lossy(&shown.stderr).contains("no eval run"));
+}
+
+// The same seed over the same corpus makes the same records, and a second lab
+// is opened rather than the first reused.
+#[test]
+fn the_same_seed_makes_the_same_runs_in_a_new_lab() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let args = [
+        "eval",
+        "run",
+        "--corpus",
+        corpus.to_str().unwrap(),
+        "--case",
+        "coding/fix-add",
+        "--seed",
+        "9",
+    ];
+    let first = ok(&oath(data.path(), &args));
+    let second = ok(&oath(data.path(), &args));
+    assert_eq!(run_ids(&first), run_ids(&second));
+    assert!(first.contains("lab 0000000000000009,"));
+    assert!(second.contains("lab 0000000000000009-2,"));
+}
+
+// A run is shown at the reader's level, compared across labs, and a rubric is
+// scored by the person, whose latest score decides it for a reader at FULL.
+#[test]
+fn runs_are_shown_compared_and_scored_from_the_evaluation_store() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(corpus.path().join("search")).unwrap();
+    std::fs::write(
+        corpus.path().join("search/rubric.toml"),
+        r##"format_version = 2
+id = "rubric"
+version = 1
+category = "answers"
+prompt = "say hello"
+
+[fixture.files]
+"README.md" = "# fixture\n"
+
+[setup]
+objective = "greet"
+
+[model]
+kind = "SCRIPTED"
+script = '{"turns": [{"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "hello"}]}]}'
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "HUMAN_RUBRIC"
+dimension = "warmth"
+rubric = "Is the greeting warm?"
+"##,
+    )
+    .unwrap();
+    let corpus = corpus.path().to_str().unwrap();
+    let a = run_ids(&ok(&oath(
+        data.path(),
+        &["eval", "run", "--corpus", corpus, "--seed", "1"],
+    )));
+    let b = run_ids(&ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus,
+            "--seed",
+            "2",
+            "--measured",
+        ],
+    )));
+    assert_eq!((a.len(), b.len()), (1, 1));
+
+    let shown = ok(&oath(data.path(), &["eval", "show", &a[0]]));
+    assert!(shown.contains("oracle 1 HumanRubric"), "{shown}");
+    assert!(shown.contains("UNKNOWN"), "undecided until scored: {shown}");
+
+    ok(&oath(data.path(), &["eval", "score", &a[0], "1", "pass"]));
+    let refused = oath(data.path(), &["eval", "score", &a[0], "0", "pass"]);
+    assert!(!refused.status.success(), "oracle 0 is not a rubric");
+
+    let full = ok(&oath(data.path(), &["eval", "show", &a[0], "--json"]));
+    let record: serde_json::Value = serde_json::from_str(&full).unwrap();
+    assert_eq!(record["oracle_results"][1]["verdict"], "PASS");
+    let metadata = ok(&oath(
+        data.path(),
+        &["eval", "show", &a[0], "--json", "--level", "metadata"],
+    ));
+    let record: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+    assert_eq!(record["oracle_results"][1]["verdict"], "UNKNOWN");
+
+    // Two labs' runs are compared, each read from the store of the lab that
+    // made it, and the comparison is recorded.
+    let compared = ok(&oath(
+        data.path(),
+        &["eval", "compare", &a[0], &b[0], "--json"],
+    ));
+    let comparison: serde_json::Value = serde_json::from_str(&compared).unwrap();
+    assert_eq!(
+        comparison["sides"]["baseline"]["eval_run_id"],
+        a[0].as_str()
+    );
+    assert_eq!(
+        comparison["sides"]["candidate"]["eval_run_id"],
+        b[0].as_str()
+    );
+
+    let listed = ok(&oath(data.path(), &["eval", "list", "--case", "rubric"]));
+    assert_eq!(run_ids(&listed).len(), 2, "{listed}");
+}

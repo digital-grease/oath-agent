@@ -116,6 +116,7 @@ fn case() -> EvalCase {
             objective: "make add add".into(),
         },
         prompt: "add subtracts; fix it".into(),
+        follow_ups: Vec::new(),
         constraints: Vec::new(),
         model: ModelFixture::Scripted {
             script: script("fixed: add now adds"),

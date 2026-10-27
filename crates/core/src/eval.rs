@@ -193,6 +193,10 @@ pub struct EvalRunEntry {
     pub hard_gates_passed: bool,
     /// Its exported trace.
     pub trace_bundle_id: String,
+    /// Where the lab that ran it keeps its store: a path relative to the
+    /// evaluation directory, so a record moved with its directory still
+    /// finds it.
+    pub lab: String,
     /// When the run began.
     pub started_at: Timestamp,
     /// When it ended.
@@ -216,6 +220,23 @@ pub struct RunComparisonEntry {
     pub promotion: PromotionVerdict,
     /// When the store recorded it.
     pub recorded_at: Timestamp,
+}
+
+/// A person's score of one rubric oracle of one run. A run record is immutable,
+/// so a score is kept beside it; the latest score of an oracle is its verdict,
+/// and earlier ones stay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RubricScore {
+    /// The run.
+    pub run_id: String,
+    /// The oracle's position in its case's list, from zero.
+    pub oracle_index: u32,
+    /// `PASS` or `FAIL`: a person who cannot tell does not score.
+    pub verdict: Verdict,
+    /// Who scored it.
+    pub scored_by: PrincipalId,
+    /// When.
+    pub scored_at: Timestamp,
 }
 
 /// One held-out decision, as the audit log records it.

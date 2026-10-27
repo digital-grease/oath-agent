@@ -1,33 +1,37 @@
-//! The host half first slice.
+//! The host half of evaluation: experiments loop.
 //!
-//! First ticket is "`EvalCase` + `TraceBundle` export and comparison". The pure
-//! half (the bundle, the projection, the evaluation records and the comparator)
-//! is `oath_telemetry`, which cannot reach the store. This module is what can:
-//! it reads canonical records ([`source`]), keeps export files and enforces
-//! access when they are read ([`export`]), and runs a case against the scripted
-//! model ([`runner`]).
+//! The pure half (the bundle, the projection, the evaluation records and the
+//! comparator) is `oath_telemetry`, which cannot reach the store. This module
+//! is what can: it reads canonical records ([`source`]), keeps export files,
+//! indexes them in the evaluation store and enforces access when they are read
+//! ([`export`]), reads the case corpus ([`corpus`]), runs a case against the
+//! scripted model ([`runner`]), and asks a judge ([`judge`]).
 //!
 //! # Why it lives here
 //!
 //! The design says eval runners "may later split if large", leaves crate
 //! boundaries to be decided from what implementation shows. A new crate would
 //! be that decision taken silently, so the runner sits in the one crate that
-//! already composes the store, the runtime and telemetry. The placement as
-//! provisional.
+//! already composes the store, the runtime and telemetry.
 //!
 //! # What it deliberately does not do
 //!
-//! * Append to the ledger. An export reads through [`source::ReadOnlyStore`],
-//!   which has no write path. The only writes a lab makes are the runs
-//!   themselves, through the ordinary runtime, into the lab's own store.
-//! * Run a live model, repeat trials, or propose candidates. Those are later
-//!   tickets. Held-out cases are kept and run behind the evaluator boundary.
+//! * Append to the ledger it reads. An export reads through
+//!   [`source::ReadOnlyStore`], which has no write path. The only writes a lab
+//!   makes are its runs, through the ordinary runtime, into the lab's own
+//!   store, and its records, into the evaluation store.
+//! * Run a live model or repeat trials. Those are later units of Milestone
+//!   14. Held-out cases are kept and run behind the evaluator boundary.
 
+pub mod corpus;
 pub mod export;
+pub mod judge;
 pub mod runner;
 pub mod source;
 
+pub use corpus::{CorpusCase, load_corpus};
 pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison, Placement};
+pub use judge::{Judge, ScriptedJudge};
 pub use oath_core::eval::{HeldOutAction, HeldOutAuditEntry, HeldOutOutcome};
 pub use runner::{Identifiers, Lab, ProcessIsolation};
 pub use source::ReadOnlyStore;
