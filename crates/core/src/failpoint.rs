@@ -67,6 +67,30 @@ pub const POINTS: &[(&str, &str)] = &[
         "agents.admitting",
         "a child's view made, its admission not committed",
     ),
+    (
+        "remote.recorded",
+        "a remote task recorded, its send not marked dispatched",
+    ),
+    (
+        "remote.response_received",
+        "a remote agent answered a send, its answer not recorded",
+    ),
+    (
+        "remote.state_received",
+        "a followed remote task's state read, not recorded",
+    ),
+    (
+        "remote.answer_taken",
+        "a remote agent took an answer to its question, not recorded",
+    ),
+    (
+        "remote.cancel_answered",
+        "a remote agent asked to cancel, its answer not recorded",
+    ),
+    (
+        "delivery.sent",
+        "a telemetry batch accepted by its destination, the watermark not moved",
+    ),
     ("messages.sending", "a message not yet committed"),
     (
         "messages.sent",

@@ -223,6 +223,8 @@ impl Deliverer {
         let pending = self.pending.as_ref().expect("a batch is waiting");
         match self.send(db, delivery, &destination, &pending.body).await {
             Ok(()) => {
+                // Accepted by its destination, and the watermark not moved.
+                oath_core::failpoint!("delivery.sent");
                 let through = pending.through;
                 self.pending = None;
                 self.failures = 0;

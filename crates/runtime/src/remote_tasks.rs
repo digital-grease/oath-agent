@@ -422,6 +422,8 @@ impl ExtensionHost {
         let remote = self
             .record_delegation(authorization, &agent, request, operation.requested_by)
             .map_err(|e| failed(format!("the delegation could not be recorded: {e}")))?;
+        // Recorded, and its send not yet marked dispatched.
+        oath_core::failpoint!("remote.recorded");
         mark.dispatched(Vec::new())?;
         let sent = client
             .send(&Outbound {
@@ -432,6 +434,8 @@ impl ExtensionHost {
                 files,
             })
             .await;
+        // The remote agent answered, and its answer is not yet recorded.
+        oath_core::failpoint!("remote.response_received");
         let caused_by = Some(operation.requested_by);
         match sent {
             Ok(Sent::Task(view)) => {
@@ -1213,6 +1217,9 @@ impl ExtensionHost {
                 files: Vec::new(),
             })
             .await;
+        // The remote agent answered, and the answer it took is not yet
+        // recorded.
+        oath_core::failpoint!("remote.answer_taken");
         let caused_by = Some(operation.requested_by);
         let reply = match sent {
             Ok(reply) => reply,
@@ -1442,7 +1449,11 @@ impl ExtensionHost {
                 () = tokio::time::sleep(delay.min(left)) => {}
                 _ = cancel.changed() => continue,
             }
-            match client.get(&remote_id).await {
+            let read = client.get(&remote_id).await;
+            // The remote agent said how its task stands, and that is not yet
+            // recorded.
+            oath_core::failpoint!("remote.state_received");
+            match read {
                 Ok(view) if view.id == remote_id => {
                     if Some(view.state) != remote.state {
                         delay = POLL_FIRST;
@@ -1657,6 +1668,8 @@ impl ExtensionHost {
             }
             None => Err("its remote agent is no longer configured".to_owned()),
         };
+        // Asked to cancel, and its answer not yet recorded.
+        oath_core::failpoint!("remote.cancel_answered");
         let at = self.clock.now();
         let (payload, status, error, state, note) = match &cancelled {
             Ok(view) => (

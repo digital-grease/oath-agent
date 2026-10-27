@@ -17,13 +17,18 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+use oath_core::agent::{EpistemicType, MessageType};
+use oath_core::authority::EvidenceAuthority;
 use oath_core::event::{DomainEvent, EventEnvelope};
 use oath_core::ids::{OperationId, SessionId, TurnId};
 use oath_core::inference::InvocationStatus;
 use oath_core::operation::{Operation, OperationStatus};
+use oath_core::plugin::PluginInstanceStatus;
+use oath_core::remote_agent::{RemoteTask, RemoteTaskEnding, RemoteTaskState};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
 use oath_store::repository::{
-    inference as inference_repo, operation as operation_repo, session as session_repo,
+    inference as inference_repo, operation as operation_repo, remote_task as remote_repo,
+    session as session_repo,
 };
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
 use serde_json::{Value, json};
@@ -1206,6 +1211,548 @@ fn doctor_reports_an_artifact_whose_content_was_removed() {
     );
 }
 
+// ── A remote agent (fourth criterion) ───────
+
+/// How the fake remote agent goes on once it has a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remote {
+    /// It works on the task, and has finished it when next asked.
+    Finishes,
+    /// It works on the task, and never finishes it.
+    Works,
+    /// It asks which branch until it is answered, and has finished once it
+    /// is; asked a second time unanswered, it finishes all the same, so a run
+    /// whose answer was never sent still ends.
+    Asks,
+}
+
+/// A fake A2A agent on loopback, in threads of the test's own so a killed
+/// host cannot take it down, that keeps every request it receives: what
+/// lets a row say a send was never repeated.
+struct RemoteAgent {
+    port: u16,
+    received: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl RemoteAgent {
+    fn start(remote: Remote) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&received);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || serve_remote(stream, port, remote, &kept));
+            }
+        });
+        Self { port, received }
+    }
+
+    /// The requests of `method` it received, in order: `card` for a read of
+    /// its card.
+    fn calls(&self, method: &str) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == method)
+            .cloned()
+            .collect()
+    }
+
+    /// Configure it as the person's remote agent `reviewer`, read its card
+    /// and enable it at the card's digest, as a person does, and grant the
+    /// turns what delegating to it needs.
+    fn enable(&self, lab: &Lab) {
+        let integrations = lab.dir.path().join("config/oath/integrations");
+        std::fs::create_dir_all(&integrations).unwrap();
+        std::fs::write(
+            integrations.join("reviewer.toml"),
+            format!(
+                "schema_version = 1\nprotocol = \"a2a\"\n\
+                 card = \"http://127.0.0.1:{}/.well-known/agent-card.json\"\n",
+                self.port
+            ),
+        )
+        .unwrap();
+        let listed = lab.succeed(&["extension", "list"]);
+        let id = field(&listed, "extension ").to_owned();
+        let fetched = lab.succeed(&["extension", "fetch", &id]);
+        let digest = format!("blake3:{}", field(&fetched, "card      blake3:"))
+            .split(',')
+            .next()
+            .unwrap()
+            .to_owned();
+        let enabled = lab.succeed(&["extension", "enable", &id, "--digest", &digest]);
+        assert!(enabled.contains(", takes part"), "{enabled}");
+        lab.allow
+            .borrow_mut()
+            .extend(["integration.catalog.read", "integration.a2a.delegate"]);
+    }
+}
+
+/// What follows `name` at the start of one of `output`'s lines.
+fn field<'a>(output: &'a str, name: &str) -> &'a str {
+    output
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(name))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("no {name} in:\n{output}"))
+}
+
+fn serve_remote(
+    mut stream: std::net::TcpStream,
+    port: u16,
+    remote: Remote,
+    kept: &std::sync::Mutex<Vec<Value>>,
+) {
+    use std::io::{Read as _, Write as _};
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut read = 0;
+    let (path, body) = loop {
+        let Ok(n) = stream.read(&mut buffer[read..]) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        read += n;
+        let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+        if let Some(split) = text.find("\r\n\r\n") {
+            let length: usize = text[..split]
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if read >= split + 4 + length {
+                let path = text.split(' ').nth(1).unwrap_or("").to_owned();
+                break (path, text[split + 4..split + 4 + length].to_owned());
+            }
+        }
+    };
+    let task = |state: &str| {
+        json!({ "id": "task-1", "contextId": "ctx-1",
+                                     "status": { "state": state } })
+    };
+    let finished = json!({
+        "id": "task-1", "contextId": "ctx-1",
+        "status": { "state": "TASK_STATE_COMPLETED",
+                    "message": { "messageId": "m-9", "role": "ROLE_AGENT",
+                                 "parts": [{ "text": "add() subtracts" }] } },
+        "artifacts": [{ "artifactId": "a-1", "name": "review",
+                        "parts": [{ "text": "line 2 returns a - b" }] }]
+    });
+    let reply = if path.starts_with("/.well-known/") {
+        kept.lock().unwrap().push(json!({ "method": "card" }));
+        json!({
+            "name": "Reviewer",
+            "description": "Reviews a change",
+            "version": "2.1.0",
+            "supportedInterfaces": [{ "url": format!("http://127.0.0.1:{port}/a2a"),
+                                      "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }],
+            "capabilities": { "streaming": false },
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+            "skills": [{ "id": "review", "name": "Review", "description": "Reviews a diff",
+                         "tags": [] }]
+        })
+    } else {
+        let message: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let (answered, unanswered) = {
+            let mut kept = kept.lock().unwrap();
+            kept.push(message.clone());
+            let answered = kept.iter().any(|request| {
+                request["method"] == "SendMessage"
+                    && !request["params"]["message"]["taskId"].is_null()
+            });
+            let asked = kept
+                .iter()
+                .filter(|request| request["method"] == "GetTask")
+                .count();
+            (answered, asked)
+        };
+        let result = match message["method"].as_str().unwrap_or("") {
+            "SendMessage" => json!({ "task": task("TASK_STATE_WORKING") }),
+            "GetTask" if remote == Remote::Works => task("TASK_STATE_WORKING"),
+            "GetTask" if remote == Remote::Finishes || answered || unanswered > 1 => finished,
+            "GetTask" => json!({
+                "id": "task-1", "contextId": "ctx-1",
+                "status": { "state": "TASK_STATE_INPUT_REQUIRED",
+                            "message": { "messageId": "q-1", "role": "ROLE_AGENT",
+                                         "parts": [{ "text": "which branch?" }] } }
+            }),
+            "CancelTask" => task("TASK_STATE_CANCELED"),
+            _ => return,
+        };
+        json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })
+    };
+    let body = reply.to_string();
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+/// The root's delegation of a review of `src/lib.rs` to the remote agent,
+/// within `wall_time_ms`.
+fn delegate_review(wall_time_ms: u64) -> Value {
+    call(
+        "agents.delegate_remote",
+        json!({ "agent": "reviewer", "objective": "review add() in src/lib.rs",
+                "success_criteria": ["says what add() does wrong"],
+                "files": ["src/lib.rs"], "max_wall_time_ms": wall_time_ms }),
+    )
+}
+
+/// A session whose turn waits for the person to allow a delegation to the
+/// remote agent, which a built-in rule asks about first.
+fn waiting_to_delegate(lab: &Lab, agent: &RemoteAgent) -> SessionId {
+    waiting_to_delegate_within(lab, agent, 600_000)
+}
+
+fn waiting_to_delegate_within(lab: &Lab, agent: &RemoteAgent, wall_time_ms: u64) -> SessionId {
+    agent.enable(lab);
+    let session = lab.session();
+    let output = lab.prompt(session, &[delegate_review(wall_time_ms)], None);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    session
+}
+
+/// The session's one remote task.
+fn the_remote_task(lab: &Lab, session: SessionId) -> RemoteTask {
+    let mut all = remote_repo::for_session(&lab.db().reader().unwrap(), session).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+/// The turn a killed host left, which recovery interrupted.
+fn interrupted(lab: &Lab, session: SessionId) -> TurnId {
+    lab.turns(session)
+        .into_iter()
+        .find(|turn| lab.outcome(turn.id) == LoopOutcome::Interrupted)
+        .expect("a turn was interrupted")
+        .id
+}
+
+/// The operations the host's own asking a remote agent to cancel made, in
+/// order.
+fn cancels(lab: &Lab) -> Vec<Operation> {
+    let reader = lab.db().reader().unwrap();
+    lab.events()
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::OperationStarted(started) if started.kind == "remote_task.cancel" => {
+                Some(started.operation_id)
+            }
+            _ => None,
+        })
+        .map(|id| operation_repo::get(&reader, id).unwrap().unwrap())
+        .collect()
+}
+
+// Killed with the remote task recorded and its send never marked dispatched,
+// nothing left: the send is `CANCELLED`, the remote task `NOT_TAKEN`, and the
+// task continues without sending it.
+#[test]
+fn a_remote_send_killed_before_its_dispatch_left_nothing_and_was_not_taken() {
+    let agent = RemoteAgent::start(Remote::Finishes);
+    let lab = Lab::new();
+    let session = waiting_to_delegate(&lab, &agent);
+    lab.allow_once();
+    lab.resume_crashing(session, &[join(), answer("reviewed")], "remote.recorded");
+    assert_eq!(
+        the_remote_task(&lab, session).ending,
+        None,
+        "as the host left it"
+    );
+
+    lab.start_a_host();
+    let send = lab.operation("agents.delegate_remote");
+    assert_eq!(send.status, OperationStatus::Cancelled);
+    assert!(send.dispatched_at.is_none());
+    assert_eq!(
+        the_remote_task(&lab, session).ending,
+        Some(RemoteTaskEnding::NotTaken)
+    );
+    continues(&lab, session, interrupted(&lab, session));
+    assert!(agent.calls("SendMessage").is_empty(), "and never sent");
+}
+
+// Fourth criterion: dispatched and killed before the request left, a delegation
+// is `UNKNOWN`; the remote agent saw nothing, and is never sent it.
+#[test]
+fn a_remote_send_killed_after_its_dispatch_is_unknown_and_never_sent() {
+    let agent = RemoteAgent::start(Remote::Finishes);
+    let lab = Lab::new();
+    let session = waiting_to_delegate(&lab, &agent);
+    lab.allow_once();
+    lab.resume_crashing(
+        session,
+        &[join(), answer("reviewed")],
+        "turn.operation_dispatched",
+    );
+    assert!(
+        agent.calls("SendMessage").is_empty(),
+        "killed before it left"
+    );
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("agents.delegate_remote").status,
+        OperationStatus::Unknown
+    );
+    let remote = the_remote_task(&lab, session);
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Unknown));
+    assert_eq!(remote.remote_id, None);
+    continues(&lab, session, interrupted(&lab, session));
+    assert!(
+        agent.calls("SendMessage").is_empty(),
+        "and never sent after"
+    );
+}
+
+// Fourth criterion: killed after the remote agent took the task and before its
+// answer was recorded, the delegation is `UNKNOWN` and was sent exactly once,
+// before and after the task continues; the host never learned the remote
+// agent's task, so it follows nothing, and a person settles it, by the send's
+// identity, which is its operation's.
+#[test]
+fn a_remote_send_killed_after_the_agent_took_it_is_unknown_and_was_sent_once() {
+    let agent = RemoteAgent::start(Remote::Finishes);
+    let lab = Lab::new();
+    let session = waiting_to_delegate(&lab, &agent);
+    lab.allow_once();
+    lab.resume_crashing(
+        session,
+        &[join(), answer("reviewed")],
+        "remote.response_received",
+    );
+    assert_eq!(agent.calls("SendMessage").len(), 1);
+
+    lab.start_a_host();
+    let send = lab.operation("agents.delegate_remote");
+    assert_eq!(send.status, OperationStatus::Unknown);
+    assert_eq!(
+        agent.calls("SendMessage")[0]["params"]["message"]["messageId"],
+        send.id.to_string()
+    );
+    let remote = the_remote_task(&lab, session);
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Unknown));
+    continues(&lab, session, interrupted(&lab, session));
+    assert_eq!(
+        agent.calls("SendMessage").len(),
+        1,
+        "never blindly repeated"
+    );
+    assert!(agent.calls("GetTask").is_empty(), "nothing named to follow");
+
+    lab.succeed(&["operation", "resolve", &send.id.to_string(), "--happened"]);
+    assert_eq!(
+        lab.operation("agents.delegate_remote").status,
+        OperationStatus::Completed
+    );
+}
+
+// Fourth criterion: a host killed while it followed a remote task the remote
+// agent took leaves its root waiting; the next host follows it again, never
+// sending it again, and what comes back is the remote agent's assertion, its
+// findings hypotheses, never fact.
+#[test]
+fn a_remote_task_followed_by_a_killed_host_is_followed_again_and_comes_back_as_an_assertion() {
+    let agent = RemoteAgent::start(Remote::Finishes);
+    let lab = Lab::new();
+    let session = waiting_to_delegate(&lab, &agent);
+    lab.allow_once();
+    lab.resume_crashing(
+        session,
+        &[join(), answer("reviewed")],
+        "remote.state_received",
+    );
+    assert_eq!(agent.calls("GetTask").len(), 1);
+    let remote = the_remote_task(&lab, session);
+    assert_eq!(remote.state, Some(RemoteTaskState::Working));
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("agents.delegate_remote").status,
+        OperationStatus::Completed
+    );
+    assert!(
+        the_remote_task(&lab, session).is_open(),
+        "named, so followed again"
+    );
+    let resumed = lab.resume(session, &[answer("the review says add() subtracts")]);
+    assert!(resumed.contains("add() subtracts"), "{resumed}");
+
+    let remote = the_remote_task(&lab, session);
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::Finished));
+    assert_eq!(remote.state, Some(RemoteTaskState::Completed));
+    assert_eq!(agent.calls("SendMessage").len(), 1, "never sent again");
+    assert!(agent.calls("GetTask").len() >= 2);
+    let result = oath_store::repository::agent::result_for_remote_task(
+        &lab.db().reader().unwrap(),
+        remote.id,
+    )
+    .unwrap()
+    .expect("its result was recorded");
+    assert_eq!(result.authority, EvidenceAuthority::ExternalAgentAssertion);
+    assert!(!result.findings.is_empty());
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|finding| finding.epistemic_type == EpistemicType::Hypothesis),
+        "{:?}",
+        result.findings
+    );
+    let joined = lab.operation("agents.join");
+    assert_eq!(joined.status, OperationStatus::Completed);
+}
+
+// An answer to a remote agent's question is a second send; killed after the
+// remote agent took it and before it was recorded, it is `UNKNOWN`, and it is
+// never sent again, the task continued included.
+#[test]
+fn an_answer_to_a_remote_question_killed_after_it_was_taken_is_unknown_and_never_sent_again() {
+    let agents: std::cell::RefCell<Vec<RemoteAgent>> = std::cell::RefCell::default();
+    let killed: std::cell::RefCell<Option<Output>> = std::cell::RefCell::default();
+    let names = Names::from([
+        ("remote", placeholder("remote_task", 1)),
+        ("question", placeholder("message", 2)),
+    ]);
+    let (lab, _names) = settle(
+        names,
+        |lab, names| {
+            let agent = RemoteAgent::start(Remote::Asks);
+            let session = waiting_to_delegate(lab, &agent);
+            // Yes for the task: the answer is a send to the same remote
+            // agent, and asked about as one.
+            let pending =
+                oath_store::repository::approval::list_pending(&lab.db().reader().unwrap())
+                    .unwrap();
+            for question in pending {
+                lab.succeed(&["approval", "resolve", &question.id.to_string(), "task"]);
+            }
+            let arguments = lab.turn_arguments(
+                "resume",
+                session,
+                &[
+                    join(),
+                    call(
+                        "agents.message",
+                        json!({ "to_remote_task": names["remote"], "type": "ANSWER",
+                                "body": "main", "in_reply_to": names["question"] }),
+                    ),
+                    join(),
+                    answer("reviewed"),
+                ],
+            );
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            *killed.borrow_mut() = Some(lab.oath(&arguments, Some("remote.answer_taken")));
+            agents.borrow_mut().push(agent);
+        },
+        |lab, names| {
+            let session = the_session(lab);
+            let reader = lab.db().reader().unwrap();
+            let Some(remote) = remote_repo::for_session(&reader, session).unwrap().pop() else {
+                return names.clone();
+            };
+            let question =
+                oath_store::repository::agent_message::with_remote_task(&reader, remote.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|message| message.r#type == MessageType::Question)
+                    .map_or_else(|| names["question"].clone(), |m| m.id.to_string());
+            Names::from([("remote", remote.id.to_string()), ("question", question)])
+        },
+    );
+    let killed = killed.borrow_mut().take().unwrap();
+    let stderr = String::from_utf8_lossy(&killed.stderr);
+    assert!(
+        stderr.contains("failpoint remote.answer_taken reached; aborting"),
+        "{stderr}"
+    );
+    let agent = agents.borrow_mut().pop().unwrap();
+    let sent = agent.calls("SendMessage");
+    assert_eq!(sent.len(), 2, "the task, then the answer");
+    assert_eq!(sent[1]["params"]["message"]["taskId"], "task-1");
+
+    lab.start_a_host();
+    let session = the_session(&lab);
+    let answer_operation = lab.operation("agents.message");
+    assert_eq!(answer_operation.status, OperationStatus::Unknown);
+    let remote = the_remote_task(&lab, session);
+    let thread = oath_store::repository::agent_message::with_remote_task(
+        &lab.db().reader().unwrap(),
+        remote.id,
+    )
+    .unwrap();
+    assert!(
+        thread
+            .iter()
+            .all(|message| message.r#type == MessageType::Question),
+        "the answer taken was never recorded: {thread:?}"
+    );
+    continues(&lab, session, interrupted(&lab, session));
+    assert_eq!(
+        agent.calls("SendMessage").len(),
+        2,
+        "never sent a third time"
+    );
+    assert!(!the_remote_task(&lab, session).is_open());
+}
+
+// Asking a remote agent to cancel is the host's own operation, safe to repeat.
+// Killed before the answer to a cancel was recorded, the asking is settled
+// `CANCELLED` and the remote task stays open, its root still waiting; followed
+// again, its time is still out, so the remote agent is asked again and the task
+// ends.
+#[test]
+fn a_cancel_of_a_remote_task_killed_before_its_answer_was_recorded_is_asked_again() {
+    let agent = RemoteAgent::start(Remote::Works);
+    let lab = Lab::new();
+    // A second, the least a delegation may have: it runs out while
+    // followed.
+    let session = waiting_to_delegate_within(&lab, &agent, 1_000);
+    lab.allow_once();
+    lab.resume_crashing(
+        session,
+        &[join(), answer("the review ran out of time")],
+        "remote.cancel_answered",
+    );
+    assert_eq!(agent.calls("CancelTask").len(), 1);
+
+    lab.start_a_host();
+    let first = cancels(&lab);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].status, OperationStatus::Cancelled);
+    assert!(the_remote_task(&lab, session).is_open());
+
+    let resumed = lab.resume(session, &[answer("the review ran out of time")]);
+    assert!(resumed.contains("ran out of time"), "{resumed}");
+    let remote = the_remote_task(&lab, session);
+    assert_eq!(remote.ending, Some(RemoteTaskEnding::OutOfTime));
+    assert_eq!(agent.calls("CancelTask").len(), 2, "asked again");
+    let all = cancels(&lab);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].status, OperationStatus::Completed);
+    assert_eq!(agent.calls("SendMessage").len(), 1, "never sent again");
+}
+
 // ── Memory ────────────────────────────────────────────────────
 
 // Killed after a curation committed and before the records it implies were
@@ -1609,6 +2156,357 @@ fn a_task_interrupted_three_times_in_a_row_is_not_continued_by_itself() {
     // A person's resume still continues it.
     let resumed = lab.resume(session, &[answer("a person asked me to go on")]);
     assert!(resumed.contains("a person asked me to go on"), "{resumed}");
+}
+
+// ── A runtime plugin (first and second criteria) ───
+
+/// An exporter that echoes each batch it is given as its body. Started with
+/// `hold`, it keeps a batch that records no process's end, never answering,
+/// and names itself `exporting` so a row can find it mid-export; the batch
+/// it is given again once it was killed records its own end, and it echoes
+/// that. Nothing in its package changes, which would change its digest.
+const EXPORTER: &str = r#"#!/usr/bin/python3
+import base64, ctypes, json, sys, time
+hold = sys.argv[1:] == ["hold"]
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    if method == "initialize":
+        result = {"interfaces": [{"name": "TELEMETRY_EXPORTER", "versions": [1]}]}
+    elif method == "health":
+        result = {"healthy": True}
+    elif method == "export":
+        types = [r.get("event_type") for r in message["params"].get("records", [])]
+        if hold and "process.ended" not in types:
+            ctypes.CDLL(None).prctl(15, b"exporting", 0, 0, 0)
+            while True:
+                time.sleep(1)
+        body = base64.b64encode(json.dumps(message["params"]).encode()).decode()
+        result = {"media_type": "application/json", "body": body}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+/// A trace collector on loopback, in threads of the test's own, keeping
+/// every batch it accepts.
+struct Collector {
+    port: u16,
+    accepted: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Collector {
+    fn start() -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || {
+                    let mut buffer = Vec::new();
+                    let mut chunk = vec![0_u8; 64 * 1024];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut chunk) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..n]);
+                        let Some(split) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..split]).to_ascii_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse().unwrap());
+                        if buffer.len() >= split + 4 + length {
+                            break buffer[split + 4..split + 4 + length].to_vec();
+                        }
+                    };
+                    if let Ok(batch) = serde_json::from_slice::<Value>(&body) {
+                        kept.lock().unwrap().push(batch);
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                });
+            }
+        });
+        Self { port, accepted }
+    }
+
+    /// The position of every record accepted, once for each time it was.
+    fn records(&self) -> Vec<u64> {
+        self.accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch["records"].as_array().cloned().unwrap_or_default())
+            .map(|record| record["global_seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn batches(&self) -> Vec<Value> {
+        self.accepted.lock().unwrap().clone()
+    }
+}
+
+/// A telemetry exporter a person installed and enabled at `METADATA`, its
+/// destination `collector`, started with `args`: its extension and its
+/// package's directory.
+fn with_an_exporter(lab: &Lab, collector: &Collector, args: &[&str]) -> (String, PathBuf) {
+    let config = lab.dir.path().join("config/oath");
+    let plugin = config.join("plugins/exporter");
+    std::fs::create_dir_all(plugin.join("bin")).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        format!(
+            "schema_version = 1\nname = \"exporter\"\nversion = \"1.0.0\"\n\
+             description = \"Echoes the trace.\"\n\n[launch]\nprogram = \"bin/exporter\"\n\
+             args = {}\n\n[[interfaces]]\nname = \"TELEMETRY_EXPORTER\"\nversions = [1]\n",
+            // A JSON array of strings is a TOML one.
+            serde_json::to_string(args).unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::write(plugin.join("bin/exporter"), EXPORTER).unwrap();
+    std::fs::set_permissions(
+        plugin.join("bin/exporter"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("plugins.toml"),
+        format!(
+            "schema_version = 1\n[exporters.exporter]\nurl = \"http://127.0.0.1:{}/v1/traces\"\n",
+            collector.port
+        ),
+    )
+    .unwrap();
+    let installed = lab.succeed(&["extension", "install", &plugin.display().to_string()]);
+    let id = field(&installed, "extension ").to_owned();
+    let digest = field(&installed, "digest ").to_owned();
+    lab.succeed(&[
+        "extension",
+        "enable",
+        &id,
+        "--digest",
+        &digest,
+        "--visibility",
+        "metadata",
+    ]);
+    let package = lab
+        .data()
+        .join("extensions/packages")
+        .join(digest.rsplit(':').next().unwrap());
+    (id, package)
+}
+
+/// The position in the ledger of the plugin's first enabling, after which
+/// it is given every event.
+fn enabled_at(lab: &Lab) -> u64 {
+    lab.events()
+        .iter()
+        .find(|event| matches!(event.payload, DomainEvent::ExtensionEnabled(_)))
+        .unwrap()
+        .global_seq
+        .get()
+}
+
+/// The plugin's watermark: what its destination accepted through.
+fn watermark(lab: &Lab, plugin: &str) -> Option<u64> {
+    oath_store::repository::projection::get_offset(
+        &lab.db().reader().unwrap(),
+        &format!("plugin-export:{plugin}"),
+    )
+    .unwrap()
+    .map(|offset| offset.last_global_seq.get())
+}
+
+impl Lab {
+    /// Start a daemon, as the next process, with `failpoint` set, and wait
+    /// until it ends there.
+    fn daemon_crashing(&self, turns: &[Value], failpoint: &str) -> Output {
+        let process = self.processes.get();
+        self.processes.set(process + 1);
+        let script = self.script(turns);
+        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+            .arg("--data-dir")
+            .arg(self.data())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("OATH_ID_SEED", format!("{SEED}:{}", process * PER_PROCESS))
+            .env("OATH_FAILPOINT", failpoint)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .args(["daemon", "run", "--workspace"])
+            .arg(self.repo())
+            .arg("--model-script")
+            .arg(script)
+            .spawn()
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("failpoint {failpoint} reached; aborting")),
+            "the point was never reached:\n{stderr}"
+        );
+        assert_eq!(output.status.signal(), Some(6), "{:?}", output.status);
+        output
+    }
+}
+
+/// Wait until `done`, or fail saying `what`.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out until {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Every position after `from` through `to` that `records` lacks.
+fn gaps(records: &[u64], from: u64, to: u64) -> Vec<u64> {
+    (from + 1..=to)
+        .filter(|seq| !records.contains(seq))
+        .collect()
+}
+
+// Second criterion: a daemon killed after a batch was accepted and before its
+// watermark moved leaves the watermark behind; the next daemon sends the batch
+// again, so delivery is at least once and nothing is lost, and what reaches the
+// destination stays at the visibility enabled.
+#[test]
+fn a_daemon_killed_between_a_send_and_its_watermark_sends_it_again_and_loses_nothing() {
+    let collector = Collector::start();
+    let lab = Lab::new();
+    let (plugin, _) = with_an_exporter(&lab, &collector, &[]);
+    let from = enabled_at(&lab);
+
+    lab.daemon_crashing(&[], "delivery.sent");
+    assert!(!collector.records().is_empty(), "a batch was accepted");
+    let first = collector.records();
+    assert_eq!(watermark(&lab, &plugin), None, "and never marked");
+
+    // The next daemon's recovery and its new run are events too.
+    let daemon = lab.daemon(&[]);
+    let through = lab.events().last().unwrap().global_seq.get();
+    until("everything is delivered and marked", || {
+        watermark(&lab, &plugin).is_some_and(|mark| mark >= through)
+    });
+    drop(daemon);
+    let records = collector.records();
+    let mark = watermark(&lab, &plugin).unwrap();
+    assert_eq!(gaps(&records, from, mark), Vec::<u64>::new());
+    assert!(
+        records.iter().all(|seq| *seq > from),
+        "nothing before it was enabled"
+    );
+    for seq in &first {
+        assert!(
+            records.iter().filter(|s| *s == seq).count() >= 2,
+            "the unmarked batch was sent again: {seq}"
+        );
+    }
+    for batch in collector.batches() {
+        assert_eq!(batch["visibility"], "METADATA");
+        for record in batch["records"].as_array().unwrap() {
+            assert!(record.get("attributes").is_none(), "{record}");
+        }
+    }
+}
+
+/// The process named `exporting`, a plugin mid-export, if one runs from
+/// `package`.
+fn exporting(package: &std::path::Path) -> Option<i32> {
+    // A bind mount names its source within its own file system, so the
+    // package is known by its digest, the last part of its path.
+    let wanted = package.file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+            if comm.trim() != "exporting" {
+                return None;
+            }
+            // Its package is mounted into its sandbox from this lab's data.
+            let mounts = std::fs::read_to_string(entry.path().join("mountinfo")).ok()?;
+            mounts.contains(&wanted).then_some(pid)
+        })
+}
+
+// First and second criteria: a plugin killed mid-export is the plugin's
+// failure, not the host's: the daemon goes on serving, marks the run unhealthy
+// and launches it again, and the batch it was given is given again, so nothing
+// is lost.
+#[test]
+fn a_plugin_killed_mid_export_leaves_its_host_serving_and_loses_nothing() {
+    let collector = Collector::start();
+    let lab = Lab::new();
+    let (plugin, package) = with_an_exporter(&lab, &collector, &["hold"]);
+    let from = enabled_at(&lab);
+    let mut daemon = lab.daemon(&[]);
+    until("the plugin is mid-export", || exporting(&package).is_some());
+    let pid = exporting(&package).unwrap();
+    assert!(collector.records().is_empty(), "held, so nothing sent");
+
+    // SIGKILL, as `kill -9` would.
+    assert_eq!(
+        Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    let through = lab.events().last().unwrap().global_seq.get();
+    until("everything is delivered and marked", || {
+        watermark(&lab, &plugin).is_some_and(|mark| mark >= through)
+    });
+    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon goes on");
+    let socket = oath_store::paths::socket_path(&lab.dir.path().join("run/oath"));
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    let records = collector.records();
+    let mark = watermark(&lab, &plugin).unwrap();
+    assert_eq!(gaps(&records, from, mark), Vec::<u64>::new());
+    // Its run was marked unhealthy for the kill, and runs again.
+    let health: Vec<(PluginInstanceStatus, String)> = lab
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            DomainEvent::ExtensionPluginHealthChanged(changed) => {
+                Some((changed.status, changed.reason))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        health
+            .iter()
+            .any(|(status, _)| *status == PluginInstanceStatus::Unhealthy),
+        "{health:?}"
+    );
+    assert_eq!(
+        health.last().unwrap().0,
+        PluginInstanceStatus::Running,
+        "{health:?}"
+    );
+    drop(daemon);
 }
 
 // ── Grants (item 4, third criterion) ──────────────
