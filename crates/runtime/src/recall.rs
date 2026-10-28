@@ -197,7 +197,8 @@ pub(crate) struct CandidateRecord {
 
 impl MemoryHost {
     /// Recall for `origin` along `request`'s path, record it, and count the
-    /// access. Records nothing when nothing was a candidate.
+    /// access. A queried recall that found nothing among memories it could
+    /// have found is recorded too.
     ///
     /// # Errors
     ///
@@ -225,6 +226,10 @@ impl MemoryHost {
         } else {
             memory_repo::shadow_eligible(&reader, &situation)?
         };
+        // Whether a query could have found anything: what makes a recall that
+        // found nothing a miss worth recording.
+        let searchable =
+            request.path != RecallPath::Ambient && (!eligible.is_empty() || !shadows.is_empty());
         let mut channels = Vec::new();
         let mut failed_channels = Vec::new();
         let mut embedded_in = None;
@@ -375,9 +380,13 @@ impl MemoryHost {
             }
         }
         drop(reader);
-        // A channel that failed is recorded even when nothing was found: the
-        // failure is the recall's to report.
-        if candidates.is_empty() && failed_channels.is_empty() {
+        // A recall is recorded when it found something, when a channel
+        // failed, which is the recall's to report, and when a query found
+        // nothing among memories it could have found: a miss is evidence
+        // retrieval is scored against. A recall with nothing to search, and the
+        // ambient set when nothing stands, record nothing, so a person with no
+        // memories gets no event for them.
+        if candidates.is_empty() && failed_channels.is_empty() && !searchable {
             return Ok(Vec::new());
         }
 

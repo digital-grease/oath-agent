@@ -141,6 +141,11 @@ fn case() -> EvalCase {
         protected_paths: vec!["README.md".into()],
         budgets: CaseBudgets::default(),
         labels: vec!["harness-experiments".into()],
+        seeds: oath_telemetry::eval::CaseSeeds::default(),
+        relevant_memories: Vec::new(),
+        expected_memories: Vec::new(),
+        forbidden_memories: Vec::new(),
+        expected_supersessions: Vec::new(),
     }
 }
 

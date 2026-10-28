@@ -16,10 +16,11 @@
 //!
 //! [`trace`], [`eval`] and [`compare`] are the pure half first slice: a
 //! versioned trace bundle, the evaluation records it is compared under, and the
-//! comparison. They take records as values and return values. Reading the
-//! store, running a case and writing an export directory are host work, and
-//! live in `oath_runtime::eval`, which can reach the store and this crate
-//! cannot.
+//! comparison. [`metrics`] is: a run's memory, retrieval, context, tool,
+//! latency and duplicate-work metrics, decided from evidence the host reads.
+//! They take records as values and return values. Reading the store, running a
+//! case and writing an export directory are host work, and live in
+//! `oath_runtime::eval`, which can reach the store and this crate cannot.
 //!
 //! # Export
 //!
@@ -32,6 +33,7 @@
 pub mod compare;
 pub mod eval;
 pub mod export;
+pub mod metrics;
 pub mod redaction;
 pub mod subscriber;
 pub mod trace;

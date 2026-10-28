@@ -24,6 +24,7 @@
 //!   14. Held-out cases are kept and run behind the evaluator boundary.
 
 pub mod corpus;
+mod evidence;
 pub mod export;
 pub mod judge;
 pub mod runner;

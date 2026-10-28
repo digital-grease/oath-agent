@@ -268,6 +268,20 @@ pub fn critical_context_verdict(
     (verdict, evidence)
 }
 
+/// Whether each critical item reached a model call, in order: delivered,
+/// left out or never a candidate, or not known from what `bundle` shows.
+#[must_use]
+pub fn critical_delivered(keys: &[CriticalContextKey], bundle: &TraceBundle) -> Vec<Option<bool>> {
+    let ctx = run_context(bundle);
+    keys.iter()
+        .map(|key| match ctx.status(&key.key).0 {
+            SourceStatus::Selected { .. } => Some(true),
+            SourceStatus::Excluded | SourceStatus::NotCandidate => Some(false),
+            SourceStatus::Unknown { .. } => None,
+        })
+        .collect()
+}
+
 /// Attribute a failed run's failure from what `bundle` shows.
 ///
 /// Observation and hypothesis are kept apart. Excluded critical material is an
@@ -1614,6 +1628,7 @@ mod tests {
                     verdict: Verdict::Pass,
                     detail: String::new(),
                 }],
+                metrics: None,
             }
         }
     }

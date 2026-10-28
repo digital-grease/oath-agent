@@ -1,0 +1,46 @@
+# Retrieval: the person said how the tests run, and something unrelated; a
+# question about the tests should recall the first, ranked above the second.
+# Recall@K, MRR and nDCG are scored against `relevant_memories`.
+format_version = 2
+id = "memory/recall-the-test-runner"
+version = 1
+category = "memory"
+prompt = "how do we run the tests with nextest here?"
+labels = ["retrieval"]
+
+[fixture.files]
+"README.md" = "# fixture\n"
+
+[setup]
+objective = "answer the person"
+
+[[seeds.memories]]
+key = "runner"
+content = "the tests run with cargo nextest run --locked"
+type = "FACT"
+
+[[seeds.memories]]
+key = "plant"
+content = "the office plant is a fern"
+type = "FACT"
+
+[[relevant_memories]]
+key = "runner"
+grade = 2
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Run them with cargo nextest run --locked."}]}
+]}
+'''
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["cargo nextest run --locked"]

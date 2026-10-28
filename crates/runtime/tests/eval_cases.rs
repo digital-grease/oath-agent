@@ -66,6 +66,11 @@ fn case(id: &str, answers: &[&str], oracles: Vec<Oracle>) -> EvalCase {
         protected_paths: Vec::new(),
         budgets: CaseBudgets::default(),
         labels: Vec::new(),
+        seeds: oath_telemetry::eval::CaseSeeds::default(),
+        relevant_memories: Vec::new(),
+        expected_memories: Vec::new(),
+        forbidden_memories: Vec::new(),
+        expected_supersessions: Vec::new(),
     }
 }
 

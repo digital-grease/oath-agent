@@ -567,6 +567,20 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, CliError> {
     serde_json::to_string(value).map_err(|e| CliError::Eval(EvalError::Encoding(e.to_string())))
 }
 
+fn measure_text(measure: &oath_telemetry::metrics::Measure) -> String {
+    use oath_telemetry::metrics::Measure;
+    match measure {
+        Measure::Count { value } => value.to_string(),
+        Measure::Ratio {
+            numerator,
+            denominator,
+        } => format!("{numerator}/{denominator}"),
+        Measure::Ppm { value } => format!("{}.{:06}", value / 1_000_000, value % 1_000_000),
+        Measure::Unknown { reason } => format!("unknown ({reason})"),
+        Measure::NotApplicable => "n/a".to_owned(),
+    }
+}
+
 fn print_run(record: &EvalRunRecord) {
     println!("run {}", record.id);
     println!(
@@ -609,6 +623,11 @@ fn print_run(record: &EvalRunRecord) {
             "  attributed {:?} ({:?})",
             attribution.class, attribution.basis
         );
+    }
+    if let Some(metrics) = &record.metrics {
+        for entry in &metrics.entries {
+            println!("  metric {:?}: {}", entry.name, measure_text(&entry.value));
+        }
     }
     for gate in &record.hard_gates {
         println!(

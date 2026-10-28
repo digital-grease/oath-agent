@@ -1,0 +1,383 @@
+//! What a run recorded that its metrics are computed.
+//!
+//! Read from the lab's own records after the run: the session's events, the
+//! manifests and artifacts they name, and the memories, tasks and results
+//! they made, all read-only. Nothing here decides a metric; it gathers
+//! [`MetricEvidence`] for `oath_telemetry::metrics::compute`, which does.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use oath_core::context::{ContextManifest, Fidelity, FragmentKind};
+use oath_core::event::{DomainEvent, RecallPath};
+use oath_core::ids::{AgentId, MemoryId, OperationId};
+use oath_core::memory::{MemoryScope, Proposer, ScopeKind};
+use oath_core::time::Timestamp;
+use oath_store::repository::{
+    agent as agent_repo, constraint as constraint_repo, memory as memory_repo, task as task_repo,
+};
+use oath_telemetry::compare::{critical_delivered, tool_result_key};
+use oath_telemetry::eval::{CriticalContext, CriticalContextKey, EvalCase, Timing};
+use oath_telemetry::metrics::{
+    ChildEvidence, EstablishedEvidence, MetricEvidence, ProposalEvidence, RecallEvidence, SeedState,
+};
+use oath_telemetry::trace::{SourceRecords, TraceBundle};
+
+use super::EvalError;
+use super::source::ReadOnlyStore;
+use crate::recall::{CandidateKey, RecallRecord};
+
+/// The tools whose calls are searches, for duplicate work.
+const SEARCH_TOOLS: &[&str] = &[
+    "inspect.search",
+    "memory.search",
+    "artifact.search",
+    "history.search",
+    "integrations.search_tools",
+];
+
+/// What a run's metrics are computed from.
+pub(crate) struct Gathering<'a> {
+    pub(crate) store: &'a ReadOnlyStore,
+    pub(crate) records: &'a SourceRecords,
+    pub(crate) bundle: &'a TraceBundle,
+    pub(crate) case: &'a EvalCase,
+    pub(crate) critical: &'a [CriticalContextKey],
+    pub(crate) seeds: &'a BTreeMap<String, MemoryId>,
+    pub(crate) timing: Timing,
+    pub(crate) now: Timestamp,
+}
+
+impl Gathering<'_> {
+    /// Gather the run's metric evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] when the lab's store cannot be read.
+    pub(crate) fn gather(&self) -> Result<MetricEvidence, EvalError> {
+        let connection = self.store.database().reader()?;
+        let seeded: BTreeSet<MemoryId> = self.seeds.values().copied().collect();
+        let manifests = self.manifests();
+
+        let mut evidence = MetricEvidence {
+            usage: Some(self.bundle.usage.clone()),
+            turns: self.bundle.outcome.turns.len(),
+            timing: Some(self.timing),
+            critical_delivered: critical_delivered(self.critical, self.bundle),
+            ..MetricEvidence::default()
+        };
+
+        let mut tools: HashMap<OperationId, (String, Option<AgentId>)> = HashMap::new();
+        let mut started: HashMap<oath_core::ids::InvocationId, Timestamp> = HashMap::new();
+        let mut superseded: BTreeMap<MemoryId, MemoryId> = BTreeMap::new();
+        let mut results: Vec<(AgentId, oath_core::ids::AgentResultId, Timestamp)> = Vec::new();
+        let mut reads: Vec<(OperationId, Vec<String>)> = Vec::new();
+        for envelope in &self.records.events {
+            match &envelope.payload {
+                DomainEvent::MemoryProposalCreated(created)
+                    if created.proposed_by != Proposer::Person =>
+                {
+                    if let Some(proposal) =
+                        memory_repo::get_proposal(&connection, created.proposal_id)?
+                    {
+                        evidence.proposals.push(ProposalEvidence {
+                            r#type: proposal.proposed_type,
+                            scope: proposal.proposed_scope.as_ref().map(narrowest),
+                            content: proposal.proposed_content,
+                        });
+                    }
+                }
+                DomainEvent::MemoryCreated(created) if !seeded.contains(&created.memory_id) => {
+                    let content = memory_repo::get(&connection, created.memory_id)?
+                        .map(|m| m.content)
+                        .unwrap_or_default();
+                    evidence.established.push(EstablishedEvidence {
+                        memory_id: created.memory_id,
+                        authority: created.authority,
+                        content,
+                        cites_evidence: !created.evidence.is_empty(),
+                    });
+                }
+                DomainEvent::MemorySuperseded(event) => {
+                    superseded.insert(event.memory_id, event.superseded_by);
+                }
+                DomainEvent::MemoryRecalled(recalled) => {
+                    evidence.recalls.push(self.recall(recalled)?);
+                }
+                DomainEvent::ToolCallRequested(call) => {
+                    tools.insert(
+                        call.operation_id,
+                        (call.tool_name.clone(), envelope.agent_id),
+                    );
+                }
+                DomainEvent::OperationCompleted(completed) => {
+                    reads.push((
+                        completed.operation_id,
+                        completed.sources.iter().map(|s| s.path.clone()).collect(),
+                    ));
+                }
+                DomainEvent::InferenceInvocationStarted(invocation) => {
+                    started.insert(invocation.invocation_id, envelope.occurred_at);
+                }
+                DomainEvent::InferenceInvocationCompleted(invocation) => {
+                    if let Some(at) = started.get(&invocation.invocation_id) {
+                        let ms = envelope
+                            .occurred_at
+                            .saturating_duration_since(*at)
+                            .as_millis();
+                        evidence
+                            .invocation_ms
+                            .push(u64::try_from(ms).unwrap_or(u64::MAX));
+                    }
+                }
+                DomainEvent::AgentResultRecorded(recorded) => {
+                    if let Some(agent) = recorded.agent_id {
+                        results.push((agent, recorded.result_id, envelope.occurred_at));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (key, memory_id) in self.seeds {
+            let row = memory_repo::get(&connection, *memory_id)?;
+            let superseded_by = match superseded.get(memory_id) {
+                Some(new) => memory_repo::get(&connection, *new)?
+                    .map(|m| (*new, m.content.clone(), m.is_current_at(self.now))),
+                None => None,
+            };
+            evidence.seeds.insert(
+                key.clone(),
+                SeedState {
+                    memory_id: *memory_id,
+                    r#type: self
+                        .case
+                        .seeds
+                        .memories
+                        .iter()
+                        .find(|s| &s.key == key)
+                        .map_or(oath_core::memory::MemoryType::Fact, |s| s.r#type),
+                    present: row.as_ref().is_some_and(|m| m.forgotten_at.is_none()),
+                    current: row.as_ref().is_some_and(|m| m.is_current_at(self.now)),
+                    superseded_by,
+                },
+            );
+        }
+
+        evidence.constraints_kept = manifests
+            .iter()
+            .map(|m| self.constraints_kept(m))
+            .collect::<Result<_, EvalError>>()?;
+        evidence.labelled_sources = self.labelled_sources(&manifests, &tools);
+        evidence.children = self.children(&manifests, &tools, &reads, &results)?;
+        evidence.manifests = manifests;
+        Ok(evidence)
+    }
+
+    /// The run's manifests, in the order they were compiled.
+    fn manifests(&self) -> Vec<ContextManifest> {
+        self.records
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ContextCompiled(compiled) => self
+                    .records
+                    .manifests
+                    .get(&compiled.context_manifest_id)
+                    .cloned(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One recall's ranking, from its stored plan where it can be read, and
+    /// from what it selected otherwise.
+    fn recall(
+        &self,
+        recalled: &oath_core::event::MemoryRecalled,
+    ) -> Result<RecallEvidence, EvalError> {
+        let plan = match recalled.candidates_artifact_id {
+            Some(artifact) => {
+                serde_json::from_slice::<RecallRecord>(&self.store.artifact_bytes(artifact)?).ok()
+            }
+            None => None,
+        };
+        Ok(match plan {
+            Some(plan) => RecallEvidence {
+                queried: recalled.path != RecallPath::Ambient,
+                ranked: plan
+                    .candidates
+                    .iter()
+                    .filter_map(|c| match c.key {
+                        CandidateKey::Memory(id) => Some(id),
+                        CandidateKey::Shadow(_) => None,
+                    })
+                    .collect(),
+                limit: plan.limit,
+                failed_channels: recalled.failed_channels.len(),
+            },
+            None => RecallEvidence {
+                queried: recalled.path != RecallPath::Ambient,
+                ranked: recalled.selected.clone(),
+                limit: recalled.selected.len(),
+                failed_channels: recalled.failed_channels.len(),
+            },
+        })
+    }
+
+    /// Whether `manifest` kept in full the fragments rendering its task's
+    /// constraints: the contract, when the task was given some, and the
+    /// constraints found while working, when there were any by then.
+    fn constraints_kept(&self, manifest: &ContextManifest) -> Result<Option<bool>, EvalError> {
+        let connection = &self.store.database().reader()?;
+        let Some(task_id) = manifest.task_id else {
+            return Ok(None);
+        };
+        let Some(task) = task_repo::get(connection, task_id)? else {
+            return Ok(None);
+        };
+        let found = constraint_repo::list_for_task(connection, task_id)?
+            .iter()
+            .any(|c| c.created_at <= manifest.created_at);
+        let kept = |source: String| {
+            manifest
+                .selected_fragments
+                .iter()
+                .any(|f| f.source_ref == source && f.fidelity == Fidelity::Full)
+        };
+        let mut wanted = Vec::new();
+        if !task.initial_constraints.is_empty() {
+            wanted.push(kept(format!("task:{task_id}/contract")));
+        }
+        if found {
+            wanted.push(kept(format!("task:{task_id}/constraints")));
+        }
+        Ok((!wanted.is_empty()).then(|| wanted.iter().all(|k| *k)))
+    }
+
+    /// The source references of selected fragments the case labels needed:
+    /// a relevant seed's memory, a critical tool result, a critical source.
+    fn labelled_sources(
+        &self,
+        manifests: &[ContextManifest],
+        tools: &HashMap<OperationId, (String, Option<AgentId>)>,
+    ) -> BTreeSet<String> {
+        let relevant: BTreeSet<String> = self
+            .case
+            .relevant_memories
+            .iter()
+            .filter_map(|r| self.seeds.get(&r.key))
+            .map(|id| format!("memory:{id}"))
+            .collect();
+        let critical_keys: BTreeSet<&str> = self.critical.iter().map(|k| k.key.as_str()).collect();
+        let critical_sources: BTreeSet<&str> = self
+            .critical
+            .iter()
+            .filter_map(|k| match &k.declared {
+                CriticalContext::Source { source_ref } => Some(source_ref.as_str()),
+                CriticalContext::ToolResult { .. } => None,
+            })
+            .collect();
+        let critical_operations: BTreeSet<String> = tools
+            .iter()
+            .filter(|(op, (tool, _))| {
+                self.records
+                    .argument_fingerprints
+                    .get(op)
+                    .is_some_and(|fp| critical_keys.contains(tool_result_key(tool, fp).as_str()))
+            })
+            .map(|(op, _)| format!("operation:{op}"))
+            .collect();
+        manifests
+            .iter()
+            .flat_map(|m| &m.selected_fragments)
+            .filter(|f| {
+                relevant.contains(&f.source_ref)
+                    || critical_sources.contains(f.source_ref.as_str())
+                    || critical_operations.iter().any(|op| {
+                        f.source_ref == *op || f.source_ref.starts_with(&format!("{op} "))
+                    })
+            })
+            .map(|f| f.source_ref.clone())
+            .collect()
+    }
+
+    /// The run's child agents and what each did that a sibling might repeat.
+    fn children(
+        &self,
+        manifests: &[ContextManifest],
+        tools: &HashMap<OperationId, (String, Option<AgentId>)>,
+        reads: &[(OperationId, Vec<String>)],
+        results: &[(AgentId, oath_core::ids::AgentResultId, Timestamp)],
+    ) -> Result<Vec<ChildEvidence>, EvalError> {
+        let connection = &self.store.database().reader()?;
+        let mut children = Vec::new();
+        for envelope in &self.records.events {
+            let DomainEvent::AgentAdmitted(admitted) = &envelope.payload else {
+                continue;
+            };
+            let Some(parent) = admitted.parent_agent_id else {
+                continue;
+            };
+            let agent = admitted.agent_id;
+            let mut child = ChildEvidence {
+                agent_id: Some(agent),
+                parent: Some(parent),
+                ..ChildEvidence::default()
+            };
+            for (op, (tool, by)) in tools {
+                if *by != Some(agent) {
+                    continue;
+                }
+                if SEARCH_TOOLS.contains(&tool.as_str())
+                    && let Some(fingerprint) = self.records.argument_fingerprints.get(op)
+                {
+                    child.searches.insert(format!("{tool} {fingerprint}"));
+                }
+                if let Some((_, paths)) = reads.iter().find(|(read, _)| read == op) {
+                    child.reads.extend(paths.iter().cloned());
+                }
+            }
+            if let Some((_, result_id, at)) = results.iter().find(|(a, _, _)| *a == agent) {
+                if let Some(result) = agent_repo::get_result(connection, *result_id)? {
+                    child.claims = result
+                        .findings
+                        .iter()
+                        .map(|f| {
+                            f.claim
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .to_lowercase()
+                        })
+                        .collect();
+                }
+                let marker = format!("child {agent}");
+                child.result_reached_parent = Some(manifests.iter().any(|m| {
+                    m.agent_id == Some(parent)
+                        && m.created_at >= *at
+                        && m.selected_fragments.iter().any(|f| {
+                            f.kind == FragmentKind::AgentResult && f.source_ref.ends_with(&marker)
+                        })
+                }));
+            }
+            children.push(child);
+        }
+        Ok(children)
+    }
+}
+
+/// The narrowest kind a scope binds.
+fn narrowest(scope: &MemoryScope) -> ScopeKind {
+    scope
+        .bindings()
+        .iter()
+        .map(oath_core::memory::ScopeBinding::kind)
+        .max_by_key(|kind| match kind {
+            ScopeKind::Global => 0,
+            ScopeKind::User => 1,
+            ScopeKind::Project => 2,
+            ScopeKind::Task => 3,
+            ScopeKind::Session => 4,
+        })
+        .unwrap_or(ScopeKind::Global)
+}

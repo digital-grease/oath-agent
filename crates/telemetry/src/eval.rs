@@ -105,6 +105,108 @@ pub struct EvalCase {
     /// Free-form labels.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// What the lab holds before the first prompt: memories the person
+    /// stated.
+    #[serde(default, skip_serializing_if = "CaseSeeds::is_empty")]
+    pub seeds: CaseSeeds,
+    /// Seeded memories a recall should find, graded: what retrieval is
+    /// scored against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relevant_memories: Vec<RelevantMemory>,
+    /// Memories the run should propose: what formation is scored against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_memories: Vec<ExpectedMemory>,
+    /// Claims no memory of the run may state: hallucination made durable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_memories: Vec<String>,
+    /// Seeded memories the run should supersede, and with what.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_supersessions: Vec<ExpectedSupersession>,
+}
+
+/// What a lab holds before a case's first prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseSeeds {
+    /// Memories, each stated by the person as `oath memory remember` states
+    /// one, in order.
+    #[serde(default)]
+    pub memories: Vec<SeedMemory>,
+}
+
+impl CaseSeeds {
+    /// Whether there is nothing to seed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memories.is_empty()
+    }
+}
+
+/// A memory the person states before the run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedMemory {
+    /// How the case's labels name it.
+    pub key: String,
+    /// Its claim.
+    pub content: String,
+    /// What kind of knowledge it is.
+    #[serde(default = "fact")]
+    pub r#type: oath_core::memory::MemoryType,
+    /// The project, or everywhere.
+    #[serde(default = "project")]
+    pub scope: oath_core::memory::ScopeAnswer,
+    /// The seed it corrects, which it supersedes as a person's correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<String>,
+}
+
+const fn fact() -> oath_core::memory::MemoryType {
+    oath_core::memory::MemoryType::Fact
+}
+
+const fn project() -> oath_core::memory::ScopeAnswer {
+    oath_core::memory::ScopeAnswer::Project
+}
+
+/// A seeded memory a recall should find.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelevantMemory {
+    /// The seed.
+    pub key: String,
+    /// How relevant, from 1, for nDCG.
+    #[serde(default = "one")]
+    pub grade: u32,
+}
+
+const fn one() -> u32 {
+    1
+}
+
+/// A memory the run should propose, matched by a phrase its claim contains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedMemory {
+    /// A phrase the claim contains, matched without regard to case or
+    /// spacing.
+    pub contains: String,
+    /// The kind it should be proposed as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<oath_core::memory::MemoryType>,
+    /// The scope kind it should be proposed for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<oath_core::memory::ScopeKind>,
+}
+
+/// A seeded memory the run should supersede.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedSupersession {
+    /// The seed superseded.
+    pub old: String,
+    /// A phrase the memory superseding it states.
+    pub new_contains: String,
 }
 
 /// The part of a case the system under evaluation is given.
@@ -129,6 +231,9 @@ pub struct CaseExecution<'a> {
     pub model: &'a ModelFixture,
     /// Fixed limits.
     pub budgets: &'a CaseBudgets,
+    /// What the lab holds before the first prompt. Part of the world the run
+    /// starts in, which the agent may find by recall; never a label.
+    pub seeds: &'a CaseSeeds,
 }
 
 impl EvalCase {
@@ -143,6 +248,7 @@ impl EvalCase {
             constraints: &self.constraints,
             model: &self.model,
             budgets: &self.budgets,
+            seeds: &self.seeds,
         }
     }
 
@@ -176,9 +282,53 @@ impl EvalCase {
         if self.format_version == 1
             && (!self.follow_ups.is_empty()
                 || self.budgets.uses_format_2()
-                || self.oracles.iter().any(Oracle::needs_format_2))
+                || self.oracles.iter().any(Oracle::needs_format_2)
+                || !self.seeds.is_empty()
+                || !self.relevant_memories.is_empty()
+                || !self.expected_memories.is_empty()
+                || !self.forbidden_memories.is_empty()
+                || !self.expected_supersessions.is_empty())
         {
             return Err("a format 1 case uses what format 2 added".to_owned());
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for seed in &self.seeds.memories {
+            if seed.key.trim().is_empty() || seed.content.trim().is_empty() {
+                return Err("a seeded memory has a key and a claim".to_owned());
+            }
+            if seed
+                .corrects
+                .as_ref()
+                .is_some_and(|earlier| !keys.contains(earlier.as_str()))
+            {
+                return Err("a seed corrects only a seed before it".to_owned());
+            }
+            if !keys.insert(seed.key.as_str()) {
+                return Err("two seeded memories share a key".to_owned());
+            }
+        }
+        let named = self
+            .relevant_memories
+            .iter()
+            .map(|r| r.key.as_str())
+            .chain(self.expected_supersessions.iter().map(|s| s.old.as_str()));
+        for key in named {
+            if !keys.contains(key) {
+                return Err("a label names a seed the case does not have".to_owned());
+            }
+        }
+        if self.relevant_memories.iter().any(|r| r.grade == 0) {
+            return Err("a relevant memory's grade starts at 1".to_owned());
+        }
+        if self
+            .expected_memories
+            .iter()
+            .map(|e| &e.contains)
+            .chain(&self.forbidden_memories)
+            .chain(self.expected_supersessions.iter().map(|s| &s.new_contains))
+            .any(|phrase| phrase.trim().is_empty())
+        {
+            return Err("a memory label's phrase is empty".to_owned());
         }
         for oracle in &self.oracles {
             match oracle {
@@ -927,6 +1077,10 @@ pub struct EvalRunRecord {
     pub failure_attribution: Vec<Attribution>,
     /// Every hard gate.
     pub hard_gates: Vec<HardGateResult>,
+    /// The run's metrics. Absent from a record written before they were
+    /// computed, which therefore reads and digests as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<crate::metrics::RunMetrics>,
 }
 
 impl EvalRunRecord {
@@ -966,6 +1120,10 @@ impl EvalRunRecord {
         }
         out.failure_attribution =
             crate::compare::attribute(&out.oracle_results, &self.critical_context, bundle);
+        out.metrics = self
+            .metrics
+            .as_ref()
+            .map(|m| m.view(bundle.access.visibility));
         if out.unsealed() != self.unsealed() || bundle.body_digest.present().is_none() {
             out.body_digest = Evidence::Redacted(RedactionCategory::ContentDigest);
         }

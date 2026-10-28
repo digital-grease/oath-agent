@@ -321,7 +321,10 @@ impl Lab {
                 script: script.clone(),
             },
         )
-        .granting(&variant.granted_capabilities)?;
+        .granting(&variant.granted_capabilities)?
+        // The whole harness by default, children included: a run's views of
+        // its workspace live beside it (turns subsystems off).
+        .with_state_dir(workspace.with_file_name("state"));
         if let Some(policy) = &variant.system_policy {
             config = config.with_system_policy(policy.clone());
         }
@@ -344,6 +347,9 @@ impl Lab {
                     .with_constraints(execution.constraints.to_vec()),
             )
             .await?;
+        // What the person stated before the run, as `oath memory remember`
+        // states it, in the session's project.
+        let seeds = self.seed(execution.seeds, session_id)?;
         // Each prompt is a turn of its own, in order. A turn left waiting on
         // an approval or a child no one in a lab will settle ends the run:
         // a later prompt would only queue behind it.
@@ -382,6 +388,20 @@ impl Lab {
         let hard_gates = self.hard_gates(case, &workspace, &records)?;
         let failure_attribution = attribute(&oracle_results, &critical, &bundle);
         let closure = self.closure(case, &bundle);
+        let metrics = oath_telemetry::metrics::compute(
+            case,
+            &super::evidence::Gathering {
+                store: &store,
+                records: &records,
+                bundle: &bundle,
+                case,
+                critical: &critical,
+                seeds: &seeds,
+                timing: self.timing,
+                now: self.clock.now(),
+            }
+            .gather()?,
+        );
 
         let record = EvalRunRecord {
             format_version: EVAL_RUN_FORMAT_VERSION,
@@ -412,8 +432,59 @@ impl Lab {
             critical_context: critical,
             failure_attribution,
             hard_gates,
+            metrics: Some(metrics),
         };
         self.exports.save_run(&record, &bundle, &self.lab)
+    }
+
+    /// State `seeds` as the person, in the session's project, and say which
+    /// memory each became. A seed the rules do not establish at once is a
+    /// case that cannot be run as written.
+    fn seed(
+        &self,
+        seeds: &oath_telemetry::eval::CaseSeeds,
+        session_id: oath_core::ids::SessionId,
+    ) -> Result<std::collections::BTreeMap<String, oath_core::ids::MemoryId>, EvalError> {
+        use crate::memory::{Curated, MemoryHost, Proposed};
+        let mut out = std::collections::BTreeMap::new();
+        if seeds.is_empty() {
+            return Ok(out);
+        }
+        let host = MemoryHost::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            Arc::clone(&self.clock),
+        );
+        let origin = host.person_in_session(oath_core::principal::LOCAL_USER, session_id)?;
+        for seed in &seeds.memories {
+            let proposed = match &seed.corrects {
+                Some(earlier) => {
+                    let old = out.get(earlier).copied().ok_or_else(|| {
+                        EvalError::Case(format!("seed {} corrects an unknown seed", seed.key))
+                    })?;
+                    host.correct(&origin, old, &seed.content)?
+                }
+                None => host.remember(&origin, &seed.content, seed.r#type, seed.scope)?,
+            };
+            let memory_id = match proposed {
+                Proposed::Recorded {
+                    curated:
+                        Curated::Promoted(id)
+                        | Curated::Merged(id)
+                        | Curated::Superseded { memory_id: id, .. },
+                    ..
+                } => id,
+                _ => {
+                    return Err(EvalError::Case(format!(
+                        "seed {} was not established as stated",
+                        seed.key
+                    )));
+                }
+            };
+            out.insert(seed.key.clone(), memory_id);
+        }
+        Ok(out)
     }
 
     /// What the run depended on, from what it recorded.

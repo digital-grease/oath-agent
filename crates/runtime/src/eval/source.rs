@@ -83,6 +83,11 @@ impl ReadOnlyStore {
         Ok(Self::new(db, events, artifacts))
     }
 
+    /// The lab's database, for this module's own reads of current state.
+    pub(crate) const fn database(&self) -> &Arc<Database> {
+        &self.db
+    }
+
     /// The session record, if it still exists.
     ///
     /// # Errors
