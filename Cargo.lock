@@ -1852,6 +1852,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "oath-benchmarks"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "oath-cognition",
+ "oath-core",
+ "oath-daemon",
+ "oath-execution",
+ "oath-inference",
+ "oath-protocol",
+ "oath-runtime",
+ "oath-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "oath-cli"
 version = "0.0.0"
 dependencies = [

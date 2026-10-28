@@ -1,0 +1,52 @@
+//! Runtime performance benchmarks.
+//!
+//! Runtime mechanics and agent quality are separate measurements: a task can
+//! succeed while startup, fanout or storage latency regresses badly. This
+//! crate measures the mechanics, and nothing about whether an agent solved
+//! anything.
+//!
+//! # A runner of its own
+//!
+//! Rather than a benchmark framework, for three reasons:
+//!
+//! * it asks for p50, p95 and p99, not a mean ([`measure`]);
+//! * every result records its environment: hardware, kernel, filesystem,
+//!   Rust and Python versions, build profile, commit, fixture version and
+//!   the store's durability mode ([`environment`]);
+//! * a regression is reported per dimension against a stored baseline, and
+//!   accepting one is a recorded act with a reason ([`compare`]).
+//!
+//! # The nine
+//!
+//! Initial benchmarks, each at a smoke size small enough for CI (`tests/smoke.rs`) and a
+//! full size run by hand on controlled hardware ([`benches`]). Results go to an
+//! evaluation store, `eval.db`, and to JSON ([`result`]).
+//!
+//! This crate is a workspace member beside the provider contract suite and
+//! never part of the installed binary; nothing depends on it.
+
+#![forbid(unsafe_code)]
+
+pub mod benches;
+pub mod compare;
+pub mod environment;
+pub mod measure;
+pub mod result;
+
+/// Why a benchmark could not run or be kept. The message names what and
+/// why.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BenchError(pub String);
+
+impl BenchError {
+    /// An error saying `what` failed, with its cause.
+    pub fn from_cause(what: &str, cause: impl std::fmt::Display) -> Self {
+        Self(format!("{what}: {cause}"))
+    }
+}
+
+/// A benchmark step's result.
+pub type BenchResult<T> = Result<T, BenchError>;
+
+pub use oath_core::eval::{Benchmark, BenchmarkSize, BenchmarkUnit};

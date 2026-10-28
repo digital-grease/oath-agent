@@ -514,6 +514,151 @@ pub struct RoutingRegretRunEntry {
     pub run_id: String,
 }
 
+/// A runtime benchmark (initial nine). Closed: a benchmark joins this list with
+/// the code that runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Benchmark {
+    /// SQLite event transaction latency.
+    EventCommit,
+    /// Durable events delivered to ten attached clients.
+    EventFanout,
+    /// Context compilation over a thousand and ten thousand candidates.
+    ContextCompilation,
+    /// Full-text and vector recall as the memory corpus grows.
+    Retrieval,
+    /// Local artifact put and range read.
+    ArtifactPutRead,
+    /// A daemon from an empty data directory to a negotiated client.
+    DaemonColdStart,
+    /// A session's events replayed to a client attaching from the start.
+    SessionAttach,
+    /// A Python kernel's host call, round trip.
+    PythonHostCall,
+    /// A one-shot `exec` in the sandbox, start to exit.
+    SandboxExec,
+}
+
+impl Benchmark {
+    /// Every benchmark, order.
+    pub const ALL: [Self; 9] = [
+        Self::EventCommit,
+        Self::EventFanout,
+        Self::ContextCompilation,
+        Self::Retrieval,
+        Self::ArtifactPutRead,
+        Self::DaemonColdStart,
+        Self::SessionAttach,
+        Self::PythonHostCall,
+        Self::SandboxExec,
+    ];
+}
+
+/// How large a benchmark run is. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BenchmarkSize {
+    /// Small enough for CI, to see that it runs and roughly how fast.
+    Smoke,
+    /// The sizes a comparison is made at, on controlled hardware, by hand.
+    Full,
+}
+
+/// What a benchmark dimension's numbers are in. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BenchmarkUnit {
+    /// Time, lower is better.
+    Nanoseconds,
+    /// Throughput, higher is better.
+    PerSecond,
+    /// Size, lower is better.
+    Bytes,
+}
+
+/// How a benchmark's binary was built. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BuildProfile {
+    /// With debug assertions.
+    Debug,
+    /// Optimized, without them.
+    Release,
+}
+
+/// The store's durability mode, its `synchronous` setting. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Durability {
+    /// `synchronous=FULL`, default.
+    Full,
+    /// `synchronous=NORMAL`.
+    Normal,
+    /// `synchronous=OFF`.
+    Off,
+}
+
+/// A benchmark result as the evaluation store indexes it: what it ran, and the
+/// environment it ran in by digest, so a result is compared only with one from
+/// the same environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkResultEntry {
+    /// The result's identity, `benchmark-result_<digest>`.
+    pub result_id: String,
+    /// Which benchmark.
+    pub benchmark: Benchmark,
+    /// At what size.
+    pub size: BenchmarkSize,
+    /// The project commit it ran at.
+    pub commit_id: String,
+    /// How it was built.
+    pub build_profile: BuildProfile,
+    /// The store's durability mode.
+    pub durability: Durability,
+    /// The version of the benchmark's fixture.
+    pub fixture_version: u32,
+    /// A digest of everything about the environment but the commit.
+    pub environment_digest: String,
+    /// When it ran.
+    pub recorded_at: Timestamp,
+}
+
+/// One dimension of a benchmark result (dimensional, never one aggregate
+/// number).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkDimensionEntry {
+    /// The result.
+    pub result_id: String,
+    /// What it measures.
+    pub dimension: String,
+    /// In what.
+    pub unit: BenchmarkUnit,
+    /// How many samples.
+    pub samples: u32,
+    /// The median.
+    pub p50: u64,
+    /// The 95th percentile.
+    pub p95: u64,
+    /// The 99th percentile.
+    pub p99: u64,
+}
+
+/// A person's acceptance of a dimension's regression, with the reason it
+/// was worth it: the regression stays visible, and so does why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkAcceptanceEntry {
+    /// The result that regressed.
+    pub result_id: String,
+    /// The dimension.
+    pub dimension: String,
+    /// Why it was accepted.
+    pub reason: String,
+    /// Who accepted it.
+    pub accepted_by: PrincipalId,
+    /// When.
+    pub accepted_at: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

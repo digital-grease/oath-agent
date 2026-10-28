@@ -22,6 +22,7 @@ members = [
     "apps/tui",
     "apps/acp",
     "tests/contracts",
+    "tests/benchmarks",
 ]
 
 [workspace.package]

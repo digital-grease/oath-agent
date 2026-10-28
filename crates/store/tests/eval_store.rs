@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use oath_core::Timestamp;
 use oath_core::eval::{
-    CaseOrigin, CaseSet, Comparability, EvalCaseEntry, EvalRunEntry, ExperimentEntry,
-    ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAction, HeldOutAuditEntry, HeldOutOutcome,
-    PromotionVerdict, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
-    RunModeKind, TrialArm, VariantSurface, Verdict,
+    Benchmark, BenchmarkAcceptanceEntry, BenchmarkDimensionEntry, BenchmarkResultEntry,
+    BenchmarkSize, BenchmarkUnit, BuildProfile, CaseOrigin, CaseSet, Comparability, Durability,
+    EvalCaseEntry, EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry,
+    HeldOutAction, HeldOutAuditEntry, HeldOutOutcome, PromotionVerdict, RoutingRegretEntry,
+    RoutingRegretRunEntry, RubricScore, RunComparisonEntry, RunModeKind, TrialArm, VariantSurface,
+    Verdict,
 };
 use oath_core::ids::PrincipalId;
 use oath_core::session::LoopOutcome;
@@ -605,6 +607,99 @@ fn a_regret_study_is_recorded_once_with_its_runs() {
     let raw = rusqlite::Connection::open(store.path()).unwrap();
     assert!(
         raw.execute("UPDATE routing_regrets SET regret_ppm = 0", [])
+            .is_err()
+    );
+}
+
+fn benchmark(id: &str, environment: u8, recorded: u64) -> BenchmarkResultEntry {
+    BenchmarkResultEntry {
+        result_id: format!("benchmark-result_{id}"),
+        benchmark: Benchmark::EventCommit,
+        size: BenchmarkSize::Smoke,
+        commit_id: "abc".to_owned(),
+        build_profile: BuildProfile::Release,
+        durability: Durability::Full,
+        fixture_version: 1,
+        environment_digest: digest(environment),
+        recorded_at: at(recorded),
+    }
+}
+
+fn dimension(id: &str) -> BenchmarkDimensionEntry {
+    BenchmarkDimensionEntry {
+        result_id: format!("benchmark-result_{id}"),
+        dimension: "commit".to_owned(),
+        unit: BenchmarkUnit::Nanoseconds,
+        samples: 200,
+        p50: 100,
+        p95: 150,
+        p99: 200,
+    }
+}
+
+// A result is kept with each dimension and found within its environment, and a
+// regression's acceptance is appended, never changed.
+#[test]
+fn benchmark_results_are_found_by_environment_and_acceptances_kept() {
+    let (_dir, store) = store();
+    store
+        .record_benchmark(&benchmark("a", 1, 1), &[dimension("a")])
+        .unwrap();
+    store
+        .record_benchmark(&benchmark("b", 1, 2), &[dimension("b")])
+        .unwrap();
+    store
+        .record_benchmark(&benchmark("c", 2, 3), &[dimension("c")])
+        .unwrap();
+    assert!(matches!(
+        store.record_benchmark(&benchmark("a", 1, 1), &[dimension("a")]),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let same: Vec<String> = store
+        .benchmarks(
+            Some(Benchmark::EventCommit),
+            Some(BenchmarkSize::Smoke),
+            Some(&digest(1)),
+            None,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.result_id)
+        .collect();
+    assert_eq!(same, ["benchmark-result_b", "benchmark-result_a"]);
+    assert_eq!(
+        store.benchmark_dimensions("benchmark-result_a").unwrap(),
+        [dimension("a")]
+    );
+
+    let acceptance = BenchmarkAcceptanceEntry {
+        result_id: "benchmark-result_b".to_owned(),
+        dimension: "commit".to_owned(),
+        reason: "an fsync per commit, for durability".to_owned(),
+        accepted_by: PrincipalId::generate(),
+        accepted_at: at(4),
+    };
+    store.accept_regression(&acceptance).unwrap();
+    assert!(
+        store
+            .accept_regression(&BenchmarkAcceptanceEntry {
+                dimension: "nothing".to_owned(),
+                ..acceptance.clone()
+            })
+            .is_err(),
+        "an acceptance names a dimension a result has"
+    );
+    assert_eq!(
+        store.acceptances("benchmark-result_b").unwrap(),
+        [acceptance]
+    );
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("DELETE FROM benchmark_acceptances", [])
+            .is_err()
+    );
+    assert!(
+        raw.execute("UPDATE benchmark_dimensions SET p50 = 1", [])
             .is_err()
     );
 }

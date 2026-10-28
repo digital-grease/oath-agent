@@ -38,9 +38,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
 use oath_core::eval::{
-    EvalCaseEntry, EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry,
-    HeldOutAuditEntry, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
-    Verdict,
+    BenchmarkAcceptanceEntry, BenchmarkDimensionEntry, BenchmarkResultEntry, EvalCaseEntry,
+    EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAuditEntry,
+    RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry, Verdict,
 };
 
 use crate::db::{Database, DatabaseConfig};
@@ -893,6 +893,206 @@ impl EvalStore {
                 regret_id: column(row, 0)?,
                 deployment: column(row, 1)?,
                 run_id: column(row, 2)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl EvalStore {
+    /// Record a benchmark result and its dimensions, together and once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a result already recorded.
+    pub fn record_benchmark(
+        &self,
+        entry: &BenchmarkResultEntry,
+        dimensions: &[BenchmarkDimensionEntry],
+    ) -> StoreResult<()> {
+        let mut writer = self.db.writer();
+        let tx = writer.transaction()?;
+        tx.execute(
+            "INSERT INTO benchmark_results
+                 (result_id, benchmark, size, commit_id, build_profile, durability,
+                  fixture_version, environment_digest, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.result_id,
+                enum_to_sql(&entry.benchmark)?,
+                enum_to_sql(&entry.size)?,
+                entry.commit_id,
+                enum_to_sql(&entry.build_profile)?,
+                enum_to_sql(&entry.durability)?,
+                entry.fixture_version,
+                entry.environment_digest,
+                entry.recorded_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| classify_insert_error("benchmark result", entry.result_id.clone(), e))?;
+        let number = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        for dimension in dimensions {
+            tx.execute(
+                "INSERT INTO benchmark_dimensions
+                     (result_id, dimension, unit, samples, p50, p95, p99)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    dimension.result_id,
+                    dimension.dimension,
+                    enum_to_sql(&dimension.unit)?,
+                    dimension.samples,
+                    number(dimension.p50),
+                    number(dimension.p95),
+                    number(dimension.p99),
+                ],
+            )
+            .map_err(|e| {
+                classify_insert_error("benchmark dimension", dimension.dimension.clone(), e)
+            })?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The benchmark results recorded, newest first, narrowed to one
+    /// benchmark, size and environment by those named.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn benchmarks(
+        &self,
+        benchmark: Option<oath_core::eval::Benchmark>,
+        size: Option<oath_core::eval::BenchmarkSize>,
+        environment_digest: Option<&str>,
+        limit: Option<u32>,
+    ) -> StoreResult<Vec<BenchmarkResultEntry>> {
+        const TABLE: &str = "benchmark_results";
+        let mut clauses = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(benchmark) = &benchmark {
+            values.push(enum_to_sql(benchmark)?.into());
+            clauses.push(format!("benchmark = ?{}", values.len()));
+        }
+        if let Some(size) = &size {
+            values.push(enum_to_sql(size)?.into());
+            clauses.push(format!("size = ?{}", values.len()));
+        }
+        if let Some(digest) = environment_digest {
+            values.push(digest.to_owned().into());
+            clauses.push(format!("environment_digest = ?{}", values.len()));
+        }
+        let filter = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let limit = limit.unwrap_or(MAX_ROWS).min(MAX_ROWS);
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT result_id, benchmark, size, commit_id, build_profile, durability,
+                    fixture_version, environment_digest, recorded_at
+             FROM benchmark_results{filter}
+             ORDER BY recorded_at DESC, rowid DESC LIMIT {limit}"
+        ))?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(BenchmarkResultEntry {
+                result_id: column(row, 0)?,
+                benchmark: enum_from_sql(TABLE, "benchmark", &column::<String>(row, 1)?)?,
+                size: enum_from_sql(TABLE, "size", &column::<String>(row, 2)?)?,
+                commit_id: column(row, 3)?,
+                build_profile: enum_from_sql(TABLE, "build_profile", &column::<String>(row, 4)?)?,
+                durability: enum_from_sql(TABLE, "durability", &column::<String>(row, 5)?)?,
+                fixture_version: column(row, 6)?,
+                environment_digest: column(row, 7)?,
+                recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One result's dimensions, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn benchmark_dimensions(
+        &self,
+        result_id: &str,
+    ) -> StoreResult<Vec<BenchmarkDimensionEntry>> {
+        const TABLE: &str = "benchmark_dimensions";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT result_id, dimension, unit, samples, p50, p95, p99
+             FROM benchmark_dimensions WHERE result_id = ?1 ORDER BY dimension",
+        )?;
+        let mut rows = statement.query([result_id])?;
+        let mut out = Vec::new();
+        let number = |value: i64| u64::try_from(value).unwrap_or(0);
+        while let Some(row) = rows.next()? {
+            out.push(BenchmarkDimensionEntry {
+                result_id: column(row, 0)?,
+                dimension: column(row, 1)?,
+                unit: enum_from_sql(TABLE, "unit", &column::<String>(row, 2)?)?,
+                samples: column(row, 3)?,
+                p50: number(column(row, 4)?),
+                p95: number(column(row, 5)?),
+                p99: number(column(row, 6)?),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record a person's acceptance of one dimension's regression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MissingReference`] for a dimension no recorded
+    /// result has.
+    pub fn accept_regression(&self, acceptance: &BenchmarkAcceptanceEntry) -> StoreResult<()> {
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO benchmark_acceptances
+                     (result_id, dimension, reason, accepted_by, accepted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    acceptance.result_id,
+                    acceptance.dimension,
+                    acceptance.reason,
+                    acceptance.accepted_by.to_string(),
+                    acceptance.accepted_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| {
+                classify_insert_error("benchmark acceptance", acceptance.result_id.clone(), e)
+            })?;
+        Ok(())
+    }
+
+    /// Every acceptance of a result's regressions, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn acceptances(&self, result_id: &str) -> StoreResult<Vec<BenchmarkAcceptanceEntry>> {
+        const TABLE: &str = "benchmark_acceptances";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT result_id, dimension, reason, accepted_by, accepted_at
+             FROM benchmark_acceptances WHERE result_id = ?1 ORDER BY seq",
+        )?;
+        let mut rows = statement.query([result_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(BenchmarkAcceptanceEntry {
+                result_id: column(row, 0)?,
+                dimension: column(row, 1)?,
+                reason: column(row, 2)?,
+                accepted_by: id_from_sql(TABLE, "accepted_by", &column::<String>(row, 3)?)?,
+                accepted_at: timestamp_from_sql(TABLE, "accepted_at", &column::<String>(row, 4)?)?,
             });
         }
         Ok(out)

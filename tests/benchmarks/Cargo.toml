@@ -1,0 +1,37 @@
+[package]
+name = "oath-benchmarks"
+description = "Runtime performance benchmarks, separate from behavioral evals."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oath-bench"
+path = "src/main.rs"
+
+[dependencies]
+oath-cognition = { workspace = true }
+oath-core = { workspace = true }
+oath-daemon = { workspace = true }
+oath-execution = { workspace = true }
+oath-inference = { workspace = true }
+oath-protocol = { workspace = true }
+oath-runtime = { workspace = true }
+oath-store = { workspace = true }
+
+async-trait = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

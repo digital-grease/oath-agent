@@ -78,6 +78,19 @@ ALLOWED: dict[str, set[str]] = {
     # The provider contract suite: the adapters and the domain they speak, and
     # nothing of the host's.
     "oath-contracts": {"oath-core", "oath-inference"},
+    # The runtime benchmarks: the host's own parts, the daemon included,
+    # measured from outside them; never the installed binary, and never a
+    # dependency of anything.
+    "oath-benchmarks": {
+        "oath-core",
+        "oath-store",
+        "oath-cognition",
+        "oath-inference",
+        "oath-execution",
+        "oath-runtime",
+        "oath-protocol",
+        "oath-daemon",
+    },
 }
 
 # External crates `core` must never pull in, by category, with the decision that
