@@ -30,6 +30,7 @@ use oath_core::agent::{
     ProfileStatus,
 };
 use oath_core::capability::CapabilityGrant;
+use oath_core::eval::Subsystem;
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
     AgentId, AgentProfileId, EventId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
@@ -625,7 +626,7 @@ impl InProcessSessionRuntime {
         // A message the person sent is read for "remember", and goes to the
         // model as any other does. What it asks is the person's proposal, cited
         // to the message; without a scope, they are asked.
-        if from_person {
+        if from_person && self.memory_in_effect().is_some() {
             self.memory.remember_in_message(
                 &crate::memory::Origin {
                     principal_id: identity.principal_id,
@@ -691,7 +692,8 @@ impl InProcessSessionRuntime {
             cancellation,
             approvals: &approvals,
             python: self.python.as_ref(),
-            memory: Some(&self.memory),
+            memory: self.memory_in_effect(),
+            baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
             starts_agent: false,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -865,18 +867,23 @@ impl InProcessSessionRuntime {
                 &self.writer,
             ))),
         )
-        .with_memory(
-            Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
-                broker.clone(),
-            )),
-            self.memory.clone(),
-        )
         .with_notes(
             Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
                 broker.clone(),
             )),
             self.working_memory(),
         );
+        // Native memory's tools, unless a lab switched memory off: then a call
+        // to one is refused as a tool this host lacks.
+        let catalog = match self.memory_in_effect() {
+            Some(memory) => catalog.with_memory(
+                Arc::new(oath_execution::capability::memory::BrokeredMemory::new(
+                    broker.clone(),
+                )),
+                memory.clone(),
+            ),
+            None => catalog,
+        };
         let host = self.agent_host().filter(|_| delegates);
         // A child messages its parent; a root that may have children
         // messages them. A root with no children to have is offered nothing to
@@ -919,6 +926,13 @@ impl InProcessSessionRuntime {
         self.catalog_with(root, false, Some(view), None)
     }
 
+    /// Native memory, unless a lab switched it off. Working memory is not
+    /// native memory and stays: it is the agent's own scratch for one task,
+    /// never recalled and never durable.
+    fn memory_in_effect(&self) -> Option<&crate::memory::MemoryHost> {
+        self.config.runs(Subsystem::Memory).then_some(&self.memory)
+    }
+
     /// Working memory's host side.
     fn working_memory(&self) -> crate::working_memory::WorkingMemory {
         crate::working_memory::WorkingMemory::new(
@@ -931,6 +945,11 @@ impl InProcessSessionRuntime {
 
     /// The host that admits and ends children, where this host makes views.
     fn agent_host(&self) -> Option<crate::agents::AgentHost> {
+        // A lab's run with child agents switched off has none to admit,
+        // local or remote.
+        if !self.config.runs(Subsystem::Subagents) {
+            return None;
+        }
         let workspaces = self.workspaces.as_ref()?;
         Some(crate::agents::AgentHost::new(
             Arc::clone(&self.db),
@@ -1463,7 +1482,8 @@ impl InProcessSessionRuntime {
             cancellation,
             approvals: &approvals,
             python: None,
-            memory: Some(&self.memory),
+            memory: self.memory_in_effect(),
+            baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
             starts_agent: true,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -1825,7 +1845,8 @@ impl InProcessSessionRuntime {
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
                 python: self.python.as_ref(),
-                memory: Some(&self.memory),
+                memory: self.memory_in_effect(),
+                baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
                 starts_agent: false,
                 model_slots: &self.model_slots,
                 retry_timing: self.config.retry_timing,
@@ -1867,7 +1888,8 @@ impl InProcessSessionRuntime {
             cancellation: child_cancel,
             approvals: &approvals,
             python: None,
-            memory: Some(&self.memory),
+            memory: self.memory_in_effect(),
+            baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
             starts_agent: false,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -2319,6 +2341,7 @@ impl InProcessSessionRuntime {
         let embedder = config
             .embedding
             .as_ref()
+            .filter(|_| config.runs(Subsystem::SemanticRetrieval))
             .map(|source| build_embedder(source, Arc::clone(&resolver)))
             .transpose()?;
         // Every deployment declared is recorded before any session runs, so
@@ -2441,6 +2464,9 @@ impl InProcessSessionRuntime {
     /// where one is configured. A failure is logged, not the turn's: the
     /// proposals wait for the next pass, or a consolidation.
     async fn curate_after_turn(&self, session_id: SessionId, cancellation: &Cancellation) {
+        if self.memory_in_effect().is_none() {
+            return;
+        }
         if let Err(error) = self
             .memory
             .curate_with_model(session_id, cancellation)
@@ -2587,6 +2613,9 @@ impl InProcessSessionRuntime {
     /// A kernel host over this runtime's supervisor, when the configuration
     /// gives Python a data directory.
     fn python_host(&self) -> Option<crate::kernels::PythonHost> {
+        if !self.config.runs(Subsystem::Python) {
+            return None;
+        }
         self.config.python_data_dir.as_ref().map(|data_dir| {
             crate::kernels::PythonHost::new(
                 Arc::clone(&self.db),

@@ -95,6 +95,7 @@ fn variant() -> HarnessVariant {
             .map(str::to_owned)
             .to_vec(),
         system_policy: None,
+        disabled: std::collections::BTreeSet::new(),
     }
 }
 

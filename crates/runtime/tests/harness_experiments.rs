@@ -161,6 +161,7 @@ fn variant(
         harness_revision: env!("CARGO_PKG_VERSION").into(),
         granted_capabilities: grants.iter().map(|g| (*g).to_owned()).collect(),
         system_policy: policy,
+        disabled: std::collections::BTreeSet::new(),
     }
 }
 

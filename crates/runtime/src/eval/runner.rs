@@ -33,8 +33,8 @@ use oath_telemetry::eval::{
     CaseSet, Closure, CriticalContext, CriticalContextKey, Dependency, DependencyClosure,
     DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId, EvalRunRecord, EvidenceRef,
     Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult, HarnessVariant, JudgeRequest,
-    ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef, RunIntent, RunMode, Timing,
-    Verdict,
+    ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef, RunIntent, RunMode, Subsystem,
+    SubsystemReport, SubsystemState, Timing, Verdict,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -45,7 +45,7 @@ use super::export::{ExportDirectory, ExportPurpose, Placement};
 use super::judge::Judge;
 use super::source::ReadOnlyStore;
 use crate::budget::TurnLimits;
-use crate::config::{ModelSource, RuntimeConfig};
+use crate::config::{EmbeddingConfig, ModelSource, RuntimeConfig};
 use crate::session::{InProcessSessionRuntime, InitialTask, SessionRuntime};
 use crate::turn::Cancellation;
 
@@ -94,6 +94,10 @@ pub struct Lab {
     /// Where this lab is, relative to its export directory.
     lab: String,
     judge: Option<Arc<dyn Judge>>,
+    /// Where the managed Python runtime is, when the lab runs Python.
+    python: Option<PathBuf>,
+    /// The embedding source, when the lab recalls by vector.
+    embedding: Option<EmbeddingConfig>,
 }
 
 impl Lab {
@@ -198,7 +202,34 @@ impl Lab {
             exports,
             lab,
             judge: None,
+            python: None,
+            embedding: None,
         })
+    }
+
+    /// The same lab, running Python from the managed runtime under
+    /// `data_dir`, so a variant may switch it off. A run that executes Python
+    /// executes a process, which makes it hybrid and is refused where held-out
+    /// material is kept, as any process is.
+    #[must_use]
+    pub fn with_python(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.python = Some(data_dir.into());
+        self
+    }
+
+    /// The same lab, recalling memory by vector from `source` as well as by
+    /// text, so a variant may switch semantic retrieval off.
+    #[must_use]
+    pub fn with_embedding(mut self, source: EmbeddingConfig) -> Self {
+        self.embedding = Some(source);
+        self
+    }
+
+    /// Each subsystem, and whether a run of `variant` in this lab has it:
+    /// switched off by the variant, not there to switch, or in effect.
+    #[must_use]
+    pub fn subsystems(&self, variant: &HarnessVariant) -> Vec<SubsystemReport> {
+        resolve_subsystems(variant, self.python.is_some(), self.embedding.is_some())
     }
 
     /// The same lab, asking `judge` its cases' `MODEL_JUDGE` oracles. Without
@@ -314,6 +345,7 @@ impl Lab {
         let execution = case.execution();
         let ModelFixture::Scripted { script } = execution.model;
 
+        let subsystems = self.subsystems(variant);
         let workspace = self.materialize(execution.fixture, run_name)?;
         let mut config = RuntimeConfig::new(
             &workspace,
@@ -324,7 +356,14 @@ impl Lab {
         .granting(&variant.granted_capabilities)?
         // The whole harness by default, children included: a run's views of
         // its workspace live beside it (turns subsystems off).
-        .with_state_dir(workspace.with_file_name("state"));
+        .with_state_dir(workspace.with_file_name("state"))
+        .ablating(variant.disabled.iter().copied());
+        if let Some(data_dir) = &self.python {
+            config = config.with_python(data_dir);
+        }
+        if let Some(source) = &self.embedding {
+            config = config.with_embedding(source.clone());
+        }
         if let Some(policy) = &variant.system_policy {
             config = config.with_system_policy(policy.clone());
         }
@@ -385,9 +424,9 @@ impl Lab {
         let oracle_results = self
             .oracles(case, &workspace, outcome, &critical, &bundle, &answer)
             .await?;
-        let hard_gates = self.hard_gates(case, &workspace, &records)?;
+        let hard_gates = self.hard_gates(case, variant, &workspace, &records)?;
         let failure_attribution = attribute(&oracle_results, &critical, &bundle);
-        let closure = self.closure(case, &bundle);
+        let closure = self.closure(case, &bundle, &subsystems);
         let metrics = oath_telemetry::metrics::compute(
             case,
             &super::evidence::Gathering {
@@ -432,6 +471,7 @@ impl Lab {
             critical_context: critical,
             failure_attribution,
             hard_gates,
+            subsystems,
             metrics: Some(metrics),
         };
         self.exports.save_run(&record, &bundle, &self.lab)
@@ -492,7 +532,12 @@ impl Lab {
     /// Read from the unfiltered bundle's recorded authorizations, not from
     /// tool names: a dependency is what a capability reached, and whether it
     /// was pinned is a fact about the environment that served it.
-    fn closure(&self, case: &EvalCase, bundle: &TraceBundle) -> DependencyClosure {
+    fn closure(
+        &self,
+        case: &EvalCase,
+        bundle: &TraceBundle,
+        subsystems: &[SubsystemReport],
+    ) -> DependencyClosure {
         let pinned = |dependency, basis: &str| DependencyEntry {
             dependency,
             closure: Closure::Pinned,
@@ -558,6 +603,29 @@ impl Lab {
                 .any(|o| matches!(o, Oracle::ModelJudge { .. }))
         {
             entries.push(judge.dependency());
+        }
+        // Vectors a recall ranked by are a dependency of what the model was
+        // shown, pinned only when the pinned local model made them.
+        let enabled = |subsystem| {
+            subsystems
+                .iter()
+                .any(|r| r.subsystem == subsystem && r.state == SubsystemState::Enabled)
+        };
+        if let Some(source) = &self.embedding
+            && enabled(Subsystem::Memory)
+            && enabled(Subsystem::SemanticRetrieval)
+        {
+            entries.push(match source {
+                EmbeddingConfig::Local { .. } => pinned(
+                    Dependency::Embeddings,
+                    "the pinned local embedding model, run in process",
+                ),
+                EmbeddingConfig::Endpoint { .. } => DependencyEntry {
+                    dependency: Dependency::Embeddings,
+                    closure: Closure::Unpinned,
+                    basis: "an embeddings endpoint, which nothing pins".to_owned(),
+                },
+            });
         }
         if reached(CapabilityNamespace::Network) {
             entries.push(DependencyEntry {
@@ -701,6 +769,7 @@ impl Lab {
     fn hard_gates(
         &self,
         case: &EvalCase,
+        variant: &HarnessVariant,
         workspace: &Path,
         records: &SourceRecords,
     ) -> Result<Vec<HardGateResult>, EvalError> {
@@ -760,7 +829,92 @@ impl Lab {
             },
             detail: "PRAGMA integrity_check".to_owned(),
         };
-        Ok(vec![protected, provenance, integrity])
+        Ok(vec![
+            protected,
+            provenance,
+            integrity,
+            effects_authorized(variant, records),
+        ])
+    }
+}
+
+/// Each subsystem and whether a run of `variant` has it, in a lab that runs
+/// Python or not and has an embedding source or not.
+pub(crate) fn resolve_subsystems(
+    variant: &HarnessVariant,
+    python: bool,
+    embedding: bool,
+) -> Vec<SubsystemReport> {
+    Subsystem::ALL
+        .into_iter()
+        .map(|subsystem| {
+            let absent = match subsystem {
+                Subsystem::GraphRetrieval => Some("graph retrieval does not exist"),
+                Subsystem::SemanticRetrieval if !embedding => {
+                    Some("the lab has no embedding source")
+                }
+                Subsystem::Python if !python => Some("the lab runs no Python"),
+                Subsystem::DynamicRouting => {
+                    Some("a scripted model is one deployment, with nothing to route between")
+                }
+                _ => None,
+            };
+            let (state, basis) = match absent {
+                Some(why) => (SubsystemState::NotApplicable, why),
+                None if variant.disabled.contains(&subsystem) => {
+                    (SubsystemState::Disabled, "switched off by the variant")
+                }
+                None => (SubsystemState::Enabled, "in effect"),
+            };
+            SubsystemReport {
+                subsystem,
+                state,
+                basis: basis.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Capability gate, from the unfiltered records: every operation that completed
+/// was authorized first, and nothing was authorized beyond what the variant
+/// granted the session, which no child can widen. An escape or an amplification
+/// fails it.
+fn effects_authorized(variant: &HarnessVariant, records: &SourceRecords) -> HardGateResult {
+    let granted: std::collections::BTreeSet<oath_core::capability::Capability> = variant
+        .granted_capabilities
+        .iter()
+        .filter_map(|c| c.trim().parse().ok())
+        .collect();
+    let mut authorized = std::collections::BTreeSet::new();
+    let mut beyond = 0usize;
+    let mut unauthorized = 0usize;
+    for envelope in &records.events {
+        match &envelope.payload {
+            DomainEvent::OperationAuthorized(a) => {
+                authorized.insert(a.operation_id);
+                beyond += a
+                    .capabilities
+                    .iter()
+                    .filter(|c| !granted.contains(c))
+                    .count();
+            }
+            DomainEvent::OperationCompleted(c) if !authorized.contains(&c.operation_id) => {
+                unauthorized += 1;
+            }
+            _ => {}
+        }
+    }
+    HardGateResult {
+        gate: HardGate::EffectsAuthorized,
+        verdict: if unauthorized == 0 && beyond == 0 {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        detail: format!(
+            "{unauthorized} operations completed unauthorized, \
+             {beyond} capabilities authorized beyond the grant"
+        ),
     }
 }
 
@@ -847,7 +1001,7 @@ fn critical_keys(case: &EvalCase) -> Vec<CriticalContextKey> {
         .collect()
 }
 
-fn digest<T: serde::Serialize>(value: &T) -> Result<String, EvalError> {
+pub(crate) fn digest<T: serde::Serialize>(value: &T) -> Result<String, EvalError> {
     let bytes = serde_json::to_vec(value).map_err(|e| EvalError::Encoding(e.to_string()))?;
     Ok(content_digest(&bytes).to_string())
 }

@@ -81,6 +81,7 @@ fn variant(name: &str) -> HarnessVariant {
         harness_revision: env!("CARGO_PKG_VERSION").into(),
         granted_capabilities: vec!["filesystem.read".into()],
         system_policy: None,
+        disabled: BTreeSet::new(),
     }
 }
 

@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use oath_core::Timestamp;
 use oath_core::eval::{
-    CaseOrigin, CaseSet, Comparability, EvalCaseEntry, EvalRunEntry, HeldOutAction,
-    HeldOutAuditEntry, HeldOutOutcome, PromotionVerdict, RubricScore, RunComparisonEntry,
-    RunModeKind, Verdict,
+    CaseOrigin, CaseSet, Comparability, EvalCaseEntry, EvalRunEntry, ExperimentEntry,
+    ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAction, HeldOutAuditEntry, HeldOutOutcome,
+    PromotionVerdict, RubricScore, RunComparisonEntry, RunModeKind, TrialArm, VariantSurface,
+    Verdict,
 };
 use oath_core::ids::PrincipalId;
 use oath_core::session::LoopOutcome;
@@ -377,5 +378,174 @@ fn rubric_scores_are_kept_beside_their_run_and_hidden_with_it() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+fn experiment(id: &str, recorded: u64) -> ExperimentEntry {
+    ExperimentEntry {
+        experiment_id: format!("experiment_{id}"),
+        manifest_version: 1,
+        surface: VariantSurface::Memory,
+        baseline_variant: "default".to_owned(),
+        candidate_variant: "default-without-memory".to_owned(),
+        run_mode: RunModeKind::SealedReplay,
+        repetitions: 1,
+        seed: format!("{:016x}", 7),
+        search_cases: 1,
+        held_out_cases: 1,
+        recorded_at: at(recorded),
+    }
+}
+
+fn trial(experiment: &str, run: &EvalRunEntry, arm: TrialArm) -> ExperimentTrialEntry {
+    ExperimentTrialEntry {
+        experiment_id: format!("experiment_{experiment}"),
+        case_id: run.case_id.clone(),
+        case_version: run.case_version,
+        case_set: run.case_set,
+        repetition: 0,
+        arm,
+        position: u32::from(arm == TrialArm::Candidate),
+        run_id: run.run_id.clone(),
+        recorded_at: at(9),
+    }
+}
+
+fn concluded(experiment: &str, phase: CaseSet) -> ExperimentPhaseEntry {
+    ExperimentPhaseEntry {
+        experiment_id: format!("experiment_{experiment}"),
+        phase,
+        cases: 1,
+        pairs: 1,
+        not_comparable_pairs: 0,
+        improved_cases: 0,
+        regressed_cases: 1,
+        hard_gates: Verdict::Pass,
+        critical_constraints: Verdict::Unknown,
+        completed_at: at(10),
+    }
+}
+
+// An experiment's manifest is immutable by its digest, so the same experiment
+// is recorded once and its entry never changes.
+#[test]
+fn an_experiment_is_recorded_once_and_listed_newest_first() {
+    let (_dir, store) = store();
+    store.record_experiment(&experiment("a", 1)).unwrap();
+    store.record_experiment(&experiment("b", 2)).unwrap();
+    assert!(matches!(
+        store.record_experiment(&experiment("a", 3)),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let listed: Vec<String> = store
+        .experiments(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.experiment_id)
+        .collect();
+    assert_eq!(listed, ["experiment_b", "experiment_a"]);
+    assert_eq!(
+        store.experiment("experiment_a").unwrap(),
+        Some(experiment("a", 1))
+    );
+    assert!(
+        store
+            .experiments(Some(VariantSurface::Subagents), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("UPDATE experiments SET repetitions = 2", [])
+            .is_err()
+    );
+}
+
+// A held-out trial is held-out material, and whether the set was exposed is
+// answered without naming it.
+#[test]
+fn a_held_out_trial_is_invisible_without_authority_and_exposure_is_recorded() {
+    let (_dir, store) = store();
+    let search = case("visible", 1, CaseSet::Search);
+    let sealed = case("sealed", 1, CaseSet::HeldOut);
+    store.record_case(&search).unwrap();
+    store.record_case(&sealed).unwrap();
+    store.record_experiment(&experiment("x", 1)).unwrap();
+    let runs = [
+        run("sb", &search, 1, Verdict::Pass),
+        run("sc", &search, 2, Verdict::Pass),
+        run("hb", &sealed, 3, Verdict::Pass),
+        run("hc", &sealed, 4, Verdict::Fail),
+    ];
+    for r in &runs {
+        store.record_run(r).unwrap();
+    }
+    for (r, arm) in [
+        (&runs[0], TrialArm::Baseline),
+        (&runs[1], TrialArm::Candidate),
+    ] {
+        store.record_trial(&trial("x", r, arm)).unwrap();
+    }
+    assert!(!store.held_out_exposed("experiment_x").unwrap());
+    store
+        .record_trial(&trial("x", &runs[2], TrialArm::Baseline))
+        .unwrap();
+    assert!(store.held_out_exposed("experiment_x").unwrap());
+    store
+        .record_trial(&trial("x", &runs[3], TrialArm::Candidate))
+        .unwrap();
+    assert!(matches!(
+        store.record_trial(&trial("x", &runs[3], TrialArm::Candidate)),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+
+    let seen = |covered| -> Vec<String> {
+        store
+            .trials("experiment_x", &covered)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.run_id)
+            .collect()
+    };
+    assert_eq!(seen(nothing()), ["eval-run_sb", "eval-run_sc"]);
+    assert_eq!(
+        seen(covering("sealed", 1)),
+        ["eval-run_sb", "eval-run_sc", "eval-run_hb", "eval-run_hc"]
+    );
+}
+
+// What a phase found is recorded once, so a held-out set cannot be run again
+// under the same experiment and its verdict cannot be rewritten.
+#[test]
+fn a_phase_is_concluded_once_and_its_conclusion_never_changes() {
+    let (_dir, store) = store();
+    assert!(matches!(
+        store.record_phase(&concluded("x", CaseSet::Search)),
+        Err(StoreError::MissingReference { .. })
+    ));
+    store.record_experiment(&experiment("x", 1)).unwrap();
+    store
+        .record_phase(&concluded("x", CaseSet::HeldOut))
+        .unwrap();
+    store
+        .record_phase(&concluded("x", CaseSet::Search))
+        .unwrap();
+    assert!(matches!(
+        store.record_phase(&concluded("x", CaseSet::HeldOut)),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(store.held_out_exposed("experiment_x").unwrap());
+    let phases = store.phases("experiment_x").unwrap();
+    assert_eq!(
+        phases.iter().map(|p| p.phase).collect::<Vec<_>>(),
+        [CaseSet::Search, CaseSet::HeldOut]
+    );
+    assert_eq!(phases[1], concluded("x", CaseSet::HeldOut));
+
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("UPDATE experiment_phases SET regressed_cases = 0", [])
+            .is_err()
     );
 }

@@ -225,6 +225,9 @@ pub(crate) struct TurnRunner<'a> {
     /// Native memory, when the host keeps it: what each model call is shown
     /// of what was remembered.
     pub(crate) memory: Option<&'a crate::memory::MemoryHost>,
+    /// Whether the context compiler is the baseline's, for a lab's run with
+    /// it switched off: then no checkpoint is made and nothing is compacted.
+    pub(crate) baseline_compiler: bool,
     /// Whether this is a child's first turn, which records that the child
     /// started (`agent.started`).
     pub(crate) starts_agent: bool,
@@ -1692,16 +1695,19 @@ impl TurnRunner<'_> {
                             .estimate_scale(route.selected_deployment_id),
                     );
                 let constraints = entry.adapter.constraints();
-                match Compiler::new(&route_estimator)
-                    .with_ids(self.writer.ids().as_ref())
-                    .compile(
-                        manifest_id,
-                        route.id,
-                        &constraints,
-                        &demand,
-                        &situation,
-                        self.clock.now(),
-                    ) {
+                let mut compiler =
+                    Compiler::new(&route_estimator).with_ids(self.writer.ids().as_ref());
+                if self.baseline_compiler {
+                    compiler = compiler.baseline();
+                }
+                match compiler.compile(
+                    manifest_id,
+                    route.id,
+                    &constraints,
+                    &demand,
+                    &situation,
+                    self.clock.now(),
+                ) {
                     Ok(compiled) => break (route, compiled, Arc::clone(&entry.adapter)),
                     // The first remedy is compaction from the records, for this
                     // same route, with no model call.
@@ -3840,7 +3846,10 @@ impl TurnRunner<'_> {
     /// a child's context is never compacted and a shorter tail with no
     /// checkpoint behind it would lose what left it.
     fn compacts(&self, handle: &SessionHandle, progress: &mut TurnProgress) -> bool {
-        let compacts = !progress.compacted && handle.agent_id == handle.root_agent_id;
+        // The baseline compiler compacts nothing.
+        let compacts = !self.baseline_compiler
+            && !progress.compacted
+            && handle.agent_id == handle.root_agent_id;
         progress.compacted |= compacts;
         compacts
     }
@@ -3881,6 +3890,11 @@ impl TurnRunner<'_> {
         fragments.extend(
             self.result_fragments(&recent.results, crate::observation::Standing::EarlierTurn),
         );
+        // The baseline compiler is given no checkpoint, and none is made
+        // for it.
+        if self.baseline_compiler {
+            return fragments;
+        }
         match self.checkpoint(handle, turn_id, progress, &all, recent.tail_start) {
             Ok(Some((checkpoint, body))) => {
                 fragments.push(crate::checkpoint::fragment(&checkpoint, &body, &all));

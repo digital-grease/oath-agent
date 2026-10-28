@@ -220,6 +220,140 @@ pub enum MetricName {
     DuplicateHypotheses,
 }
 
+/// Which way a metric is better, for reading a difference between two runs
+/// as an improvement or a regression. Advisory, as every such reading is: a
+/// hard gate is never one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Direction {
+    /// More is better.
+    Higher,
+    /// Less is better.
+    Lower,
+    /// Neither: a count that describes the run without judging it.
+    Neither,
+}
+
+impl MetricName {
+    /// Which way this metric is better.
+    #[must_use]
+    pub const fn direction(self) -> Direction {
+        match self {
+            Self::FormationPrecision
+            | Self::FormationRecall
+            | Self::TypeAccuracy
+            | Self::ScopeAccuracy
+            | Self::ProvenanceComplete
+            | Self::SupersessionRecall
+            | Self::CurrentTruth
+            | Self::HistoryRetained
+            | Self::KnownFailuresRetained
+            | Self::RecallAtK
+            | Self::PrecisionAtK
+            | Self::MeanReciprocalRank
+            | Self::Ndcg
+            | Self::CriticalContextRecall
+            | Self::ConstraintPreservation => Direction::Higher,
+            Self::ForbiddenProposed
+            | Self::ForbiddenEstablished
+            | Self::UnsupportedEstablished
+            | Self::DuplicateProposals
+            | Self::FailedRecallChannels
+            | Self::ContextWaste
+            | Self::StaleFragments
+            | Self::StaleShownInFull
+            | Self::ModelCalls
+            | Self::ToolCalls
+            | Self::ToolErrors
+            | Self::Retries
+            | Self::InputTokens
+            | Self::OutputTokens
+            | Self::WallTimeMs
+            | Self::InvocationP50Ms
+            | Self::InvocationP95Ms
+            | Self::InvocationP99Ms
+            | Self::UnusedChildResults
+            | Self::DuplicateSearches
+            | Self::OverlappingReads
+            | Self::DuplicateHypotheses => Direction::Lower,
+            Self::MemoryProposals
+            | Self::MemoriesEstablished
+            | Self::Recalls
+            | Self::Compilations
+            | Self::SelectedTokens
+            | Self::Turns
+            | Self::Children => Direction::Neither,
+        }
+    }
+}
+
+impl Measure {
+    /// The difference `candidate - self`, when both are numbers of one
+    /// kind: counts as a count, ratios and scores in parts per million.
+    #[must_use]
+    pub fn delta_to(&self, candidate: &Self) -> Option<MetricDelta> {
+        match (self, candidate) {
+            (Self::Count { value: b }, Self::Count { value: c }) => Some(MetricDelta::Count {
+                // Saturated: a tagged record is read back through a buffer
+                // that holds no wider integer, and no count differs by more.
+                by: i64::try_from(i128::from(*c) - i128::from(*b)).unwrap_or(if c > b {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }),
+            }),
+            _ => {
+                let (baseline, candidate) = (self.ppm()?, candidate.ppm()?);
+                Some(MetricDelta::Ppm {
+                    by: i64::from(candidate) - i64::from(baseline),
+                })
+            }
+        }
+    }
+
+    /// A ratio or a score in parts per million, rounded down.
+    #[must_use]
+    pub fn ppm(&self) -> Option<u32> {
+        match self {
+            Self::Ratio {
+                numerator,
+                denominator,
+            } if *denominator > 0 => {
+                u32::try_from(u128::from(*numerator) * 1_000_000 / u128::from(*denominator)).ok()
+            }
+            Self::Ppm { value } => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+/// A difference between two runs' values of one metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum MetricDelta {
+    /// Between two counts.
+    Count {
+        /// Candidate minus baseline.
+        by: i64,
+    },
+    /// Between two ratios or scores, in parts per million.
+    Ppm {
+        /// Candidate minus baseline.
+        by: i64,
+    },
+}
+
+impl MetricDelta {
+    /// Its sign: `-1`, `0` or `1`.
+    #[must_use]
+    pub const fn signum(self) -> i8 {
+        match self {
+            Self::Count { by } => by.signum() as i8,
+            Self::Ppm { by } => by.signum() as i8,
+        }
+    }
+}
+
 /// One metric.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricEntry {
@@ -976,6 +1110,36 @@ fn orchestration(evidence: &MetricEvidence, metrics: &mut RunMetrics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_difference_is_taken_between_numbers_of_one_kind_only() {
+        let count = |value| Measure::Count { value };
+        let ratio = |numerator, denominator| Measure::Ratio {
+            numerator,
+            denominator,
+        };
+        assert_eq!(
+            count(5).delta_to(&count(2)),
+            Some(MetricDelta::Count { by: -3 })
+        );
+        assert_eq!(
+            ratio(1, 4).delta_to(&Measure::Ppm { value: 500_000 }),
+            Some(MetricDelta::Ppm { by: 250_000 })
+        );
+        assert_eq!(count(1).delta_to(&ratio(1, 2)), None);
+        assert_eq!(count(1).delta_to(&Measure::NotApplicable), None);
+        assert_eq!(
+            Measure::Unknown {
+                reason: String::new()
+            }
+            .delta_to(&count(1)),
+            None
+        );
+        assert_eq!(
+            count(0).delta_to(&count(u64::MAX)),
+            Some(MetricDelta::Count { by: i64::MAX })
+        );
+    }
 
     #[test]
     fn a_ratio_over_nothing_is_not_applicable_never_zero() {

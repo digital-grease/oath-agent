@@ -16,9 +16,11 @@
 //! constructs the adapter on its own side. That is also what keeps `apps/cli`
 //! free of a dependency on `oath-inference`, which does not give it.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use oath_core::capability::Capability;
+use oath_core::eval::Subsystem;
 
 use crate::budget::TurnLimits;
 use crate::error::{RuntimeError, RuntimeResult};
@@ -125,6 +127,10 @@ pub struct RuntimeConfig {
     /// How long a failed invocation's chain waits before trying its route
     /// again. A host keeps the default; a test shortens it.
     pub retry_timing: oath_inference::chain::RetryTiming,
+    /// The subsystems switched off. Empty, and set only by an evaluation lab:
+    /// no configuration file names a switch, so a host serving a person always
+    /// runs the whole harness.
+    pub ablation: BTreeSet<Subsystem>,
 }
 
 /// An embedding source, as the person configures it: at most one.
@@ -171,7 +177,22 @@ impl RuntimeConfig {
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
+            ablation: BTreeSet::new(),
         }
+    }
+
+    /// Switch `subsystems` off, for an evaluation lab's run.
+    #[must_use]
+    pub fn ablating(mut self, subsystems: impl IntoIterator<Item = Subsystem>) -> Self {
+        self.ablation.extend(subsystems);
+        self
+    }
+
+    /// Whether `subsystem` is switched on: every one is, unless a lab
+    /// switched it off.
+    #[must_use]
+    pub fn runs(&self, subsystem: Subsystem) -> bool {
+        !self.ablation.contains(&subsystem)
     }
 
     /// Keep every session out of `path` and any folder that holds it.

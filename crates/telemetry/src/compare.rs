@@ -52,14 +52,16 @@ use crate::eval::{
     FailureClass, HardGateResult, OracleResult, RecordRef, RunMode, Timing, VariantSurface,
     Verdict,
 };
+use crate::metrics::{Direction, Measure, MetricDelta, MetricName};
 use crate::redaction::TraceVisibility;
 use crate::trace::bundle::{
     AuthorityDecisionTrace, Completeness, Evidence, Gap, ManifestTrace, Metric, ToolOutcomeTrace,
     TraceBundle, TraceBundleId,
 };
 
-/// The comparison format this build writes.
-pub const COMPARISON_FORMAT_VERSION: u32 = 1;
+/// The comparison format this build writes: 2 adds each metric's
+/// alignment and the subsystems in effect as identity dimensions.
+pub const COMPARISON_FORMAT_VERSION: u32 = 2;
 
 /// The alignment rules in the module notes.
 pub const ALIGNMENT_RULES_VERSION: u32 = 1;
@@ -544,6 +546,10 @@ pub struct RunComparison {
     pub outcome: OutcomeComparison,
     /// Tokens, cost, calls, errors, retries, time.
     pub resources: Vec<ResourceAlignment>,
+    /// Each metric both runs recorded, in [`MetricName`] order. Absent from a
+    /// comparison of runs that recorded none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricAlignment>,
     /// Hard gates first, improvements beside.
     pub promotion: PromotionDecision,
 }
@@ -812,6 +818,19 @@ pub struct ResourceAlignment {
     pub alignment: Alignment,
 }
 
+/// One metric, both sides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricAlignment {
+    /// Which.
+    pub name: MetricName,
+    /// The values, each as this comparison's reader may see it.
+    pub value: Pair<Measure>,
+    /// Candidate minus baseline, when both are numbers of one kind.
+    pub delta: Option<MetricDelta>,
+    /// The comparison: `UNAVAILABLE` when either side is unknown.
+    pub alignment: Alignment,
+}
+
 /// Whether the candidate may go further, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotionDecision {
@@ -849,6 +868,7 @@ pub fn compare(baseline: RunSide<'_>, candidate: RunSide<'_>) -> RunComparison {
     let synthetic =
         baseline.run.timing == Timing::Synthetic || candidate.run.timing == Timing::Synthetic;
     let resources = compare_resources(baseline, candidate, synthetic, &gate);
+    let metrics = compare_metrics(baseline.run, candidate.run, &gate);
     let claims = claims(baseline.run, candidate.run);
     let promotion = promotion(
         candidate.run,
@@ -856,6 +876,7 @@ pub fn compare(baseline: RunSide<'_>, candidate: RunSide<'_>) -> RunComparison {
         &outcome,
         &resources,
         &context,
+        &metrics,
     );
 
     RunComparison {
@@ -882,6 +903,7 @@ pub fn compare(baseline: RunSide<'_>, candidate: RunSide<'_>) -> RunComparison {
         tools,
         outcome,
         resources,
+        metrics,
         promotion,
     }
 }
@@ -971,7 +993,7 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
         ),
     ];
     let declared = cr.variant.surface;
-    let (bd, cd) = (br.variant.dimensions(), cr.variant.dimensions());
+    let (bd, cd) = (configuration(br), configuration(cr));
     for (dimension, value) in &bd {
         let same = cd.get(dimension) == Some(value);
         let effect = if *dimension == declared && declared != VariantSurface::None {
@@ -1011,6 +1033,13 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             candidate: c.bundle.source_integrity.gaps.clone(),
         },
     }
+}
+
+/// A run's harness configuration, dimension by dimension: its variant's,
+/// with each subsystem as the lab found it in effect where the run recorded
+/// that, since a switch for a subsystem the lab lacks changes nothing.
+fn configuration(run: &EvalRunRecord) -> BTreeMap<VariantSurface, String> {
+    run.variant.configuration(&run.subsystems)
 }
 
 fn status_alignment(b: &SourceStatus, c: &SourceStatus) -> Alignment {
@@ -1344,6 +1373,52 @@ fn compare_resources(
     .collect()
 }
 
+/// Each metric both runs recorded, as their records are read by this
+/// comparison's reader: a metric computed from content is already unknown
+/// below `FULL`, and is `UNAVAILABLE` here.
+fn compare_metrics(
+    b: &EvalRunRecord,
+    c: &EvalRunRecord,
+    gate: &dyn Fn(Alignment) -> Alignment,
+) -> Vec<MetricAlignment> {
+    let (Some(bm), Some(cm)) = (&b.metrics, &c.metrics) else {
+        return Vec::new();
+    };
+    let names: BTreeSet<MetricName> = bm
+        .entries
+        .iter()
+        .chain(&cm.entries)
+        .map(|e| e.name)
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let unrecorded = || Measure::Unknown {
+                reason: "not recorded".to_owned(),
+            };
+            let bv = bm.get(name).cloned().unwrap_or_else(unrecorded);
+            let cv = cm.get(name).cloned().unwrap_or_else(unrecorded);
+            let delta = bv.delta_to(&cv);
+            let alignment = match (&bv, &cv) {
+                (Measure::Unknown { .. }, _) | (_, Measure::Unknown { .. }) => {
+                    Alignment::Unavailable
+                }
+                _ if bv == cv => Alignment::Same,
+                _ => Alignment::Changed,
+            };
+            MetricAlignment {
+                name,
+                value: Pair {
+                    baseline: bv,
+                    candidate: cv,
+                },
+                delta,
+                alignment: gate(alignment),
+            }
+        })
+        .collect()
+}
+
 fn claims(b: &EvalRunRecord, c: &EvalRunRecord) -> ClaimScope {
     match (&b.run_mode, &c.run_mode) {
         (RunMode::SealedReplay, RunMode::SealedReplay) => ClaimScope {
@@ -1381,6 +1456,7 @@ fn promotion(
     outcome: &OutcomeComparison,
     resources: &[ResourceAlignment],
     context: &ContextComparison,
+    metrics: &[MetricAlignment],
 ) -> PromotionDecision {
     let blocking_gates: Vec<HardGateResult> = candidate
         .hard_gates
@@ -1436,6 +1512,25 @@ fn promotion(
             }
         }
     }
+    for metric in metrics {
+        if metric.alignment != Alignment::Changed {
+            continue;
+        }
+        let Some(delta) = metric.delta else {
+            continue;
+        };
+        let better = match (metric.name.direction(), delta.signum()) {
+            (Direction::Higher, 1) | (Direction::Lower, -1) => true,
+            (Direction::Higher, -1) | (Direction::Lower, 1) => false,
+            _ => continue,
+        };
+        let label = format!("metric {:?} {}", metric.name, delta_text(delta));
+        if better {
+            improvements.push(label);
+        } else {
+            regressions.push(label);
+        }
+    }
 
     // First, and alone. Nothing below this line can undo it.
     let verdict = if !blocking_gates.is_empty() {
@@ -1453,6 +1548,19 @@ fn promotion(
         blocking_gates,
         improvements,
         regressions,
+    }
+}
+
+/// A delta as a label: a count's as a number, a ratio's in percentage
+/// points to four places.
+fn delta_text(delta: MetricDelta) -> String {
+    match delta {
+        MetricDelta::Count { by } => format!("{by:+}"),
+        MetricDelta::Ppm { by } => {
+            let sign = if by < 0 { '-' } else { '+' };
+            let by = by.unsigned_abs();
+            format!("{sign}{}.{:04} points", by / 10_000, by % 10_000)
+        }
     }
 }
 
@@ -1595,6 +1703,7 @@ mod tests {
                     harness_revision: "r".to_owned(),
                     granted_capabilities: Vec::new(),
                     system_policy: None,
+                    disabled: BTreeSet::new(),
                 },
                 case_set: CaseSet::Search,
                 model: ModelIdentity {
@@ -1628,6 +1737,7 @@ mod tests {
                     verdict: Verdict::Pass,
                     detail: String::new(),
                 }],
+                subsystems: Vec::new(),
                 metrics: None,
             }
         }
@@ -1925,5 +2035,155 @@ mod tests {
             .find(|r| r.measure == ResourceMeasure::WallTimeMillis)
             .unwrap();
         assert_eq!(time.alignment, Alignment::NotComparable);
+    }
+
+    fn with_metrics(mut run: EvalRunRecord, entries: &[(MetricName, Measure)]) -> EvalRunRecord {
+        run.metrics = Some(crate::metrics::RunMetrics {
+            entries: entries
+                .iter()
+                .map(|(name, value)| crate::metrics::MetricEntry {
+                    name: *name,
+                    basis: crate::metrics::Basis::Metadata,
+                    value: value.clone(),
+                })
+                .collect(),
+        });
+        run
+    }
+
+    // Each metric both runs recorded is aligned, read the way it is better, and
+    // an unknown side is UNAVAILABLE rather than a change.
+    #[test]
+    fn metrics_are_aligned_and_read_the_way_each_is_better() {
+        let w = world();
+        let bundle = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(KEY)],
+            Vec::new(),
+        )]);
+        let ratio = |numerator, denominator| Measure::Ratio {
+            numerator,
+            denominator,
+        };
+        let baseline = with_metrics(
+            w.run("baseline", false),
+            &[
+                (MetricName::RecallAtK, ratio(1, 2)),
+                (MetricName::ToolErrors, Measure::Count { value: 1 }),
+                (MetricName::Turns, Measure::Count { value: 1 }),
+                (
+                    MetricName::ContextWaste,
+                    Measure::Unknown {
+                        reason: "not recorded".to_owned(),
+                    },
+                ),
+            ],
+        );
+        let mut candidate = with_metrics(
+            w.run("candidate", false),
+            &[
+                (MetricName::RecallAtK, ratio(1, 1)),
+                (MetricName::ToolErrors, Measure::Count { value: 3 }),
+                (MetricName::Turns, Measure::Count { value: 2 }),
+                (MetricName::ContextWaste, ratio(0, 4)),
+            ],
+        );
+        candidate.id = EvalRunId::from_digest("candidate");
+        let comparison = compare(
+            RunSide {
+                run: &baseline,
+                bundle: &bundle,
+            },
+            RunSide {
+                run: &candidate,
+                bundle: &bundle,
+            },
+        );
+        let row = |name| {
+            comparison
+                .metrics
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            row(MetricName::RecallAtK).delta,
+            Some(MetricDelta::Ppm { by: 500_000 })
+        );
+        assert_eq!(
+            row(MetricName::ToolErrors).delta,
+            Some(MetricDelta::Count { by: 2 })
+        );
+        assert_eq!(
+            row(MetricName::ContextWaste).alignment,
+            Alignment::Unavailable
+        );
+        let promotion = &comparison.promotion;
+        assert!(
+            promotion
+                .improvements
+                .contains(&"metric RecallAtK +50.0000 points".to_owned()),
+            "{promotion:?}"
+        );
+        assert!(
+            promotion
+                .regressions
+                .contains(&"metric ToolErrors +2".to_owned()),
+            "{promotion:?}"
+        );
+        // A count that judges nothing is neither.
+        assert!(
+            !promotion
+                .improvements
+                .iter()
+                .chain(&promotion.regressions)
+                .any(|l| l.contains("Turns"))
+        );
+    }
+
+    // The comparison reads each subsystem as the lab found it, so a switch the
+    // lab could not honour is not the declared change.
+    #[test]
+    fn a_subsystem_is_compared_as_the_lab_found_it_in_effect() {
+        use crate::eval::{Subsystem, SubsystemReport, SubsystemState};
+        let w = world();
+        let bundle = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(KEY)],
+            Vec::new(),
+        )]);
+        let report = |state| SubsystemReport {
+            subsystem: Subsystem::Memory,
+            state,
+            basis: String::new(),
+        };
+        let mut baseline = w.run("baseline", false);
+        baseline.subsystems = vec![report(SubsystemState::Enabled)];
+        let mut candidate = w.run("candidate", false);
+        candidate.id = EvalRunId::from_digest("candidate");
+        candidate.variant = candidate.variant.without(Subsystem::Memory, "no-memory");
+        candidate.subsystems = vec![report(SubsystemState::Disabled)];
+        let comparison = compare(
+            RunSide {
+                run: &baseline,
+                bundle: &bundle,
+            },
+            RunSide {
+                run: &candidate,
+                bundle: &bundle,
+            },
+        );
+        let memory = comparison
+            .comparability
+            .checks
+            .iter()
+            .find(|c| c.dimension == "Memory")
+            .unwrap();
+        assert_eq!(memory.effect, CheckEffect::Intended);
+        assert_eq!(
+            comparison.comparability.verdict,
+            ComparabilityVerdict::Comparable
+        );
     }
 }

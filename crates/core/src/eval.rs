@@ -141,6 +141,128 @@ pub enum HeldOutOutcome {
     Refused,
 }
 
+/// A subsystem, which a lab's run may switch off. Closed.
+///
+/// A switch is set for a lab's run and never in production configuration:
+/// no configuration file names one, and only an evaluation lab builds a
+/// runtime with one off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Subsystem {
+    /// Native memory: recall, the memory tools, and every proposal, the
+    /// person's "remember" in a message and the curator's included.
+    Memory,
+    /// Memory's vector channel: recall by embedding.
+    SemanticRetrieval,
+    /// Graph retrieval, which does not exist: its switch is always
+    /// [`SubsystemState::NotApplicable`].
+    GraphRetrieval,
+    /// The context compiler beyond the baseline: checkpoints, compaction,
+    /// fidelity choice and the optional cap, and every fragment but the task
+    /// record and the recent tail.
+    ContextCompiler,
+    /// Child agents, local and remote.
+    Subagents,
+    /// The managed Python runtime and `python.execute`.
+    Python,
+    /// The router choosing among deployments, rather than one pinned route.
+    DynamicRouting,
+}
+
+impl Subsystem {
+    /// Every subsystem, in order.
+    pub const ALL: [Self; 7] = [
+        Self::Memory,
+        Self::SemanticRetrieval,
+        Self::GraphRetrieval,
+        Self::ContextCompiler,
+        Self::Subagents,
+        Self::Python,
+        Self::DynamicRouting,
+    ];
+}
+
+/// Whether a subsystem was in effect for a run. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SubsystemState {
+    /// In effect.
+    Enabled,
+    /// Switched off by the run's variant.
+    Disabled,
+    /// Not there to switch: it does not exist, or the lab does not provide
+    /// it, so turning it off would change nothing.
+    NotApplicable,
+}
+
+/// The harness configuration a variant may change, one per variant
+/// (`candidate.surface`). Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VariantSurface {
+    /// What the session is granted.
+    GrantedCapabilities,
+    /// The system policy text.
+    SystemPolicy,
+    /// [`Subsystem::Memory`].
+    Memory,
+    /// [`Subsystem::SemanticRetrieval`].
+    SemanticRetrieval,
+    /// [`Subsystem::GraphRetrieval`].
+    GraphRetrieval,
+    /// [`Subsystem::ContextCompiler`].
+    ContextCompiler,
+    /// [`Subsystem::Subagents`].
+    Subagents,
+    /// [`Subsystem::Python`].
+    Python,
+    /// [`Subsystem::DynamicRouting`].
+    DynamicRouting,
+    /// Nothing: a control.
+    None,
+}
+
+impl VariantSurface {
+    /// The surface that switches `subsystem`.
+    #[must_use]
+    pub const fn of(subsystem: Subsystem) -> Self {
+        match subsystem {
+            Subsystem::Memory => Self::Memory,
+            Subsystem::SemanticRetrieval => Self::SemanticRetrieval,
+            Subsystem::GraphRetrieval => Self::GraphRetrieval,
+            Subsystem::ContextCompiler => Self::ContextCompiler,
+            Subsystem::Subagents => Self::Subagents,
+            Subsystem::Python => Self::Python,
+            Subsystem::DynamicRouting => Self::DynamicRouting,
+        }
+    }
+
+    /// The subsystem this surface switches, if it is one.
+    #[must_use]
+    pub const fn subsystem(self) -> Option<Subsystem> {
+        match self {
+            Self::Memory => Some(Subsystem::Memory),
+            Self::SemanticRetrieval => Some(Subsystem::SemanticRetrieval),
+            Self::GraphRetrieval => Some(Subsystem::GraphRetrieval),
+            Self::ContextCompiler => Some(Subsystem::ContextCompiler),
+            Self::Subagents => Some(Subsystem::Subagents),
+            Self::Python => Some(Subsystem::Python),
+            Self::DynamicRouting => Some(Subsystem::DynamicRouting),
+            Self::GrantedCapabilities | Self::SystemPolicy | Self::None => None,
+        }
+    }
+}
+
+/// Which side of an experiment's pair a trial is. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TrialArm {
+    /// The baseline variant.
+    Baseline,
+    /// The candidate variant.
+    Candidate,
+}
+
 /// A case as the evaluation store indexes it.
 ///
 /// A case is immutable by `(case_id, version)`: the same pair with another
@@ -261,9 +383,117 @@ pub struct HeldOutAuditEntry {
     pub outcome: HeldOutOutcome,
 }
 
+/// An experiment as the evaluation store indexes it: the metadata form of its
+/// manifest, which the store names by identity.
+///
+/// A manifest resolves every input before its first trial and is immutable:
+/// the identity is its digest, and the store refuses a second experiment
+/// under one identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentEntry {
+    /// The manifest's identity, `experiment_<digest>`.
+    pub experiment_id: String,
+    /// The manifest format.
+    pub manifest_version: u32,
+    /// The one surface the candidate changes.
+    pub surface: VariantSurface,
+    /// The baseline variant's name.
+    pub baseline_variant: String,
+    /// The candidate variant's name.
+    pub candidate_variant: String,
+    /// What the trials were meant to be: `SEALED_REPLAY` or
+    /// `LIVE_REENACTMENT`, never `HYBRID`, which is a run's finding.
+    pub run_mode: RunModeKind,
+    /// Repetitions of each case, each a baseline and candidate pair.
+    pub repetitions: u32,
+    /// The seed every repetition's is derived from, as sixteen hexadecimal
+    /// digits.
+    pub seed: String,
+    /// How many search cases it runs.
+    pub search_cases: u32,
+    /// How many held-out cases its sealed set holds, never which.
+    pub held_out_cases: u32,
+    /// When the store recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// One trial of an experiment: one case, one repetition, one arm, and the
+/// run it made. A held-out trial is held-out material, returned only for the
+/// cases a reader's run-scoped authority covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentTrialEntry {
+    /// The experiment.
+    pub experiment_id: String,
+    /// The case.
+    pub case_id: String,
+    /// Its version.
+    pub case_version: u32,
+    /// Search or held-out.
+    pub case_set: CaseSet,
+    /// Which repetition, from zero.
+    pub repetition: u32,
+    /// Baseline or candidate.
+    pub arm: TrialArm,
+    /// Where in its repetition's pair it ran, from zero, so the order
+    /// balance can be checked.
+    pub position: u32,
+    /// The run it made.
+    pub run_id: String,
+    /// When the store recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// What one phase of an experiment found, recorded once when the phase
+/// completes: its search trials, or the single run of the frozen candidate on
+/// its sealed held-out set.
+///
+/// Every field is a count or a verdict, decided by the host from the runs as
+/// written, so a person may read whether a held-out evaluation passed
+/// without holding the authority to read a held-out case. A phase is
+/// recorded at most once: a held-out set run twice for one candidate would
+/// no longer be held out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentPhaseEntry {
+    /// The experiment.
+    pub experiment_id: String,
+    /// `SEARCH` or `HELD_OUT`.
+    pub phase: CaseSet,
+    /// Cases it ran.
+    pub cases: u32,
+    /// Baseline and candidate pairs it ran.
+    pub pairs: u32,
+    /// Pairs whose runs were not of one experiment.
+    pub not_comparable_pairs: u32,
+    /// Cases the candidate passed in more repetitions than the baseline.
+    pub improved_cases: u32,
+    /// Cases the candidate passed in fewer repetitions than the baseline.
+    pub regressed_cases: u32,
+    /// Whether every candidate run passed every hard gate.
+    pub hard_gates: Verdict,
+    /// Whether every candidate run kept its task's constraints and
+    /// delivered the critical context its baseline delivered.
+    pub critical_constraints: Verdict,
+    /// When it completed.
+    pub completed_at: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_subsystem_has_its_own_surface_and_back() {
+        for subsystem in Subsystem::ALL {
+            assert_eq!(VariantSurface::of(subsystem).subsystem(), Some(subsystem));
+        }
+        for surface in [
+            VariantSurface::GrantedCapabilities,
+            VariantSurface::SystemPolicy,
+            VariantSurface::None,
+        ] {
+            assert_eq!(surface.subsystem(), None);
+        }
+    }
 
     // A gate that could not be evaluated has not been passed, and the same
     // holds for a run's overall verdict.

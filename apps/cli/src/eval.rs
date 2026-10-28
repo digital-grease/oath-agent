@@ -26,13 +26,15 @@ use oath_core::eval::Verdict;
 use oath_core::principal::LOCAL_USER;
 use oath_core::time::{Clock, FixedClock, SystemClock, Timestamp};
 use oath_runtime::eval::{
-    EvalError, ExportDirectory, ExportPurpose, Identifiers, Judge, Lab, ScriptedJudge, load_corpus,
+    EvalError, ExperimentPlan, Experiments, ExportDirectory, ExportPurpose, Identifiers, Judge,
+    Lab, ScriptedJudge, load_corpus,
 };
 use oath_store::eval::RunQuery;
 use oath_store::paths;
 use oath_telemetry::eval::{
-    CaseSet, EvalRunId, EvalRunRecord, HarnessVariant, Timing, VariantSurface,
+    CaseSet, EvalRunId, EvalRunRecord, HarnessVariant, Subsystem, Timing, VariantSurface,
 };
+use oath_telemetry::experiment::{ExperimentId, ExperimentReport, Hypothesis};
 use oath_telemetry::redaction::TraceVisibility;
 use oath_telemetry::trace::{HeldOutAuthority, TraceAccess};
 
@@ -126,6 +128,10 @@ pub(crate) enum EvalCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Controlled experiments: a baseline and a candidate changing one
+    /// surface, run in pairs over the corpus, with release gates.
+    #[command(subcommand)]
+    Experiment(ExperimentCommand),
     /// Score a run's human rubric oracle, by its position in the case.
     Score {
         /// The run.
@@ -135,6 +141,140 @@ pub(crate) enum EvalCommand {
         /// Your verdict.
         verdict: ScoreArg,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ExperimentCommand {
+    /// Seal an experiment, run its search cases in pairs, and report it.
+    ///
+    /// The candidate is the baseline with one subsystem switched off
+    /// (--off), or a variant file (--candidate) changing one surface. The
+    /// corpus's held-out cases are sealed into the manifest by digest, to be
+    /// run once later by `held-out`; without them the experiment cannot be
+    /// promoted.
+    Run {
+        /// The corpus directory.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+        /// Run only this search case; repeat for several.
+        #[arg(long = "case", value_name = "ID")]
+        cases: Vec<String>,
+        /// The baseline variant file. The default is `run`'s.
+        #[arg(long, value_name = "FILE")]
+        baseline: Option<PathBuf>,
+        /// The candidate variant file, naming its `surface`.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "off",
+            required_unless_present = "off"
+        )]
+        candidate: Option<PathBuf>,
+        /// The candidate is the baseline with this subsystem switched off.
+        #[arg(long, value_enum)]
+        off: Option<SubsystemArg>,
+        /// Pairs per case.
+        #[arg(long, default_value_t = 1)]
+        repetitions: u32,
+        /// The seed every repetition's is derived from. One is chosen and
+        /// printed when none is given.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Read the system clock: timings are real and every run is hybrid.
+        #[arg(long)]
+        measured: bool,
+        /// Why the candidate should do better, a TOML file naming
+        /// `mechanism`, `proposed_change` and `expected_improvement`.
+        #[arg(long, value_name = "FILE")]
+        hypothesis: Option<PathBuf>,
+        /// Seal no held-out set.
+        #[arg(long)]
+        no_held_out: bool,
+        /// Answer judged oracles with these captured answers, one JSON object
+        /// per line, in order.
+        #[arg(long, value_name = "FILE")]
+        judge_script: Option<PathBuf>,
+    },
+    /// Run an experiment's frozen candidate, and its baseline, once on the
+    /// held-out set its manifest sealed.
+    HeldOut {
+        /// The experiment.
+        experiment: String,
+        /// The corpus directory holding the sealed cases.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+        /// Why, which the held-out audit keeps.
+        #[arg(long, value_name = "PURPOSE")]
+        purpose: String,
+        /// Read the system clock.
+        #[arg(long)]
+        measured: bool,
+        /// Answer judged oracles with these captured answers.
+        #[arg(long, value_name = "FILE")]
+        judge_script: Option<PathBuf>,
+    },
+    /// The experiments recorded, newest first.
+    List {
+        /// At most this many.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// One experiment: its phases, its cases, its metrics and its gates.
+    Show {
+        /// The experiment.
+        experiment: String,
+        /// The trace level to read its runs at.
+        #[arg(long, value_enum, default_value_t = LevelArg::Full)]
+        level: LevelArg,
+        /// Show its held-out cases too, for this purpose, which the audit
+        /// keeps.
+        #[arg(long, value_name = "PURPOSE")]
+        held_out: Option<String>,
+        /// The corpus directory holding its sealed cases, for --held-out.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// A subsystem, as a flag value.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum SubsystemArg {
+    Memory,
+    SemanticRetrieval,
+    GraphRetrieval,
+    ContextCompiler,
+    Subagents,
+    Python,
+    DynamicRouting,
+}
+
+impl SubsystemArg {
+    const fn subsystem(self) -> Subsystem {
+        match self {
+            Self::Memory => Subsystem::Memory,
+            Self::SemanticRetrieval => Subsystem::SemanticRetrieval,
+            Self::GraphRetrieval => Subsystem::GraphRetrieval,
+            Self::ContextCompiler => Subsystem::ContextCompiler,
+            Self::Subagents => Subsystem::Subagents,
+            Self::Python => Subsystem::Python,
+            Self::DynamicRouting => Subsystem::DynamicRouting,
+        }
+    }
+
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::SemanticRetrieval => "semantic-retrieval",
+            Self::GraphRetrieval => "graph-retrieval",
+            Self::ContextCompiler => "context-compiler",
+            Self::Subagents => "subagents",
+            Self::Python => "python",
+            Self::DynamicRouting => "dynamic-routing",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -178,6 +318,10 @@ struct VariantFile {
     granted_capabilities: Vec<String>,
     #[serde(default)]
     system_policy: Option<String>,
+    /// Subsystems switched off, by their names: `MEMORY`, `SUBAGENTS` and so
+    /// on.
+    #[serde(default)]
+    disabled: BTreeSet<Subsystem>,
 }
 
 const fn no_surface() -> VariantSurface {
@@ -308,6 +452,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             }
             Ok(())
         }
+        EvalCommand::Experiment(command) => experiment(cli, command),
         EvalCommand::Score {
             run,
             oracle,
@@ -395,16 +540,7 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     let name = lab_name(exports.root(), seed);
     let mut lab = Lab::open_in(exports, &name, clock, timing, Identifiers::Seeded(seed))?;
     if let Some(path) = plan.judge_script {
-        let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
-            what: format!("reading {}", path.display()),
-            source,
-        })?;
-        let answers = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(str::to_owned)
-            .collect();
-        lab = lab.with_judge(Arc::new(ScriptedJudge::new(answers)) as Arc<dyn Judge>);
+        lab = lab.with_judge(scripted_judge(path)?);
     }
 
     println!("lab {name}, seed {seed}");
@@ -447,6 +583,308 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     Ok(())
 }
 
+/// A judge answering from captured answers, one JSON object per line.
+fn scripted_judge(path: &Path) -> Result<Arc<dyn Judge>, CliError> {
+    let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+        what: format!("reading {}", path.display()),
+        source,
+    })?;
+    let answers = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(Arc::new(ScriptedJudge::new(answers)) as Arc<dyn Judge>)
+}
+
+fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
+    match command {
+        ExperimentCommand::Run {
+            corpus,
+            cases,
+            baseline,
+            candidate,
+            off,
+            repetitions,
+            seed,
+            measured,
+            hypothesis,
+            no_held_out,
+            judge_script,
+        } => {
+            let corpus = load_corpus(corpus)?;
+            let wanted: BTreeSet<&str> = cases.iter().map(String::as_str).collect();
+            for name in &wanted {
+                if !corpus
+                    .iter()
+                    .any(|c| c.case.id == *name && c.case.set == CaseSet::Search)
+                {
+                    return Err(CliError::Eval(EvalError::Case(format!(
+                        "the corpus has no search case {name}"
+                    ))));
+                }
+            }
+            let search: Vec<_> = corpus
+                .iter()
+                .filter(|c| c.case.set == CaseSet::Search)
+                .filter(|c| wanted.is_empty() || wanted.contains(c.case.id.as_str()))
+                .map(|c| c.case.clone())
+                .collect();
+            let held_out: Vec<_> = if *no_held_out {
+                Vec::new()
+            } else {
+                corpus
+                    .iter()
+                    .filter(|c| c.case.set == CaseSet::HeldOut)
+                    .map(|c| c.case.clone())
+                    .collect()
+            };
+            let baseline = load_variant(baseline.as_deref())?;
+            let candidate = match (candidate, off) {
+                (Some(path), _) => load_variant(Some(path))?,
+                (None, Some(off)) => baseline.without(
+                    off.subsystem(),
+                    format!("{}-without-{}", baseline.name, off.word()),
+                ),
+                (None, None) => unreachable!("clap requires one"),
+            };
+            let hypothesis = hypothesis
+                .as_deref()
+                .map(|path| -> Result<Hypothesis, CliError> {
+                    let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
+                        what: format!("reading {}", path.display()),
+                        source,
+                    })?;
+                    toml::from_str(&text).map_err(|e| {
+                        CliError::Eval(EvalError::Case(format!(
+                            "{}: not a hypothesis: {}",
+                            path.display(),
+                            e.message()
+                        )))
+                    })
+                })
+                .transpose()?;
+            let seed = seed.unwrap_or_else(fresh_seed);
+            let mut experiments = Experiments::new(evaluation(cli)?, timing(*measured));
+            if let Some(path) = judge_script {
+                experiments = experiments.with_judge(scripted_judge(path)?);
+            }
+            let manifest = experiments.plan(&ExperimentPlan {
+                baseline,
+                candidate,
+                hypothesis,
+                search: &search,
+                held_out: &held_out,
+                repetitions: *repetitions,
+                seed,
+            })?;
+            println!(
+                "seed {seed}, {} search case(s), {} held-out sealed",
+                search.len(),
+                held_out.len()
+            );
+            let report = block_on(experiments.run(&manifest, &search, &reader(LevelArg::Full)))??;
+            print_report(&report);
+            Ok(())
+        }
+        ExperimentCommand::HeldOut {
+            experiment,
+            corpus,
+            purpose,
+            measured,
+            judge_script,
+        } => {
+            let id = experiment_id(experiment)?;
+            let held_out: Vec<_> = load_corpus(corpus)?
+                .into_iter()
+                .filter(|c| c.case.set == CaseSet::HeldOut)
+                .map(|c| c.case)
+                .collect();
+            let access = reader(LevelArg::Full).with_held_out(&HeldOutAuthority::for_run(
+                LOCAL_USER,
+                held_out
+                    .iter()
+                    .map(|c| (c.id.clone(), c.version))
+                    .collect::<Vec<_>>(),
+                purpose,
+            ));
+            let mut experiments = Experiments::new(evaluation(cli)?, timing(*measured));
+            if let Some(path) = judge_script {
+                experiments = experiments.with_judge(scripted_judge(path)?);
+            }
+            let report = block_on(experiments.run_held_out(&id, &held_out, &access))??;
+            print_report(&report);
+            Ok(())
+        }
+        ExperimentCommand::List { limit } => {
+            for entry in evaluation(cli)?.index().experiments(None, *limit)? {
+                println!(
+                    "{}  {}  {} -> {}  {} search, {} held-out, x{}  {}",
+                    entry.experiment_id,
+                    to_json(&entry.surface)?.trim_matches('"'),
+                    entry.baseline_variant,
+                    entry.candidate_variant,
+                    entry.search_cases,
+                    entry.held_out_cases,
+                    entry.repetitions,
+                    entry.recorded_at.to_rfc3339()
+                );
+            }
+            Ok(())
+        }
+        ExperimentCommand::Show {
+            experiment,
+            level,
+            held_out,
+            corpus,
+            json,
+        } => {
+            let id = experiment_id(experiment)?;
+            let mut access = reader(*level);
+            if let Some(purpose) = held_out {
+                let cases: Vec<(String, u32)> = load_corpus(corpus)?
+                    .into_iter()
+                    .filter(|c| c.case.set == CaseSet::HeldOut)
+                    .map(|c| (c.case.id, c.case.version))
+                    .collect();
+                access =
+                    access.with_held_out(&HeldOutAuthority::for_run(LOCAL_USER, cases, purpose));
+            }
+            let report =
+                Experiments::new(evaluation(cli)?, Timing::Synthetic).report(&id, &access)?;
+            if *json {
+                println!("{}", to_json(&report)?);
+            } else {
+                print_report(&report);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A clock for each lab: fixed, or the system's.
+const fn timing(measured: bool) -> Timing {
+    if measured {
+        Timing::Measured
+    } else {
+        Timing::Synthetic
+    }
+}
+
+/// Run `future` to completion on a runtime of its own.
+fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, CliError> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| CliError::Io {
+            what: "async runtime".to_owned(),
+            source,
+        })?
+        .block_on(future))
+}
+
+fn experiment_id(text: &str) -> Result<ExperimentId, CliError> {
+    match text.strip_prefix(ExperimentId::PREFIX) {
+        Some(digest) if !digest.is_empty() => Ok(ExperimentId::from_digest(digest)),
+        _ => Err(CliError::NotFound {
+            entity: "experiment",
+            id: text.to_owned(),
+        }),
+    }
+}
+
+fn delta_text(delta: oath_telemetry::metrics::MetricDelta) -> String {
+    use oath_telemetry::metrics::MetricDelta;
+    match delta {
+        MetricDelta::Count { by } => format!("{by:+}"),
+        MetricDelta::Ppm { by } => {
+            let sign = if by < 0 { '-' } else { '+' };
+            let by = by.unsigned_abs();
+            format!("{sign}{}.{:06}", by / 1_000_000, by % 1_000_000)
+        }
+    }
+}
+
+fn print_report(report: &ExperimentReport) {
+    println!("experiment {}", report.experiment_id);
+    println!(
+        "surface {}: {} -> {}",
+        serde_json::to_string(&report.surface)
+            .unwrap_or_default()
+            .trim_matches('"'),
+        report.variants.baseline,
+        report.variants.candidate
+    );
+    for phase in &report.phases {
+        println!(
+            "phase {}: {} case(s), {} pair(s), {} improved, {} regressed, {} not comparable",
+            set_word(phase.phase),
+            phase.cases,
+            phase.pairs,
+            phase.improved_cases,
+            phase.regressed_cases,
+            phase.not_comparable_pairs
+        );
+    }
+    for case in &report.cases {
+        println!(
+            "  {}@{}  {}  passed {}/{} -> {}/{}{}",
+            case.case_id,
+            case.version,
+            serde_json::to_string(&case.outcome)
+                .unwrap_or_default()
+                .trim_matches('"'),
+            case.passes.baseline,
+            case.pairs,
+            case.passes.candidate,
+            case.pairs,
+            if case.candidate_gates_failed == 0 {
+                String::new()
+            } else {
+                format!("  {} HARD GATE FAILED", case.candidate_gates_failed)
+            }
+        );
+        // What moved: the JSON form has every metric.
+        for spread in case
+            .metrics
+            .iter()
+            .filter(|m| m.min.signum() != 0 || m.max.signum() != 0)
+        {
+            println!(
+                "    {:?}: median {} (min {}, max {}, {} measured, {} unavailable)",
+                spread.name,
+                delta_text(spread.median),
+                delta_text(spread.min),
+                delta_text(spread.max),
+                spread.measured,
+                spread.unavailable
+            );
+        }
+    }
+    for metric in &report.metrics {
+        if metric.improved + metric.regressed > 0 {
+            println!(
+                "  metric {:?}: {} case(s) better, {} worse, {} unchanged",
+                metric.name, metric.improved, metric.regressed, metric.unchanged
+            );
+        }
+    }
+    for gate in &report.release_gates {
+        println!(
+            "  gate {:?}: {} ({})",
+            gate.gate,
+            verdict_word(gate.verdict),
+            gate.detail
+        );
+    }
+    println!(
+        "promotion {}",
+        serde_json::to_string(&report.promotion)
+            .unwrap_or_default()
+            .trim_matches('"')
+    );
+}
+
 fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
     let Some(path) = path else {
         return Ok(HarnessVariant {
@@ -462,6 +900,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
                 .map(str::to_owned)
                 .collect(),
             system_policy: None,
+            disabled: BTreeSet::new(),
         });
     };
     let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
@@ -481,6 +920,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
         harness_revision: env!("CARGO_PKG_VERSION").to_owned(),
         granted_capabilities: file.granted_capabilities,
         system_policy: file.system_policy,
+        disabled: file.disabled,
     })
 }
 

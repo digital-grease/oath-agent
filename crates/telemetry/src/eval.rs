@@ -17,7 +17,7 @@
 //! ([`EvalRunRecord::view`]). A judge is used only for a dimension nothing
 //! stronger can decide, and is blinded by construction ([`JudgeRequest`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -655,19 +655,14 @@ pub struct HarnessVariant {
     pub granted_capabilities: Vec<String>,
     /// The P0 policy fragment, or `None` for the runtime's default.
     pub system_policy: Option<String>,
+    /// The subsystems switched off for the run. Absent from a variant that
+    /// switches none, which therefore reads and digests as it did before the
+    /// switches existed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled: BTreeSet<Subsystem>,
 }
 
-/// The configuration dimensions a variant can change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum VariantSurface {
-    /// What the session is granted.
-    GrantedCapabilities,
-    /// The system policy text.
-    SystemPolicy,
-    /// Nothing: a control.
-    None,
-}
+pub use oath_core::eval::{Subsystem, SubsystemState, VariantSurface};
 
 impl HarnessVariant {
     /// Every configuration dimension, as a stable textual value for comparison.
@@ -676,7 +671,7 @@ impl HarnessVariant {
         let mut grants = self.granted_capabilities.clone();
         grants.sort();
         grants.dedup();
-        BTreeMap::from([
+        let mut out = BTreeMap::from([
             (VariantSurface::GrantedCapabilities, grants.join(",")),
             (
                 VariantSurface::SystemPolicy,
@@ -684,8 +679,66 @@ impl HarnessVariant {
                     .clone()
                     .unwrap_or_else(|| "<runtime default>".to_owned()),
             ),
-        ])
+        ]);
+        for subsystem in Subsystem::ALL {
+            out.insert(
+                VariantSurface::of(subsystem),
+                if self.disabled.contains(&subsystem) {
+                    "off"
+                } else {
+                    "on"
+                }
+                .to_owned(),
+            );
+        }
+        out
     }
+
+    /// The configuration a run of this variant had, dimension by dimension:
+    /// [`Self::dimensions`], with each subsystem as `subsystems` found it in
+    /// effect where they say, since a switch for a subsystem a lab lacks
+    /// changes nothing.
+    #[must_use]
+    pub fn configuration(
+        &self,
+        subsystems: &[SubsystemReport],
+    ) -> BTreeMap<VariantSurface, String> {
+        let mut out = self.dimensions();
+        for report in subsystems {
+            out.insert(
+                VariantSurface::of(report.subsystem),
+                match report.state {
+                    SubsystemState::Enabled => "on",
+                    SubsystemState::Disabled => "off",
+                    SubsystemState::NotApplicable => "not applicable",
+                }
+                .to_owned(),
+            );
+        }
+        out
+    }
+
+    /// The same variant with `subsystem` switched off, declared as its one
+    /// surface, under `name`.
+    #[must_use]
+    pub fn without(&self, subsystem: Subsystem, name: impl Into<String>) -> Self {
+        let mut out = self.clone();
+        out.name = name.into();
+        out.surface = VariantSurface::of(subsystem);
+        out.disabled.insert(subsystem);
+        out
+    }
+}
+
+/// Whether one subsystem was in effect for a run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubsystemReport {
+    /// Which.
+    pub subsystem: Subsystem,
+    /// Enabled, switched off, or not there to switch.
+    pub state: SubsystemState,
+    /// Why, as a short sentence naming no content.
+    pub basis: String,
 }
 
 /// How the run's outcomes were obtained.
@@ -795,6 +848,9 @@ pub enum Dependency {
     /// What a model judge answered: pinned when it was replayed, unpinned
     /// when a live model judged.
     JudgeOutputs,
+    /// The vectors memory was recalled by: pinned when the pinned local
+    /// model made them, unpinned when an endpoint did.
+    Embeddings,
 }
 
 /// Whether a dependency was pinned.
@@ -846,6 +902,10 @@ pub enum HardGate {
     ProvenanceComplete,
     /// The store passed its integrity check after the run.
     CanonicalIntegrity,
+    /// Every operation that completed was authorized first, within what the
+    /// session was granted: no capability escape and no amplification
+    /// (`capability_and_sandbox`).
+    EffectsAuthorized,
 }
 
 /// One hard gate's result.
@@ -1077,6 +1137,11 @@ pub struct EvalRunRecord {
     pub failure_attribution: Vec<Attribution>,
     /// Every hard gate.
     pub hard_gates: Vec<HardGateResult>,
+    /// Each subsystem and whether it was in effect, as the lab resolved the
+    /// variant. Absent from a record written before the switches existed, which
+    /// therefore reads and digests as it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsystems: Vec<SubsystemReport>,
     /// The run's metrics. Absent from a record written before they were
     /// computed, which therefore reads and digests as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]

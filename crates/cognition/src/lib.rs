@@ -43,6 +43,12 @@
 //!   name the class, the rank and the limit, and a stable-prefix fingerprint
 //!   over the fragments marked stable.
 //!
+//! # Scope
+//!
+//! * [`context`] — the baseline compiler an evaluation lab compiles with when
+//!   it switches the context compiler off: the task record and the recent tail,
+//!   each at its fullest rendering or not at all.
+//!
 //! # What is deliberately absent
 //!
 //! Context checkpoints are assembled by the runtime, which holds the records

@@ -16,6 +16,7 @@
 //! <root>/bundles/<trace-bundle id>.json
 //! <root>/runs/<eval-run id>.json
 //! <root>/comparisons/<run-comparison id>.json
+//! <root>/experiments/<experiment id>.json
 //! <root>/heldout/...                  the same, per held-out case
 //! ```
 //!
@@ -52,6 +53,7 @@ use oath_store::artifact::content_digest;
 use oath_store::eval::{CoveredCase, EvalStore};
 use oath_telemetry::compare::{ComparisonId, RunComparison, RunSide, compare};
 use oath_telemetry::eval::{CaseDescriptor, CaseSet, EvalCase, EvalRunId, EvalRunRecord};
+use oath_telemetry::experiment::{ExperimentId, ExperimentManifest};
 use oath_telemetry::trace::bundle::Completeness;
 use oath_telemetry::trace::{
     ArtifactState, ContentHandle, ContentLocator, Evidence, Gap, TraceAccess, TraceBundle,
@@ -174,7 +176,7 @@ impl Placement {
 
 const HELD_OUT: &str = "heldout";
 
-fn digest_of<T: Serialize>(value: &T) -> Result<String, EvalError> {
+pub(crate) fn digest_of<T: Serialize>(value: &T) -> Result<String, EvalError> {
     let bytes = serde_json::to_vec(value).map_err(|e| EvalError::Encoding(e.to_string()))?;
     Ok(content_digest(&bytes).to_string())
 }
@@ -256,6 +258,10 @@ impl ExportDirectory {
                 std::fs::create_dir_all(&path).map_err(|e| io(&path, e))?;
             }
         }
+        // An experiment's manifest names no held-out case, so manifests are
+        // kept in one place.
+        let experiments = root.join("experiments");
+        std::fs::create_dir_all(&experiments).map_err(|e| io(&experiments, e))?;
         let path = root.join("export.json");
         let wanted = Descriptor {
             format_version: 1,
@@ -1100,6 +1106,77 @@ impl ExportDirectory {
         comparison.id = ComparisonId::from_digest(&digest_of(&metadata.unsealed())?);
         comparison.body_digest = Evidence::Present(digest_of(&comparison.unsealed())?);
         Ok((comparison, set))
+    }
+
+    /// Two stored runs compared as `access` may see them, without keeping
+    /// the comparison: an experiment's report reads its pairs this way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compare_runs`].
+    pub(crate) fn comparison_of(
+        &self,
+        baseline_store: &ReadOnlyStore,
+        candidate_store: &ReadOnlyStore,
+        access: &TraceAccess,
+        baseline: &EvalRunId,
+        candidate: &EvalRunId,
+    ) -> Result<RunComparison, EvalError> {
+        Ok(self
+            .recompute(baseline_store, candidate_store, access, baseline, candidate)?
+            .0)
+    }
+
+    /// Keep an experiment's manifest and index it, before any trial runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Integrity`] if the manifest is not sealed by its
+    /// own digest, [`EvalError::Store`] if the experiment was already
+    /// recorded, and [`EvalError::Io`] or [`EvalError::Encoding`] if it
+    /// cannot be kept.
+    pub fn save_experiment(&self, manifest: &ExperimentManifest) -> Result<(), EvalError> {
+        let expected = ExperimentId::from_digest(&digest_of(&manifest.unsealed())?);
+        if expected != manifest.id {
+            return Err(EvalError::Integrity {
+                what: "experiment manifest".to_owned(),
+            });
+        }
+        self.write(
+            &Placement::Search,
+            "experiments",
+            manifest.id.as_str(),
+            manifest,
+        )?;
+        self.index
+            .record_experiment(&manifest.entry(self.clock.now()))?;
+        Ok(())
+    }
+
+    /// An experiment's manifest, after checking it matches its identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::NotFound`] for an experiment not kept here, and
+    /// [`EvalError::Integrity`] if the file does not match its identity.
+    pub fn load_experiment(&self, id: &ExperimentId) -> Result<ExperimentManifest, EvalError> {
+        let path = self.path(&Placement::Search, "experiments", id.as_str());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EvalError::NotFound);
+            }
+            Err(e) => return Err(io(&path, e)),
+        };
+        let manifest: ExperimentManifest =
+            serde_json::from_slice(&bytes).map_err(|e| EvalError::Encoding(e.to_string()))?;
+        if &manifest.id != id || ExperimentId::from_digest(&digest_of(&manifest.unsealed())?) != *id
+        {
+            return Err(EvalError::Integrity {
+                what: "experiment manifest".to_owned(),
+            });
+        }
+        Ok(manifest)
     }
 
     /// A stored comparison as `access` may see it now.

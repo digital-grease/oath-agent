@@ -220,3 +220,117 @@ rubric = "Is the greeting warm?"
     let listed = ok(&oath(data.path(), &["eval", "list", "--case", "rubric"]));
     assert_eq!(run_ids(&listed).len(), 2, "{listed}");
 }
+
+fn experiment_id(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("experiment "))
+        .expect("the report names its experiment")
+        .to_owned()
+}
+
+// An ablation of the project's corpus runs in pairs through the installed
+// binary, is blocked until its frozen candidate has run on the sealed held-out
+// set once, and then is the person's to decide; switching off what a lab lacks
+// is refused.
+#[test]
+fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let corpus = corpus.to_str().unwrap();
+    let out = ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "experiment",
+            "run",
+            "--corpus",
+            corpus,
+            "--off",
+            "memory",
+            "--seed",
+            "3",
+        ],
+    ));
+    assert!(
+        out.contains("surface MEMORY: default -> default-without-memory"),
+        "{out}"
+    );
+    assert!(out.contains("gate HardGates: PASS"), "{out}");
+    assert!(out.contains("gate HeldOutNoRegression: UNKNOWN"), "{out}");
+    assert!(out.contains("promotion BLOCKED"), "{out}");
+    assert!(
+        !out.contains("fix-mul"),
+        "a sealed case is named nowhere: {out}"
+    );
+    let id = experiment_id(&out);
+
+    let listed = ok(&oath(data.path(), &["eval", "experiment", "list"]));
+    assert!(listed.contains(&id), "{listed}");
+
+    let held = ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "experiment",
+            "held-out",
+            &id,
+            "--corpus",
+            corpus,
+            "--purpose",
+            "release check",
+        ],
+    ));
+    assert!(held.contains("gate HeldOutNoRegression: PASS"), "{held}");
+    assert!(held.contains("promotion ADVISORY_ONLY"), "{held}");
+    let again = oath(
+        data.path(),
+        &[
+            "eval",
+            "experiment",
+            "held-out",
+            &id,
+            "--corpus",
+            corpus,
+            "--purpose",
+            "again",
+        ],
+    );
+    assert!(!again.status.success());
+
+    let shown = ok(&oath(
+        data.path(),
+        &["eval", "experiment", "show", &id, "--json"],
+    ));
+    let report: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(report["promotion"], "ADVISORY_ONLY");
+    assert!(
+        report["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["set"] == "SEARCH"),
+        "{report}"
+    );
+
+    let refused = oath(
+        data.path(),
+        &[
+            "eval",
+            "experiment",
+            "run",
+            "--corpus",
+            corpus,
+            "--off",
+            "python",
+            "--seed",
+            "3",
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("the lab runs no Python"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}

@@ -19,8 +19,8 @@
 
 use oath_core::context::{
     CandidateCoverage, ContextAuthority, ContextDemand, ContextManifest, ContextPriority,
-    ContextUnsatisfied, ExcludedCandidate, Fidelity, SelectedFragment, SemanticContext,
-    SemanticMessage,
+    ContextUnsatisfied, ExcludedCandidate, Fidelity, FragmentKind, SelectedFragment,
+    SemanticContext, SemanticMessage,
 };
 use oath_core::ids::{ContextFragmentId, ContextManifestId, IdSource, RouteDecisionId, SystemIds};
 use oath_core::inference::ModelConstraints;
@@ -138,7 +138,29 @@ pub struct CompiledContext {
 pub struct Compiler<'a> {
     estimator: &'a dyn TokenEstimator,
     ids: &'a dyn IdSource,
+    baseline: bool,
 }
+
+/// The fragment kinds the baseline compiler renders: policy, the person's
+/// intent, the task record, and the recent tail of the agent's own work.
+///
+/// Everything else is what the full compiler adds, and is left out with its
+/// reason: remembered material, working notes, checkpoints, files offered,
+/// gists, instructions, catalogues and an editor's attachments. A child's
+/// result and its messages are kept, since they are how delegation's own turns
+/// reach the agent that delegated, and an ablation of the compiler is not one
+/// of child agents.
+pub const BASELINE_KINDS: [FragmentKind; 9] = [
+    FragmentKind::Policy,
+    FragmentKind::UserIntent,
+    FragmentKind::TaskState,
+    FragmentKind::TaskConstraint,
+    FragmentKind::Plan,
+    FragmentKind::Transcript,
+    FragmentKind::ToolObservation,
+    FragmentKind::AgentResult,
+    FragmentKind::AgentMessage,
+];
 
 /// The source a compiler uses when none is given.
 static SYSTEM_IDS: SystemIds = SystemIds;
@@ -150,7 +172,19 @@ impl<'a> Compiler<'a> {
         Self {
             estimator,
             ids: &SYSTEM_IDS,
+            baseline: false,
         }
+    }
+
+    /// The same compiler as the baseline measures the harness against, for an
+    /// evaluation lab's run with the context compiler switched off: only
+    /// [`BASELINE_KINDS`], each at its fullest rendering or not at all, within
+    /// the input budget alone. No fidelity is reduced, no optional cap applies,
+    /// and the runtime makes no checkpoint and compacts nothing for it.
+    #[must_use]
+    pub const fn baseline(mut self) -> Self {
+        self.baseline = true;
+        self
     }
 
     /// The same compiler, minting fragment identities from `ids`.
@@ -183,6 +217,22 @@ impl<'a> Compiler<'a> {
             .map(|definition| self.estimator.estimate(definition))
             .fold(0_u64, u64::saturating_add);
         let budget = TokenBudget::with_extra_overhead(constraints, demand, extra);
+        if self.baseline {
+            let selection = self.select_baseline(situation, &budget);
+            return finish(
+                Header {
+                    manifest_id,
+                    route_decision_id,
+                    constraints,
+                    demand,
+                    situation,
+                    now,
+                    budget: &budget,
+                    optional_budget: None,
+                },
+                selection,
+            );
+        }
 
         // Priority class descending, then gathered order. `sort_by_key` is
         // stable, so equal-priority fragments keep the order the loop produced
@@ -308,60 +358,213 @@ impl<'a> Compiler<'a> {
             });
         }
 
-        if !unmet.is_empty() {
+        finish(
+            Header {
+                manifest_id,
+                route_decision_id,
+                constraints,
+                demand,
+                situation,
+                now,
+                budget: &budget,
+                // The cap is provisional, so the manifest records the one it
+                // was compiled.
+                optional_budget: Some(budget.optional_budget),
+            },
+            Selection {
+                selected,
+                excluded,
+                messages,
+                unmet,
+            },
+        )
+    }
+
+    /// The baseline's choice: each fragment of a kind it renders, in the
+    /// full compiler's order, at its fullest rendering if that fits the
+    /// input budget and otherwise not at all.
+    fn select_baseline(&self, situation: &Situation<'_>, budget: &TokenBudget) -> Selection {
+        let mut ordered: Vec<(usize, &FragmentSource)> =
+            situation.fragments.iter().enumerate().collect();
+        ordered.sort_by_key(|(index, fragment)| (std::cmp::Reverse(fragment.priority), *index));
+        let mut spent = 0u64;
+        let mut out = Selection::default();
+        for (_, fragment) in ordered {
+            let id: ContextFragmentId = self.ids.next();
+            let label = class_label(fragment.priority);
+            if !BASELINE_KINDS.contains(&fragment.kind) {
+                out.excluded.push(ExcludedCandidate {
+                    fragment_id: id,
+                    source_ref: Some(fragment.source_ref.clone()),
+                    reason: format!(
+                        "excluded: {label} {}; the baseline compiler renders only policy, \
+                         intent, the task record and the recent tail",
+                        kind_name(fragment.kind)
+                    ),
+                });
+                continue;
+            }
+            let Some(rendering) = fragment.by_descending_fidelity().next() else {
+                continue;
+            };
+            let cost = self.estimator.estimate(&rendering.text);
+            if spent + cost > budget.input_budget {
+                if fragment.priority.is_mandatory() {
+                    out.unmet.push(format!(
+                        "{:?} fragment {} does not fit",
+                        fragment.priority, fragment.source_ref
+                    ));
+                } else {
+                    out.excluded.push(ExcludedCandidate {
+                        fragment_id: id,
+                        source_ref: Some(fragment.source_ref.clone()),
+                        reason: format!(
+                            "excluded: {label} {}; its full rendering does not fit the {} \
+                             tokens left of the input budget, and the baseline compiler \
+                             reduces no fidelity",
+                            class_name(fragment.priority),
+                            budget.input_budget.saturating_sub(spent)
+                        ),
+                    });
+                }
+                continue;
+            }
+            spent += cost;
+            let mut reason = format!(
+                "baseline: {label} {}; rendered {}",
+                class_name(fragment.priority),
+                fidelity_name(rendering.fidelity)
+            );
+            if let Some(note) = fragment.note() {
+                reason.push_str("; ");
+                reason.push_str(note);
+            }
+            out.selected.push(SelectedFragment {
+                fragment_id: id,
+                kind: fragment.kind,
+                semantic_role: fragment.semantic_role,
+                source_ref: fragment.source_ref.clone(),
+                fidelity: rendering.fidelity,
+                token_cost: cost,
+                reason,
+                context_authority: fragment.context_authority,
+                evidence_authority: fragment.evidence_authority,
+                freshness: fragment.freshness.clone(),
+                priority: Some(fragment.priority),
+            });
+            out.messages.push(SemanticMessage {
+                role: fragment.semantic_role,
+                authority: fragment.context_authority,
+                content: rendering.text.clone(),
+                attachments: Vec::new(),
+            });
+        }
+        out
+    }
+}
+
+/// What a compilation chose, before its manifest is written.
+#[derive(Default)]
+struct Selection {
+    selected: Vec<SelectedFragment>,
+    excluded: Vec<ExcludedCandidate>,
+    messages: Vec<SemanticMessage>,
+    unmet: Vec<String>,
+}
+
+/// What a manifest is written about.
+struct Header<'s, 'a> {
+    manifest_id: ContextManifestId,
+    route_decision_id: RouteDecisionId,
+    constraints: &'s ModelConstraints,
+    demand: &'s ContextDemand,
+    situation: &'s Situation<'a>,
+    now: Timestamp,
+    budget: &'s TokenBudget,
+    optional_budget: Option<u64>,
+}
+
+/// The manifest and the context for `selection`, or the condition that
+/// returns the compilation to routing.
+fn finish(
+    header: Header<'_, '_>,
+    selection: Selection,
+) -> Result<CompiledContext, ContextUnsatisfied> {
+    let Header {
+        manifest_id,
+        route_decision_id,
+        constraints,
+        demand,
+        situation,
+        now,
+        budget,
+        optional_budget,
+    } = header;
+    let Selection {
+        selected,
+        excluded,
+        mut messages,
+        unmet,
+    } = selection;
+    if !unmet.is_empty() {
+        return Err(ContextUnsatisfied {
+            minimum_required: demand
+                .estimated_mandatory_tokens
+                .saturating_add(budget.output_reserve),
+            route_limit: budget.context_limit,
+            unmet_requirements: unmet,
+        });
+    }
+
+    for role in &demand.mandatory_semantic_roles {
+        if !selected.iter().any(|f| &f.semantic_role == role) {
             return Err(ContextUnsatisfied {
                 minimum_required: demand
                     .estimated_mandatory_tokens
                     .saturating_add(budget.output_reserve),
                 route_limit: budget.context_limit,
-                unmet_requirements: unmet,
+                unmet_requirements: vec![format!("{role:?} is required and was not compiled")],
             });
         }
-
-        for role in &demand.mandatory_semantic_roles {
-            if !selected.iter().any(|f| &f.semantic_role == role) {
-                return Err(ContextUnsatisfied {
-                    minimum_required: demand
-                        .estimated_mandatory_tokens
-                        .saturating_add(budget.output_reserve),
-                    route_limit: budget.context_limit,
-                    unmet_requirements: vec![format!("{role:?} is required and was not compiled")],
-                });
-            }
-        }
-
-        // Authority order, most authoritative last, so a renderer that treats
-        // later content as more proximate does not have to reverse the meaning
-        // of the ordering to get it right. A renderer inventing authority; it
-        // does not forbid the compiler stating it.
-        messages.sort_by_key(|message| message.authority);
-
-        Ok(CompiledContext {
-            manifest: ContextManifest {
-                id: manifest_id,
-                session_id: situation.session_id,
-                turn_id: situation.turn_id,
-                agent_id: situation.agent_id,
-                task_id: situation.task_id(),
-                context_demand_id: demand.id,
-                route_decision_id,
-                model_constraints_fingerprint: constraints.fingerprint(),
-                context_limit: budget.context_limit,
-                input_budget: budget.input_budget,
-                output_reserve: budget.output_reserve,
-                selected_fragments: selected,
-                excluded_candidates: excluded,
-                // Every candidate this loop leaves out is pushed above; nothing
-                // samples the list, so it is the whole of what was dropped.
-                excluded_candidates_coverage: CandidateCoverage::Complete,
-                // The cap is provisional, so the manifest records the one it
-                // was compiled.
-                optional_budget: Some(budget.optional_budget),
-                created_at: now,
-            },
-            context: SemanticContext::new(manifest_id, messages),
-        })
     }
+
+    // Authority order, most authoritative last, so a renderer that treats
+    // later content as more proximate does not have to reverse the meaning
+    // of the ordering to get it right. A renderer inventing authority; it does
+    // not forbid the compiler stating it.
+    messages.sort_by_key(|message| message.authority);
+
+    Ok(CompiledContext {
+        manifest: ContextManifest {
+            id: manifest_id,
+            session_id: situation.session_id,
+            turn_id: situation.turn_id,
+            agent_id: situation.agent_id,
+            task_id: situation.task_id(),
+            context_demand_id: demand.id,
+            route_decision_id,
+            model_constraints_fingerprint: constraints.fingerprint(),
+            context_limit: budget.context_limit,
+            input_budget: budget.input_budget,
+            output_reserve: budget.output_reserve,
+            selected_fragments: selected,
+            excluded_candidates: excluded,
+            // Every candidate left out is pushed as it is; nothing samples
+            // the list, so it is the whole of what was dropped.
+            excluded_candidates_coverage: CandidateCoverage::Complete,
+            optional_budget,
+            created_at: now,
+        },
+        context: SemanticContext::new(manifest_id, messages),
+    })
+}
+
+/// A kind vocabulary writes it.
+fn kind_name(kind: FragmentKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{kind:?}"))
 }
 
 /// Where a fragment stood: its class, and its rank among the class's
@@ -582,6 +785,23 @@ mod tests {
             fragments: Vec<FragmentSource>,
             limit: u64,
         ) -> Result<CompiledContext, ContextUnsatisfied> {
+            self.compile_with(fragments, limit, false)
+        }
+
+        fn compile_baseline(
+            &self,
+            fragments: Vec<FragmentSource>,
+            limit: u64,
+        ) -> Result<CompiledContext, ContextUnsatisfied> {
+            self.compile_with(fragments, limit, true)
+        }
+
+        fn compile_with(
+            &self,
+            fragments: Vec<FragmentSource>,
+            limit: u64,
+            baseline: bool,
+        ) -> Result<CompiledContext, ContextUnsatisfied> {
             let situation = Situation {
                 session_id: self.task.session_id,
                 turn_id: Some(TurnId::generate()),
@@ -600,7 +820,11 @@ mod tests {
                 &estimator,
                 Timestamp::UNIX_EPOCH,
             );
-            Compiler::new(&estimator).compile(
+            let mut compiler = Compiler::new(&estimator);
+            if baseline {
+                compiler = compiler.baseline();
+            }
+            compiler.compile(
                 ContextManifestId::generate(),
                 RouteDecisionId::generate(),
                 &constraints(limit),
@@ -1037,5 +1261,141 @@ mod tests {
                 .all(|f| f.priority.is_some()),
             "every selected fragment states its class"
         );
+    }
+
+    // The baseline compiler renders the task record and the recent tail and
+    // nothing else, and says why each other fragment was left out.
+    #[test]
+    fn the_baseline_compiler_leaves_out_every_kind_but_its_own_with_a_reason() {
+        let bench = Bench::new();
+        let memory = FragmentSource::full(
+            FragmentKind::Memory,
+            SemanticRole::MemoryEvidence,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "memory:1",
+            "the tests run with cargo nextest",
+        );
+        let checkpoint = FragmentSource::full(
+            FragmentKind::Checkpoint,
+            SemanticRole::Transcript,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::HistoricalContext,
+            "checkpoint:1",
+            "earlier, the person asked for a fix",
+        );
+        let fragments = vec![
+            policy("be careful"),
+            intent("fix the bug"),
+            memory,
+            checkpoint,
+            transcript("we spoke"),
+            observation("operation:1", "it failed"),
+        ];
+        let full = bench.compile(fragments.clone(), 128_000).unwrap().manifest;
+        assert_eq!(full.selected_fragments.len(), 6);
+
+        let manifest = bench.compile_baseline(fragments, 128_000).unwrap().manifest;
+        let kinds: Vec<FragmentKind> = manifest.selected_fragments.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                FragmentKind::Policy,
+                FragmentKind::UserIntent,
+                FragmentKind::ToolObservation,
+                FragmentKind::Transcript,
+            ]
+        );
+        assert!(
+            manifest
+                .selected_fragments
+                .iter()
+                .all(|f| f.reason.starts_with("baseline: ")),
+            "{:?}",
+            manifest.selected_fragments
+        );
+        let left: Vec<&str> = manifest
+            .excluded_candidates
+            .iter()
+            .map(|e| e.source_ref.as_deref().unwrap())
+            .collect();
+        assert_eq!(left, ["memory:1", "checkpoint:1"]);
+        for excluded in &manifest.excluded_candidates {
+            assert!(
+                excluded
+                    .reason
+                    .contains("the baseline compiler renders only"),
+                "{}",
+                excluded.reason
+            );
+        }
+        // No optional cap applies, so the manifest records none.
+        assert_eq!(manifest.optional_budget, None);
+    }
+
+    // The baseline chooses no fidelity. A fragment whose full rendering does
+    // not fit is left out, however cheap its gist.
+    #[test]
+    fn the_baseline_compiler_reduces_no_fidelity() {
+        let bench = Bench::new();
+        let big = observation("operation:1", &"o".repeat(200_000))
+            .with_rendering(Fidelity::Gist, "a long output, summarised");
+        let full = bench
+            .compile(vec![policy("p"), intent("i"), big.clone()], 16_384)
+            .unwrap()
+            .manifest;
+        assert!(
+            full.selected_fragments
+                .iter()
+                .any(|f| f.fidelity == Fidelity::Gist)
+        );
+
+        let manifest = bench
+            .compile_baseline(vec![policy("p"), intent("i"), big], 16_384)
+            .unwrap()
+            .manifest;
+        assert_eq!(manifest.selected_fragments.len(), 2);
+        assert!(
+            manifest.excluded_candidates[0]
+                .reason
+                .contains("reduces no fidelity"),
+            "{}",
+            manifest.excluded_candidates[0].reason
+        );
+    }
+
+    // The optional cap is the full compiler's discretionary budget; the
+    // baseline spends the input budget alone.
+    #[test]
+    fn the_baseline_compiler_spends_the_input_budget_without_the_optional_cap() {
+        let bench = Bench::new();
+        let mut fragments = vec![policy("be careful"), intent("fix the bug")];
+        for i in 0..10 {
+            fragments.push(observation(&format!("operation:{i}"), &"o".repeat(15_000)));
+        }
+        let capped = bench.compile(fragments.clone(), 200_000).unwrap().manifest;
+        let manifest = bench.compile_baseline(fragments, 200_000).unwrap().manifest;
+        let optional = |m: &ContextManifest| {
+            m.selected_fragments
+                .iter()
+                .filter(|f| f.kind == FragmentKind::ToolObservation)
+                .count()
+        };
+        assert_eq!(optional(&capped), 6);
+        assert_eq!(optional(&manifest), 10, "all ten fit the input budget");
+    }
+
+    // The design holds for the baseline too: mandatory material that does not
+    // fit returns the compilation to routing rather than going missing.
+    #[test]
+    fn the_baseline_compiler_never_drops_mandatory_material_silently() {
+        let bench = Bench::new();
+        let error = bench
+            .compile_baseline(
+                vec![policy(&"p".repeat(40_000)), intent(&"i".repeat(40_000))],
+                4_096,
+            )
+            .unwrap_err();
+        assert!(!error.unmet_requirements.is_empty());
     }
 }

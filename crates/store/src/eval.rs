@@ -23,6 +23,14 @@
 //! one of those. Without authority a held-out row is indistinguishable from
 //! one that does not exist. [`EvalStore::audit`] appends a decision to an audit
 //! no statement can change or remove.
+//!
+//! # Experiments
+//!
+//! An experiment's manifest is a file named by its digest; the store indexes
+//! it, each of its trials, and what each phase concluded, every row written
+//! once. A held-out trial is a held-out row. A phase's conclusion is counts and
+//! verdicts naming no case, so whether a frozen candidate passed its held-out
+//! set is readable without the authority to read it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,7 +38,8 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
 use oath_core::eval::{
-    EvalCaseEntry, EvalRunEntry, HeldOutAuditEntry, RubricScore, RunComparisonEntry, Verdict,
+    EvalCaseEntry, EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry,
+    HeldOutAuditEntry, RubricScore, RunComparisonEntry, Verdict,
 };
 
 use crate::db::{Database, DatabaseConfig};
@@ -525,6 +534,280 @@ impl EvalStore {
         }
         Ok(out)
     }
+}
+
+impl EvalStore {
+    /// Record an experiment. Its identity is its manifest's digest, so the
+    /// same identity is the same experiment, and it is recorded once: a
+    /// second run of one manifest is refused before any trial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for an experiment already
+    /// recorded.
+    pub fn record_experiment(&self, entry: &ExperimentEntry) -> StoreResult<()> {
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO experiments
+                     (experiment_id, manifest_version, surface, baseline_variant,
+                      candidate_variant, run_mode, repetitions, seed, search_cases,
+                      held_out_cases, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    entry.experiment_id,
+                    entry.manifest_version,
+                    enum_to_sql(&entry.surface)?,
+                    entry.baseline_variant,
+                    entry.candidate_variant,
+                    enum_to_sql(&entry.run_mode)?,
+                    entry.repetitions,
+                    entry.seed,
+                    entry.search_cases,
+                    entry.held_out_cases,
+                    entry.recorded_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("experiment", entry.experiment_id.clone(), e))?;
+        Ok(())
+    }
+
+    /// One experiment's entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn experiment(&self, experiment_id: &str) -> StoreResult<Option<ExperimentEntry>> {
+        self.reader()?
+            .query_row(
+                &format!("SELECT {EXPERIMENT_COLUMNS} FROM experiments WHERE experiment_id = ?1"),
+                [experiment_id],
+                |row| Ok(experiment_from_row(row)),
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// The experiments recorded, newest first, of `surface` only when it is
+    /// named. An experiment's entry names no held-out case, so every reader
+    /// may list them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn experiments(
+        &self,
+        surface: Option<oath_core::eval::VariantSurface>,
+        limit: Option<u32>,
+    ) -> StoreResult<Vec<ExperimentEntry>> {
+        let limit = limit.unwrap_or(MAX_ROWS).min(MAX_ROWS);
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut sql = format!("SELECT {EXPERIMENT_COLUMNS} FROM experiments");
+        if let Some(surface) = &surface {
+            values.push(enum_to_sql(surface)?.into());
+            sql.push_str(" WHERE surface = ?1");
+        }
+        sql.push_str(&format!(
+            " ORDER BY recorded_at DESC, experiment_id DESC LIMIT {limit}"
+        ));
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(experiment_from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Record one trial of a recorded experiment, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a trial already recorded,
+    /// and [`StoreError::MissingReference`] if its experiment, case or run is
+    /// not.
+    pub fn record_trial(&self, trial: &ExperimentTrialEntry) -> StoreResult<()> {
+        let key = format!(
+            "{} {}@{} #{} {:?}",
+            trial.experiment_id, trial.case_id, trial.case_version, trial.repetition, trial.arm
+        );
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO experiment_trials
+                     (experiment_id, case_id, case_version, case_set, repetition, arm, position,
+                      run_id, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    trial.experiment_id,
+                    trial.case_id,
+                    trial.case_version,
+                    enum_to_sql(&trial.case_set)?,
+                    trial.repetition,
+                    enum_to_sql(&trial.arm)?,
+                    trial.position,
+                    trial.run_id,
+                    trial.recorded_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("experiment trial", key, e))?;
+        Ok(())
+    }
+
+    /// An experiment's trials a caller may see, in the order they were
+    /// recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn trials(
+        &self,
+        experiment_id: &str,
+        covered: &BTreeSet<CoveredCase>,
+    ) -> StoreResult<Vec<ExperimentTrialEntry>> {
+        const TABLE: &str = "experiment_trials";
+        let (clause, mut values) = held_out_clause("case_set", "case_id", "case_version", covered);
+        values.push(experiment_id.to_owned().into());
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT experiment_id, case_id, case_version, case_set, repetition, arm, position,
+                    run_id, recorded_at
+             FROM experiment_trials WHERE ({clause}) AND experiment_id = ?{}
+             ORDER BY rowid",
+            values.len()
+        ))?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(ExperimentTrialEntry {
+                experiment_id: column(row, 0)?,
+                case_id: column(row, 1)?,
+                case_version: column(row, 2)?,
+                case_set: enum_from_sql(TABLE, "case_set", &column::<String>(row, 3)?)?,
+                repetition: column(row, 4)?,
+                arm: enum_from_sql(TABLE, "arm", &column::<String>(row, 5)?)?,
+                position: column(row, 6)?,
+                run_id: column(row, 7)?,
+                recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether an experiment's held-out set has been exposed to its
+    /// candidate: a held-out trial was recorded, or the phase concluded.
+    /// Says that and nothing about which case, so the host may ask it
+    /// without held-out authority before running the set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if it cannot be read.
+    pub fn held_out_exposed(&self, experiment_id: &str) -> StoreResult<bool> {
+        Ok(self.reader()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM experiment_trials
+                            WHERE experiment_id = ?1 AND case_set = 'HELD_OUT')
+                 OR EXISTS (SELECT 1 FROM experiment_phases
+                            WHERE experiment_id = ?1 AND phase = 'HELD_OUT')",
+            [experiment_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Record what one phase of an experiment found, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a phase already concluded,
+    /// and [`StoreError::MissingReference`] for an experiment not recorded.
+    pub fn record_phase(&self, phase: &ExperimentPhaseEntry) -> StoreResult<()> {
+        let key = format!("{} {:?}", phase.experiment_id, phase.phase);
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO experiment_phases
+                     (experiment_id, phase, cases, pairs, not_comparable_pairs, improved_cases,
+                      regressed_cases, hard_gates, critical_constraints, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    phase.experiment_id,
+                    enum_to_sql(&phase.phase)?,
+                    phase.cases,
+                    phase.pairs,
+                    phase.not_comparable_pairs,
+                    phase.improved_cases,
+                    phase.regressed_cases,
+                    enum_to_sql(&phase.hard_gates)?,
+                    enum_to_sql(&phase.critical_constraints)?,
+                    phase.completed_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("experiment phase", key, e))?;
+        Ok(())
+    }
+
+    /// The phases of an experiment that have concluded, search first. Counts
+    /// and verdicts only, so every reader may see them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn phases(&self, experiment_id: &str) -> StoreResult<Vec<ExperimentPhaseEntry>> {
+        const TABLE: &str = "experiment_phases";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT experiment_id, phase, cases, pairs, not_comparable_pairs, improved_cases,
+                    regressed_cases, hard_gates, critical_constraints, completed_at
+             FROM experiment_phases WHERE experiment_id = ?1
+             ORDER BY CASE phase WHEN 'SEARCH' THEN 0 ELSE 1 END",
+        )?;
+        let mut rows = statement.query([experiment_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(ExperimentPhaseEntry {
+                experiment_id: column(row, 0)?,
+                phase: enum_from_sql(TABLE, "phase", &column::<String>(row, 1)?)?,
+                cases: column(row, 2)?,
+                pairs: column(row, 3)?,
+                not_comparable_pairs: column(row, 4)?,
+                improved_cases: column(row, 5)?,
+                regressed_cases: column(row, 6)?,
+                hard_gates: enum_from_sql(TABLE, "hard_gates", &column::<String>(row, 7)?)?,
+                critical_constraints: enum_from_sql(
+                    TABLE,
+                    "critical_constraints",
+                    &column::<String>(row, 8)?,
+                )?,
+                completed_at: timestamp_from_sql(
+                    TABLE,
+                    "completed_at",
+                    &column::<String>(row, 9)?,
+                )?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+const EXPERIMENT_COLUMNS: &str = "experiment_id, manifest_version, surface, baseline_variant, \
+                                  candidate_variant, run_mode, repetitions, seed, search_cases, \
+                                  held_out_cases, recorded_at";
+
+fn experiment_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ExperimentEntry> {
+    const TABLE: &str = "experiments";
+    Ok(ExperimentEntry {
+        experiment_id: column(row, 0)?,
+        manifest_version: column(row, 1)?,
+        surface: enum_from_sql(TABLE, "surface", &column::<String>(row, 2)?)?,
+        baseline_variant: column(row, 3)?,
+        candidate_variant: column(row, 4)?,
+        run_mode: enum_from_sql(TABLE, "run_mode", &column::<String>(row, 5)?)?,
+        repetitions: column(row, 6)?,
+        seed: column(row, 7)?,
+        search_cases: column(row, 8)?,
+        held_out_cases: column(row, 9)?,
+        recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 10)?)?,
+    })
 }
 
 const RUN_COLUMNS: &str = "run_id, case_id, case_version, case_set, variant, model_family, \
