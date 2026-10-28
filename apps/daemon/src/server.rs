@@ -1828,7 +1828,10 @@ impl Daemon {
         // cannot interleave into the wrong order.
         let mut attached: HashMap<SessionId, GlobalSeq> = HashMap::new();
         loop {
+            // In this order when several are ready: an attach's catch-up
+            // first, then streamed text, then the durable stream.
             tokio::select! {
+                biased;
                 action = attach.recv() => match action {
                     Some(PostResponse::Attach { session_id, from, resumed }) => {
                         let through =
@@ -1847,6 +1850,19 @@ impl Daemon {
                     }
                     None => break,
                 },
+                // A transient frame, to the session's attached clients only,
+                // with no cursor. One a slow client missed is gone, which the
+                // design allows: the call's completion is durable and says it
+                // whole. Whatever is queued is sent before the next durable
+                // frame, so the text a call streamed reaches a client before
+                // the completion committed after it.
+                delta = transient.recv() => match delta {
+                    Ok(delta) => send_delta(&connection, &attached, &delta).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::debug!(connection = connection.id, missed, "a client missed transient frames");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
                 event = bus.recv() => match event {
                     Ok(envelope) => {
                         let Some(session_id) = envelope.session_id else {
@@ -1860,6 +1876,13 @@ impl Daemon {
                         };
                         if envelope.global_seq <= through {
                             continue;
+                        }
+                        // Text a call streamed was broadcast before anything
+                        // committed after it, so whatever of it is queued
+                        // goes first: a client sees a call's text before its
+                        // completion.
+                        while let Ok(delta) = transient.try_recv() {
+                            send_delta(&connection, &attached, &delta).await;
                         }
                         if let Some(frame) = frame_for(&envelope) {
                             connection.send_frame(&frame).await;
@@ -1879,37 +1902,6 @@ impl Daemon {
                             connection.disconnect.notify_one();
                             break;
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                },
-                // A transient frame, to the session's attached clients only,
-                // with no cursor. One a slow client missed is gone, which the
-                // design allows: the call's completion is durable and says it
-                // whole. It may arrive after a durable frame of the same call,
-                // since the two travel apart; a client drops text for a call
-                // whose completion it has.
-                delta = transient.recv() => match delta {
-                    Ok(delta) => {
-                        if attached.contains_key(&delta.session_id())
-                            && let Some((event, data)) = oath_protocol::transient_body(&delta)
-                        {
-                            connection
-                                .send_frame(&EventFrame {
-                                    protocol: ProtocolVersion::CURRENT.major,
-                                    cursor: None,
-                                    event,
-                                    session_id: Some(delta.session_id()),
-                                    turn_id: Some(delta.turn_id()),
-                                    agent_id: Some(delta.agent_id()),
-
-                                    recorded_at: None,
-                                    data,
-                                })
-                                .await;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::debug!(connection = connection.id, missed, "a client missed transient frames");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -2105,6 +2097,31 @@ async fn write_loop(
             }
             Err(_) => break,
         }
+    }
+}
+
+/// Send one streamed frame to `connection`, if it is attached to the
+/// frame's session: transient, with no cursor.
+async fn send_delta(
+    connection: &Connection,
+    attached: &HashMap<SessionId, GlobalSeq>,
+    delta: &oath_core::event::TransientEvent,
+) {
+    if attached.contains_key(&delta.session_id())
+        && let Some((event, data)) = oath_protocol::transient_body(delta)
+    {
+        connection
+            .send_frame(&EventFrame {
+                protocol: ProtocolVersion::CURRENT.major,
+                cursor: None,
+                event,
+                session_id: Some(delta.session_id()),
+                turn_id: Some(delta.turn_id()),
+                agent_id: Some(delta.agent_id()),
+                recorded_at: None,
+                data,
+            })
+            .await;
     }
 }
 
