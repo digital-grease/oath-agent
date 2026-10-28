@@ -463,7 +463,10 @@ impl Lab {
             // The whole harness by default, children included: a run's views of
             // its workspace live beside it (turns subsystems off).
             .with_state_dir(workspace.with_file_name("state"))
-            .ablating(variant.disabled.iter().copied());
+            .ablating(variant.disabled.iter().copied())
+            // The profiles the variant tries, over the built-in ones; a lab
+            // reads no one's profile files, so a run is the variant's alone.
+            .with_profile_overrides(variant.profiles.clone());
         if let Some(data_dir) = &self.python {
             config = config.with_python(data_dir);
         }

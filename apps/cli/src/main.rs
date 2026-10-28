@@ -61,6 +61,7 @@ mod acp;
 mod descriptors;
 mod doctor;
 mod eval;
+mod profile;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -221,6 +222,13 @@ enum Command {
     /// records are kept in `eval/` in the data directory.
     #[command(subcommand)]
     Eval(eval::EvalCommand),
+
+    /// The agent profiles in effect, and adopting a version of one.
+    ///
+    /// A profile is read from `profiles/` in the system's and your
+    /// configuration directories, and from a trusted project's `.oath/`.
+    #[command(subcommand)]
+    Profile(profile::ProfileCommand),
 
     /// Check the state a stopped host left, and say what is wrong.
     ///
@@ -2302,6 +2310,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
 
         Command::Eval(command) => eval::run(cli, command),
+        Command::Profile(command) => profile::run(cli, command),
 
         Command::Store(StoreCommand::Info) => {
             let db = open_database(cli)?;
@@ -2529,10 +2538,12 @@ fn runtime_config(
         allow.to_vec()
     };
     // A host that serves a person reads the policy files a person or an
-    // administrator wrote, and the skills and integrations they installed.
+    // administrator wrote, the skills and integrations they installed, and the
+    // profiles they adopted.
     RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
+        .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .granting(allow)
         .map_err(CliError::Runtime)
 }
@@ -2684,7 +2695,7 @@ fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
     Ok(model)
 }
 
-fn open_database(cli: &Cli) -> Result<Database, CliError> {
+pub(crate) fn open_database(cli: &Cli) -> Result<Database, CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
     Database::open(DatabaseConfig::new(paths::database_path(&data_dir))).map_err(CliError::Store)
 }

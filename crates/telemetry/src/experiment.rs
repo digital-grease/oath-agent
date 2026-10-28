@@ -888,6 +888,7 @@ mod tests {
             granted_capabilities: vec!["filesystem.read".to_owned()],
             system_policy: None,
             disabled: BTreeSet::new(),
+            profiles: Vec::new(),
         }
     }
 

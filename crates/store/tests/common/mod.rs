@@ -134,6 +134,7 @@ impl Harness {
             capability_ceiling: CapabilityCeiling::default(),
             status: ProfileStatus::Active,
             created_at: now,
+            instruction_refs: Vec::new(),
         };
         let agent = AgentInstance {
             restart_of: None,

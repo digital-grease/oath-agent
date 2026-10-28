@@ -400,6 +400,10 @@ struct VariantFile {
     /// on.
     #[serde(default)]
     disabled: BTreeSet<Subsystem>,
+    /// Profile files to try over the built-in ones, by path from the
+    /// variant file.
+    #[serde(default)]
+    profiles: Vec<PathBuf>,
 }
 
 const fn no_surface() -> VariantSurface {
@@ -1113,6 +1117,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
                 .collect(),
             system_policy: None,
             disabled: BTreeSet::new(),
+            profiles: Vec::new(),
         });
     };
     let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
@@ -1126,6 +1131,19 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
             e.message()
         )))
     })?;
+    // A profile a variant tries is read whole into it, so a run records
+    // exactly what it tried; a path is the variant file's.
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let profiles = file
+        .profiles
+        .iter()
+        .map(|relative| {
+            let profile = base.join(relative);
+            oath_runtime::profiles::read_file(&profile, false).map_err(|why| {
+                CliError::Eval(EvalError::Case(format!("{}: {why}", profile.display())))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(HarnessVariant {
         name: file.name,
         surface: file.surface,
@@ -1133,6 +1151,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
         granted_capabilities: file.granted_capabilities,
         system_policy: file.system_policy,
         disabled: file.disabled,
+        profiles,
     })
 }
 

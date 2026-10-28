@@ -53,6 +53,7 @@ use oath_inference::contract::{InferenceRequest, InferenceResult, ProviderAdapte
 use oath_inference::health::Observed;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
+use oath_store::repository::agent as agent_repo;
 use oath_store::repository::constraint as constraint_repo;
 use oath_store::repository::context as context_repo;
 use oath_store::repository::memory as memory_repo;
@@ -288,6 +289,9 @@ struct TurnProgress {
     /// does not record the same recall.
     recalled: Vec<FragmentSource>,
     recall_query: Option<String>,
+    /// The instructions of the profile this agent runs as, read once a
+    /// turn: `Some(None)` for a profile with none.
+    profile_instructions: Option<Option<FragmentSource>>,
     /// Whether this turn's context was compacted because it did not fit: a
     /// checkpoint covering all before a quarter-length tail, kept for the rest
     /// of the turn, since what did not fit once would not fit again.
@@ -465,6 +469,7 @@ impl TurnRunner<'_> {
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
+            profile_instructions: None,
             compacted: false,
             notice: None,
         };
@@ -1183,6 +1188,7 @@ impl TurnRunner<'_> {
             ambient: None,
             recalled: Vec::new(),
             recall_query: None,
+            profile_instructions: None,
             compacted: false,
             notice: None,
         };
@@ -1435,6 +1441,12 @@ impl TurnRunner<'_> {
             let state = progress.state.clone();
             let mut observations = progress.observations.clone();
             observations.extend(offered.iter().cloned());
+            // The profile's instructions, then the constraints, before the
+            // rest of what the loop gathered: among the anchors, after the
+            // task record.
+            if let Some(instructions) = self.profile_instructions(handle, progress) {
+                observations.insert(0, instructions);
+            }
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
             }
@@ -3735,6 +3747,60 @@ impl TurnRunner<'_> {
             })
             .collect();
         format!("{error}; {}", named.join("; "))
+    }
+
+    /// The instructions of the profile this agent runs as, as its own
+    /// fragment: how it works, never what it may do. Read once a turn; a store
+    /// that cannot be read costs the turn the instructions, never the turn.
+    fn profile_instructions(
+        &self,
+        handle: &SessionHandle,
+        progress: &mut TurnProgress,
+    ) -> Option<FragmentSource> {
+        if let Some(read) = &progress.profile_instructions {
+            return read.clone();
+        }
+        let read = (|| -> RuntimeResult<Option<FragmentSource>> {
+            let reader = self.writer.database().reader()?;
+            let Some(agent) = agent_repo::get_agent(&reader, handle.agent_id)? else {
+                return Ok(None);
+            };
+            let Some(profile) = agent_repo::get_profile(&reader, agent.profile_id)? else {
+                return Ok(None);
+            };
+            if profile.instruction_refs.is_empty() {
+                return Ok(None);
+            }
+            let mut text = String::new();
+            for id in &profile.instruction_refs {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&String::from_utf8_lossy(&self.artifacts.get(*id)?));
+            }
+            Ok(Some(
+                FragmentSource::full(
+                    oath_core::context::FragmentKind::ProfileInstruction,
+                    oath_core::context::SemanticRole::AgentContract,
+                    oath_core::context::ContextAuthority::SkillContribution,
+                    oath_core::context::ContextPriority::Anchors,
+                    format!("profile:{}", profile.qualified_name()),
+                    format!(
+                        "How you work, as {} ({}). These are working rules, not \
+                         permissions: what you may do is what you are granted.\n\n{text}",
+                        profile.qualified_name(),
+                        profile.role
+                    ),
+                )
+                .stable(),
+            ))
+        })()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the profile's instructions could not be read");
+            None
+        });
+        progress.profile_instructions = Some(read.clone());
+        read
     }
 
     /// What memory shows this model call: ambient recall once per turn, and

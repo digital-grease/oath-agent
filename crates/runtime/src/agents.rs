@@ -146,8 +146,8 @@ pub const MAX_DEPTH: u32 = 1;
 /// time enforced; the number is settled.
 pub const DEFAULT_CHILD_WALL_TIME_MS: u64 = 600_000;
 
-/// The built-in profile named `name`, if there is one. Profile files wait for
-/// the configuration system.
+/// The built-in profile named `name`, if there is one. A file may give its name
+/// a higher version ([`crate::profiles`]).
 #[must_use]
 pub fn builtin_profile(
     name: &str,
@@ -199,17 +199,8 @@ pub fn builtin_profile(
         },
         status: ProfileStatus::Active,
         created_at: now,
+        instruction_refs: Vec::new(),
     })
-}
-
-/// A built-in profile's version, by name.
-fn builtin_version(name: &str) -> Option<u32> {
-    match name {
-        EXPLORER => Some(EXPLORER_VERSION),
-        IMPLEMENTER => Some(IMPLEMENTER_VERSION),
-        VERIFIER => Some(VERIFIER_VERSION),
-        _ => None,
-    }
 }
 
 /// What `agents.delegate` asks for.
@@ -388,7 +379,16 @@ pub struct AgentHost {
     workspaces: Arc<WorkspaceService>,
     adapters: Vec<Arc<dyn ProviderAdapter>>,
     default_limits: ResourceLimits,
+    /// The profiles in effect for a root, the built-ins' alone when none.
+    profiles: Option<ProfileSource>,
 }
+
+/// The profiles in effect for the root a workspace identity names.
+pub(crate) type ProfileSource = Arc<
+    dyn Fn(oath_core::ids::WorkspaceId) -> crate::RuntimeResult<Arc<crate::profiles::Profiles>>
+        + Send
+        + Sync,
+>;
 
 impl std::fmt::Debug for AgentHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -421,6 +421,27 @@ impl AgentHost {
             workspaces,
             adapters,
             default_limits,
+            profiles: None,
+        }
+    }
+
+    /// The same host, making children from the profiles `source` says are
+    /// in effect for a root.
+    #[must_use]
+    pub(crate) fn with_profiles(mut self, source: ProfileSource) -> Self {
+        self.profiles = Some(source);
+        self
+    }
+
+    /// The profiles in effect for `workspace_id`'s root.
+    fn profiles_for(
+        &self,
+        workspace_id: oath_core::ids::WorkspaceId,
+    ) -> Result<Arc<crate::profiles::Profiles>, CapabilityError> {
+        match &self.profiles {
+            Some(source) => source(workspace_id)
+                .map_err(|e| refused(format!("the profiles in effect could not be read: {e}"))),
+            None => Ok(Arc::new(crate::profiles::Profiles::builtins())),
         }
     }
 
@@ -577,28 +598,40 @@ impl AgentHost {
         let caller_state = task_repo::get_state(&reader, caller_task.id)?
             .ok_or_else(|| refused("there is no task to delegate from"))?;
 
-        // The profile: only a built-in one a child may be made. The root's own
-        // profile is stored too, and is not one.
-        let unknown = || {
-            refused(format!(
-                "there is no profile `{}`; this build has {}",
-                request.profile,
-                PROFILES
-                    .iter()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        };
+        // The profile: one in effect for the caller's root, built in or
+        // loaded from configuration. The root's own profile is in effect too,
+        // and is not one a child is made from.
         let profile = if let Some(restart) = restart {
             restart.profile.clone()
         } else {
-            let version = builtin_version(&request.profile).ok_or_else(unknown)?;
-            match agent_repo::get_profile_by_name(&reader, &request.profile, version)? {
-                Some(profile) => profile,
-                None => builtin_profile(&request.profile, self.writer.ids().next(), now)
-                    .ok_or_else(unknown)?,
-            }
+            let profiles = self.profiles_for(context.workspace_id)?;
+            let delegable = || {
+                profiles
+                    .iter()
+                    .filter(|p| p.definition.name != crate::profiles::ROOT)
+                    .map(|p| format!("`{}`", p.definition.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let loaded = profiles
+                .get(&request.profile)
+                .filter(|p| p.definition.name != crate::profiles::ROOT)
+                .ok_or_else(|| {
+                    refused(format!(
+                        "there is no profile `{}`; there are {}",
+                        request.profile,
+                        delegable()
+                    ))
+                })?;
+            crate::profiles::record(
+                &self.db,
+                self.artifacts.as_ref(),
+                &loaded.definition,
+                self.writer.ids().next(),
+                now,
+            )
+            .map_err(|e| refused(e.to_string()))?
+            .0
         };
         let mode = workspace_mode(profile.epistemic_role);
         let verifier = profile.epistemic_role == EpistemicRole::Verifier;

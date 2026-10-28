@@ -214,6 +214,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0030_remote_tasks.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 31,
+        name: "profile_instructions",
+        sql: include_str!("migrations/0031_profile_instructions.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -252,6 +258,12 @@ pub const EVAL_MIGRATIONS: &[Migration] = &[
         name: "benchmarks",
         sql: include_str!("migrations/eval/0005_benchmarks.sql"),
         rebuilds_tables: false,
+    },
+    Migration {
+        version: 6,
+        name: "profile_surface",
+        sql: include_str!("migrations/eval/0006_profile_surface.sql"),
+        rebuilds_tables: true,
     },
 ];
 

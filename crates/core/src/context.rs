@@ -68,6 +68,9 @@ pub enum FragmentKind {
     /// What a person's editor attached to their message, as the editor
     /// showed it and perhaps unsaved: evidence, never instruction.
     EditorContext,
+    /// The instructions of the profile the agent runs as: how it works,
+    /// never what it may do.
+    ProfileInstruction,
 }
 
 /// The role a fragment plays for the provider renderer.
@@ -609,6 +612,7 @@ impl FragmentKind {
         Self::AgentMessage,
         Self::ExtensionCatalog,
         Self::EditorContext,
+        Self::ProfileInstruction,
     ];
 }
 
@@ -698,10 +702,11 @@ mod every_value_is_listed {
             FragmentKind::AgentMessage => 15,
             FragmentKind::ExtensionCatalog => 16,
             FragmentKind::EditorContext => 17,
+            FragmentKind::ProfileInstruction => 18,
         };
         let listed: std::collections::BTreeSet<usize> =
             FragmentKind::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 18);
+        assert_eq!(listed.len(), 19);
     }
 
     #[test]

@@ -39,7 +39,8 @@ const PROFILE_TABLE: &str = "agent_profiles";
 const PROFILE_ENTITY: &str = "agent profile";
 
 const PROFILE_COLUMNS: &str = "id, name, version, role, epistemic_role, \
-                               inference_requirements, capability_ceiling, status, created_at";
+                               inference_requirements, capability_ceiling, status, created_at, \
+                               instruction_refs";
 
 /// Insert a new profile version.
 ///
@@ -58,8 +59,8 @@ pub(crate) fn insert_profile(tx: &Transaction<'_>, profile: &AgentProfile) -> St
     let result = tx.execute(
         "INSERT INTO agent_profiles (id, name, version, role, epistemic_role,
                                      inference_requirements, capability_ceiling, status,
-                                     created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                     created_at, instruction_refs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             profile.id.to_string(),
             profile.name,
@@ -83,6 +84,7 @@ pub(crate) fn insert_profile(tx: &Transaction<'_>, profile: &AgentProfile) -> St
             )?,
             enum_to_sql(&profile.status)?,
             profile.created_at.to_rfc3339(),
+            json_to_sql(PROFILE_TABLE, "instruction_refs", &profile.instruction_refs)?,
         ],
     );
     match result {
@@ -172,6 +174,11 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentProfile> {
         )?,
         status: enum_from_sql(PROFILE_TABLE, "status", &column::<String>(row, 7)?)?,
         created_at: timestamp_from_sql(PROFILE_TABLE, "created_at", &column::<String>(row, 8)?)?,
+        instruction_refs: json_from_sql(
+            PROFILE_TABLE,
+            "instruction_refs",
+            &column::<String>(row, 9)?,
+        )?,
     })
 }
 

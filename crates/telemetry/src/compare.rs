@@ -1714,6 +1714,7 @@ mod tests {
                     granted_capabilities: Vec::new(),
                     system_policy: None,
                     disabled: BTreeSet::new(),
+                    profiles: Vec::new(),
                 },
                 case_set: CaseSet::Search,
                 model: ModelIdentity::Scripted {

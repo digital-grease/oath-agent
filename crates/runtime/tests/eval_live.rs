@@ -159,6 +159,7 @@ fn variant(held: bool) -> HarnessVariant {
         } else {
             BTreeSet::new()
         },
+        profiles: Vec::new(),
     }
 }
 

@@ -218,6 +218,9 @@ pub enum VariantSurface {
     Python,
     /// [`Subsystem::DynamicRouting`].
     DynamicRouting,
+    /// The agent profiles the run's agents are made from: a version a
+    /// variant tries before anyone adopts it.
+    Profile,
     /// Nothing: a control.
     None,
 }
@@ -248,7 +251,7 @@ impl VariantSurface {
             Self::Subagents => Some(Subsystem::Subagents),
             Self::Python => Some(Subsystem::Python),
             Self::DynamicRouting => Some(Subsystem::DynamicRouting),
-            Self::GrantedCapabilities | Self::SystemPolicy | Self::None => None,
+            Self::GrantedCapabilities | Self::SystemPolicy | Self::Profile | Self::None => None,
         }
     }
 }

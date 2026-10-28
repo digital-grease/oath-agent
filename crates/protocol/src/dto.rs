@@ -1161,6 +1161,8 @@ pub enum ContextFragmentKind {
     ExtensionCatalog,
     /// `EditorContext`.
     EditorContext,
+    /// `ProfileInstruction`.
+    ProfileInstruction,
 }
 
 impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
@@ -1186,6 +1188,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
             oath_core::context::FragmentKind::AgentMessage => Self::AgentMessage,
             oath_core::context::FragmentKind::ExtensionCatalog => Self::ExtensionCatalog,
             oath_core::context::FragmentKind::EditorContext => Self::EditorContext,
+            oath_core::context::FragmentKind::ProfileInstruction => Self::ProfileInstruction,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextFragmentKind",

@@ -93,18 +93,54 @@ pub struct AgentProfile {
     pub status: ProfileStatus,
     /// When this version was recorded.
     pub created_at: Timestamp,
-    // Domain model also gives a profile `instruction_refs`, `skill_refs`,
-    // `delegation_policy`, `memory_policy`, and `context_policy`. Each waits on
-    // the milestone that defines what it points at: memory policy in M6, context
-    // policy in M7. Project instructions, and skills for a profile, are not: it
+    /// The profile's instructions, each an artifact of its text, compiled as
+    /// the profile's own fragment below the task record and never authority.
+    /// Empty for a profile with none, which reads as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_refs: Vec<crate::ids::ArtifactId>,
+    // Domain model also gives a profile `skill_refs`, `delegation_policy`,
+    // `memory_policy`, and `context_policy`. Skills for a profile are not: it
     // offers skills to the root agent from the host's catalog, never through a
-    // profile, and leaves project instructions and children's extensions for
-    // later. Delegation is already expressed, inside `capability_ceiling`,
+    // profile. Delegation is already expressed, inside `capability_ceiling`,
     // because delegability is an authority question rather than a behavioural
-    // one.
+    // one. Memory and context policy are the host's, and `HarnessPolicy`'s where
+    // a person adopted one, not a profile's.
     //
     // All are absent rather than stubbed, so no code can start depending on a
     // guess about their shape.
+}
+
+/// The longest instructions a profile may carry, in bytes.
+///
+/// **Provisional**: a profile's instructions are compiled into every context
+/// its agent is given, mandatory, so they must stay small beside a window;
+/// eight kibibytes holds a role's working rules and examples with room to
+/// spare.
+pub const MAX_PROFILE_INSTRUCTION_BYTES: usize = 8 * 1024;
+
+/// What a profile file declares, and what an evaluation variant carries to try
+/// a version before anyone adopts it: everything that makes a profile version
+/// what it is, without the identity and the time a store gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDefinition {
+    /// The profile's name.
+    pub name: String,
+    /// Its version.
+    pub version: u32,
+    /// What it is for, in prose. Never consulted for authorization.
+    pub role: String,
+    /// The information behaviour its instances play.
+    pub epistemic_role: EpistemicRole,
+    /// The most authority any instance may hold: capability names.
+    #[serde(default)]
+    pub capability_ceiling: Vec<Capability>,
+    /// What inference it needs, as capabilities, never a model's name.
+    #[serde(default)]
+    pub inference_requirements: InferenceRequirements,
+    /// Its instructions, at most [`MAX_PROFILE_INSTRUCTION_BYTES`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
 }
 
 impl AgentProfile {
@@ -698,6 +734,7 @@ mod tests {
             capability_ceiling: CapabilityCeiling::default(),
             status: ProfileStatus::Active,
             created_at: Timestamp::UNIX_EPOCH,
+            instruction_refs: Vec::new(),
         };
         assert_eq!(profile.qualified_name(), "security-reviewer@3");
 

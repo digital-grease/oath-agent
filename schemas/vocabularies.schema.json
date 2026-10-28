@@ -1092,6 +1092,11 @@
           "description": "`EditorContext`.",
           "type": "string",
           "const": "EDITOR_CONTEXT"
+        },
+        {
+          "description": "`ProfileInstruction`.",
+          "type": "string",
+          "const": "PROFILE_INSTRUCTION"
         }
       ]
     },

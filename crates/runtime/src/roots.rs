@@ -107,6 +107,13 @@ pub struct WorkspaceRoots {
     default: PathBuf,
     opened: Mutex<HashMap<WorkspaceId, Arc<OpenedRoot>>>,
     directories: RootDirectories,
+    /// Where profiles are read from, and what a lab's variant tries over
+    /// them.
+    profile_directories: crate::profiles::ProfileDirectories,
+    profile_overrides: Vec<oath_core::agent::ProfileDefinition>,
+    /// Each opened root's profiles in effect, read again when its trust
+    /// changes.
+    profiles: Mutex<HashMap<WorkspaceId, Arc<crate::profiles::Profiles>>>,
 }
 
 impl WorkspaceRoots {
@@ -135,7 +142,82 @@ impl WorkspaceRoots {
             default: std::fs::canonicalize(&default).unwrap_or(default),
             opened: Mutex::new(HashMap::new()),
             directories: RootDirectories::default(),
+            profile_directories: crate::profiles::ProfileDirectories::none(),
+            profile_overrides: Vec::new(),
+            profiles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The same roots, each with the profiles `directories` declare in
+    /// effect, a trusted root's project's among them, and `overrides` over
+    /// them for a lab's variant.
+    #[must_use]
+    pub(crate) fn with_profiles(
+        mut self,
+        directories: crate::profiles::ProfileDirectories,
+        overrides: Vec<oath_core::agent::ProfileDefinition>,
+    ) -> Self {
+        self.profile_directories = directories;
+        self.profile_overrides = overrides;
+        self
+    }
+
+    /// The profiles in effect for `workspace_id`'s root, opened if this host
+    /// has not yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`WorkspaceRoots::get`].
+    pub(crate) fn profiles(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> RuntimeResult<Arc<crate::profiles::Profiles>> {
+        if let Some(profiles) = self.cached_profiles(workspace_id) {
+            return Ok(profiles);
+        }
+        self.get(workspace_id)?;
+        self.cached_profiles(workspace_id).ok_or_else(|| {
+            RuntimeError::Configuration(format!(
+                "workspace root {workspace_id}'s profiles were not read"
+            ))
+        })
+    }
+
+    fn cached_profiles(&self, workspace_id: WorkspaceId) -> Option<Arc<crate::profiles::Profiles>> {
+        self.profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&workspace_id)
+            .cloned()
+    }
+
+    /// Read `workspace`'s profiles: the host's layers, and its project's
+    /// only while the person trusts its directory, as its policy files are.
+    fn read_profiles(&self, workspace: &Workspace) -> RuntimeResult<()> {
+        let project = match &workspace.host_path {
+            Some(path) if self.profile_directories.project => {
+                let subject =
+                    oath_core::workspace::WorkspaceTrustSubject::repository_path(path.clone())?;
+                oath_store::repository::trust::find_in_force(&self.db.reader()?, &subject)?
+                    .is_some_and(|record| record.is_in_force(self.clock.now()))
+                    .then(|| PathBuf::from(path))
+            }
+            _ => None,
+        };
+        let profiles =
+            crate::profiles::Profiles::load(&self.profile_directories, project.as_deref())
+                .with_overrides(&self.profile_overrides)
+                .map_err(|why| {
+                    RuntimeError::Configuration(format!("a variant's profile: {why}"))
+                })?;
+        for notice in profiles.notices() {
+            tracing::warn!(%notice, "a profile file was not read");
+        }
+        self.profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(workspace.id, Arc::new(profiles));
+        Ok(())
     }
 
     /// Where each opened root is, for the host's launchers.
@@ -294,6 +376,7 @@ impl WorkspaceRoots {
         workspace: &Workspace,
         extensions: Option<&ExtensionHost>,
     ) -> RuntimeResult<Notices> {
+        self.read_profiles(workspace)?;
         let mut notices = Notices::default();
         if let Some(extensions) = extensions {
             let project =

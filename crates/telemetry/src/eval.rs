@@ -688,6 +688,10 @@ pub struct HarnessVariant {
     /// switches existed.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disabled: BTreeSet<Subsystem>,
+    /// Profiles tried over the built-in ones for the run, each a version no
+    /// one need have adopted yet. Absent from a variant that tries none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<oath_core::agent::ProfileDefinition>,
 }
 
 pub use oath_core::eval::{Subsystem, SubsystemState, VariantSurface};
@@ -708,6 +712,14 @@ impl HarnessVariant {
                     .unwrap_or_else(|| "<runtime default>".to_owned()),
             ),
         ]);
+        // The profiles whole, so any change to one is a change here.
+        let mut profiles: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap_or_default())
+            .collect();
+        profiles.sort();
+        out.insert(VariantSurface::Profile, profiles.join("\n"));
         for subsystem in Subsystem::ALL {
             out.insert(
                 VariantSurface::of(subsystem),

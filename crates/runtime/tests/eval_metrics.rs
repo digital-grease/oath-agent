@@ -97,6 +97,7 @@ fn variant() -> HarnessVariant {
             .to_vec(),
         system_policy: None,
         disabled: std::collections::BTreeSet::new(),
+        profiles: Vec::new(),
     }
 }
 

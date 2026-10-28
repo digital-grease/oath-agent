@@ -83,6 +83,7 @@ fn variant(name: &str) -> HarnessVariant {
         granted_capabilities: vec!["filesystem.read".into()],
         system_policy: None,
         disabled: BTreeSet::new(),
+        profiles: Vec::new(),
     }
 }
 

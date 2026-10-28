@@ -25,17 +25,14 @@
 
 use std::sync::Arc;
 
-use oath_core::agent::{
-    AgentInstance, AgentLineage, AgentProfile, AgentStatus, CapabilityCeiling, EpistemicRole,
-    ProfileStatus,
-};
+use oath_core::agent::{AgentInstance, AgentLineage, AgentStatus};
 use oath_core::capability::CapabilityGrant;
 use oath_core::eval::Subsystem;
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
     AgentId, AgentProfileId, EventId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
 };
-use oath_core::inference::{InferenceRequirements, WorkloadClass};
+use oath_core::inference::WorkloadClass;
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
@@ -79,8 +76,9 @@ pub(crate) const LOCAL_PRINCIPAL: &str = "local";
 /// create a new version. Minted a fresh row per session, which collided with
 /// the `(name, version)` uniqueness the schema enforces the moment a second
 /// session was created in one database.
-const ROOT_PROFILE_NAME: &str = "root";
-const ROOT_PROFILE_VERSION: u32 = 1;
+const ROOT_PROFILE_NAME: &str = crate::profiles::ROOT;
+/// The built-in root profile's version.
+pub(crate) const ROOT_PROFILE_VERSION: u32 = 1;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::tools::ToolCatalog;
 use crate::turn::{Cancellation, TurnOutcome, TurnRunner};
@@ -951,21 +949,27 @@ impl InProcessSessionRuntime {
             return None;
         }
         let workspaces = self.workspaces.as_ref()?;
-        Some(crate::agents::AgentHost::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::new(SqliteEventStore::from_writer(&self.writer)),
-            Arc::clone(&self.artifacts),
-            Arc::clone(&self.clock),
-            Arc::clone(workspaces),
-            self.router
-                .registry()
-                .deployments()
-                .iter()
-                .map(|entry| Arc::clone(&entry.adapter))
-                .collect(),
-            self.config.limits.root_budget(),
-        ))
+        Some(
+            crate::agents::AgentHost::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.writer),
+                Arc::new(SqliteEventStore::from_writer(&self.writer)),
+                Arc::clone(&self.artifacts),
+                Arc::clone(&self.clock),
+                Arc::clone(workspaces),
+                self.router
+                    .registry()
+                    .deployments()
+                    .iter()
+                    .map(|entry| Arc::clone(&entry.adapter))
+                    .collect(),
+                self.config.limits.root_budget(),
+            )
+            .with_profiles({
+                let roots = Arc::clone(&self.roots);
+                Arc::new(move |workspace_id| roots.profiles(workspace_id))
+            }),
+        )
     }
 
     /// What a child's turn runs with: its handle, its catalogue rooted at its
@@ -2318,15 +2322,26 @@ impl InProcessSessionRuntime {
         .flatten()
         .chain(config.reserved_paths.iter().cloned())
         .collect();
-        let roots = Arc::new(crate::roots::WorkspaceRoots::new(
-            Arc::clone(&db),
-            Arc::clone(&writer),
-            Arc::clone(&clock),
-            config.policy_directories.clone(),
-            extensions.clone(),
-            config.workspace_root.clone(),
-            reserved,
-        ));
+        // A lab's variant's profiles are checked before anything is built,
+        // so a variant that cannot be honoured refuses the runtime.
+        crate::profiles::Profiles::builtins()
+            .with_overrides(&config.profile_overrides)
+            .map_err(|why| RuntimeError::Configuration(format!("a variant's profile: {why}")))?;
+        let roots = Arc::new(
+            crate::roots::WorkspaceRoots::new(
+                Arc::clone(&db),
+                Arc::clone(&writer),
+                Arc::clone(&clock),
+                config.policy_directories.clone(),
+                extensions.clone(),
+                config.workspace_root.clone(),
+                reserved,
+            )
+            .with_profiles(
+                config.profile_directories.clone(),
+                config.profile_overrides.clone(),
+            ),
+        );
         // Extensions are found and recorded before policy files are read, so
         // a rule naming an integration resolves to the one found now; opening a
         // root does both.
@@ -4340,9 +4355,9 @@ impl InProcessSessionRuntime {
     ) -> RuntimeResult<SessionId> {
         // Resolved before anything is generated: a named principal that does not
         // exist is a refusal, not a row to create.
-        let (existing, existing_profile) = {
+        let existing = {
             let reader = self.db.reader()?;
-            let principal = match principal_id {
+            match principal_id {
                 Some(id) => Some(
                     oath_store::repository::principal::get(&reader, id)?
                         .ok_or(RuntimeError::PrincipalNotFound(id))?,
@@ -4355,14 +4370,7 @@ impl InProcessSessionRuntime {
                     &reader,
                     oath_core::principal::LOCAL_USER,
                 )?,
-            };
-            // A profile is a *reusable* versioned definition, and `(name,
-            // version)` is its second identity. A fresh row per session would
-            // both contradict that and collide, since the schema makes the pair
-            // unique.
-            let profile =
-                agent_repo::get_profile_by_name(&reader, ROOT_PROFILE_NAME, ROOT_PROFILE_VERSION)?;
-            (principal, profile)
+            }
         };
         let ids = self.writer.ids();
         let session_id: SessionId = ids.next();
@@ -4374,9 +4382,6 @@ impl InProcessSessionRuntime {
         let principal_id = existing
             .as_ref()
             .map_or(oath_core::principal::LOCAL_USER, |p| p.id);
-        let profile_id = existing_profile
-            .as_ref()
-            .map_or_else(AgentProfileId::generate, |profile| profile.id);
         let agent_id: AgentId = ids.next();
         // One root per directory, reused by every session on it, so a rule or a
         // trust record about the directory binds this session too. It is
@@ -4402,6 +4407,26 @@ impl InProcessSessionRuntime {
         }
         let workspace_id: WorkspaceId = root.workspace.id;
         let now = self.clock.now();
+        // The root's profile: the version in effect for its folder, built
+        // in or a file's. A profile is a reusable versioned definition, and
+        // `(name, version)` its second identity: one recorded is reused, never
+        // recorded again.
+        let root_definition = self
+            .roots
+            .profiles(workspace_id)?
+            .get(ROOT_PROFILE_NAME)
+            .map(|loaded| loaded.definition.clone())
+            .ok_or_else(|| {
+                RuntimeError::Configuration("no root profile is in effect".to_owned())
+            })?;
+        let (profile, new_profile) = crate::profiles::record(
+            &self.db,
+            self.artifacts.as_ref(),
+            &root_definition,
+            AgentProfileId::generate(),
+            now,
+        )?;
+        let profile_id = profile.id;
 
         let principal = Principal {
             id: principal_id,
@@ -4412,7 +4437,6 @@ impl InProcessSessionRuntime {
             created_at: now,
         };
         let new_principal = existing.is_none();
-        let new_profile = existing_profile.is_none();
         let session = Session {
             id: session_id,
             principal_id,
@@ -4456,23 +4480,6 @@ impl InProcessSessionRuntime {
             contract_version: 1,
             created_at: now,
             amended_at: None,
-        };
-        let profile = AgentProfile {
-            id: profile_id,
-            name: ROOT_PROFILE_NAME.to_owned(),
-            version: ROOT_PROFILE_VERSION,
-            role: "Works one task in one workspace".to_owned(),
-            epistemic_role: EpistemicRole::Implementer,
-            // A profile asks for capabilities, never for a model. The design
-            // registers one deployment, so it asks for nothing in particular
-            // and the router picks the only candidate.
-            inference_requirements: InferenceRequirements::default(),
-            // A ceiling is not a grant. The empty default bounds an intersection
-            // that will compute; the authority this agent actually holds is the
-            // grant set, and nothing here widens it.
-            capability_ceiling: CapabilityCeiling::default(),
-            status: ProfileStatus::Active,
-            created_at: now,
         };
         let agent = AgentInstance {
             restart_of: None,

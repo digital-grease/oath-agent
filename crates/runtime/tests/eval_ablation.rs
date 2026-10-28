@@ -105,6 +105,7 @@ fn variant(disabled: &[Subsystem], grants: &[&str]) -> HarnessVariant {
         .collect(),
         system_policy: None,
         disabled: disabled.iter().copied().collect::<BTreeSet<_>>(),
+        profiles: Vec::new(),
     }
 }
 

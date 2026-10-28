@@ -90,6 +90,7 @@ impl World {
             },
             status: ProfileStatus::Active,
             created_at: self.clock.now(),
+            instruction_refs: Vec::new(),
         };
         let child = AgentInstance {
             id: self.ids.next_id(),
@@ -220,6 +221,7 @@ impl World {
                 capability_ceiling: CapabilityCeiling::default(),
                 status: ProfileStatus::Active,
                 created_at: now,
+                instruction_refs: Vec::new(),
             })),
             StateMutation::InsertAgent(Box::new(AgentInstance {
                 restart_of: None,

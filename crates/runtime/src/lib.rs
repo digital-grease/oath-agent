@@ -181,6 +181,7 @@ pub mod plugin_delivery;
 pub mod plugins;
 pub mod policy_files;
 pub mod probe;
+pub mod profiles;
 pub mod python;
 pub mod recall;
 pub mod recovery;

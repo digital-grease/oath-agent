@@ -102,6 +102,7 @@ fn profile(h: &Harness, name: &str, version: u32) -> AgentProfile {
         capability_ceiling: CapabilityCeiling::default(),
         status: ProfileStatus::Active,
         created_at: h.now(),
+        instruction_refs: Vec::new(),
     }
 }
 
@@ -239,6 +240,7 @@ fn an_agent_profile_round_trips_with_its_requirements_and_ceiling_intact() {
         },
         status: ProfileStatus::Deprecated,
         created_at: h.now(),
+        instruction_refs: Vec::new(),
     };
 
     commit(

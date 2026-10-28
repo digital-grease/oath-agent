@@ -163,6 +163,7 @@ fn variant(
         granted_capabilities: grants.iter().map(|g| (*g).to_owned()).collect(),
         system_policy: policy,
         disabled: std::collections::BTreeSet::new(),
+        profiles: Vec::new(),
     }
 }
 

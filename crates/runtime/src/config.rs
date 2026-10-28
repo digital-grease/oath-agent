@@ -144,6 +144,13 @@ pub struct RuntimeConfig {
     /// How long a failed invocation's chain waits before trying its route
     /// again. A host keeps the default; a test shortens it.
     pub retry_timing: oath_inference::chain::RetryTiming,
+    /// Where agent profiles are read. None by default, so a runtime built for a
+    /// test or an embedding has the built-in profiles alone; the hosts that
+    /// serve a person ask for [`crate::profiles::ProfileDirectories::host`].
+    pub profile_directories: crate::profiles::ProfileDirectories,
+    /// Profiles an evaluation variant tries for one lab's runs, over the
+    /// rest. Empty, and set only by a lab.
+    pub profile_overrides: Vec<oath_core::agent::ProfileDefinition>,
     /// The subsystems switched off. Empty, and set only by an evaluation lab:
     /// no configuration file names a switch, so a host serving a person always
     /// runs the whole harness.
@@ -195,7 +202,30 @@ impl RuntimeConfig {
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
             ablation: BTreeSet::new(),
+            profile_directories: crate::profiles::ProfileDirectories::none(),
+            profile_overrides: Vec::new(),
         }
+    }
+
+    /// Read agent profiles from `directories`.
+    #[must_use]
+    pub fn with_profile_directories(
+        mut self,
+        directories: crate::profiles::ProfileDirectories,
+    ) -> Self {
+        self.profile_directories = directories;
+        self
+    }
+
+    /// Try `overrides` over the profiles otherwise in effect, for an
+    /// evaluation lab's runs.
+    #[must_use]
+    pub fn with_profile_overrides(
+        mut self,
+        overrides: Vec<oath_core::agent::ProfileDefinition>,
+    ) -> Self {
+        self.profile_overrides = overrides;
+        self
     }
 
     /// Switch `subsystems` off, for an evaluation lab's run.

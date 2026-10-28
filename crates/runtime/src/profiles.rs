@@ -1,0 +1,840 @@
+//! Agent profiles a host loads from configuration.
+//!
+//! ```text
+//! compiled in                          BUILTIN    root@1, explorer@1, implementer@1, verifier@2
+//! /etc/oath/profiles/<name>.toml       SYSTEM
+//! $XDG_CONFIG_HOME/oath/profiles/      USER       where `oath profile adopt` writes
+//! <root>/.oath/profiles/               PROJECT    only for a trusted root, only a variant
+//! ```
+//!
+//! # A lower layer never broadens a higher one
+//!
+//! A profile a lower layer declares under a name a higher one already
+//! declares replaces it, at a higher version, and its capability ceiling is
+//! the intersection of its own and every higher layer's for that name. A project may vary a
+//! profile declared above it and may not declare a new one, and a project's files are read only
+//! for a root the person trusts, as its policy files are. A ceiling is not a grant either way: a
+//! child's authority is still derived from its parent's.
+//!
+//! # Versions are immutable
+//!
+//! A version, once recorded in a store, is that content for good: a file
+//! giving a recorded name and version other content is refused when it would
+//! be used, as a case is. Nothing here writes a profile file but a person's `oath profile
+//! adopt`, and nothing writes one automatically.
+//!
+//! # What a file says
+//!
+//! Its name and version, its role in prose, its epistemic role, its
+//! capability ceiling, its inference requirements, never a model's name, and its instructions:
+//! bounded text, compiled as the profile's own fragment below the task record and never
+//! authority. Unknown keys are refused, as `skill.toml`'s are, since a typo must never quietly
+//! widen or drop anything.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use oath_core::agent::{
+    AgentProfile, CapabilityCeiling, EpistemicRole, MAX_PROFILE_INSTRUCTION_BYTES,
+    ProfileDefinition, ProfileStatus,
+};
+use oath_core::capability::{Capability, DelegationPolicy};
+use oath_core::inference::{InferenceRequirements, Modality, ReasoningIntensity};
+
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// The directory profiles are read from in each configuration directory.
+pub const PROFILES_DIR: &str = "profiles";
+
+/// The profile file format this build reads.
+pub const PROFILE_FILE_VERSION: u32 = 1;
+
+/// The largest profile file read. **Provisional**: its instructions are at
+/// most eight kibibytes, and the rest is a few lines.
+pub const MAX_PROFILE_FILE_BYTES: u64 = 64 * 1024;
+
+/// The root agent's profile's name.
+pub const ROOT: &str = "root";
+
+/// Where profile files are read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDirectories {
+    /// The system's, `/etc/oath/profiles`.
+    pub system: Option<PathBuf>,
+    /// The person's, `$XDG_CONFIG_HOME/oath/profiles`.
+    pub user: Option<PathBuf>,
+    /// Whether a trusted root's `.oath/profiles` is read.
+    pub project: bool,
+}
+
+impl ProfileDirectories {
+    /// Read nothing: the built-in profiles alone.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The host's directories.
+    #[must_use]
+    pub fn host() -> Self {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        Self {
+            system: Some(PathBuf::from("/etc/oath").join(PROFILES_DIR)),
+            user: config.map(|dir| dir.join("oath").join(PROFILES_DIR)),
+            project: true,
+        }
+    }
+
+    /// A root's own profiles directory.
+    #[must_use]
+    pub fn project_dir(root: &Path) -> PathBuf {
+        root.join(".oath").join(PROFILES_DIR)
+    }
+}
+
+/// Which layer a profile's effective definition came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProfileLayer {
+    /// Compiled into this build.
+    Builtin,
+    /// The system's configuration.
+    System,
+    /// The person's configuration.
+    User,
+    /// A trusted project's.
+    Project,
+    /// An evaluation variant's, for one lab's runs.
+    Variant,
+}
+
+/// A profile as loaded: its effective definition, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedProfile {
+    /// The definition, its ceiling already intersected with every higher
+    /// layer's.
+    pub definition: ProfileDefinition,
+    /// Its layer.
+    pub layer: ProfileLayer,
+    /// Its file, when it has one.
+    pub file: Option<PathBuf>,
+}
+
+/// The profiles in effect: one per name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profiles {
+    by_name: BTreeMap<String, LoadedProfile>,
+    /// For each name, the definitions of every layer above the effective
+    /// one, highest first, whose ceilings bound a lower layer's.
+    above: BTreeMap<String, Vec<ProfileDefinition>>,
+    notices: Vec<String>,
+}
+
+impl Default for Profiles {
+    fn default() -> Self {
+        Self::builtins()
+    }
+}
+
+impl Profiles {
+    /// The built-in profiles alone.
+    #[must_use]
+    pub fn builtins() -> Self {
+        Self {
+            by_name: builtin_definitions()
+                .into_iter()
+                .map(|definition| {
+                    (
+                        definition.name.clone(),
+                        LoadedProfile {
+                            definition,
+                            layer: ProfileLayer::Builtin,
+                            file: None,
+                        },
+                    )
+                })
+                .collect(),
+            above: BTreeMap::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    /// The built-ins with `directories`' files over them, and a project's
+    /// from `project` when it is given, which a caller gives only for a root
+    /// the person trusts.
+    ///
+    /// Never fails: a file that cannot be read or is refused is a notice,
+    /// and the layer above it stays in effect.
+    #[must_use]
+    pub fn load(directories: &ProfileDirectories, project: Option<&Path>) -> Self {
+        let mut profiles = Self::builtins();
+        for (dir, layer) in [
+            (directories.system.clone(), ProfileLayer::System),
+            (directories.user.clone(), ProfileLayer::User),
+            (
+                project
+                    .filter(|_| directories.project)
+                    .map(ProfileDirectories::project_dir),
+                ProfileLayer::Project,
+            ),
+        ] {
+            if let Some(dir) = dir {
+                profiles.read_layer(&dir, layer);
+            }
+        }
+        profiles
+    }
+
+    fn read_layer(&mut self, dir: &Path, layer: ProfileLayer) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.notices
+                    .push(format!("{}: cannot be read: {e}", dir.display()));
+                return;
+            }
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        files.sort();
+        for file in files {
+            let read = read_file(&file, layer == ProfileLayer::Project)
+                .and_then(|definition| self.adopt(definition, layer, Some(file.clone())));
+            if let Err(why) = read {
+                self.notices.push(format!("{}: {why}", file.display()));
+            }
+        }
+    }
+
+    /// Put `definition` in effect at `layer`, over whatever is above it.
+    fn adopt(
+        &mut self,
+        mut definition: ProfileDefinition,
+        layer: ProfileLayer,
+        file: Option<PathBuf>,
+    ) -> Result<(), String> {
+        validate(&definition)?;
+        let current = self.by_name.get(&definition.name);
+        if let Some(current) = current {
+            if definition.version <= current.definition.version {
+                return Err(format!(
+                    "declares {}@{}, and {}@{} is already in effect from a higher layer: \
+                     a lower layer gives a profile a higher version",
+                    definition.name,
+                    definition.version,
+                    current.definition.name,
+                    current.definition.version
+                ));
+            }
+        } else if layer == ProfileLayer::Project {
+            return Err(format!(
+                "a project may vary a profile declared above it, and no layer above \
+                 declares `{}`",
+                definition.name
+            ));
+        }
+        // The ceiling: its own, within every higher layer's for the name.
+        let mut bounds = self
+            .above
+            .get(&definition.name)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(current) = current {
+            bounds.push(current.definition.clone());
+        }
+        let ceilings: Vec<BTreeSet<Capability>> = bounds
+            .iter()
+            .filter(|d| d.name != ROOT)
+            .map(|d| d.capability_ceiling.iter().cloned().collect())
+            .collect();
+        if !ceilings.is_empty() {
+            definition
+                .capability_ceiling
+                .retain(|c| ceilings.iter().all(|ceiling| ceiling.contains(c)));
+        }
+        self.above.insert(definition.name.clone(), bounds);
+        self.by_name.insert(
+            definition.name.clone(),
+            LoadedProfile {
+                definition,
+                layer,
+                file,
+            },
+        );
+        Ok(())
+    }
+
+    /// The same profiles, with `overrides` in effect for one evaluation
+    /// variant's runs: each a version higher than the one it replaces, its
+    /// ceiling within the system's and the built-in's for its name, as a
+    /// person's own file's would be.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an override cannot be put in effect.
+    pub fn with_overrides(mut self, overrides: &[ProfileDefinition]) -> Result<Self, String> {
+        for definition in overrides {
+            self.adopt(definition.clone(), ProfileLayer::Variant, None)
+                .map_err(|why| format!("{}@{}: {why}", definition.name, definition.version))?;
+        }
+        Ok(self)
+    }
+
+    /// The profile in effect under `name`.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&LoadedProfile> {
+        self.by_name.get(name)
+    }
+
+    /// Every profile in effect, by name.
+    pub fn iter(&self) -> impl Iterator<Item = &LoadedProfile> {
+        self.by_name.values()
+    }
+
+    /// What loading refused or could not read.
+    #[must_use]
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+}
+
+/// The epistemic roles a child may be made with: the four a workspace. A
+/// synthesizer is the parent itself and an orchestrator the root.
+pub const DELEGABLE_ROLES: [EpistemicRole; 4] = [
+    EpistemicRole::Explorer,
+    EpistemicRole::Implementer,
+    EpistemicRole::Reviewer,
+    EpistemicRole::Verifier,
+];
+
+/// Whether `definition` is one a host may put in effect.
+///
+/// # Errors
+///
+/// Returns why not.
+pub fn validate(definition: &ProfileDefinition) -> Result<(), String> {
+    if !oath_core::inference::valid_catalog_name(&definition.name) {
+        return Err(format!(
+            "`{}` is not a profile name: lowercase letters, digits, `-`, `.` or `_`, \
+             at most 64",
+            definition.name
+        ));
+    }
+    if definition.version == 0 {
+        return Err("a profile's versions count from 1".to_owned());
+    }
+    if definition.role.trim().is_empty() || definition.role.len() > 1024 {
+        return Err("a profile's role is a sentence, at most a kibibyte".to_owned());
+    }
+    if definition.instructions.len() > MAX_PROFILE_INSTRUCTION_BYTES {
+        return Err(format!(
+            "its instructions are {} bytes, over {MAX_PROFILE_INSTRUCTION_BYTES}",
+            definition.instructions.len()
+        ));
+    }
+    if definition.name == ROOT {
+        if definition.epistemic_role != EpistemicRole::Implementer {
+            return Err("the root works its task, as an IMPLEMENTER".to_owned());
+        }
+        if !definition.capability_ceiling.is_empty() {
+            return Err(
+                "the root's authority is the grant its host gives; a root profile names no \
+                 ceiling"
+                    .to_owned(),
+            );
+        }
+    } else if !DELEGABLE_ROLES.contains(&definition.epistemic_role) {
+        return Err(format!(
+            "a child is an EXPLORER, an IMPLEMENTER, a REVIEWER or a VERIFIER, not {:?}",
+            definition.epistemic_role
+        ));
+    }
+    Ok(())
+}
+
+/// A profile file, as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    schema_version: u32,
+    name: String,
+    version: u32,
+    role: String,
+    epistemic_role: EpistemicRole,
+    #[serde(default)]
+    capability_ceiling: Vec<String>,
+    #[serde(default)]
+    inference: Inference,
+    #[serde(default)]
+    instructions: String,
+}
+
+/// A profile's inference requirements, as written: capabilities, never a
+/// model.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inference {
+    min_context_tokens: Option<u64>,
+    min_output_tokens: Option<u64>,
+    #[serde(default)]
+    modalities: Vec<Modality>,
+    #[serde(default)]
+    requires_tools: bool,
+    #[serde(default)]
+    requires_structured_output: bool,
+    reasoning: Option<ReasoningIntensity>,
+    #[serde(default)]
+    prefer_different_model_family: bool,
+}
+
+/// The definition a profile file's text declares, `expected` its file's
+/// stem when it has one.
+///
+/// # Errors
+///
+/// Returns why the text is not a profile.
+pub fn parse(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, String> {
+    let file: File = toml::from_str(text).map_err(|e| format!("not a profile: {}", e.message()))?;
+    if file.schema_version != PROFILE_FILE_VERSION {
+        return Err(format!(
+            "schema_version {} is not {PROFILE_FILE_VERSION}",
+            file.schema_version
+        ));
+    }
+    if let Some(stem) = expected
+        && stem != file.name
+    {
+        return Err(format!(
+            "the file is named for `{stem}` and declares `{}`",
+            file.name
+        ));
+    }
+    let capability_ceiling = file
+        .capability_ceiling
+        .iter()
+        .map(|name| {
+            name.parse::<Capability>()
+                .map_err(|e| format!("`{name}` is not a capability: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let definition = ProfileDefinition {
+        name: file.name,
+        version: file.version,
+        role: file.role,
+        epistemic_role: file.epistemic_role,
+        capability_ceiling,
+        inference_requirements: InferenceRequirements {
+            min_context_tokens: file.inference.min_context_tokens,
+            min_output_tokens: file.inference.min_output_tokens,
+            required_modalities: file.inference.modalities,
+            requires_tools: file.inference.requires_tools,
+            requires_structured_output: file.inference.requires_structured_output,
+            desired_reasoning: file.inference.reasoning,
+            prefer_different_model_family: file.inference.prefer_different_model_family,
+        },
+        instructions: file.instructions.trim().to_owned(),
+    };
+    validate(&definition)?;
+    Ok(definition)
+}
+
+/// The definition a profile file at `path` declares. A link in a project's
+/// directory is refused rather than followed: a repository's file could
+/// otherwise make one outside it a profile.
+///
+/// # Errors
+///
+/// Returns why it cannot be read or is not a profile.
+pub fn read_file(path: &Path, regular_only: bool) -> Result<ProfileDefinition, String> {
+    use std::io::Read as _;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
+    if regular_only && !metadata.is_file() {
+        return Err("a link or a directory in a project is refused, never followed".to_owned());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_PROFILE_FILE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    if bytes.len() as u64 > MAX_PROFILE_FILE_BYTES {
+        return Err(format!("larger than {MAX_PROFILE_FILE_BYTES} bytes"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
+    parse(&text, path.file_stem().and_then(|s| s.to_str()))
+}
+
+/// The text a file declaring `definition` is written as, which reads back
+/// as it.
+#[must_use]
+pub fn render(definition: &ProfileDefinition) -> String {
+    let mut out = format!(
+        "schema_version = {PROFILE_FILE_VERSION}\nname = {}\nversion = {}\nrole = {}\n\
+         epistemic_role = {}\n",
+        toml_string(&definition.name),
+        definition.version,
+        toml_string(&definition.role),
+        toml_string(
+            &serde_json::to_value(definition.epistemic_role)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        ),
+    );
+    if !definition.capability_ceiling.is_empty() {
+        let names: Vec<String> = definition
+            .capability_ceiling
+            .iter()
+            .map(|c| toml_string(&c.to_string()))
+            .collect();
+        out.push_str(&format!("capability_ceiling = [{}]\n", names.join(", ")));
+    }
+    if !definition.instructions.is_empty() {
+        out.push_str(&format!(
+            "instructions = {}\n",
+            toml_string(&definition.instructions)
+        ));
+    }
+    let r = &definition.inference_requirements;
+    let mut inference = String::new();
+    if let Some(n) = r.min_context_tokens {
+        inference.push_str(&format!("min_context_tokens = {n}\n"));
+    }
+    if let Some(n) = r.min_output_tokens {
+        inference.push_str(&format!("min_output_tokens = {n}\n"));
+    }
+    if !r.required_modalities.is_empty() {
+        let names: Vec<String> = r
+            .required_modalities
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .filter_map(|v| v.as_str().map(toml_string))
+            .collect();
+        inference.push_str(&format!("modalities = [{}]\n", names.join(", ")));
+    }
+    if r.requires_tools {
+        inference.push_str("requires_tools = true\n");
+    }
+    if r.requires_structured_output {
+        inference.push_str("requires_structured_output = true\n");
+    }
+    if let Some(reasoning) = r.desired_reasoning
+        && let Some(name) = serde_json::to_value(reasoning)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        inference.push_str(&format!("reasoning = {}\n", toml_string(&name)));
+    }
+    if r.prefer_different_model_family {
+        inference.push_str("prefer_different_model_family = true\n");
+    }
+    if !inference.is_empty() {
+        out.push_str("\n[inference]\n");
+        out.push_str(&inference);
+    }
+    out
+}
+
+/// `text` as a TOML basic string: a JSON string is one, its escapes being
+/// TOML's too.
+fn toml_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// The profiles this build compiles in, as their records have always been:
+/// a store holding one recorded before profiles were loadable finds the
+/// same content under the same version.
+#[must_use]
+pub fn builtin_definitions() -> Vec<ProfileDefinition> {
+    let mut out = vec![ProfileDefinition {
+        name: ROOT.to_owned(),
+        version: crate::session::ROOT_PROFILE_VERSION,
+        role: "Works one task in one workspace".to_owned(),
+        epistemic_role: EpistemicRole::Implementer,
+        capability_ceiling: Vec::new(),
+        inference_requirements: InferenceRequirements::default(),
+        instructions: String::new(),
+    }];
+    for name in crate::agents::PROFILES {
+        let profile = crate::agents::builtin_profile(
+            name,
+            oath_core::ids::AgentProfileId::generate(),
+            oath_core::Timestamp::UNIX_EPOCH,
+        )
+        .expect("a built-in name");
+        out.push(ProfileDefinition {
+            name: profile.name,
+            version: profile.version,
+            role: profile.role,
+            epistemic_role: profile.epistemic_role,
+            capability_ceiling: profile.capability_ceiling.allowed,
+            inference_requirements: profile.inference_requirements,
+            instructions: String::new(),
+        });
+    }
+    out
+}
+
+/// The record `definition` is in `db`, or a new one to insert: `None` for
+/// the second when it is already recorded.
+///
+/// A version once recorded is that content for good: a definition giving a
+/// recorded name and version other content is refused. A new record's
+/// instructions are put in `artifacts` first.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for a recorded version with other
+/// content, and the store's error otherwise.
+pub(crate) fn record(
+    db: &oath_store::Database,
+    artifacts: &dyn oath_store::artifact::ArtifactStore,
+    definition: &ProfileDefinition,
+    id: oath_core::ids::AgentProfileId,
+    now: oath_core::Timestamp,
+) -> RuntimeResult<(AgentProfile, bool)> {
+    if let Some(recorded) = recorded(db, artifacts, definition)? {
+        return Ok((recorded, false));
+    }
+    let instruction_refs = if definition.instructions.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            artifacts
+                .put(
+                    definition.instructions.as_bytes(),
+                    oath_store::artifact::PutRequest::new(
+                        oath_core::artifact::ArtifactKind::Blob,
+                        "text/plain",
+                    ),
+                )?
+                .id,
+        ]
+    };
+    Ok((
+        AgentProfile {
+            id,
+            name: definition.name.clone(),
+            version: definition.version,
+            role: definition.role.clone(),
+            epistemic_role: definition.epistemic_role,
+            inference_requirements: definition.inference_requirements.clone(),
+            capability_ceiling: CapabilityCeiling {
+                allowed: definition.capability_ceiling.clone(),
+                delegation: DelegationPolicy::default(),
+            },
+            status: ProfileStatus::Active,
+            created_at: now,
+            instruction_refs,
+        },
+        true,
+    ))
+}
+
+/// The record of `definition`'s name and version in `db`, if one is there
+/// with the same content.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for one recorded with other content: a
+/// version is immutable. The store's error otherwise.
+pub fn recorded(
+    db: &oath_store::Database,
+    artifacts: &dyn oath_store::artifact::ArtifactStore,
+    definition: &ProfileDefinition,
+) -> RuntimeResult<Option<AgentProfile>> {
+    if let Some(recorded) = oath_store::repository::agent::get_profile_by_name(
+        &db.reader()?,
+        &definition.name,
+        definition.version,
+    )? {
+        let instructions = recorded
+            .instruction_refs
+            .iter()
+            .map(|id| {
+                artifacts
+                    .get(*id)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n\n");
+        let same = recorded.role == definition.role
+            && recorded.epistemic_role == definition.epistemic_role
+            && recorded.inference_requirements == definition.inference_requirements
+            && recorded
+                .capability_ceiling
+                .allowed
+                .iter()
+                .collect::<BTreeSet<_>>()
+                == definition
+                    .capability_ceiling
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+            && instructions == definition.instructions;
+        if !same {
+            return Err(RuntimeError::Refused(format!(
+                "profile {}@{} was recorded with other content, and a version is immutable: \
+                 give the change a new version",
+                definition.name, definition.version
+            )));
+        }
+        return Ok(Some(recorded));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, version: u32, extra: &str) -> String {
+        format!(
+            "schema_version = 1\nname = \"{name}\"\nversion = {version}\n\
+             role = \"Reviews changes\"\nepistemic_role = \"REVIEWER\"\n{extra}"
+        )
+    }
+
+    // An unknown key is refused, as a typo must never quietly drop or widen
+    // anything.
+    #[test]
+    fn an_unknown_key_or_a_model_name_is_refused() {
+        assert!(parse(&file("reviewer", 1, "colour = \"red\"\n"), None).is_err());
+        assert!(parse(&file("reviewer", 1, "[inference]\nmodel = \"x\"\n"), None).is_err());
+        assert!(parse(&file("reviewer", 1, ""), Some("other")).is_err());
+        assert!(parse(&file("reviewer", 0, ""), None).is_err());
+        let orchestrator = file("lead", 1, "").replace("REVIEWER", "ORCHESTRATOR");
+        assert!(parse(&orchestrator, None).is_err());
+    }
+
+    #[test]
+    fn a_profile_renders_as_a_file_that_reads_back_as_it() {
+        let definition = parse(
+            &file(
+                "reviewer",
+                3,
+                "capability_ceiling = [\"filesystem.read\"]\n\
+                 instructions = \"Cite the line.\\nBe brief.\"\n\
+                 [inference]\nrequires_tools = true\nreasoning = \"HIGH\"\n",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            parse(&render(&definition), Some("reviewer")).unwrap(),
+            definition
+        );
+    }
+
+    // A lower layer replaces a name at a higher version, within the higher
+    // layer's ceiling, and a project may only vary what is above.
+    #[test]
+    fn a_lower_layer_narrows_never_broadens_and_a_project_only_varies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (system, user, project) = (
+            dir.path().join("system"),
+            dir.path().join("user"),
+            dir.path().join("project"),
+        );
+        let write = |dir: &Path, name: &str, text: String| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
+        };
+        write(
+            &user,
+            "implementer",
+            file(
+                "implementer",
+                2,
+                "capability_ceiling = [\"filesystem.read\", \"network.connect\"]\n",
+            )
+            .replace("REVIEWER", "IMPLEMENTER"),
+        );
+        write(&user, "reviewer", file("reviewer", 1, ""));
+        write(
+            &user,
+            "explorer",
+            file("explorer", 1, "").replace("REVIEWER", "EXPLORER"),
+        );
+        write(
+            &ProfileDirectories::project_dir(&project),
+            "newcomer",
+            file("newcomer", 1, ""),
+        );
+        write(
+            &ProfileDirectories::project_dir(&project),
+            "reviewer",
+            file(
+                "reviewer",
+                2,
+                "capability_ceiling = [\"filesystem.read\"]\n",
+            ),
+        );
+        std::fs::create_dir_all(&system).unwrap();
+        let profiles = Profiles::load(
+            &ProfileDirectories {
+                system: Some(system),
+                user: Some(user),
+                project: true,
+            },
+            Some(&project),
+        );
+        let implementer = profiles.get("implementer").unwrap();
+        assert_eq!(implementer.layer, ProfileLayer::User);
+        assert_eq!(implementer.definition.version, 2);
+        assert_eq!(
+            implementer.definition.capability_ceiling,
+            ["filesystem.read".parse::<Capability>().unwrap()],
+            "the built-in's ceiling bounds it: no network"
+        );
+        // A built-in name at its own version is refused, the built-in stays.
+        assert_eq!(
+            profiles.get("explorer").unwrap().layer,
+            ProfileLayer::Builtin
+        );
+        // A project varies the person's reviewer, within its empty ceiling,
+        // and may not add a name of its own.
+        let reviewer = profiles.get("reviewer").unwrap();
+        assert_eq!(reviewer.layer, ProfileLayer::Project);
+        assert!(reviewer.definition.capability_ceiling.is_empty());
+        assert!(profiles.get("newcomer").is_none());
+        assert_eq!(profiles.notices().len(), 2, "{:?}", profiles.notices());
+    }
+
+    // An evaluation variant tries a version no one adopted yet, as a person's
+    // own file would be held.
+    #[test]
+    fn a_variant_overrides_at_a_higher_version_within_the_ceiling() {
+        let mut proposed = parse(
+            &file(
+                "implementer",
+                2,
+                "capability_ceiling = [\"filesystem.read\", \"secrets.read\"]\n\
+                 instructions = \"Run the tests first.\"\n",
+            )
+            .replace("REVIEWER", "IMPLEMENTER"),
+            None,
+        )
+        .unwrap();
+        let profiles = Profiles::builtins()
+            .with_overrides(std::slice::from_ref(&proposed))
+            .unwrap();
+        let effective = profiles.get("implementer").unwrap();
+        assert_eq!(effective.layer, ProfileLayer::Variant);
+        assert_eq!(effective.definition.instructions, "Run the tests first.");
+        assert!(
+            !effective
+                .definition
+                .capability_ceiling
+                .iter()
+                .any(|c| c.to_string() == "secrets.read")
+        );
+        proposed.version = 1;
+        assert!(Profiles::builtins().with_overrides(&[proposed]).is_err());
+    }
+}
