@@ -2850,3 +2850,115 @@ fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
         );
     }
 }
+
+/// The project's case corpus.
+fn corpus() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/evals")
+        .display()
+        .to_string()
+}
+
+// A promotion whose file was written when the host stopped, and whose record
+// was not, completes when the person runs it again: recorded, and nothing
+// written twice.
+#[test]
+fn a_promotion_written_and_never_recorded_completes_the_second_time() {
+    let lab = Lab::new();
+    let tried = lab.dir.path().join("smaller-budget.toml");
+    std::fs::write(
+        &tried,
+        "schema_version = 1\n[context]\noptional_cap_tokens = 12000\n\
+         optional_share = 0.5\ntranscript_tail_messages = 20\n",
+    )
+    .unwrap();
+    let corpus = corpus();
+    let ran = lab.succeed(&[
+        "eval",
+        "experiment",
+        "run",
+        "--corpus",
+        &corpus,
+        "--harness",
+        tried.to_str().unwrap(),
+        "--seed",
+        "5",
+    ]);
+    let experiment = ran
+        .lines()
+        .find_map(|l| l.strip_prefix("experiment "))
+        .unwrap()
+        .to_owned();
+    lab.succeed(&[
+        "eval",
+        "experiment",
+        "held-out",
+        &experiment,
+        "--corpus",
+        &corpus,
+        "--purpose",
+        "release check",
+    ]);
+
+    lab.crash("promote.written", &["eval", "promote", &experiment]);
+    let file = lab.dir.path().join("config/oath/harness.toml");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("version = 2"), "{written}");
+    assert!(
+        lab.succeed(&["eval", "experiment", "list", "--promoted"])
+            .trim()
+            .is_empty(),
+        "not recorded"
+    );
+
+    let promoted = lab.succeed(&["eval", "promote", &experiment]);
+    assert!(promoted.contains("promoted harness@2"), "{promoted}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        written,
+        "not rewritten"
+    );
+    assert!(
+        lab.succeed(&["eval", "experiment", "list", "--promoted"])
+            .contains(&experiment)
+    );
+    let again = lab.oath(&["eval", "promote", &experiment], None);
+    assert!(!again.status.success(), "once");
+}
+
+// An acceptance whose case was kept when the host stopped, and whose decision
+// was not, completes when the person accepts the draft again; the case is the
+// same case.
+#[test]
+fn an_acceptance_kept_and_never_recorded_completes_the_second_time() {
+    let lab = Lab::new();
+    let read = call("inspect.file", json!({ "path": "src/lib.rs" }));
+    let mut turns: Vec<Value> = (0..7).map(|_| read.clone()).collect();
+    turns.push(answer("it subtracts"));
+    for _ in 0..3 {
+        let session = lab.session();
+        let output = lab.prompt(session, &turns, None);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let mined = lab.succeed(&["eval", "mine"]);
+    let draft = mined
+        .lines()
+        .find(|l| l.contains("REPEATED_FILE_READ"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap()
+        .to_owned();
+
+    lab.crash("drafts.case_saved", &["eval", "drafts", "accept", &draft]);
+    assert!(
+        lab.succeed(&["eval", "drafts", "list"])
+            .lines()
+            .any(|l| l.starts_with(&draft) && l.ends_with("WAITING"))
+    );
+    let accepted = lab.succeed(&["eval", "drafts", "accept", &draft]);
+    assert!(accepted.contains("accepted"), "{accepted}");
+    assert!(
+        lab.succeed(&["eval", "drafts", "list"])
+            .lines()
+            .any(|l| l.starts_with(&draft) && l.contains("ACCEPTED as mined-"))
+    );
+}

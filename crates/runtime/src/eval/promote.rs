@@ -74,7 +74,30 @@ pub fn promote(
     if let Some(table) = PolicyTable::of(surface) {
         let in_effect = crate::harness::load(&targets.harness);
         let baseline = manifest.baseline.variant.policy_in_effect();
+        let candidate = manifest.candidate.variant.policy_in_effect();
         let changed = baseline.differences(&in_effect.policy);
+        // Written and never recorded, the host having stopped between: the
+        // person's own file already gives this table as the candidate does,
+        // one version past the baseline, and nothing else has changed. It
+        // is recorded, and nothing written again.
+        if in_effect.layer == HarnessLayer::User
+            && changed == [table]
+            && in_effect.policy.same_table(&candidate, table)
+            && in_effect.policy.version == baseline.version + 1
+            && let Some(path) = targets.harness.user.clone()
+        {
+            let entry = PromotionEntry {
+                experiment_id: id.as_str().to_owned(),
+                subject: HARNESS_SUBJECT.to_owned(),
+                surface,
+                version: in_effect.policy.version,
+                digest: crate::harness::digest(&in_effect.policy),
+                promoted_by: by,
+                promoted_at: now,
+            };
+            exports.index().record_promotion(&entry)?;
+            return Ok(vec![(entry, path)]);
+        }
         if !changed.is_empty() {
             return Err(EvalError::Case(format!(
                 "the policy in effect is not the experiment's baseline ({} changed since), so \
@@ -94,7 +117,6 @@ pub fn promote(
                     .to_owned(),
             ));
         }
-        let candidate = manifest.candidate.variant.policy_in_effect();
         let version = in_effect.policy.version + 1;
         let promoted = HarnessPolicy {
             version,
@@ -115,6 +137,7 @@ pub fn promote(
         }
         let path =
             crate::harness::write_user_file(&targets.harness, &file).map_err(EvalError::Case)?;
+        oath_core::failpoint!("promote.written");
         let entry = PromotionEntry {
             experiment_id: id.as_str().to_owned(),
             subject: HARNESS_SUBJECT.to_owned(),
@@ -141,20 +164,40 @@ pub fn promote(
                 "the candidate tries no profile its baseline does not".to_owned(),
             ));
         }
-        // Every one is checked before any is written.
-        for definition in &tried {
-            crate::profiles::Profiles::load(
-                &ProfileDirectories {
-                    project: false,
-                    ..targets.profiles.clone()
-                },
-                None,
-            )
-            .with_overrides(std::slice::from_ref(*definition))
-            .map_err(EvalError::Case)?;
+        let in_effect = crate::profiles::Profiles::load(
+            &ProfileDirectories {
+                project: false,
+                ..targets.profiles.clone()
+            },
+            None,
+        );
+        // One the person's files already hold, exactly, was written and
+        // never recorded, the host having stopped between: it is recorded,
+        // and not adopted again.
+        let held = |definition: &oath_core::agent::ProfileDefinition| {
+            in_effect.get(&definition.name).is_some_and(|loaded| {
+                loaded.layer == crate::profiles::ProfileLayer::User
+                    && loaded.definition == *definition
+            })
+        };
+        // Every other one is checked before any is written.
+        for definition in tried.iter().filter(|d| !held(d)) {
+            in_effect
+                .clone()
+                .with_overrides(std::slice::from_ref(*definition))
+                .map_err(EvalError::Case)?;
         }
         for definition in tried {
-            let path = crate::profiles::adopt(&targets.profiles, definition, store)?;
+            let path = if held(definition) {
+                in_effect
+                    .get(&definition.name)
+                    .and_then(|loaded| loaded.file.clone())
+                    .unwrap_or_default()
+            } else {
+                let path = crate::profiles::adopt(&targets.profiles, definition, store)?;
+                oath_core::failpoint!("promote.written");
+                path
+            };
             let entry = PromotionEntry {
                 experiment_id: id.as_str().to_owned(),
                 subject: definition.name.clone(),

@@ -368,6 +368,23 @@ fn children(
     results: &[(AgentId, oath_core::ids::AgentResultId, Timestamp)],
 ) -> Result<Vec<ChildEvidence>, EvalError> {
     let connection = &store.database().reader()?;
+    // Each join's observation, by its operation: what it showed.
+    let mut joins: Vec<(OperationId, String)> = Vec::new();
+    for envelope in &records.events {
+        if let DomainEvent::OperationCompleted(completed) = &envelope.payload
+            && tools
+                .get(&completed.operation_id)
+                .is_some_and(|(tool, _)| tool == "agents.join")
+        {
+            let text = match &completed.observation {
+                oath_core::event::ContentRef::Inline { text, .. } => text.clone(),
+                oath_core::event::ContentRef::Artifact { artifact_id, .. } => {
+                    String::from_utf8_lossy(&store.artifact_bytes(*artifact_id)?).into_owned()
+                }
+            };
+            joins.push((completed.operation_id, text));
+        }
+    }
     let mut children = Vec::new();
     for envelope in &records.events {
         let DomainEvent::AgentAdmitted(admitted) = &envelope.payload else {
@@ -410,11 +427,20 @@ fn children(
                     .collect();
             }
             let marker = format!("child {agent}");
+            // In a later turn a joined result is a fragment of its own; in
+            // the turn that joined it, it is in the join's own fragment, whose
+            // observation names each child it showed.
+            let showing: BTreeSet<String> = joins
+                .iter()
+                .filter(|(_, text)| text.contains(&format!("child agent {agent} ")))
+                .map(|(op, _)| format!("operation:{op} (agents.join)"))
+                .collect();
             child.result_reached_parent = Some(manifests.iter().any(|m| {
                 m.agent_id == Some(parent)
                     && m.created_at >= *at
                     && m.selected_fragments.iter().any(|f| {
-                        f.kind == FragmentKind::AgentResult && f.source_ref.ends_with(&marker)
+                        (f.kind == FragmentKind::AgentResult && f.source_ref.ends_with(&marker))
+                            || showing.contains(&f.source_ref)
                     })
             }));
         }

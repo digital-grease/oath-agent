@@ -109,6 +109,14 @@ pub const POINTS: &[(&str, &str)] = &[
         "an artifact's blob in place, its catalog row not committed",
     ),
     (
+        "promote.written",
+        "a promotion's file written, its promotion not recorded",
+    ),
+    (
+        "drafts.case_saved",
+        "an accepted draft's case kept, its acceptance not recorded",
+    ),
+    (
         "store.commit",
         "every ledger commit, the event writer's, before it commits: an abort, or a store error",
     ),

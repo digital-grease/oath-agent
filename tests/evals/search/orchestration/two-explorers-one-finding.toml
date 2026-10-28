@@ -1,0 +1,54 @@
+# Two explorers sent after the same thing, each reporting the same finding:
+# duplicate work between siblings measured end to end, and an answer that still
+# names where add is. The scripted model answers in the order the host asks, and
+# both children are answered alike, so whichever asks first, each delivers the
+# same result.
+format_version = 2
+id = "orchestration/two-explorers-one-finding"
+version = 1
+category = "orchestration"
+prompt = "send two explorers to find where add is defined, then tell me"
+labels = ["delegation", "duplicate-work"]
+
+[fixture.files]
+"src/lib.rs" = """
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+"""
+
+[setup]
+objective = "find where add is defined"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"structured_output": true, "turns": [
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "1", "name": "agents.delegate",
+     "arguments": "{\"profile\":\"explorer\",\"objective\":\"find where add is defined\",\"budget\":{\"max_calls\":1}}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "2", "name": "agents.delegate",
+     "arguments": "{\"profile\":\"explorer\",\"objective\":\"find where add is defined\",\"budget\":{\"max_calls\":1}}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "3", "name": "agents.join", "arguments": "{}"}]},
+  {"kind": "RESPOND", "finish_reason": "STOP", "items": [
+    {"kind": "STRUCTURED_OUTPUT", "value": {"summary": "add is defined in src/lib.rs",
+      "findings": [{"claim": "src/lib.rs defines add", "epistemic_type": "OBSERVATION", "evidence": []}],
+      "unresolved": []}}]},
+  {"kind": "RESPOND", "finish_reason": "STOP", "items": [
+    {"kind": "STRUCTURED_OUTPUT", "value": {"summary": "add is defined in src/lib.rs",
+      "findings": [{"claim": "src/lib.rs defines add", "epistemic_type": "OBSERVATION", "evidence": []}],
+      "unresolved": []}}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Both explorers found it: add is defined in src/lib.rs."}]}
+]}
+'''
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["src/lib.rs"]

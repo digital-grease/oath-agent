@@ -1163,6 +1163,40 @@ impl ExportDirectory {
         Ok(())
     }
 
+    /// Forget the lab at `lab`, relative to this directory: `labs/<name>`,
+    /// or a mining or proposing lab, `mining/<name>` or `proposer/<name>`. Its
+    /// own store goes, and with it every word its runs held: bundles and run
+    /// records hold handles, never content, so what stays is metadata, its runs
+    /// reading as removed at their source, their digests kept. The index and
+    /// the held-out audit are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::NotFound`] for no such lab, [`EvalError::Case`]
+    /// for a path that is not one, and [`EvalError::Io`] if it cannot be
+    /// removed.
+    pub fn forget_lab(&self, lab: &str) -> Result<(), EvalError> {
+        let path = Path::new(lab);
+        let parts: Vec<_> = path.components().collect();
+        let plain = parts
+            .iter()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let under = parts
+            .first()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|first| matches!(first, "labs" | "mining" | "proposer"));
+        if !plain || parts.len() != 2 || !under {
+            return Err(EvalError::Case(format!(
+                "`{lab}` is not a lab: labs/<name>, mining/<name> or proposer/<name>"
+            )));
+        }
+        let dir = self.root.join(path);
+        if !dir.join(oath_store::paths::DATABASE_FILE).exists() {
+            return Err(EvalError::NotFound);
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| io(&dir, e))
+    }
+
     /// Keep a mining draft's body as a file beside the store, once. It holds
     /// references and no content.
     ///

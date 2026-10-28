@@ -192,6 +192,24 @@ pub(crate) enum EvalCommand {
     /// The cases mining drafted from your sessions, and your decisions.
     #[command(subcommand)]
     Drafts(DraftsCommand),
+    /// Forget evaluation records: one lab's own store, every word its runs
+    /// held, their metadata kept; or your whole evaluation directory.
+    Forget {
+        /// The lab, as `oath eval list` names it: `labs/<name>`,
+        /// `mining/<name>` or `proposer/<name>`.
+        #[arg(
+            long,
+            conflicts_with = "everything",
+            required_unless_present = "everything"
+        )]
+        lab: Option<String>,
+        /// Every evaluation record, the index and the held-out audit too.
+        #[arg(long, requires = "yes")]
+        everything: bool,
+        /// Yes: forget everything.
+        #[arg(long)]
+        yes: bool,
+    },
     /// The harness policy in effect: where it came from, its digest, and
     /// each field with its bounds.
     Policy {
@@ -591,12 +609,13 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             };
             for entry in exports.index().runs(&query, &BTreeSet::new())? {
                 println!(
-                    "{}  {}@{}  {}  {}  {}{}",
+                    "{}  {}@{}  {}  {}  {}  {}{}",
                     entry.run_id,
                     entry.case_id,
                     entry.case_version,
                     entry.variant,
                     verdict_word(entry.verdict),
+                    entry.lab,
                     entry.started_at.to_rfc3339(),
                     if entry.hard_gates_passed {
                         ""
@@ -724,6 +743,33 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             Ok(())
         }
         EvalCommand::Promote { experiment } => promote(cli, experiment),
+        EvalCommand::Forget {
+            lab, everything, ..
+        } => {
+            if *everything {
+                let data =
+                    paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+                let dir = data.join(EVAL_DIR);
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|source| CliError::Io {
+                        what: dir.display().to_string(),
+                        source,
+                    })?;
+                }
+                println!("forgot every evaluation record in {}", dir.display());
+                return Ok(());
+            }
+            let lab = lab.as_deref().unwrap_or_default();
+            evaluation(cli)?.forget_lab(lab).map_err(|e| match e {
+                EvalError::NotFound => CliError::NotFound {
+                    entity: "lab",
+                    id: lab.to_owned(),
+                },
+                other => other.into(),
+            })?;
+            println!("forgot {lab}: its runs are kept as metadata, their words gone");
+            Ok(())
+        }
         EvalCommand::Mine => {
             let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
             let done = block_on(oath_runtime::eval::mining::mine_and_draft(

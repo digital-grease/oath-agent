@@ -476,3 +476,54 @@ cite = ["hello"]
     ));
     assert!(listed.contains(&run), "{listed}");
 }
+
+// A person forgets a lab: its own store goes, and every word its runs held with
+// it; the runs stay as metadata in the index, and reading one in full finds its
+// source removed.
+#[test]
+fn a_forgotten_lab_keeps_its_runs_as_metadata_and_nothing_they_said() {
+    let data = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let ran = ok(&oath(
+        data.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--case",
+            "coding/fix-add",
+            "--seed",
+            "8",
+        ],
+    ));
+    let run = run_ids(&ran).remove(0);
+    let listed = ok(&oath(data.path(), &["eval", "list"]));
+    let lab = listed
+        .lines()
+        .find(|l| l.starts_with(&run))
+        .and_then(|l| l.split_whitespace().nth(4))
+        .unwrap()
+        .to_owned();
+    assert!(lab.starts_with("labs/"), "{listed}");
+    let shown = ok(&oath(data.path(), &["eval", "show", &run]));
+    assert!(shown.contains("coding/fix-add"), "{shown}");
+
+    ok(&oath(data.path(), &["eval", "forget", "--lab", &lab]));
+    assert!(!data.path().join("eval").join(&lab).exists());
+    let listed = ok(&oath(data.path(), &["eval", "list"]));
+    assert!(listed.contains(&run), "kept as metadata: {listed}");
+    let gone = oath(data.path(), &["eval", "show", &run]);
+    assert!(!gone.status.success(), "its words are gone");
+    let again = oath(data.path(), &["eval", "forget", "--lab", &lab]);
+    assert!(!again.status.success());
+    let outside = oath(data.path(), &["eval", "forget", "--lab", "../elsewhere"]);
+    assert!(!outside.status.success());
+    let everything = oath(data.path(), &["eval", "forget", "--everything"]);
+    assert!(!everything.status.success(), "asks for --yes");
+    ok(&oath(
+        data.path(),
+        &["eval", "forget", "--everything", "--yes"],
+    ));
+    assert!(!data.path().join("eval").exists());
+}

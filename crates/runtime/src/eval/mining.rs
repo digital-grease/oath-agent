@@ -1128,7 +1128,10 @@ pub fn accept(
     })?;
     let records = production.load(session, task)?;
     let case = fill(&entry, &body, production, &records)?;
+    // A case saved before a host stopped is the same case: saving it again
+    // finds it, so acceptance completes the second time.
     exports.save_case_from(&case, CaseOrigin::Mined)?;
+    oath_core::failpoint!("drafts.case_saved");
     exports.index().decide_draft(&DraftDecisionEntry {
         draft_id: draft_id.to_owned(),
         decision: DraftDecision::Accepted,
