@@ -134,6 +134,10 @@ enum Command {
     /// Print build and protocol version information.
     Version,
 
+    /// What this host is doing for you: its daemon, the harness policy in
+    /// effect, mining's last pass and the drafts that wait for you.
+    Status,
+
     /// Work with the generated protocol schemas.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -1140,6 +1144,49 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     // invocation.
     let remote = connection(cli)?;
     match &cli.command {
+        Command::Status => {
+            let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            println!("data      {}", data.display());
+            let daemon = default_endpoint(cli).map_or_else(
+                |error| format!("not running ({error})"),
+                |endpoint| match block_on_multi(async move {
+                    let (client, _events) =
+                        Client::connect(&endpoint, "oath status", Vec::new()).await?;
+                    client.close().await;
+                    Ok(())
+                }) {
+                    Ok(()) => "running".to_owned(),
+                    Err(error) => format!("not running ({error})"),
+                },
+            );
+            println!("daemon    {daemon}");
+            let harness =
+                oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
+            println!("harness   policy version {}", harness.policy.version);
+            let eval = data.join(oath_runtime::eval::mining::EVAL_DIR);
+            if eval.exists() {
+                let exports = oath_runtime::eval::ExportDirectory::open(
+                    &eval,
+                    oath_runtime::eval::ExportPurpose::UserRequested,
+                )?;
+                println!(
+                    "mining    {}",
+                    exports.index().last_mining_run()?.map_or_else(
+                        || "no pass yet".to_owned(),
+                        |run| format!("last pass {}", run.completed_at.to_rfc3339())
+                    )
+                );
+                let waiting = oath_runtime::eval::mining::waiting(&exports)?;
+                if waiting > 0 {
+                    println!("drafts    {waiting} wait for you: oath eval drafts list");
+                } else {
+                    println!("drafts    none waiting");
+                }
+            } else {
+                println!("mining    no pass yet");
+            }
+            Ok(())
+        }
         Command::Version => {
             let protocol = oath_protocol::ProtocolVersion::CURRENT;
             println!("oath {}", env!("CARGO_PKG_VERSION"));

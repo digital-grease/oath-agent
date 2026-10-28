@@ -88,8 +88,9 @@ impl ReadOnlyStore {
         &self.db
     }
 
-    /// The ledger, for reading what a lab's runs spent.
-    pub(crate) const fn events(&self) -> &SqliteEventStore {
+    /// The ledger, read-only: what a lab's runs spent, and what a mining
+    /// lab's agent did.
+    pub const fn events(&self) -> &SqliteEventStore {
         &self.events
     }
 

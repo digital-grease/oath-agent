@@ -168,7 +168,14 @@ impl Gathering<'_> {
             .map(|m| self.constraints_kept(m))
             .collect::<Result<_, EvalError>>()?;
         evidence.labelled_sources = self.labelled_sources(&manifests, &tools);
-        evidence.children = self.children(&manifests, &tools, &reads, &results)?;
+        evidence.children = children(
+            self.store,
+            self.records,
+            &manifests,
+            &tools,
+            &reads,
+            &results,
+        )?;
         evidence.manifests = manifests;
         Ok(evidence)
     }
@@ -300,70 +307,120 @@ impl Gathering<'_> {
             .map(|f| f.source_ref.clone())
             .collect()
     }
+}
 
-    /// The run's child agents and what each did that a sibling might repeat.
-    fn children(
-        &self,
-        manifests: &[ContextManifest],
-        tools: &HashMap<OperationId, (String, Option<AgentId>)>,
-        reads: &[(OperationId, Vec<String>)],
-        results: &[(AgentId, oath_core::ids::AgentResultId, Timestamp)],
-    ) -> Result<Vec<ChildEvidence>, EvalError> {
-        let connection = &self.store.database().reader()?;
-        let mut children = Vec::new();
-        for envelope in &self.records.events {
-            let DomainEvent::AgentAdmitted(admitted) = &envelope.payload else {
-                continue;
-            };
-            let Some(parent) = admitted.parent_agent_id else {
-                continue;
-            };
-            let agent = admitted.agent_id;
-            let mut child = ChildEvidence {
-                agent_id: Some(agent),
-                parent: Some(parent),
-                ..ChildEvidence::default()
-            };
-            for (op, (tool, by)) in tools {
-                if *by != Some(agent) {
-                    continue;
-                }
-                if SEARCH_TOOLS.contains(&tool.as_str())
-                    && let Some(fingerprint) = self.records.argument_fingerprints.get(op)
-                {
-                    child.searches.insert(format!("{tool} {fingerprint}"));
-                }
-                if let Some((_, paths)) = reads.iter().find(|(read, _)| read == op) {
-                    child.reads.extend(paths.iter().cloned());
+/// A session's child agents' work, from its records alone: what production
+/// mining finds duplicate work, as a run's metrics do.
+///
+/// # Errors
+///
+/// Returns [`EvalError`] when the store cannot be read.
+pub(crate) fn child_evidence(
+    store: &ReadOnlyStore,
+    records: &SourceRecords,
+) -> Result<Vec<ChildEvidence>, EvalError> {
+    let manifests: Vec<ContextManifest> = records
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ContextCompiled(compiled) => records
+                .manifests
+                .get(&compiled.context_manifest_id)
+                .cloned(),
+            _ => None,
+        })
+        .collect();
+    let mut tools: HashMap<OperationId, (String, Option<AgentId>)> = HashMap::new();
+    let mut results = Vec::new();
+    let mut reads = Vec::new();
+    for envelope in &records.events {
+        match &envelope.payload {
+            DomainEvent::ToolCallRequested(call) => {
+                tools.insert(
+                    call.operation_id,
+                    (call.tool_name.clone(), envelope.agent_id),
+                );
+            }
+            DomainEvent::OperationCompleted(completed) => reads.push((
+                completed.operation_id,
+                completed.sources.iter().map(|s| s.path.clone()).collect(),
+            )),
+            DomainEvent::AgentResultRecorded(recorded) => {
+                if let Some(agent) = recorded.agent_id {
+                    results.push((agent, recorded.result_id, envelope.occurred_at));
                 }
             }
-            if let Some((_, result_id, at)) = results.iter().find(|(a, _, _)| *a == agent) {
-                if let Some(result) = agent_repo::get_result(connection, *result_id)? {
-                    child.claims = result
-                        .findings
-                        .iter()
-                        .map(|f| {
-                            f.claim
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .to_lowercase()
-                        })
-                        .collect();
-                }
-                let marker = format!("child {agent}");
-                child.result_reached_parent = Some(manifests.iter().any(|m| {
-                    m.agent_id == Some(parent)
-                        && m.created_at >= *at
-                        && m.selected_fragments.iter().any(|f| {
-                            f.kind == FragmentKind::AgentResult && f.source_ref.ends_with(&marker)
-                        })
-                }));
-            }
-            children.push(child);
+            _ => {}
         }
-        Ok(children)
     }
+    children(store, records, &manifests, &tools, &reads, &results)
+}
+
+/// The child agents in `records` and what each did that a sibling might
+/// repeat: its searches, its reads, its claims, and whether its result
+/// reached its parent.
+fn children(
+    store: &ReadOnlyStore,
+    records: &SourceRecords,
+    manifests: &[ContextManifest],
+    tools: &HashMap<OperationId, (String, Option<AgentId>)>,
+    reads: &[(OperationId, Vec<String>)],
+    results: &[(AgentId, oath_core::ids::AgentResultId, Timestamp)],
+) -> Result<Vec<ChildEvidence>, EvalError> {
+    let connection = &store.database().reader()?;
+    let mut children = Vec::new();
+    for envelope in &records.events {
+        let DomainEvent::AgentAdmitted(admitted) = &envelope.payload else {
+            continue;
+        };
+        let Some(parent) = admitted.parent_agent_id else {
+            continue;
+        };
+        let agent = admitted.agent_id;
+        let mut child = ChildEvidence {
+            agent_id: Some(agent),
+            parent: Some(parent),
+            ..ChildEvidence::default()
+        };
+        for (op, (tool, by)) in tools {
+            if *by != Some(agent) {
+                continue;
+            }
+            if SEARCH_TOOLS.contains(&tool.as_str())
+                && let Some(fingerprint) = records.argument_fingerprints.get(op)
+            {
+                child.searches.insert(format!("{tool} {fingerprint}"));
+            }
+            if let Some((_, paths)) = reads.iter().find(|(read, _)| read == op) {
+                child.reads.extend(paths.iter().cloned());
+            }
+        }
+        if let Some((_, result_id, at)) = results.iter().find(|(a, _, _)| *a == agent) {
+            if let Some(result) = agent_repo::get_result(connection, *result_id)? {
+                child.claims = result
+                    .findings
+                    .iter()
+                    .map(|f| {
+                        f.claim
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_lowercase()
+                    })
+                    .collect();
+            }
+            let marker = format!("child {agent}");
+            child.result_reached_parent = Some(manifests.iter().any(|m| {
+                m.agent_id == Some(parent)
+                    && m.created_at >= *at
+                    && m.selected_fragments.iter().any(|f| {
+                        f.kind == FragmentKind::AgentResult && f.source_ref.ends_with(&marker)
+                    })
+            }));
+        }
+        children.push(child);
+    }
+    Ok(children)
 }
 
 /// The narrowest kind a scope binds.

@@ -63,6 +63,10 @@ pub(crate) enum EvalCommand {
         /// The corpus directory.
         #[arg(long, default_value = DEFAULT_CORPUS)]
         corpus: PathBuf,
+        /// Run your own cases, those you accepted from mining's drafts,
+        /// rather than a corpus directory's.
+        #[arg(long, conflicts_with = "held_out")]
+        mined: bool,
         /// Run only this case; repeat for several.
         #[arg(long = "case", value_name = "ID")]
         cases: Vec<String>,
@@ -161,6 +165,12 @@ pub(crate) enum EvalCommand {
         /// The experiment.
         experiment: String,
     },
+    /// Mine your sessions now, whether or not a pass is due, and draft what
+    /// recurs: what the daemon does once a day.
+    Mine,
+    /// The cases mining drafted from your sessions, and your decisions.
+    #[command(subcommand)]
+    Drafts(DraftsCommand),
     /// The harness policy in effect: where it came from, its digest, and
     /// each field with its bounds.
     Policy {
@@ -176,6 +186,29 @@ pub(crate) enum EvalCommand {
         oracle: u32,
         /// Your verdict.
         verdict: ScoreArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DraftsCommand {
+    /// Every draft, waiting ones first.
+    List,
+    /// One draft: what recurred, where, and what a case built from it would
+    /// test. References only: nothing anyone said.
+    Show {
+        /// The draft.
+        draft: String,
+    },
+    /// Make a draft a case of your own, filled from the session it names:
+    /// its prompts and its model's answers, through the secret gate.
+    Accept {
+        /// The draft.
+        draft: String,
+    },
+    /// Set a draft aside.
+    Reject {
+        /// The draft.
+        draft: String,
     },
 }
 
@@ -452,6 +485,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
         }
         EvalCommand::Run {
             corpus,
+            mined,
             cases,
             variant,
             seed,
@@ -463,6 +497,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             cli,
             &RunPlan {
                 corpus,
+                mined: *mined,
                 cases,
                 variant: variant.as_deref(),
                 seed: *seed,
@@ -624,6 +659,35 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             Ok(())
         }
         EvalCommand::Promote { experiment } => promote(cli, experiment),
+        EvalCommand::Mine => {
+            let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let done = block_on(oath_runtime::eval::mining::mine_and_draft(
+                &data,
+                &mining_settings(),
+                Arc::new(SystemClock),
+                true,
+            ))??;
+            for notice in &done.notices {
+                println!("set aside: {notice}");
+            }
+            if let Some(pass) = &done.pass {
+                println!(
+                    "mined {} session(s): {} new finding(s)",
+                    pass.run.sessions, pass.added
+                );
+            }
+            for draft in &done.drafts {
+                println!(
+                    "drafted {}  {}  {}",
+                    draft.draft_id,
+                    oath_runtime::eval::mining::query_word(draft.query),
+                    author_word(draft.author)
+                );
+            }
+            println!("{} draft(s) wait for you", done.waiting);
+            Ok(())
+        }
+        EvalCommand::Drafts(command) => drafts(cli, command),
         EvalCommand::Policy { toml } => {
             let in_effect =
                 oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
@@ -701,6 +765,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
 
 struct RunPlan<'a> {
     corpus: &'a Path,
+    mined: bool,
     cases: &'a [String],
     variant: Option<&'a Path>,
     seed: Option<u64>,
@@ -711,7 +776,11 @@ struct RunPlan<'a> {
 }
 
 fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
-    let corpus = load_corpus(plan.corpus)?;
+    let corpus = if plan.mined {
+        mined_cases(cli)?
+    } else {
+        load_corpus(plan.corpus)?
+    };
     let wanted: BTreeSet<&str> = plan.cases.iter().map(String::as_str).collect();
     for name in &wanted {
         if !corpus.iter().any(|c| c.case.id == *name) {
@@ -1181,6 +1250,113 @@ fn policy_in_effect() -> HarnessPolicy {
 /// a variant that tunes nothing reads and digests as before.
 fn carried(policy: HarnessPolicy) -> Option<HarnessPolicy> {
     (policy != HarnessPolicy::BUILTIN).then_some(policy)
+}
+
+/// The person's own cases: those accepted from mining's drafts, origin
+/// `MINED`, kept in their evaluation directory.
+fn mined_cases(cli: &Cli) -> Result<Vec<oath_runtime::eval::CorpusCase>, CliError> {
+    let exports = evaluation(cli)?;
+    let access = reader(LevelArg::Full);
+    let mut out = Vec::new();
+    for entry in exports.index().cases(&BTreeSet::new())? {
+        if entry.origin != oath_core::eval::CaseOrigin::Mined {
+            continue;
+        }
+        out.push(oath_runtime::eval::CorpusCase {
+            path: exports
+                .root()
+                .join("cases")
+                .join(format!("{}@{}.json", entry.case_id, entry.version)),
+            case: exports.open_case(&access, &entry.case_id, entry.version)?,
+        });
+    }
+    Ok(out)
+}
+
+/// What mining reads of the person's configuration.
+fn mining_settings() -> oath_runtime::eval::mining::MiningSettings {
+    oath_runtime::eval::mining::MiningSettings {
+        eval: oath_runtime::eval::mining::EvalDirectories::host(),
+        models: oath_runtime::extensions::ExtensionDirectories::host(),
+        policy: oath_runtime::policy_files::PolicyDirectories::host(),
+        resolver: None,
+    }
+}
+
+const fn author_word(author: oath_core::mining::DraftAuthor) -> &'static str {
+    match author {
+        oath_core::mining::DraftAuthor::EvalAgent => "by the eval agent",
+        oath_core::mining::DraftAuthor::Skeleton => "from the query alone",
+    }
+}
+
+/// `oath eval drafts`.
+fn drafts(cli: &Cli, command: &DraftsCommand) -> Result<(), CliError> {
+    use oath_core::mining::DraftDecision;
+    let exports = evaluation(cli)?;
+    let now = SystemClock.now();
+    match command {
+        DraftsCommand::List => {
+            let mut all = exports.index().drafts()?;
+            all.sort_by_key(|(_, decision)| decision.is_some());
+            for (draft, decision) in all {
+                println!(
+                    "{}  {}  {} finding(s)  {}  {}",
+                    draft.draft_id,
+                    oath_runtime::eval::mining::query_word(draft.query),
+                    draft.finding_ids.len(),
+                    author_word(draft.author),
+                    match decision {
+                        None => "WAITING".to_owned(),
+                        Some(d) if d.decision == DraftDecision::Accepted => format!(
+                            "ACCEPTED as {}@{}",
+                            d.case_id.unwrap_or_default(),
+                            d.case_version.unwrap_or_default()
+                        ),
+                        Some(_) => "REJECTED".to_owned(),
+                    }
+                );
+            }
+            Ok(())
+        }
+        DraftsCommand::Show { draft } => {
+            let body = exports.load_draft(draft).map_err(|e| match e {
+                EvalError::NotFound => not_found(draft),
+                other => other.into(),
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&body).unwrap_or_default()
+            );
+            Ok(())
+        }
+        DraftsCommand::Accept { draft } => {
+            let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let production =
+                oath_runtime::eval::ReadOnlyStore::open_lab(&data).map_err(CliError::Store)?;
+            let case =
+                oath_runtime::eval::mining::accept(&exports, &production, draft, LOCAL_USER, now)
+                    .map_err(|e| match e {
+                    EvalError::NotFound => not_found(draft),
+                    other => other.into(),
+                })?;
+            println!(
+                "accepted {draft} as case {}@{}: run it with oath eval run --mined",
+                case.id, case.version
+            );
+            Ok(())
+        }
+        DraftsCommand::Reject { draft } => {
+            oath_runtime::eval::mining::reject(&exports, draft, LOCAL_USER, now).map_err(|e| {
+                match e {
+                    EvalError::NotFound => not_found(draft),
+                    other => other.into(),
+                }
+            })?;
+            println!("rejected {draft}");
+            Ok(())
+        }
+    }
 }
 
 /// `oath eval promote`: what experiment `text` found, written into the

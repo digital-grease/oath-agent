@@ -172,6 +172,12 @@ pub fn describe(frame: &EventFrame) -> String {
         "approval.cancelled" => Some("  the question was withdrawn".to_owned()),
         // The replay an attach asked for is all shown.
         "session.caught_up" => Some("  (caught up; what follows is live)".to_owned()),
+        // Mining's drafts wait for the person.
+        "eval.drafts_waiting" => frame
+            .data
+            .get("waiting")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| format!("  {n} mined case draft(s) wait for you: oath eval drafts")),
         "turn.completed" => frame
             .data
             .get("outcome")

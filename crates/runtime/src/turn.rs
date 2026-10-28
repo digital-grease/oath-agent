@@ -2864,6 +2864,9 @@ impl TurnRunner<'_> {
         if self.catalog.offers_history() {
             tools.extend(crate::history_tools::descriptors());
         }
+        if self.catalog.offers_mining() {
+            tools.push(crate::eval::mining::MiningSource::descriptor());
+        }
         if self.catalog.offers_notes() {
             tools.push(ToolCatalog::note_descriptor());
         }

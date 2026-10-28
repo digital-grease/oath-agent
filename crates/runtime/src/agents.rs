@@ -608,14 +608,14 @@ impl AgentHost {
             let delegable = || {
                 profiles
                     .iter()
-                    .filter(|p| p.definition.name != crate::profiles::ROOT)
+                    .filter(|p| !crate::profiles::is_root_profile(&p.definition.name))
                     .map(|p| format!("`{}`", p.definition.name))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
             let loaded = profiles
                 .get(&request.profile)
-                .filter(|p| p.definition.name != crate::profiles::ROOT)
+                .filter(|p| !crate::profiles::is_root_profile(&p.definition.name))
                 .ok_or_else(|| {
                     refused(format!(
                         "there is no profile `{}`; there are {}",

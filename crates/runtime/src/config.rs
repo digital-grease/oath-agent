@@ -155,6 +155,12 @@ pub struct RuntimeConfig {
     /// sets what its `harness.toml` files give (`crate::harness::load`), and a
     /// lab what its variant carries.
     pub harness: oath_core::harness::HarnessPolicy,
+    /// The profile a session's root is made from: the person's `root`, or
+    /// the host's eval agent's in its mining lab.
+    pub(crate) root_profile: String,
+    /// What mining found, for the eval agent's `history.mine`; set only by
+    /// the host's mining lab.
+    pub(crate) mining: Option<std::sync::Arc<crate::eval::mining::MiningSource>>,
     /// The subsystems switched off. Empty, and set only by an evaluation lab:
     /// no configuration file names a switch, so a host serving a person always
     /// runs the whole harness.
@@ -209,7 +215,29 @@ impl RuntimeConfig {
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
             harness: oath_core::harness::HarnessPolicy::BUILTIN,
+            root_profile: crate::profiles::ROOT.to_owned(),
+            mining: None,
         }
+    }
+
+    /// The configuration of the host's eval agent: its session's root made from
+    /// `evaluator@1`, granted `history.mine` over `source` and nothing else,
+    /// never delegating. Only the host's mining lab makes one;
+    /// [`Self::granting`] refuses `history.mine` to anyone.
+    #[must_use]
+    pub(crate) fn for_eval_agent(
+        mut self,
+        source: std::sync::Arc<crate::eval::mining::MiningSource>,
+    ) -> Self {
+        self.root_profile = crate::profiles::EVALUATOR.to_owned();
+        self.granted_capabilities = vec![oath_execution::capability::history::mine_capability()];
+        self.mining = Some(source);
+        self.ablating([
+            Subsystem::Memory,
+            Subsystem::Subagents,
+            Subsystem::Python,
+            Subsystem::SemanticRetrieval,
+        ])
     }
 
     /// Run under `policy`.
@@ -330,6 +358,9 @@ impl RuntimeConfig {
     /// action a future subsystem might name. Such a grant authorizes nothing,
     /// since nothing requests it, so the failure mode is a session that cannot
     /// do a thing rather than one that can do too much.
+    ///
+    /// [`HOST_ONLY_CAPABILITIES`] are refused: they are the host's to give,
+    /// to its own agents, and no person or file grants them.
     pub fn granting<I, S>(mut self, capabilities: I) -> RuntimeResult<Self>
     where
         I: IntoIterator<Item = S>,
@@ -340,6 +371,11 @@ impl RuntimeConfig {
             let capability: Capability = name.parse().map_err(|e| {
                 RuntimeError::Configuration(format!("`{name}` is not a capability: {e}"))
             })?;
+            if HOST_ONLY_CAPABILITIES.contains(&capability.to_string().as_str()) {
+                return Err(RuntimeError::Configuration(format!(
+                    "`{name}` is granted only by the host, to its eval agent"
+                )));
+            }
             if !self.granted_capabilities.contains(&capability) {
                 self.granted_capabilities.push(capability);
             }
@@ -361,6 +397,12 @@ impl RuntimeConfig {
         self
     }
 }
+
+/// Capabilities only the host grants, to an agent of its own: `history.mine`,
+/// the eval agent's reading of every session's metadata. Never in
+/// [`tool_capabilities`], never delegable, and refused by
+/// [`RuntimeConfig::granting`].
+pub const HOST_ONLY_CAPABILITIES: &[&str] = &["history.mine"];
 
 /// The capabilities the direct tools can use.
 ///

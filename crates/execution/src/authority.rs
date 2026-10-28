@@ -108,6 +108,9 @@ impl SupportedCapabilities {
             "memory.note",
             // Paging a session's own history in.
             "history.read",
+            // The eval agent's reading of every session's metadata, granted
+            // only by the host.
+            "history.mine",
             // Delegating to, joining and cancelling a child agent.
             "agents.spawn",
             "agents.cancel",

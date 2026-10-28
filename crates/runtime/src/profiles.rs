@@ -58,6 +58,20 @@ pub const MAX_PROFILE_FILE_BYTES: u64 = 64 * 1024;
 /// The root agent's profile's name.
 pub const ROOT: &str = "root";
 
+/// The eval agent's profile's name: the root of a mining lab's one session,
+/// drafting cases from what mining found.
+pub const EVALUATOR: &str = "evaluator";
+
+/// The profiles a session's root is made from, and never a child: the
+/// person's root and the host's own agents.
+pub const ROOT_PROFILES: [&str; 2] = [ROOT, EVALUATOR];
+
+/// Whether `name` is a root's profile, which no agent delegates to.
+#[must_use]
+pub fn is_root_profile(name: &str) -> bool {
+    ROOT_PROFILES.contains(&name)
+}
+
 /// Where profile files are read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileDirectories {
@@ -252,7 +266,7 @@ impl Profiles {
         }
         let ceilings: Vec<BTreeSet<Capability>> = bounds
             .iter()
-            .filter(|d| d.name != ROOT)
+            .filter(|d| !is_root_profile(&d.name))
             .map(|d| d.capability_ceiling.iter().cloned().collect())
             .collect();
         if !ceilings.is_empty() {
@@ -340,9 +354,12 @@ pub fn validate(definition: &ProfileDefinition) -> Result<(), String> {
             definition.instructions.len()
         ));
     }
-    if definition.name == ROOT {
-        if definition.epistemic_role != EpistemicRole::Implementer {
+    if is_root_profile(&definition.name) {
+        if definition.name == ROOT && definition.epistemic_role != EpistemicRole::Implementer {
             return Err("the root works its task, as an IMPLEMENTER".to_owned());
+        }
+        if definition.name == EVALUATOR && definition.epistemic_role != EpistemicRole::Explorer {
+            return Err("the eval agent reads and drafts, as an EXPLORER".to_owned());
         }
         if !definition.capability_ceiling.is_empty() {
             return Err(
@@ -547,6 +564,19 @@ fn toml_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
+/// How the eval agent works. Its authority is what its mining lab grants,
+/// `history.mine` alone; these are working rules.
+const EVALUATOR_INSTRUCTIONS: &str = "You draft one evaluation case from \
+findings the host's mining recorded in the person's sessions. You see metadata \
+alone: identities, kinds, counts, statuses and times, through history.mine. \
+Never guess at what anyone said or wrote, and never ask for it. Read the \
+findings, read the sessions of the most telling ones, choose the one finding \
+whose session best shows the pattern, and answer with one JSON object and \
+nothing else: {\"exemplar\": <that finding's id>, \"category\": <one lowercase \
+word>, \"objective\": <one sentence: what a case built from that session \
+should test>, \"summary\": <at most three sentences on the pattern, in terms \
+of the metadata>}.";
+
 /// The profiles this build compiles in, as their records have always been:
 /// a store holding one recorded before profiles were loadable finds the
 /// same content under the same version.
@@ -561,6 +591,15 @@ pub fn builtin_definitions() -> Vec<ProfileDefinition> {
         inference_requirements: InferenceRequirements::default(),
         instructions: String::new(),
     }];
+    out.push(ProfileDefinition {
+        name: EVALUATOR.to_owned(),
+        version: 1,
+        role: "Drafts evaluation cases from what mining found in the person's sessions".to_owned(),
+        epistemic_role: EpistemicRole::Explorer,
+        capability_ceiling: Vec::new(),
+        inference_requirements: InferenceRequirements::default(),
+        instructions: EVALUATOR_INSTRUCTIONS.to_owned(),
+    });
     for name in crate::agents::PROFILES {
         let profile = crate::agents::builtin_profile(
             name,

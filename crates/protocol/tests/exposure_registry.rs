@@ -37,6 +37,7 @@ const TRANSIENT: &[PublicEvent] = &[
     PublicEvent::AgentOutputDelta,
     PublicEvent::DaemonStopping,
     PublicEvent::SessionCaughtUp,
+    PublicEvent::EvalDraftsWaiting,
 ];
 
 /// One durable event per exposed name.

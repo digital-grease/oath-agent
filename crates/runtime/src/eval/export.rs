@@ -1157,6 +1157,42 @@ impl ExportDirectory {
         Ok(())
     }
 
+    /// Keep a mining draft's body as a file beside the store, once. It holds
+    /// references and no content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Io`] or [`EvalError::Encoding`] if it cannot be
+    /// kept.
+    pub fn save_draft(&self, body: &super::mining::DraftBody) -> Result<(), EvalError> {
+        let dir = self.root.join("drafts");
+        std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        let path = dir.join(format!("{}.json", body.draft_id));
+        let bytes =
+            serde_json::to_vec_pretty(body).map_err(|e| EvalError::Encoding(e.to_string()))?;
+        std::fs::write(&path, bytes).map_err(|e| io(&path, e))
+    }
+
+    /// A mining draft's body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::NotFound`] for a draft not kept here.
+    pub fn load_draft(&self, draft_id: &str) -> Result<super::mining::DraftBody, EvalError> {
+        if !draft_id.starts_with("case-draft_")
+            || !draft_id[11..].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(EvalError::NotFound);
+        }
+        let path = self.root.join("drafts").join(format!("{draft_id}.json"));
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(EvalError::NotFound),
+            Err(e) => return Err(io(&path, e)),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| EvalError::Encoding(e.to_string()))
+    }
+
     /// An experiment's manifest, after checking it matches its identity.
     ///
     /// # Errors

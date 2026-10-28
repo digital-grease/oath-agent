@@ -264,6 +264,31 @@ pub fn list_recent(connection: &Connection, limit: u32) -> StoreResult<Vec<Sessi
     Ok(out)
 }
 
+/// Every session that recorded an event after `after`, by its first such
+/// event: what a daily mining pass reads.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored identity cannot be
+/// decoded.
+pub fn with_events_after(connection: &Connection, after: GlobalSeq) -> StoreResult<Vec<SessionId>> {
+    let mut statement = connection.prepare(
+        "SELECT session_id FROM events
+         WHERE global_seq > ?1 AND session_id IS NOT NULL
+         GROUP BY session_id ORDER BY MIN(global_seq)",
+    )?;
+    let mut rows = statement.query(params![u64_to_sql("events", "global_seq", after.get())?])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(id_from_sql(
+            "events",
+            "session_id",
+            &row.get::<_, String>(0)?,
+        )?);
+    }
+    Ok(out)
+}
+
 /// The newest `limit` sessions, newest first: those whose root agent works
 /// in the root `workspace_id` when it names one, a principal's alone when
 /// `principal_id` names one, and only those that can still take a turn,

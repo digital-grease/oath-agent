@@ -50,6 +50,14 @@ pub struct DaemonConfig {
     /// a grant's expiry by little, since the check at use refuses it already,
     /// and rare enough that a sweep costs nothing measurable.
     pub grant_sweep: Option<std::time::Duration>,
+    /// How often a serving daemon asks whether a mining pass is due, or
+    /// `None` for never. A pass is due once a day, so this bounds how late one
+    /// runs after it falls due, and the first ask is when serving begins: a
+    /// daemon started after a day without a pass mines then.
+    ///
+    /// **Provisional.** An hour is late enough to cost nothing and early
+    /// enough that a pass falling due overnight runs before morning.
+    pub mining: Option<std::time::Duration>,
 }
 
 /// The idle-consolidation interval a daemon takes unless told otherwise.
@@ -57,6 +65,9 @@ pub const DEFAULT_IDLE_CONSOLIDATION: std::time::Duration = std::time::Duration:
 
 /// The grant sweep's interval a daemon takes unless told otherwise.
 pub const DEFAULT_GRANT_SWEEP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// How often a daemon asks whether mining is due, unless told otherwise.
+pub const DEFAULT_MINING_CHECK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 impl DaemonConfig {
     /// A configuration serving `endpoint` from `data_dir`.
@@ -69,6 +80,7 @@ impl DaemonConfig {
             live_buffer: 256,
             idle_consolidation: Some(DEFAULT_IDLE_CONSOLIDATION),
             grant_sweep: Some(DEFAULT_GRANT_SWEEP),
+            mining: Some(DEFAULT_MINING_CHECK),
         }
     }
 }

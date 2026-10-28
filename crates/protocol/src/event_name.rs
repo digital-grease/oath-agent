@@ -158,6 +158,15 @@ pub enum PublicEvent {
     /// otherwise tell the replay's end from a quiet session. **Provisional**,
     /// for the same reason as the stop's notice.
     SessionCaughtUp,
+    /// Mining drafted cases that wait for the person to accept or reject
+    /// them: sent to every connected client when a pass leaves new drafts, its
+    /// data the number waiting.
+    ///
+    /// Not a durable event: the drafts are evaluation records, kept in the
+    /// evaluation store and never in the ledger, so this is a notice and
+    /// carries no cursor, as [`Self::DaemonStopping`] does. **Provisional**,
+    /// for the same reason as the stop's notice.
+    EvalDraftsWaiting,
     /// A name this build does not know.
     ///
     /// Deliberately tolerant, and only in this direction. The schema published
@@ -214,6 +223,7 @@ impl PublicEvent {
             Self::ApprovalCancelled => "approval.cancelled",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
+            Self::EvalDraftsWaiting => "eval.drafts_waiting",
             Self::Unrecognised(name) => name,
         }
     }
@@ -247,6 +257,7 @@ impl PublicEvent {
         Self::AgentOutputDelta,
         Self::DaemonStopping,
         Self::SessionCaughtUp,
+        Self::EvalDraftsWaiting,
         Self::SessionClosed,
         Self::MemoryScopeQuestionRaised,
         Self::MemoryScopeQuestionAnswered,

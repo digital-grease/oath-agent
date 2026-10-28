@@ -147,7 +147,12 @@ pub struct ToolCatalog {
     /// Where a process's full output is read back from, host side, so its
     /// observation is extracted from the whole and not its head.
     output: Option<Arc<dyn oath_store::artifact::ArtifactStore>>,
-    /// History's authority and the ledger it reads.
+    /// History's authority and the ledger it reads. `history.mine` over what
+    /// mining found, for the host's eval agent alone.
+    mining: Option<(
+        Arc<dyn oath_execution::capability::history::HistoryCapability>,
+        Arc<crate::eval::mining::MiningSource>,
+    )>,
     history: Option<(
         Arc<dyn oath_execution::capability::history::HistoryCapability>,
         crate::history_tools::History,
@@ -209,6 +214,7 @@ impl ToolCatalog {
             artifacts,
             output: None,
             history: None,
+            mining: None,
             memory: None,
             notes: None,
             agents: None,
@@ -690,6 +696,24 @@ impl ToolCatalog {
     #[must_use]
     pub const fn offers_history(&self) -> bool {
         self.history.is_some()
+    }
+
+    /// The same catalogue, with `history.mine` over `source`, authorized by
+    /// `capability`: the host's eval agent's, and no one else's.
+    #[must_use]
+    pub(crate) fn with_mining(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::history::HistoryCapability>,
+        source: Arc<crate::eval::mining::MiningSource>,
+    ) -> Self {
+        self.mining = Some((capability, source));
+        self
+    }
+
+    /// Whether this catalogue offers `history.mine`.
+    #[must_use]
+    pub const fn offers_mining(&self) -> bool {
+        self.mining.is_some()
     }
 
     /// The same catalogue, reading a process's full output back from `store`
@@ -1375,6 +1399,14 @@ impl ToolCatalog {
                     detail: "this host keeps no working memory".to_owned(),
                 }),
             },
+            "history.mine" => match &self.mining {
+                Some((capability, _)) => capability.authorize_mine(context).map(|authorization| {
+                    (authorization, PreparedRequest::Mine(call.arguments.clone()))
+                }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "`history.mine` is not a tool this host offers".to_owned(),
+                }),
+            },
             name if name.starts_with("history.") => {
                 match (
                     &self.history,
@@ -2002,6 +2034,14 @@ impl ToolCatalog {
                     detail: "this host offers no extensions".to_owned(),
                 }),
             },
+            PreparedRequest::Mine(arguments) => match &self.mining {
+                Some((_, source)) => source
+                    .run_tool(&authorization, &arguments)
+                    .map(|(observation, value)| Success::text(observation).with_value(&value)),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host offers no mining".to_owned(),
+                }),
+            },
             PreparedRequest::History(request) => match &self.history {
                 Some((_, history)) => history
                     .run_tool(&authorization, &request)
@@ -2266,6 +2306,8 @@ enum PreparedRequest {
     Skill(Box<crate::skills::SkillCall>),
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
+    /// `history.mine`, with its arguments.
+    Mine(String),
     Extension(crate::extensions::ExtensionToolRequest),
     Mcp(Box<crate::extensions::McpCall>),
     Delegate(Box<crate::agents::DelegateRequest>),
@@ -2463,6 +2505,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "history.search"
         | "history.read"
         | "history.event"
+        | "history.mine"
         | "integrations.search_tools" => RecoveryStrategy::SafeRetry,
         // Taking up a skill records its activation once: done again, it
         // finds the activation and records nothing. Selecting an integration's

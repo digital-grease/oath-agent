@@ -36,8 +36,9 @@
 //! telemetry exporter may; and [`remote_agent`]: an agent another host runs, its
 //! card, and the states a task it was given reports. Added [`eval`]: what the
 //! evaluation store indexes cases, runs and comparisons by, and its held-out audit,
-//! and [`harness`]: the typed policy a measured experiment may tune and a person
-//! promotes.
+//! [`harness`]: the typed policy a measured experiment may tune and a person
+//! promotes; and [`mining`]: what the daemon's mining queries find in the person's
+//! sessions, and the drafts made from it.
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +59,7 @@ pub mod ids;
 pub mod inference;
 pub mod kernel;
 pub mod memory;
+pub mod mining;
 pub mod operation;
 pub mod plugin;
 pub mod principal;

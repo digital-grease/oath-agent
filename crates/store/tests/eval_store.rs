@@ -744,3 +744,121 @@ fn a_promotion_is_recorded_once_and_is_append_only() {
     );
     assert!(raw.execute("DELETE FROM promotions", []).is_err());
 }
+
+fn finding(id: &str, run: &str, day: &str) -> oath_core::mining::MiningFindingEntry {
+    oath_core::mining::MiningFindingEntry {
+        finding_id: format!("mining-finding_{id}"),
+        mining_run_id: format!("mining-run_{run}"),
+        query: oath_core::mining::MiningQuery::RepeatedFileRead,
+        session_id: format!("session-{id}"),
+        count: 7,
+        threshold: 6,
+        day: day.to_owned(),
+        event_ids: vec!["e1".to_owned(), "e2".to_owned()],
+        recorded_at: at(3),
+    }
+}
+
+fn pass(run: &str, completed: u64, watermark: u64) -> oath_core::mining::MiningRunEntry {
+    oath_core::mining::MiningRunEntry {
+        mining_run_id: format!("mining-run_{run}"),
+        started_at: at(completed),
+        completed_at: at(completed),
+        watermark,
+        sessions: 2,
+        findings: 0,
+    }
+}
+
+// A finding is recorded once, by its identity, whichever pass finds it again; a
+// pass records how many it added and the watermark the next starts from;
+// nothing a pass or a finding says is changed afterwards.
+#[test]
+fn a_finding_is_recorded_once_and_a_pass_counts_what_it_added() {
+    let (_dir, store) = store();
+    assert_eq!(store.last_mining_run().unwrap(), None);
+    let added = store
+        .record_mining_run(
+            &pass("1", 1, 10),
+            &[
+                finding("a", "1", "2026-10-01"),
+                finding("b", "1", "2026-10-01"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(added, 2);
+    let added = store
+        .record_mining_run(
+            &pass("2", 2, 20),
+            &[
+                finding("b", "2", "2026-10-02"),
+                finding("c", "2", "2026-10-02"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    let last = store.last_mining_run().unwrap().unwrap();
+    assert_eq!((last.watermark, last.findings), (20, 1));
+    let found = store.findings(None).unwrap();
+    assert_eq!(found.len(), 3);
+    // `b` is the first pass's.
+    assert_eq!(found[1].mining_run_id, "mining-run_1");
+    assert_eq!(found[1].event_ids, ["e1", "e2"]);
+    assert!(
+        store
+            .findings(Some(oath_core::mining::MiningQuery::RouteChanges))
+            .unwrap()
+            .is_empty()
+    );
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("UPDATE mining_findings SET count = 9", [])
+            .is_err()
+    );
+    assert!(
+        raw.execute("UPDATE mining_runs SET findings = 9", [])
+            .is_err()
+    );
+}
+
+// A draft holds references only, and the person decides it once; an acceptance
+// names the case it became.
+#[test]
+fn a_draft_is_decided_once_and_an_acceptance_names_its_case() {
+    use oath_core::mining::{CaseDraftEntry, DraftAuthor, DraftDecision, DraftDecisionEntry};
+    let (_dir, store) = store();
+    let draft = CaseDraftEntry {
+        draft_id: "case-draft_x".to_owned(),
+        query: oath_core::mining::MiningQuery::RepeatedFileRead,
+        finding_ids: vec!["mining-finding_a".to_owned()],
+        author: DraftAuthor::Skeleton,
+        spent_micros: 250,
+        created_at: at(4),
+    };
+    store.record_draft(&draft).unwrap();
+    assert!(matches!(
+        store.record_draft(&draft),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert_eq!(store.drafts().unwrap(), vec![(draft.clone(), None)]);
+    assert_eq!(store.drafting_spent_since(at(4)).unwrap(), 250);
+    assert_eq!(store.drafting_spent_since(at(5)).unwrap(), 0);
+
+    let mut decision = DraftDecisionEntry {
+        draft_id: draft.draft_id.clone(),
+        decision: DraftDecision::Accepted,
+        case_id: None,
+        case_version: None,
+        decided_by: oath_core::principal::LOCAL_USER,
+        decided_at: at(5),
+    };
+    // An acceptance without its case is refused by the store itself.
+    assert!(store.decide_draft(&decision).is_err());
+    decision.case_id = Some("mined-reads".to_owned());
+    decision.case_version = Some(1);
+    store.decide_draft(&decision).unwrap();
+    assert!(store.decide_draft(&decision).is_err());
+    assert_eq!(store.drafts().unwrap(), vec![(draft, Some(decision))]);
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(raw.execute("DELETE FROM draft_decisions", []).is_err());
+}

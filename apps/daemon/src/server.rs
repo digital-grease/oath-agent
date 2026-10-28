@@ -153,6 +153,9 @@ pub struct Daemon {
     /// How often the stored grants are swept while serving, if at all. Set by
     /// the host after it is built.
     grant_sweep: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Mining's schedule while serving, if the daemon mines. Set by the host
+    /// after it is built.
+    mining: std::sync::Mutex<Option<MiningSchedule>>,
     /// The host's clock, which the periodic grant sweep reads.
     clock: Arc<dyn Clock>,
     /// The runtime plugins it runs, if it runs any: started when serving
@@ -304,6 +307,18 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
         daemon.sweep_grants_every(config.grant_sweep);
+        if let Some(every) = config.mining {
+            daemon.mine_every(MiningSchedule {
+                every,
+                data_dir: config.data_dir.clone(),
+                settings: oath_runtime::eval::mining::MiningSettings {
+                    eval: oath_runtime::eval::mining::EvalDirectories::host(),
+                    models: config.runtime.extension_directories.clone(),
+                    policy: config.runtime.policy_directories.clone(),
+                    resolver: None,
+                },
+            });
+        }
         if let Some(plugins) = plugins {
             daemon.run_plugins_with(plugins);
         }
@@ -344,6 +359,92 @@ impl Daemon {
             .grant_sweep
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = every;
+    }
+
+    /// Mine the person's sessions on `schedule` while serving. Takes effect
+    /// when serving begins.
+    pub fn mine_every(&self, schedule: MiningSchedule) {
+        *self
+            .mining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(schedule);
+    }
+
+    /// While serving, ask whether a mining pass is due when serving begins
+    /// and at the schedule's interval after, and run one when it is: the
+    /// queries over every session's metadata, then drafts of what recurs.
+    /// Connected clients are told when new drafts wait. A failure is logged
+    /// and the next ask tries again.
+    fn mine_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(schedule) = self
+            .mining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let mined = tokio::select! {
+                    () = shutdown.wait() => return,
+                    mined = oath_runtime::eval::mining::mine_and_draft(
+                        &schedule.data_dir,
+                        &schedule.settings,
+                        Arc::clone(&daemon.clock),
+                        false,
+                    ) => mined,
+                };
+                match mined {
+                    Ok(done) => {
+                        for notice in &done.notices {
+                            tracing::warn!(%notice, "an evaluation file was set aside");
+                        }
+                        if let Some(pass) = &done.pass {
+                            tracing::info!(
+                                sessions = pass.run.sessions,
+                                findings = pass.added,
+                                drafts = done.drafts.len(),
+                                "mined the sessions"
+                            );
+                        }
+                        if !done.drafts.is_empty() {
+                            daemon.tell_drafts_waiting(done.waiting);
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "could not mine the sessions"),
+                }
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = tokio::time::sleep(schedule.every) => {}
+                }
+            }
+        });
+    }
+
+    /// Tell every connected client that `waiting` drafts wait for the
+    /// person: a notice, with no cursor, since drafts are evaluation records
+    /// and never events.
+    fn tell_drafts_waiting(&self, waiting: usize) {
+        let notice = EventFrame {
+            protocol: ProtocolVersion::CURRENT.major,
+            cursor: None,
+            event: oath_protocol::event_name::PublicEvent::EvalDraftsWaiting,
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            recorded_at: None,
+            data: serde_json::json!({ "waiting": waiting }),
+        };
+        let live: Vec<Arc<Connection>> = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for connection in live {
+            connection.try_send_frame(&notice);
+        }
     }
 
     /// Consolidate a session once it has gone `idle` without work, or never
@@ -405,6 +506,7 @@ impl Daemon {
             host_lock: std::sync::Mutex::new(None),
             idle_consolidation: std::sync::Mutex::new(None),
             grant_sweep: std::sync::Mutex::new(None),
+            mining: std::sync::Mutex::new(None),
             plugins: std::sync::Mutex::new(None),
             clock,
             server_name,
@@ -484,6 +586,7 @@ impl Daemon {
         self.start_plugins();
         self.watch_for_idle_sessions(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
+        self.mine_while_serving(shutdown.clone());
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
@@ -2889,4 +2992,15 @@ mod tests {
         );
         assert_eq!(attach_position(None, at(12), false), GlobalSeq::new(12));
     }
+}
+
+/// When and where a serving daemon mines.
+#[derive(Debug, Clone)]
+pub struct MiningSchedule {
+    /// How often it asks whether a pass is due.
+    pub every: std::time::Duration,
+    /// The data directory whose sessions it mines.
+    pub data_dir: std::path::PathBuf,
+    /// The person's configuration it reads.
+    pub settings: oath_runtime::eval::mining::MiningSettings,
 }

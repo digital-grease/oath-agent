@@ -44,11 +44,15 @@ use oath_core::eval::{
     Verdict,
 };
 
+use oath_core::mining::{
+    CaseDraftEntry, DraftDecisionEntry, MiningFindingEntry, MiningQuery, MiningRunEntry,
+};
+
 use crate::db::{Database, DatabaseConfig};
 use crate::error::{StoreError, StoreResult};
 use crate::repository::{
-    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, opt_text,
-    timestamp_from_sql,
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_text, timestamp_from_sql, u64_from_sql, u64_to_sql,
 };
 
 /// The evaluation store's file name within its directory.
@@ -1164,6 +1168,267 @@ impl EvalStore {
             });
         }
         Ok(out)
+    }
+}
+
+impl EvalStore {
+    /// Record a mining pass and the findings it made, together. A finding an
+    /// earlier pass recorded is kept as it was, and not counted again.
+    /// Returns how many findings were new.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a pass already recorded.
+    pub fn record_mining_run(
+        &self,
+        run: &MiningRunEntry,
+        findings: &[MiningFindingEntry],
+    ) -> StoreResult<u32> {
+        const TABLE: &str = "mining_findings";
+        let mut writer = self.db.writer();
+        let tx = writer.transaction()?;
+        // Which findings are new is decided first, so the pass is written
+        // once, with what it added.
+        let mut fresh = Vec::new();
+        for finding in findings {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mining_findings WHERE finding_id = ?1)",
+                [&finding.finding_id],
+                |row| row.get(0),
+            )?;
+            if !known
+                && !fresh
+                    .iter()
+                    .any(|f: &&MiningFindingEntry| f.finding_id == finding.finding_id)
+            {
+                fresh.push(finding);
+            }
+        }
+        let added = u32::try_from(fresh.len()).unwrap_or(u32::MAX);
+        tx.execute(
+            "INSERT INTO mining_runs
+                 (mining_run_id, started_at, completed_at, watermark, sessions, findings)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                run.mining_run_id,
+                run.started_at.to_rfc3339(),
+                run.completed_at.to_rfc3339(),
+                u64_to_sql("mining_runs", "watermark", run.watermark)?,
+                run.sessions,
+                added,
+            ],
+        )
+        .map_err(|e| classify_insert_error("mining run", run.mining_run_id.clone(), e))?;
+        for finding in fresh {
+            tx.execute(
+                "INSERT INTO mining_findings
+                     (finding_id, mining_run_id, query, session_id, count, threshold, day,
+                      event_ids, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    finding.finding_id,
+                    run.mining_run_id,
+                    enum_to_sql(&finding.query)?,
+                    finding.session_id,
+                    finding.count,
+                    finding.threshold,
+                    finding.day,
+                    json_to_sql(TABLE, "event_ids", &finding.event_ids)?,
+                    finding.recorded_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("mining finding", finding.finding_id.clone(), e))?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// The latest mining pass, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn last_mining_run(&self) -> StoreResult<Option<MiningRunEntry>> {
+        const TABLE: &str = "mining_runs";
+        self.reader()?
+            .query_row(
+                "SELECT mining_run_id, started_at, completed_at, watermark, sessions, findings
+                 FROM mining_runs ORDER BY completed_at DESC, mining_run_id DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok((|| {
+                        Ok(MiningRunEntry {
+                            mining_run_id: column(row, 0)?,
+                            started_at: timestamp_from_sql(
+                                TABLE,
+                                "started_at",
+                                &column::<String>(row, 1)?,
+                            )?,
+                            completed_at: timestamp_from_sql(
+                                TABLE,
+                                "completed_at",
+                                &column::<String>(row, 2)?,
+                            )?,
+                            watermark: u64_from_sql(TABLE, "watermark", column(row, 3)?)?,
+                            sessions: column(row, 4)?,
+                            findings: column(row, 5)?,
+                        })
+                    })())
+                },
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// The findings recorded, oldest first: of `query` only when it is named.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn findings(&self, query: Option<MiningQuery>) -> StoreResult<Vec<MiningFindingEntry>> {
+        const TABLE: &str = "mining_findings";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT finding_id, mining_run_id, query, session_id, count, threshold, day,
+                    event_ids, recorded_at
+             FROM mining_findings WHERE ?1 IS NULL OR query = ?1
+             ORDER BY recorded_at, finding_id LIMIT ?2",
+        )?;
+        let query = query.as_ref().map(enum_to_sql).transpose()?;
+        let mut rows = statement.query(params![query, MAX_ROWS])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(MiningFindingEntry {
+                finding_id: column(row, 0)?,
+                mining_run_id: column(row, 1)?,
+                query: enum_from_sql(TABLE, "query", &column::<String>(row, 2)?)?,
+                session_id: column(row, 3)?,
+                count: column(row, 4)?,
+                threshold: column(row, 5)?,
+                day: column(row, 6)?,
+                event_ids: json_from_sql(TABLE, "event_ids", &column::<String>(row, 7)?)?,
+                recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record a draft, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a draft already recorded.
+    pub fn record_draft(&self, draft: &CaseDraftEntry) -> StoreResult<()> {
+        let finding_ids = json_to_sql("case_drafts", "finding_ids", &draft.finding_ids)?;
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO case_drafts
+                     (draft_id, query, finding_ids, author, spent_micros, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    draft.draft_id,
+                    enum_to_sql(&draft.query)?,
+                    finding_ids,
+                    enum_to_sql(&draft.author)?,
+                    u64_to_sql("case_drafts", "spent_micros", draft.spent_micros)?,
+                    draft.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("case draft", draft.draft_id.clone(), e))?;
+        Ok(())
+    }
+
+    /// Every draft, oldest first, each with the person's decision if one was
+    /// made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn drafts(&self) -> StoreResult<Vec<(CaseDraftEntry, Option<DraftDecisionEntry>)>> {
+        const TABLE: &str = "case_drafts";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT d.draft_id, d.query, d.finding_ids, d.author, d.created_at,
+                    x.decision, x.case_id, x.case_version, x.decided_by, x.decided_at,
+                    d.spent_micros
+             FROM case_drafts d LEFT JOIN draft_decisions x ON x.draft_id = d.draft_id
+             ORDER BY d.created_at, d.draft_id LIMIT ?1",
+        )?;
+        let mut rows = statement.query([MAX_ROWS])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let draft = CaseDraftEntry {
+                draft_id: column(row, 0)?,
+                query: enum_from_sql(TABLE, "query", &column::<String>(row, 1)?)?,
+                finding_ids: json_from_sql(TABLE, "finding_ids", &column::<String>(row, 2)?)?,
+                author: enum_from_sql(TABLE, "author", &column::<String>(row, 3)?)?,
+                spent_micros: u64_from_sql(TABLE, "spent_micros", column(row, 10)?)?,
+                created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 4)?)?,
+            };
+            let decision = match column::<Option<String>>(row, 5)? {
+                None => None,
+                Some(decision) => Some(DraftDecisionEntry {
+                    draft_id: draft.draft_id.clone(),
+                    decision: enum_from_sql("draft_decisions", "decision", &decision)?,
+                    case_id: column(row, 6)?,
+                    case_version: column(row, 7)?,
+                    decided_by: id_from_sql(
+                        "draft_decisions",
+                        "decided_by",
+                        &column::<String>(row, 8)?,
+                    )?,
+                    decided_at: timestamp_from_sql(
+                        "draft_decisions",
+                        "decided_at",
+                        &column::<String>(row, 9)?,
+                    )?,
+                }),
+            };
+            out.push((draft, decision));
+        }
+        Ok(out)
+    }
+
+    /// What drafting has cost since `since`, in micro-units: what the
+    /// evaluation budget counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn drafting_spent_since(&self, since: oath_core::time::Timestamp) -> StoreResult<u64> {
+        let total: i64 = self.reader()?.query_row(
+            "SELECT COALESCE(SUM(spent_micros), 0) FROM case_drafts WHERE created_at >= ?1",
+            [since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        u64_from_sql("case_drafts", "spent_micros", total)
+    }
+
+    /// Record the person's decision on a draft, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a draft already decided, and
+    /// [`StoreError::MissingReference`] for one not recorded.
+    pub fn decide_draft(&self, decision: &DraftDecisionEntry) -> StoreResult<()> {
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO draft_decisions
+                     (draft_id, decision, case_id, case_version, decided_by, decided_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    decision.draft_id,
+                    enum_to_sql(&decision.decision)?,
+                    decision.case_id,
+                    decision.case_version,
+                    decision.decided_by.to_string(),
+                    decision.decided_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| classify_insert_error("draft decision", decision.draft_id.clone(), e))?;
+        Ok(())
     }
 }
 

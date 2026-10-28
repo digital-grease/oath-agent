@@ -75,9 +75,7 @@ pub(crate) const LOCAL_PRINCIPAL: &str = "local";
 /// versioned behavioral definition", immutable once activated, whose changes
 /// create a new version. Minted a fresh row per session, which collided with
 /// the `(name, version)` uniqueness the schema enforces the moment a second
-/// session was created in one database.
-const ROOT_PROFILE_NAME: &str = crate::profiles::ROOT;
-/// The built-in root profile's version.
+/// session was created in one database. The built-in root profile's version.
 pub(crate) const ROOT_PROFILE_VERSION: u32 = 1;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::tools::ToolCatalog;
@@ -848,7 +846,7 @@ impl InProcessSessionRuntime {
             // it activated.
             process = process.with_mounts(Arc::new(extensions.clone()));
         }
-        let catalog = ToolCatalog::new(
+        let mut catalog = ToolCatalog::new(
             Arc::new(filesystem),
             Arc::new(process),
             Arc::new(oath_execution::capability::artifact::LocalArtifacts::new(
@@ -872,6 +870,15 @@ impl InProcessSessionRuntime {
             )),
             self.working_memory(),
         );
+        // `history.mine`, in the host's mining lab alone.
+        if let Some(source) = &self.config.mining {
+            catalog = catalog.with_mining(
+                Arc::new(oath_execution::capability::history::BrokeredHistory::new(
+                    broker.clone(),
+                )),
+                Arc::clone(source),
+            );
+        }
         // Native memory's tools, unless a lab switched memory off: then a call
         // to one is refused as a tool this host lacks.
         let catalog = match self.memory_in_effect() {
@@ -4420,7 +4427,7 @@ impl InProcessSessionRuntime {
         let root_definition = self
             .roots
             .profiles(workspace_id)?
-            .get(ROOT_PROFILE_NAME)
+            .get(&self.config.root_profile)
             .map(|loaded| loaded.definition.clone())
             .ok_or_else(|| {
                 RuntimeError::Configuration("no root profile is in effect".to_owned())

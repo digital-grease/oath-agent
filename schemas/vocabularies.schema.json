@@ -695,6 +695,7 @@
         "agent.output.delta",
         "daemon.stopping",
         "session.caught_up",
+        "eval.drafts_waiting",
         "session.closed",
         "memory.scope_question.raised",
         "memory.scope_question.answered",
