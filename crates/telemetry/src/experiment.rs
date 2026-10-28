@@ -810,6 +810,44 @@ pub fn release_gates(
         .collect()
 }
 
+/// Whether what `manifest`'s candidate changed may be promoted into a
+/// person's configuration: a surface that can be (a harness policy table or
+/// a profile, never a subsystem switched off in a lab), and every release
+/// gate passed. An unknown gate blocks as a failed one does. Passing makes
+/// promotion possible, never automatic: a person decides.
+///
+/// # Errors
+///
+/// Says what blocks it, naming no case.
+pub fn promotable(
+    manifest: &ExperimentManifest,
+    gates: &[ReleaseGateResult],
+) -> Result<(), String> {
+    let surface = manifest.surface();
+    if !surface.promotable() {
+        return Err(format!(
+            "an experiment on {surface:?} has nothing to promote: only a harness policy table \
+             or a profile is promoted, and a subsystem is switched off only in a lab"
+        ));
+    }
+    let blocking: Vec<String> = ReleaseGate::ALL
+        .iter()
+        .filter_map(|gate| match gates.iter().find(|r| r.gate == *gate) {
+            Some(r) if r.verdict == Verdict::Pass => None,
+            Some(r) => Some(format!("{gate:?}: {}", r.detail)),
+            None => Some(format!("{gate:?}: not evaluated")),
+        })
+        .collect();
+    if blocking.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "promotion is blocked until every release gate passes: {}",
+            blocking.join("; ")
+        ))
+    }
+}
+
 /// The experiment as a reader of `pairs` may see it, with every phase's
 /// recorded conclusion.
 #[must_use]
@@ -889,6 +927,7 @@ mod tests {
             system_policy: None,
             disabled: BTreeSet::new(),
             profiles: Vec::new(),
+            policy: None,
         }
     }
 

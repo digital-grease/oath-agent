@@ -345,6 +345,7 @@ fn variant(name: &str, profiles: Vec<oath_core::agent::ProfileDefinition>) -> Ha
         system_policy: None,
         disabled: BTreeSet::new(),
         profiles,
+        policy: None,
     }
 }
 

@@ -466,7 +466,9 @@ impl Lab {
             .ablating(variant.disabled.iter().copied())
             // The profiles the variant tries, over the built-in ones; a lab
             // reads no one's profile files, so a run is the variant's alone.
-            .with_profile_overrides(variant.profiles.clone());
+            .with_profile_overrides(variant.profiles.clone())
+            // Its harness policy, whole, for the same reason.
+            .with_harness(variant.policy_in_effect());
         if let Some(data_dir) = &self.python {
             config = config.with_python(data_dir);
         }

@@ -160,6 +160,7 @@ fn variant(held: bool) -> HarnessVariant {
             BTreeSet::new()
         },
         profiles: Vec::new(),
+        policy: None,
     }
 }
 

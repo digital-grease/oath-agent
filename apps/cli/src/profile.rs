@@ -96,62 +96,7 @@ pub(crate) fn run(cli: &Cli, command: &ProfileCommand) -> Result<(), CliError> {
         ProfileCommand::Adopt { file } => {
             let definition = oath_runtime::profiles::read_file(file, false)
                 .map_err(|why| refused(format!("{}: {why}", file.display())))?;
-            // Held as the person's own file would be: a higher version than
-            // the one in effect, within every higher layer's ceiling.
-            let checked = in_effect()
-                .with_overrides(std::slice::from_ref(&definition))
-                .map_err(refused)?;
-            let effective = checked
-                .get(&definition.name)
-                .map(|l| l.definition.clone())
-                .unwrap_or_else(|| definition.clone());
-            if effective.capability_ceiling != definition.capability_ceiling {
-                return Err(refused(format!(
-                    "{}@{} asks for capabilities beyond a higher layer's ceiling; within it, \
-                     its ceiling would be {:?}",
-                    definition.name,
-                    definition.version,
-                    effective
-                        .capability_ceiling
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                )));
-            }
-            // A version the person's store recorded is that content for
-            // good.
-            if let Some(data) = paths::data_dir(cli.data_dir.clone())
-                && paths::database_path(&data).exists()
-            {
-                let db = Arc::new(crate::open_database(cli)?);
-                let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
-                    paths::artifact_root(&data),
-                    Arc::clone(&db),
-                    Arc::new(oath_core::time::SystemClock),
-                )
-                .map_err(CliError::Store)?;
-                oath_runtime::profiles::recorded(&db, &artifacts, &definition)
-                    .map_err(CliError::Runtime)?;
-            }
-            let dir = ProfileDirectories::host()
-                .user
-                .ok_or_else(|| refused("no configuration directory: set HOME".to_owned()))?;
-            std::fs::create_dir_all(&dir).map_err(|source| CliError::Io {
-                what: dir.display().to_string(),
-                source,
-            })?;
-            let path = dir.join(format!("{}.toml", definition.name));
-            let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, oath_runtime::profiles::render(&definition)).map_err(
-                |source| CliError::Io {
-                    what: tmp.display().to_string(),
-                    source,
-                },
-            )?;
-            std::fs::rename(&tmp, &path).map_err(|source| CliError::Io {
-                what: path.display().to_string(),
-                source,
-            })?;
+            let path = adopt(cli, &definition)?;
             println!(
                 "adopted {}@{} into {}",
                 definition.name,
@@ -161,4 +106,27 @@ pub(crate) fn run(cli: &Cli, command: &ProfileCommand) -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+/// Adopt `definition` into the person's profiles, checked against the
+/// person's store where there is one.
+pub(crate) fn adopt(
+    cli: &Cli,
+    definition: &oath_core::agent::ProfileDefinition,
+) -> Result<PathBuf, CliError> {
+    let directories = ProfileDirectories::host();
+    if let Some(data) = paths::data_dir(cli.data_dir.clone())
+        && paths::database_path(&data).exists()
+    {
+        let db = Arc::new(crate::open_database(cli)?);
+        let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
+            paths::artifact_root(&data),
+            Arc::clone(&db),
+            Arc::new(oath_core::time::SystemClock),
+        )
+        .map_err(CliError::Store)?;
+        return oath_runtime::profiles::adopt(&directories, definition, Some((&db, &artifacts)))
+            .map_err(CliError::Runtime);
+    }
+    oath_runtime::profiles::adopt(&directories, definition, None).map_err(CliError::Runtime)
 }

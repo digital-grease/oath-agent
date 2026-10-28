@@ -35,7 +35,9 @@
 //! [`plugin`]: the interfaces a runtime plugin implements, its runs, and what a
 //! telemetry exporter may; and [`remote_agent`]: an agent another host runs, its
 //! card, and the states a task it was given reports. Added [`eval`]: what the
-//! evaluation store indexes cases, runs and comparisons by, and its held-out audit.
+//! evaluation store indexes cases, runs and comparisons by, and its held-out audit,
+//! and [`harness`]: the typed policy a measured experiment may tune and a person
+//! promotes.
 
 #![forbid(unsafe_code)]
 
@@ -51,6 +53,7 @@ pub mod eval;
 pub mod event;
 pub mod extension;
 pub mod failpoint;
+pub mod harness;
 pub mod ids;
 pub mod inference;
 pub mod kernel;

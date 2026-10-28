@@ -19,21 +19,28 @@ use oath_core::ids::{EventId, SessionId};
 use oath_core::task::{Task, TaskConstraint, TaskState};
 use oath_store::{EventQuery, EventStore, StoreResult};
 
-/// How many prior messages the transcript tail carries.
+/// How many prior messages the transcript tail carries under the built-in
+/// harness policy; a host's is its policy's `transcript_tail_messages`.
 ///
 /// **Provisional.** The design asks for a "recent transcript tail" and fixes no
 /// length. Twenty messages is a few rounds of conversation, and the tail is P4
 /// material the compiler drops first under pressure, so the number bounds work
 /// rather than deciding what survives.
-pub const TRANSCRIPT_TAIL_MESSAGES: usize = 20;
+pub const TRANSCRIPT_TAIL_MESSAGES: usize = oath_core::harness::HarnessPolicy::BUILTIN
+    .context
+    .transcript_tail_messages as usize;
 
 /// How many prior messages a compacted context's tail carries, when a
-/// context did not fit: a quarter of the usual, everything before it covered
-/// by a checkpoint made then.
+/// context did not fit and the usual tail is `tail`: a quarter of it, and
+/// at least one, everything before it covered by a checkpoint made then.
 ///
 /// **Provisional**: short enough to free most of what the tail held, long
 /// enough to keep the last exchange or two whole.
-pub const COMPACTED_TAIL_MESSAGES: usize = TRANSCRIPT_TAIL_MESSAGES / 4;
+#[must_use]
+pub const fn compacted_tail(tail: usize) -> usize {
+    let quarter = tail / 4;
+    if quarter == 0 { 1 } else { quarter }
+}
 
 /// One prior message, as the transcript projects it.
 #[derive(Debug, Clone, PartialEq, Eq)]

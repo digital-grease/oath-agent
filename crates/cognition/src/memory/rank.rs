@@ -5,53 +5,21 @@
 //! from 0 to 1 and every one recorded with the recall, less penalties.
 //! Near-duplicates are suppressed after scoring.
 //!
-//! **Provisional, stays open.** The weights and penalties are. They sum to one
-//! so a total reads as a fraction, and they favour what matches the query over
-//! what the memory is, because a recall answers a query. Historical usefulness
-//! waits for the telemetry it is learned.
+//! **Provisional, stays open.** The weights, penalties and recency's half-life
+//! are the harness policy's ranking table
+//! ([`oath_core::harness::RankingPolicy`]), whose built-in values are. They sum
+//! to one so a total reads as a fraction, and they favour what matches the
+//! query over what the memory is, because a recall answers a query. A measured
+//! experiment may propose others, and a person promotes them. Historical
+//! usefulness waits for the telemetry it is learned.
 
 use serde::{Deserialize, Serialize};
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::event::RecallPath;
+use oath_core::harness::{HarnessPolicy, RankingPolicy};
 use oath_core::memory::{MemoryScope, MemoryType, ScopeKind, UnitInterval};
 use oath_core::time::Timestamp;
-
-/// The weight of each component.
-pub mod weight {
-    /// The query names an identifier the memory holds verbatim.
-    pub const EXACT: f64 = 0.25;
-    /// Full-text relevance.
-    pub const LEXICAL: f64 = 0.20;
-    /// Embedding similarity.
-    pub const SEMANTIC: f64 = 0.15;
-    /// How close the memory's scope is to the work in hand.
-    pub const SCOPE_PROXIMITY: f64 = 0.10;
-    /// Entities shared with the query.
-    pub const ENTITY_OVERLAP: f64 = 0.05;
-    /// Bound to the current task.
-    pub const TASK_APPLICABILITY: f64 = 0.05;
-    /// The establishing step's authority.
-    pub const AUTHORITY: f64 = 0.08;
-    /// Computed confidence.
-    pub const CONFIDENCE: f64 = 0.04;
-    /// Expected usefulness.
-    pub const IMPORTANCE: f64 = 0.04;
-    /// How recently it was established or touched.
-    pub const RECENCY: f64 = 0.04;
-}
-
-/// The size of each penalty.
-pub mod penalty {
-    /// An active contradiction.
-    pub const CONTRADICTION: f64 = 0.2;
-    /// Not verified for longer than its type stays fresh.
-    pub const STALE: f64 = 0.1;
-    /// A shadow item.
-    pub const SHADOW: f64 = 0.2;
-    /// Superseded, retracted or expired, in explicit recall.
-    pub const NOT_CURRENT: f64 = 0.5;
-}
 
 /// How long an `OBSERVATION` stays fresh unverified: what was observed of a
 /// running system goes stale fastest.
@@ -59,44 +27,42 @@ pub const OBSERVATION_FRESH_DAYS: f64 = 30.0;
 /// How long a `FACT` stays fresh unverified. Decisions and preferences do not
 /// go stale at all.
 pub const FACT_FRESH_DAYS: f64 = 180.0;
-/// The half-life of recency, in days.
-pub const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
 
 /// The scored components, each from 0 to 1. Recorded with the recall.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Components {
-    /// See [`weight::EXACT`].
+    /// See [`oath_core::harness::RankingWeights::exact`].
     pub exact: f64,
-    /// See [`weight::LEXICAL`].
+    /// See [`oath_core::harness::RankingWeights::lexical`].
     pub lexical: f64,
-    /// See [`weight::SEMANTIC`].
+    /// See [`oath_core::harness::RankingWeights::semantic`].
     pub semantic: f64,
-    /// See [`weight::SCOPE_PROXIMITY`].
+    /// See [`oath_core::harness::RankingWeights::scope_proximity`].
     pub scope_proximity: f64,
-    /// See [`weight::ENTITY_OVERLAP`].
+    /// See [`oath_core::harness::RankingWeights::entity_overlap`].
     pub entity_overlap: f64,
-    /// See [`weight::TASK_APPLICABILITY`].
+    /// See [`oath_core::harness::RankingWeights::task_applicability`].
     pub task_applicability: f64,
-    /// See [`weight::AUTHORITY`].
+    /// See [`oath_core::harness::RankingWeights::authority`].
     pub authority: f64,
-    /// See [`weight::CONFIDENCE`].
+    /// See [`oath_core::harness::RankingWeights::confidence`].
     pub confidence: f64,
-    /// See [`weight::IMPORTANCE`].
+    /// See [`oath_core::harness::RankingWeights::importance`].
     pub importance: f64,
-    /// See [`weight::RECENCY`].
+    /// See [`oath_core::harness::RankingWeights::recency`].
     pub recency: f64,
 }
 
 /// The penalties applied. Recorded with the recall.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Penalties {
-    /// See [`penalty::CONTRADICTION`].
+    /// See [`oath_core::harness::RankingPenalties::contradiction`].
     pub contradiction: f64,
-    /// See [`penalty::STALE`].
+    /// See [`oath_core::harness::RankingPenalties::stale`].
     pub stale: f64,
-    /// See [`penalty::SHADOW`].
+    /// See [`oath_core::harness::RankingPenalties::shadow`].
     pub shadow: f64,
-    /// See [`penalty::NOT_CURRENT`].
+    /// See [`oath_core::harness::RankingPenalties::not_current`].
     pub not_current: f64,
 }
 
@@ -148,9 +114,22 @@ pub struct Signals<'a> {
     pub contradicted: bool,
 }
 
-/// Score a candidate for a recall on `path` at `now`.
+/// Score a candidate for a recall on `path` at `now`, under the built-in
+/// ranking.
 #[must_use]
 pub fn score(signals: &Signals<'_>, path: RecallPath, now: Timestamp) -> Score {
+    score_with(signals, path, now, &HarnessPolicy::BUILTIN.ranking)
+}
+
+/// Score a candidate for a recall on `path` at `now`, under `ranking`.
+#[must_use]
+pub fn score_with(
+    signals: &Signals<'_>,
+    path: RecallPath,
+    now: Timestamp,
+    ranking: &RankingPolicy,
+) -> Score {
+    let (w, n) = (&ranking.weights, &ranking.penalties);
     let components = Components {
         exact: f64::from(u8::from(signals.exact)),
         lexical: signals.lexical.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -161,39 +140,39 @@ pub fn score(signals: &Signals<'_>, path: RecallPath, now: Timestamp) -> Score {
         authority: authority(signals.authority),
         confidence: signals.confidence.get(),
         importance: signals.importance.get(),
-        recency: recency(signals.touched, now),
+        recency: recency(signals.touched, now, ranking.recency_half_life_days),
     };
     let penalties = Penalties {
         contradiction: if signals.contradicted {
-            penalty::CONTRADICTION
+            n.contradiction.get()
         } else {
             0.0
         },
         stale: if is_stale(signals.r#type, signals.verified_or_created, now) {
-            penalty::STALE
+            n.stale.get()
         } else {
             0.0
         },
-        shadow: if signals.shadow { penalty::SHADOW } else { 0.0 },
+        shadow: if signals.shadow { n.shadow.get() } else { 0.0 },
         // Ambient and proactive recall filter what is not current out
         // altogether; only explicit recall ranks it, lower.
         not_current: if !signals.current && path == RecallPath::Explicit {
-            penalty::NOT_CURRENT
+            n.not_current.get()
         } else {
             0.0
         },
     };
     let c = components;
-    let weighted = weight::EXACT * c.exact
-        + weight::LEXICAL * c.lexical
-        + weight::SEMANTIC * c.semantic
-        + weight::SCOPE_PROXIMITY * c.scope_proximity
-        + weight::ENTITY_OVERLAP * c.entity_overlap
-        + weight::TASK_APPLICABILITY * c.task_applicability
-        + weight::AUTHORITY * c.authority
-        + weight::CONFIDENCE * c.confidence
-        + weight::IMPORTANCE * c.importance
-        + weight::RECENCY * c.recency;
+    let weighted = w.exact.get() * c.exact
+        + w.lexical.get() * c.lexical
+        + w.semantic.get() * c.semantic
+        + w.scope_proximity.get() * c.scope_proximity
+        + w.entity_overlap.get() * c.entity_overlap
+        + w.task_applicability.get() * c.task_applicability
+        + w.authority.get() * c.authority
+        + w.confidence.get() * c.confidence
+        + w.importance.get() * c.importance
+        + w.recency.get() * c.recency;
     let p = penalties;
     Score {
         components,
@@ -255,10 +234,10 @@ pub fn overlap(query: &[String], entities: &[String]) -> f64 {
     shared as f64 / entities.len() as f64
 }
 
-/// Halves every [`RECENCY_HALF_LIFE_DAYS`]; 1 for now or the future.
+/// Halves every `half_life_days`; 1 for now or the future.
 #[must_use]
-pub fn recency(at: Timestamp, now: Timestamp) -> f64 {
-    0.5_f64.powf(days_between(at, now) / RECENCY_HALF_LIFE_DAYS)
+pub fn recency(at: Timestamp, now: Timestamp, half_life_days: u32) -> f64 {
+    0.5_f64.powf(days_between(at, now) / f64::from(half_life_days.max(1)))
 }
 
 /// Whether a memory of `kind` last verified, or established, at `at` has gone
@@ -432,19 +411,30 @@ mod tests {
     }
 
     #[test]
-    fn the_weights_sum_to_one() {
-        use weight::*;
-        let sum = EXACT
-            + LEXICAL
-            + SEMANTIC
-            + SCOPE_PROXIMITY
-            + ENTITY_OVERLAP
-            + TASK_APPLICABILITY
-            + AUTHORITY
-            + CONFIDENCE
-            + IMPORTANCE
-            + RECENCY;
+    fn the_builtin_weights_sum_to_one() {
+        let sum: f64 = HarnessPolicy::BUILTIN
+            .ranking
+            .weights
+            .named()
+            .iter()
+            .map(|(_, w)| w.get())
+            .sum();
         assert!((sum - 1.0).abs() < 1e-12, "{sum}");
+    }
+
+    // The ranking a recall uses is the policy's.
+    #[test]
+    fn a_ranking_policy_reweighs_the_components() {
+        let scope = MemoryScope::global();
+        let mut s = signals(&scope);
+        s.lexical = Some(1.0);
+        s.exact = false;
+        let mut ranking = HarnessPolicy::BUILTIN.ranking;
+        let builtin = score_with(&s, RecallPath::Proactive, day(0), &ranking).total;
+        ranking.weights.lexical = oath_core::harness::Fraction::from_millionths(400_000).unwrap();
+        ranking.weights.exact = oath_core::harness::Fraction::from_millionths(50_000).unwrap();
+        let tuned = score_with(&s, RecallPath::Proactive, day(0), &ranking).total;
+        assert!((tuned - builtin - 0.2).abs() < 1e-12, "{builtin} {tuned}");
     }
 
     // A shadow item ranks below the same memory established.
@@ -456,7 +446,11 @@ mod tests {
         let mut s = signals(&scope);
         s.shadow = true;
         assert!(
-            (base - score(&s, RecallPath::Proactive, day(0)).total - penalty::SHADOW).abs() < 1e-12
+            (base
+                - score(&s, RecallPath::Proactive, day(0)).total
+                - HarnessPolicy::BUILTIN.ranking.penalties.shadow.get())
+            .abs()
+                < 1e-12
         );
 
         let mut s = signals(&scope);
@@ -467,7 +461,7 @@ mod tests {
         s.r#type = MemoryType::Observation;
         assert_eq!(
             score(&s, RecallPath::Proactive, day(31)).penalties.stale,
-            penalty::STALE
+            HarnessPolicy::BUILTIN.ranking.penalties.stale.get()
         );
         assert_eq!(
             score(&s, RecallPath::Proactive, day(29)).penalties.stale,
@@ -491,7 +485,7 @@ mod tests {
             score(&s, RecallPath::Explicit, day(0))
                 .penalties
                 .not_current,
-            penalty::NOT_CURRENT
+            HarnessPolicy::BUILTIN.ranking.penalties.not_current.get()
         );
         assert_eq!(
             score(&s, RecallPath::Proactive, day(0))
@@ -519,9 +513,10 @@ mod tests {
 
     #[test]
     fn recency_halves_every_half_life() {
-        assert!((recency(day(0), day(0)) - 1.0).abs() < 1e-12);
-        assert!((recency(day(0), day(30)) - 0.5).abs() < 1e-12);
-        assert!((recency(day(10), day(0)) - 1.0).abs() < 1e-12);
+        assert!((recency(day(0), day(0), 30) - 1.0).abs() < 1e-12);
+        assert!((recency(day(0), day(30), 30) - 0.5).abs() < 1e-12);
+        assert!((recency(day(10), day(0), 30) - 1.0).abs() < 1e-12);
+        assert!((recency(day(0), day(60), 60) - 0.5).abs() < 1e-12);
     }
 
     #[test]

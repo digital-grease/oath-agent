@@ -221,6 +221,14 @@ pub enum VariantSurface {
     /// The agent profiles the run's agents are made from: a version a
     /// variant tries before anyone adopts it.
     Profile,
+    /// [`crate::harness::PolicyTable::MemoryRanking`].
+    MemoryRanking,
+    /// [`crate::harness::PolicyTable::RecallRequests`].
+    RecallRequests,
+    /// [`crate::harness::PolicyTable::ContextBudget`].
+    ContextBudget,
+    /// [`crate::harness::PolicyTable::ToolPresentation`].
+    ToolPresentation,
     /// Nothing: a control.
     None,
 }
@@ -251,7 +259,14 @@ impl VariantSurface {
             Self::Subagents => Some(Subsystem::Subagents),
             Self::Python => Some(Subsystem::Python),
             Self::DynamicRouting => Some(Subsystem::DynamicRouting),
-            Self::GrantedCapabilities | Self::SystemPolicy | Self::Profile | Self::None => None,
+            Self::GrantedCapabilities
+            | Self::SystemPolicy
+            | Self::Profile
+            | Self::MemoryRanking
+            | Self::RecallRequests
+            | Self::ContextBudget
+            | Self::ToolPresentation
+            | Self::None => None,
         }
     }
 }
@@ -660,6 +675,46 @@ pub struct BenchmarkAcceptanceEntry {
     pub accepted_by: PrincipalId,
     /// When.
     pub accepted_at: Timestamp,
+}
+
+/// A person's promotion of what an experiment found: a harness policy table
+/// written to their `harness.toml`, or a profile version to their profiles,
+/// once every release gate passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionEntry {
+    /// The experiment.
+    pub experiment_id: String,
+    /// What was promoted: `harness`, or a profile's name.
+    pub subject: String,
+    /// The surface the experiment changed.
+    pub surface: VariantSurface,
+    /// The version written.
+    pub version: u32,
+    /// The digest of what was written: the policy now in effect, or the
+    /// profile's definition.
+    pub digest: String,
+    /// Who promoted it.
+    pub promoted_by: PrincipalId,
+    /// When.
+    pub promoted_at: Timestamp,
+}
+
+impl VariantSurface {
+    /// Whether what an experiment changing this surface found may be
+    /// promoted into a person's configuration: a profile, or a harness
+    /// policy table. A subsystem is switched off only in a lab, and grants
+    /// and the system policy are not tuned by experiment.
+    #[must_use]
+    pub const fn promotable(self) -> bool {
+        matches!(
+            self,
+            Self::Profile
+                | Self::MemoryRanking
+                | Self::RecallRequests
+                | Self::ContextBudget
+                | Self::ToolPresentation
+        )
+    }
 }
 
 #[cfg(test)]

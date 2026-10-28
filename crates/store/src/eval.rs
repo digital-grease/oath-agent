@@ -40,7 +40,8 @@ use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 use oath_core::eval::{
     BenchmarkAcceptanceEntry, BenchmarkDimensionEntry, BenchmarkResultEntry, EvalCaseEntry,
     EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAuditEntry,
-    RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry, Verdict,
+    PromotionEntry, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
+    Verdict,
 };
 
 use crate::db::{Database, DatabaseConfig};
@@ -1093,6 +1094,73 @@ impl EvalStore {
                 reason: column(row, 2)?,
                 accepted_by: id_from_sql(TABLE, "accepted_by", &column::<String>(row, 3)?)?,
                 accepted_at: timestamp_from_sql(TABLE, "accepted_at", &column::<String>(row, 4)?)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl EvalStore {
+    /// Record a person's promotion from an experiment. Once per experiment
+    /// and subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for one already recorded, and
+    /// [`StoreError::MissingReference`] for an experiment not kept here.
+    pub fn record_promotion(&self, promotion: &PromotionEntry) -> StoreResult<()> {
+        self.db
+            .writer()
+            .execute(
+                "INSERT INTO promotions
+                     (experiment_id, subject, surface, version, digest, promoted_by,
+                      promoted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    promotion.experiment_id,
+                    promotion.subject,
+                    enum_to_sql(&promotion.surface)?,
+                    promotion.version,
+                    promotion.digest,
+                    promotion.promoted_by.to_string(),
+                    promotion.promoted_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| {
+                classify_insert_error(
+                    "promotion",
+                    format!("{}/{}", promotion.experiment_id, promotion.subject),
+                    e,
+                )
+            })?;
+        Ok(())
+    }
+
+    /// The promotions recorded, oldest first: of `experiment_id` only when
+    /// it is named.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn promotions(&self, experiment_id: Option<&str>) -> StoreResult<Vec<PromotionEntry>> {
+        const TABLE: &str = "promotions";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT experiment_id, subject, surface, version, digest, promoted_by, promoted_at
+             FROM promotions WHERE ?1 IS NULL OR experiment_id = ?1
+             ORDER BY promoted_at, experiment_id, subject",
+        )?;
+        let mut rows = statement.query([experiment_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(PromotionEntry {
+                experiment_id: column(row, 0)?,
+                subject: column(row, 1)?,
+                surface: enum_from_sql(TABLE, "surface", &column::<String>(row, 2)?)?,
+                version: column(row, 3)?,
+                digest: column(row, 4)?,
+                promoted_by: id_from_sql(TABLE, "promoted_by", &column::<String>(row, 5)?)?,
+                promoted_at: timestamp_from_sql(TABLE, "promoted_at", &column::<String>(row, 6)?)?,
             });
         }
         Ok(out)

@@ -164,6 +164,7 @@ fn variant(
         system_policy: policy,
         disabled: std::collections::BTreeSet::new(),
         profiles: Vec::new(),
+        policy: None,
     }
 }
 

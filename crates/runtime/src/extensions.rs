@@ -87,12 +87,17 @@ pub struct ExtensionHost {
     /// How its remote agents' cards are read and kept, when the host reads
     /// any.
     pub(crate) remote: Option<crate::remote_agents::RemoteReach>,
+    /// How selected and searched tools are presented.
+    pub(crate) tools: oath_core::harness::ToolPolicy,
 }
 
-/// The most selected tools offered at once. **Provisional**: a task uses a
-/// handful of tools, and sixteen schemas of the acceptance catalog's size are
-/// under a thousand tokens, a sixth of its hundred.
-pub const MAX_SELECTED_TOOLS: usize = 16;
+/// The most selected tools offered at once under the built-in harness
+/// policy; a host's is its policy's `max_selected_tools`. **Provisional**: a
+/// task uses a handful of tools, and sixteen schemas of the acceptance
+/// catalog's size are under a thousand tokens, a sixth of its hundred.
+pub const MAX_SELECTED_TOOLS: usize = oath_core::harness::HarnessPolicy::BUILTIN
+    .tools
+    .max_selected_tools as usize;
 
 /// An MCP tool's call, authorized and ready to send.
 #[derive(Debug, Clone)]
@@ -124,8 +129,10 @@ pub enum ExtensionToolRequest {
     Search {
         /// What to look for.
         query: String,
-        /// How many results, at most [`catalog::MAX_SEARCH_RESULTS`].
-        limit: usize,
+        /// How many results the agent asked for, if it asked: at most the
+        /// harness policy's `search_results`, which is also the number
+        /// when it did not.
+        limit: Option<usize>,
     },
     /// `integrations.use`.
     Use {
@@ -171,9 +178,7 @@ impl ExtensionToolRequest {
                     limit: arguments
                         .get("limit")
                         .and_then(serde_json::Value::as_u64)
-                        .map_or(catalog::MAX_SEARCH_RESULTS, |l| {
-                            usize::try_from(l).unwrap_or(catalog::MAX_SEARCH_RESULTS)
-                        }),
+                        .map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
                 }),
                 _ => Err(invalid("integrations.search_tools needs a `query`")),
             },
@@ -195,10 +200,13 @@ impl ExtensionToolRequest {
     }
 }
 
-/// The two tools' descriptors.
+/// The tools' descriptors, as `policy` presents them.
 #[must_use]
-pub fn descriptors() -> Vec<oath_inference::contract::ToolDescriptor> {
+pub fn descriptors(
+    policy: &oath_core::harness::ToolPolicy,
+) -> Vec<oath_inference::contract::ToolDescriptor> {
     use oath_inference::contract::ToolDescriptor;
+    let most = policy.max_selected_tools;
     vec![
         ToolDescriptor {
             name: "integrations.search_tools".into(),
@@ -212,17 +220,17 @@ pub fn descriptors() -> Vec<oath_inference::contract::ToolDescriptor> {
                 "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": catalog::MAX_SEARCH_RESULTS }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": policy.search_results }
                 }
             }),
         },
         ToolDescriptor {
             name: "integrations.use".into(),
-            description: "Select a tool integrations.search_tools found, by its name: it is \
-                          offered to you as a tool from your next call, for the rest of your \
-                          task. At most 16 are offered at once; selecting more drops the one \
-                          you used least recently."
-                .into(),
+            description: format!(
+                "Select a tool integrations.search_tools found, by its name: it is offered to \
+                 you as a tool from your next call, for the rest of your task. At most {most} \
+                 are offered at once; selecting more drops the one you used least recently."
+            ),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["tool"],
@@ -336,7 +344,21 @@ impl ExtensionHost {
             gateway: None,
             skills: Arc::default(),
             remote: None,
+            tools: oath_core::harness::HarnessPolicy::BUILTIN.tools,
         }
+    }
+
+    /// The same host, presenting tools as `policy` says.
+    #[must_use]
+    pub const fn with_tool_policy(mut self, policy: oath_core::harness::ToolPolicy) -> Self {
+        self.tools = policy;
+        self
+    }
+
+    /// How it presents tools.
+    #[must_use]
+    pub const fn tool_policy(&self) -> &oath_core::harness::ToolPolicy {
+        &self.tools
     }
 
     /// End `session`'s connections to its servers, and forget what its
@@ -825,7 +847,9 @@ impl ExtensionHost {
             ExtensionToolRequest::Search { query, limit } => {
                 require_catalog_read(authorization)?;
                 self.connect_all(authorization.context()).await;
-                self.search(query, *limit).map(plain)
+                let most = self.tools.search_results as usize;
+                self.search(query, limit.unwrap_or(most).clamp(1, most))
+                    .map(plain)
             }
             ExtensionToolRequest::Use { tool } => {
                 require_catalog_read(authorization)?;
@@ -941,7 +965,7 @@ impl ExtensionHost {
         let mut state = Vec::new();
         let already = held.iter().find(|s| s.local_name == local_name);
         let mut dropped = None;
-        if already.is_none() && held.len() >= MAX_SELECTED_TOOLS {
+        if already.is_none() && held.len() >= self.tools.max_selected_tools as usize {
             let least = &held[0];
             dropped = Some(least.local_name.clone());
             state.push(StateMutation::DropIntegrationSelection {
@@ -1001,7 +1025,15 @@ impl ExtensionHost {
             Vec::new()
         };
         let mut out = Vec::new();
-        for selection in held.iter().rev().take(MAX_SELECTED_TOOLS) {
+        // Held least recently used first; presented in the policy's order.
+        let mut presented: Vec<_> = held.iter().rev().collect();
+        if self.tools.selected_order == oath_core::harness::SelectedToolOrder::FirstSelectedFirst {
+            presented.sort_by_key(|s| s.selected_at);
+        }
+        for selection in presented
+            .into_iter()
+            .take(self.tools.max_selected_tools as usize)
+        {
             if selection.local_name.starts_with("skill.") {
                 let export = installed
                     .iter()
@@ -1826,5 +1858,35 @@ impl oath_execution::capability::process::ProcessMounts for ExtensionHost {
                     detail: format!("the active skills' directories could not be read: {other}"),
                 },
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The tools are described as the policy presents them, and a search asks
+    // for no more than it allows.
+    #[test]
+    fn the_extension_tools_are_described_as_the_tool_policy_presents_them() {
+        let mut policy = oath_core::harness::HarnessPolicy::BUILTIN.tools;
+        let builtin = descriptors(&policy);
+        assert!(builtin[1].description.contains("At most 16 are offered"));
+        assert_eq!(
+            builtin[0].input_schema["properties"]["limit"]["maximum"],
+            serde_json::json!(catalog::MAX_SEARCH_RESULTS)
+        );
+        policy.max_selected_tools = 4;
+        policy.search_results = 3;
+        let tuned = descriptors(&policy);
+        assert!(tuned[1].description.contains("At most 4 are offered"));
+        assert_eq!(
+            tuned[0].input_schema["properties"]["limit"]["maximum"],
+            serde_json::json!(3)
+        );
+        assert!(matches!(
+            ExtensionToolRequest::parse("integrations.search_tools", r#"{"query":"x"}"#),
+            Some(Ok(ExtensionToolRequest::Search { limit: None, .. }))
+        ));
     }
 }

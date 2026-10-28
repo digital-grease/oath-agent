@@ -692,6 +692,11 @@ pub struct HarnessVariant {
     /// one need have adopted yet. Absent from a variant that tries none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<oath_core::agent::ProfileDefinition>,
+    /// The harness policy for the run, whole. Absent for the built-in policy,
+    /// so a variant that tunes nothing reads and digests as it did before the
+    /// policy existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<oath_core::harness::HarnessPolicy>,
 }
 
 pub use oath_core::eval::{Subsystem, SubsystemState, VariantSurface};
@@ -720,6 +725,13 @@ impl HarnessVariant {
             .collect();
         profiles.sort();
         out.insert(VariantSurface::Profile, profiles.join("\n"));
+        // Each of the policy's tables a surface of its own, so a candidate
+        // changes one mechanism at a time. Its version is not a dimension: it
+        // numbers a policy, and changes nothing a run does.
+        let policy = self.policy_in_effect();
+        for table in oath_core::harness::PolicyTable::ALL {
+            out.insert(table.surface(), policy.table_text(table));
+        }
         for subsystem in Subsystem::ALL {
             out.insert(
                 VariantSurface::of(subsystem),
@@ -756,6 +768,13 @@ impl HarnessVariant {
             );
         }
         out
+    }
+
+    /// The harness policy a run of this variant has: its own, or the
+    /// built-in one.
+    #[must_use]
+    pub fn policy_in_effect(&self) -> oath_core::harness::HarnessPolicy {
+        self.policy.unwrap_or_default()
     }
 
     /// The same variant with `subsystem` switched off, declared as its one

@@ -151,6 +151,10 @@ pub struct RuntimeConfig {
     /// Profiles an evaluation variant tries for one lab's runs, over the
     /// rest. Empty, and set only by a lab.
     pub profile_overrides: Vec<oath_core::agent::ProfileDefinition>,
+    /// The harness policy: the built-in one by default; a host serving a person
+    /// sets what its `harness.toml` files give (`crate::harness::load`), and a
+    /// lab what its variant carries.
+    pub harness: oath_core::harness::HarnessPolicy,
     /// The subsystems switched off. Empty, and set only by an evaluation lab:
     /// no configuration file names a switch, so a host serving a person always
     /// runs the whole harness.
@@ -204,7 +208,15 @@ impl RuntimeConfig {
             ablation: BTreeSet::new(),
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
+            harness: oath_core::harness::HarnessPolicy::BUILTIN,
         }
+    }
+
+    /// Run under `policy`.
+    #[must_use]
+    pub const fn with_harness(mut self, policy: oath_core::harness::HarnessPolicy) -> Self {
+        self.harness = policy;
+        self
     }
 
     /// Read agent profiles from `directories`.

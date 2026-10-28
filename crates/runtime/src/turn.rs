@@ -229,6 +229,9 @@ pub(crate) struct TurnRunner<'a> {
     /// Whether the context compiler is the baseline's, for a lab's run with
     /// it switched off: then no checkpoint is made and nothing is compacted.
     pub(crate) baseline_compiler: bool,
+    /// The harness policy: how recall is requested, the compiler's optional
+    /// budget, and the transcript tail.
+    pub(crate) harness: oath_core::harness::HarnessPolicy,
     /// Whether this is a child's first turn, which records that the child
     /// started (`agent.started`).
     pub(crate) starts_agent: bool,
@@ -1707,8 +1710,9 @@ impl TurnRunner<'_> {
                             .estimate_scale(route.selected_deployment_id),
                     );
                 let constraints = entry.adapter.constraints();
-                let mut compiler =
-                    Compiler::new(&route_estimator).with_ids(self.writer.ids().as_ref());
+                let mut compiler = Compiler::new(&route_estimator)
+                    .with_ids(self.writer.ids().as_ref())
+                    .with_policy(self.harness.context);
                 if self.baseline_compiler {
                     compiler = compiler.baseline();
                 }
@@ -2874,7 +2878,7 @@ impl TurnRunner<'_> {
         }
         tools.extend(remote);
         if let Some(extensions) = self.catalog.extensions() {
-            tools.extend(crate::extensions::descriptors());
+            tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
             // The tools this agent selected for its task, by their local
             // names. A store that cannot be read costs the turn its selections,
             // never the turn.
@@ -3804,17 +3808,20 @@ impl TurnRunner<'_> {
     }
 
     /// What memory shows this model call: ambient recall once per turn, and
-    /// proactive recall whenever the situation's query changes. A recall that
-    /// fails does not fail the turn; the call goes ahead without it, as without
-    /// a transcript it cannot read.
+    /// proactive recall when the harness policy says, by default whenever
+    /// the situation's query changes. A recall that fails does not fail the
+    /// turn; the call goes ahead without it, as without a transcript it cannot
+    /// read.
     fn recall_for(
         &self,
         handle: &SessionHandle,
         progress: &mut TurnProgress,
         instruction: &str,
     ) -> Vec<FragmentSource> {
-        use crate::recall::{AMBIENT_LIMIT, PROACTIVE_LIMIT, PROACTIVE_TOKENS, RecallRequest};
+        use crate::recall::RecallRequest;
         use oath_core::event::RecallPath;
+        use oath_core::harness::ProactiveRecall;
+        let policy = self.harness.recall;
         let Some(memory) = self.memory else {
             return Vec::new();
         };
@@ -3834,7 +3841,7 @@ impl TurnRunner<'_> {
                         path: RecallPath::Ambient,
                         query: "",
                         query_entities: &[],
-                        limit: AMBIENT_LIMIT,
+                        limit: policy.ambient_limit as usize,
                         token_budget: None,
                         include_history: false,
                         at: None,
@@ -3864,7 +3871,14 @@ impl TurnRunner<'_> {
             query.push('\n');
             query.push_str(file);
         }
-        if progress.recall_query.as_deref() != Some(query.as_str()) {
+        let due = match policy.proactive {
+            ProactiveRecall::WhenQueryChanges => {
+                progress.recall_query.as_deref() != Some(query.as_str())
+            }
+            ProactiveRecall::OncePerTurn => progress.recall_query.is_none(),
+            ProactiveRecall::Never => false,
+        };
+        if due {
             let shown: Vec<String> = progress
                 .ambient
                 .iter()
@@ -3878,8 +3892,8 @@ impl TurnRunner<'_> {
                         path: RecallPath::Proactive,
                         query: &query,
                         query_entities: &[],
-                        limit: PROACTIVE_LIMIT,
-                        token_budget: Some(PROACTIVE_TOKENS),
+                        limit: policy.proactive_limit as usize,
+                        token_budget: Some(u64::from(policy.proactive_tokens)),
                         include_history: false,
                         at: None,
                     },
@@ -3943,10 +3957,11 @@ impl TurnRunner<'_> {
             return Vec::new();
         };
         let all = situation::own_events(&all, handle.agent_id);
+        let tail = self.harness.context.transcript_tail_messages as usize;
         let tail = if progress.compacted {
-            situation::COMPACTED_TAIL_MESSAGES
+            situation::compacted_tail(tail)
         } else {
-            situation::TRANSCRIPT_TAIL_MESSAGES
+            tail
         };
         let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id), tail);
         let mut fragments = Vec::new();

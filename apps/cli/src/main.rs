@@ -2538,14 +2538,25 @@ fn runtime_config(
         allow.to_vec()
     };
     // A host that serves a person reads the policy files a person or an
-    // administrator wrote, the skills and integrations they installed, and the
-    // profiles they adopted.
+    // administrator wrote, the skills and integrations they installed, the
+    // profiles they adopted, and the harness policy they promoted.
     RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
+        .with_harness(harness_in_effect())
         .granting(allow)
         .map_err(CliError::Runtime)
+}
+
+/// The harness policy the person's and the system's `harness.toml` give,
+/// each file set aside reported.
+fn harness_in_effect() -> oath_core::harness::HarnessPolicy {
+    let in_effect = oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
+    for notice in &in_effect.notices {
+        tracing::warn!(%notice, "a harness file was set aside");
+    }
+    in_effect.policy
 }
 
 /// The curator model `run` names, if any.

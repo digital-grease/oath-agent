@@ -265,6 +265,12 @@ pub const EVAL_MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/eval/0006_profile_surface.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 7,
+        name: "harness_policy",
+        sql: include_str!("migrations/eval/0007_harness_policy.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Which database a file is: the operational store or the evaluation store.

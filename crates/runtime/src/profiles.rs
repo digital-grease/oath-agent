@@ -637,6 +637,69 @@ pub(crate) fn record(
     ))
 }
 
+/// Adopt `definition` as the person's own profile file: checked as a file at
+/// the person's layer, written atomically into `directories`' user directory,
+/// and its path returned. Nothing else writes a profile.
+///
+/// It is refused when its version is not above the one in effect, when a
+/// higher layer's ceiling would narrow its own (a person adopting a version
+/// sees the ceiling it will have, rather than finding it narrowed later),
+/// and when `store` recorded the same version with other content.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] saying why, and the store's error.
+pub fn adopt(
+    directories: &ProfileDirectories,
+    definition: &ProfileDefinition,
+    store: Option<(
+        &oath_store::Database,
+        &dyn oath_store::artifact::ArtifactStore,
+    )>,
+) -> RuntimeResult<PathBuf> {
+    let refused = RuntimeError::Refused;
+    // The host's layers; a project's are a root's, read when a session opens
+    // it and only for a folder the person trusts.
+    let host = ProfileDirectories {
+        project: false,
+        ..directories.clone()
+    };
+    let checked = Profiles::load(&host, None)
+        .with_overrides(std::slice::from_ref(definition))
+        .map_err(refused)?;
+    let effective = checked
+        .get(&definition.name)
+        .map_or_else(|| definition.clone(), |l| l.definition.clone());
+    if effective.capability_ceiling != definition.capability_ceiling {
+        return Err(refused(format!(
+            "{}@{} asks for capabilities beyond a higher layer's ceiling; within it, its \
+             ceiling would be {:?}",
+            definition.name,
+            definition.version,
+            effective
+                .capability_ceiling
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        )));
+    }
+    // A version the person's store recorded is that content for good.
+    if let Some((db, artifacts)) = store {
+        recorded(db, artifacts, definition)?;
+    }
+    let dir = directories
+        .user
+        .clone()
+        .ok_or_else(|| refused("no configuration directory: set HOME".to_owned()))?;
+    let io = |path: &Path, e: std::io::Error| refused(format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    let path = dir.join(format!("{}.toml", definition.name));
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, render(definition)).map_err(|e| io(&tmp, e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| io(&path, e))?;
+    Ok(path)
+}
+
 /// The record of `definition`'s name and version in `db`, if one is there
 /// with the same content.
 ///

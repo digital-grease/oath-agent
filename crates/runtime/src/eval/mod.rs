@@ -34,6 +34,7 @@ mod evidence;
 pub mod experiment;
 pub mod export;
 pub mod judge;
+pub mod promote;
 pub mod runner;
 pub mod source;
 
@@ -42,6 +43,7 @@ pub use experiment::{ExperimentPlan, Experiments};
 pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison, Placement};
 pub use judge::{Judge, LiveJudge, ScriptedJudge};
 pub use oath_core::eval::{HeldOutAction, HeldOutAuditEntry, HeldOutOutcome};
+pub use promote::{PromotionTargets, promote};
 pub use runner::{Identifiers, Lab, LiveModels, ProcessIsolation};
 pub use source::ReadOnlyStore;
 

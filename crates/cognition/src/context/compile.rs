@@ -46,21 +46,18 @@ pub const PROVIDER_OVERHEAD_TOKENS: u64 = 512;
 /// invocation immediately overflows.
 pub const TOOL_RESERVE_TOKENS: u64 = 2_048;
 
-/// The most optional fragments, P3 to P6, may cost, before
-/// [`OPTIONAL_SHARE_DIVISOR`] narrows it further.
+/// The most the optional fragments, P3 to P6, may cost is the harness
+/// policy's context table: at most its `optional_cap_tokens`, and at most its
+/// `optional_share` of the input budget.
 ///
-/// **Provisional**. The design forbids optimizing to fill the advertised window,
-/// calls larger windows safety margin and burst capacity, not a target. 24,000
-/// tokens holds a working set of files, observations and memories with room left
-/// over, while a 200,000-token window is no longer filled merely because it
-/// exists. Mandatory fragments are never limited by it.
-pub const OPTIONAL_CAP_TOKENS: u64 = 24_000;
-
-/// Optional fragments may cost at most this fraction of the input budget, as
-/// `1 / divisor`, so a small window keeps half of itself for what is mandatory.
-///
-/// **Provisional**, with [`OPTIONAL_CAP_TOKENS`].
-pub const OPTIONAL_SHARE_DIVISOR: u64 = 2;
+/// **Provisional**. The design forbids optimizing to fill the advertised
+/// window, calls larger windows safety margin and burst capacity, not a target.
+/// The built-in 24,000 tokens holds a working set of files, observations and
+/// memories with room left over, while a 200,000-token window is no longer
+/// filled merely because it exists, and the built-in half keeps a small
+/// window's other half for what is mandatory. Mandatory fragments are never
+/// limited by it. A measured experiment may propose other numbers.
+pub use oath_core::harness::ContextPolicy;
 
 /// How the compiler divided one route's window.
 ///
@@ -104,6 +101,23 @@ impl TokenBudget {
         demand: &ContextDemand,
         extra: u64,
     ) -> Self {
+        Self::under(
+            constraints,
+            demand,
+            extra,
+            &oath_core::harness::HarnessPolicy::BUILTIN.context,
+        )
+    }
+
+    /// As [`Self::with_extra_overhead`], the optional budget as `policy`
+    /// says.
+    #[must_use]
+    pub fn under(
+        constraints: &ModelConstraints,
+        demand: &ContextDemand,
+        extra: u64,
+        policy: &ContextPolicy,
+    ) -> Self {
         let provider_overhead = PROVIDER_OVERHEAD_TOKENS.saturating_add(extra);
         let output_reserve = demand
             .minimum_output_capacity
@@ -119,7 +133,8 @@ impl TokenBudget {
             provider_overhead,
             tool_reserve: TOOL_RESERVE_TOKENS,
             input_budget,
-            optional_budget: OPTIONAL_CAP_TOKENS.min(input_budget / OPTIONAL_SHARE_DIVISOR),
+            optional_budget: u64::from(policy.optional_cap_tokens)
+                .min(policy.optional_share.of(input_budget)),
         }
     }
 }
@@ -139,6 +154,7 @@ pub struct Compiler<'a> {
     estimator: &'a dyn TokenEstimator,
     ids: &'a dyn IdSource,
     baseline: bool,
+    policy: ContextPolicy,
 }
 
 /// The fragment kinds the baseline compiler renders: policy, the person's
@@ -173,7 +189,16 @@ impl<'a> Compiler<'a> {
             estimator,
             ids: &SYSTEM_IDS,
             baseline: false,
+            policy: oath_core::harness::HarnessPolicy::BUILTIN.context,
         }
+    }
+
+    /// The same compiler, its optional budget as `policy` says. The baseline
+    /// compiler applies no optional budget at all.
+    #[must_use]
+    pub const fn with_policy(mut self, policy: ContextPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// The same compiler as the baseline measures the harness against, for an
@@ -216,7 +241,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|definition| self.estimator.estimate(definition))
             .fold(0_u64, u64::saturating_add);
-        let budget = TokenBudget::with_extra_overhead(constraints, demand, extra);
+        let budget = TokenBudget::under(constraints, demand, extra, &self.policy);
         if self.baseline {
             let selection = self.select_baseline(situation, &budget);
             return finish(
@@ -1101,14 +1126,14 @@ mod tests {
             );
         }
         let manifest = bench.compile(fragments, 200_000).unwrap().manifest;
-        assert_eq!(manifest.optional_budget, Some(OPTIONAL_CAP_TOKENS));
+        assert_eq!(manifest.optional_budget, Some(24_000));
         let optional: u64 = manifest
             .selected_fragments
             .iter()
             .filter(|f| f.priority.is_some_and(|p| !p.is_mandatory()))
             .map(|f| f.token_cost)
             .sum();
-        assert!(optional <= OPTIONAL_CAP_TOKENS, "{optional}");
+        assert!(optional <= 24_000, "{optional}");
         let full = manifest
             .selected_fragments
             .iter()

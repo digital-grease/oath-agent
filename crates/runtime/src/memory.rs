@@ -238,6 +238,11 @@ pub struct MemoryHost {
     space: Arc<std::sync::Mutex<Option<oath_core::ids::EmbeddingSpaceId>>>,
     /// The model curator, when a deployment is configured for it.
     curator: Option<Arc<crate::curator::ModelCurator>>,
+    /// How recall ranks what it finds.
+    pub(crate) ranking: oath_core::harness::RankingPolicy,
+    /// How similar a memory must be to a query to be a candidate on that
+    /// alone.
+    pub(crate) semantic_floor: oath_core::harness::Fraction,
 }
 
 impl MemoryHost {
@@ -259,7 +264,20 @@ impl MemoryHost {
             embedder: None,
             space: Arc::new(std::sync::Mutex::new(None)),
             curator: None,
+            ranking: oath_core::harness::HarnessPolicy::BUILTIN.ranking,
+            semantic_floor: oath_core::harness::HarnessPolicy::BUILTIN
+                .recall
+                .semantic_floor,
         }
+    }
+
+    /// The same host, recalling as `policy` says: its ranking, and its
+    /// semantic floor.
+    #[must_use]
+    pub const fn with_harness(mut self, policy: &oath_core::harness::HarnessPolicy) -> Self {
+        self.ranking = policy.ranking;
+        self.semantic_floor = policy.recall.semantic_floor;
+        self
     }
 
     /// The same host, with a model curator deciding what the rules hand

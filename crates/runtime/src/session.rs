@@ -692,6 +692,7 @@ impl InProcessSessionRuntime {
             python: self.python.as_ref(),
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
+            harness: self.config.harness,
             starts_agent: false,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -1488,6 +1489,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
+            harness: self.config.harness,
             starts_agent: true,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -1851,6 +1853,7 @@ impl InProcessSessionRuntime {
                 python: self.python.as_ref(),
                 memory: self.memory_in_effect(),
                 baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
+                harness: self.config.harness,
                 starts_agent: false,
                 model_slots: &self.model_slots,
                 retry_timing: self.config.retry_timing,
@@ -1894,6 +1897,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
+            harness: self.config.harness,
             starts_agent: false,
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
@@ -2301,7 +2305,8 @@ impl InProcessSessionRuntime {
                 Arc::clone(&clock),
                 config.extension_directories.clone(),
             )
-            .with_gateway(gateway);
+            .with_gateway(gateway)
+            .with_tool_policy(config.harness.tools);
             // A remote agent's card is read through the same client.
             if let Some(http) = http {
                 host = host.with_remote_agents(Arc::clone(&artifacts), http);
@@ -2414,7 +2419,8 @@ impl InProcessSessionRuntime {
             Arc::clone(&writer),
             Arc::clone(&artifacts),
             Arc::clone(&clock),
-        );
+        )
+        .with_harness(&config.harness);
         if let Some(embedder) = embedder {
             memory = memory.with_embedder(embedder);
         }

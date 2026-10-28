@@ -23,6 +23,7 @@ use clap::{Subcommand, ValueEnum};
 use serde::Deserialize;
 
 use oath_core::eval::Verdict;
+use oath_core::harness::HarnessPolicy;
 use oath_core::principal::LOCAL_USER;
 use oath_core::time::{Clock, FixedClock, SystemClock, Timestamp};
 use oath_runtime::eval::{
@@ -152,6 +153,21 @@ pub(crate) enum EvalCommand {
     /// surface, run in pairs over the corpus, with release gates.
     #[command(subcommand)]
     Experiment(ExperimentCommand),
+    /// Promote what an experiment found into your configuration: a harness
+    /// policy table into your harness.toml, or a profile version into your
+    /// profiles. Only once every release gate passed, and only while the
+    /// experiment's baseline is still what you run.
+    Promote {
+        /// The experiment.
+        experiment: String,
+    },
+    /// The harness policy in effect: where it came from, its digest, and
+    /// each field with its bounds.
+    Policy {
+        /// Print the policy as harness.toml writes it.
+        #[arg(long)]
+        toml: bool,
+    },
     /// Score a run's human rubric oracle, by its position in the case.
     Score {
         /// The run.
@@ -168,7 +184,8 @@ pub(crate) enum ExperimentCommand {
     /// Seal an experiment, run its search cases in pairs, and report it.
     ///
     /// The candidate is the baseline with one subsystem switched off
-    /// (--off), or a variant file (--candidate) changing one surface. The
+    /// (--off), the baseline trying one table of a harness file
+    /// (--harness), or a variant file (--candidate) changing one surface. The
     /// corpus's held-out cases are sealed into the manifest by digest, to be
     /// run once later by `held-out`; without them the experiment cannot be
     /// promoted.
@@ -186,13 +203,17 @@ pub(crate) enum ExperimentCommand {
         #[arg(
             long,
             value_name = "FILE",
-            conflicts_with = "off",
-            required_unless_present = "off"
+            conflicts_with_all = ["off", "harness"],
+            required_unless_present_any = ["off", "harness"]
         )]
         candidate: Option<PathBuf>,
         /// The candidate is the baseline with this subsystem switched off.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "harness")]
         off: Option<SubsystemArg>,
+        /// The candidate is the baseline trying the one table this harness
+        /// file gives, over the policy in effect.
+        #[arg(long, value_name = "FILE")]
+        harness: Option<PathBuf>,
         /// Pairs per case.
         #[arg(long, default_value_t = 1)]
         repetitions: u32,
@@ -404,6 +425,10 @@ struct VariantFile {
     /// variant file.
     #[serde(default)]
     profiles: Vec<PathBuf>,
+    /// A harness file whose tables the variant tries over the policy in
+    /// effect, by path from the variant file.
+    #[serde(default)]
+    harness: Option<PathBuf>,
 }
 
 const fn no_surface() -> VariantSurface {
@@ -598,6 +623,49 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             }
             Ok(())
         }
+        EvalCommand::Promote { experiment } => promote(cli, experiment),
+        EvalCommand::Policy { toml } => {
+            let in_effect =
+                oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
+            if *toml {
+                let mut file = oath_runtime::harness::HarnessFile {
+                    version: Some(in_effect.policy.version),
+                    ..oath_runtime::harness::HarnessFile::default()
+                };
+                for table in oath_core::harness::PolicyTable::ALL {
+                    file = file.giving(&in_effect.policy, table);
+                }
+                print!("{}", oath_runtime::harness::render(&file));
+                return Ok(());
+            }
+            println!(
+                "harness policy version {}  {}  {}{}",
+                in_effect.policy.version,
+                oath_runtime::harness::digest(&in_effect.policy),
+                match in_effect.layer {
+                    oath_runtime::harness::HarnessLayer::Builtin => "built in",
+                    oath_runtime::harness::HarnessLayer::System => "system",
+                    oath_runtime::harness::HarnessLayer::User => "yours",
+                },
+                in_effect
+                    .file
+                    .as_ref()
+                    .map_or_else(String::new, |f| format!("  {}", f.display()))
+            );
+            for field in in_effect.policy.fields() {
+                println!(
+                    "{}.{} = {}  ({})",
+                    field.table.key(),
+                    field.name,
+                    field.value_text(),
+                    field.bounds_text()
+                );
+            }
+            for notice in &in_effect.notices {
+                println!("set aside: {notice}");
+            }
+            Ok(())
+        }
         EvalCommand::Score {
             run,
             oracle,
@@ -789,6 +857,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             baseline,
             candidate,
             off,
+            harness,
             repetitions,
             seed,
             measured,
@@ -834,13 +903,14 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             if held_routing {
                 baseline.disabled.insert(Subsystem::DynamicRouting);
             }
-            let candidate = match (candidate, off) {
-                (Some(path), _) => load_variant(Some(path))?,
-                (None, Some(off)) => baseline.without(
+            let candidate = match (candidate, off, harness) {
+                (Some(path), _, _) => load_variant(Some(path))?,
+                (None, Some(off), _) => baseline.without(
                     off.subsystem(),
                     format!("{}-without-{}", baseline.name, off.word()),
                 ),
-                (None, None) => unreachable!("clap requires one"),
+                (None, None, Some(path)) => trying(&baseline, path)?,
+                (None, None, None) => unreachable!("clap requires one"),
             };
             let hypothesis = hypothesis
                 .as_deref()
@@ -1101,7 +1171,98 @@ fn print_report(report: &ExperimentReport) {
     );
 }
 
+/// The harness policy in effect for the person: what a variant tries its
+/// tables over, so an experiment's baseline is what the person runs.
+fn policy_in_effect() -> HarnessPolicy {
+    oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host()).policy
+}
+
+/// `policy` as a variant carries it: absent when it is the built-in one, so
+/// a variant that tunes nothing reads and digests as before.
+fn carried(policy: HarnessPolicy) -> Option<HarnessPolicy> {
+    (policy != HarnessPolicy::BUILTIN).then_some(policy)
+}
+
+/// `oath eval promote`: what experiment `text` found, written into the
+/// person's configuration.
+fn promote(cli: &Cli, text: &str) -> Result<(), CliError> {
+    let id = experiment_id(text)?;
+    let exports = evaluation(cli)?;
+    let targets = oath_runtime::eval::PromotionTargets {
+        harness: oath_runtime::harness::HarnessDirectories::host(),
+        profiles: oath_runtime::profiles::ProfileDirectories::host(),
+    };
+    let now = SystemClock.now();
+    // A profile version the person's store recorded is that content for
+    // good, so a promoted profile is checked against it.
+    let data = paths::data_dir(cli.data_dir.clone());
+    let promoted = match data.filter(|d| paths::database_path(d).exists()) {
+        Some(data) => {
+            let db = Arc::new(crate::open_database(cli)?);
+            let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
+                paths::artifact_root(&data),
+                Arc::clone(&db),
+                Arc::new(SystemClock),
+            )
+            .map_err(CliError::Store)?;
+            oath_runtime::eval::promote(
+                &exports,
+                &id,
+                &targets,
+                Some((&db, &artifacts)),
+                LOCAL_USER,
+                now,
+            )?
+        }
+        None => oath_runtime::eval::promote(&exports, &id, &targets, None, LOCAL_USER, now)?,
+    };
+    for (entry, path) in promoted {
+        println!(
+            "promoted {}@{} from {} into {}",
+            entry.subject,
+            entry.version,
+            entry.experiment_id,
+            path.display()
+        );
+    }
+    println!("a host started from now runs under it");
+    Ok(())
+}
+
+/// `baseline` trying the one table the harness file at `path` gives, that
+/// table declared as its surface.
+fn trying(baseline: &HarnessVariant, path: &Path) -> Result<HarnessVariant, CliError> {
+    let refused =
+        |why: String| CliError::Eval(EvalError::Case(format!("{}: {why}", path.display())));
+    let file = oath_runtime::harness::read_file(path).map_err(refused)?;
+    let [table] = file.tables()[..] else {
+        return Err(refused(
+            "an experiment tries one table, so a harness file it tries gives exactly one"
+                .to_owned(),
+        ));
+    };
+    let beneath = baseline.policy_in_effect();
+    let tried = HarnessPolicy {
+        version: beneath.version,
+        ..file.over(&beneath)
+    };
+    tried
+        .validate()
+        .map_err(|problems| refused(problems.join("; ")))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("harness");
+    Ok(HarnessVariant {
+        name: format!("{}-with-{stem}", baseline.name),
+        surface: table.surface(),
+        policy: carried(tried),
+        ..baseline.clone()
+    })
+}
+
 fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
+    let beneath = policy_in_effect();
     let Some(path) = path else {
         return Ok(HarnessVariant {
             name: "default".to_owned(),
@@ -1118,6 +1279,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
             system_policy: None,
             disabled: BTreeSet::new(),
             profiles: Vec::new(),
+            policy: carried(beneath),
         });
     };
     let text = std::fs::read_to_string(path).map_err(|source| CliError::Io {
@@ -1144,6 +1306,31 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // The tables a variant tries, over the policy in effect, checked against
+    // their bounds; a version in the file numbers nothing in a lab.
+    let policy = match &file.harness {
+        None => beneath,
+        Some(relative) => {
+            let harness = base.join(relative);
+            let tried = oath_runtime::harness::read_file(&harness)
+                .map_err(|why| {
+                    CliError::Eval(EvalError::Case(format!("{}: {why}", harness.display())))
+                })?
+                .over(&beneath);
+            let tried = HarnessPolicy {
+                version: beneath.version,
+                ..tried
+            };
+            tried.validate().map_err(|problems| {
+                CliError::Eval(EvalError::Case(format!(
+                    "{}: {}",
+                    harness.display(),
+                    problems.join("; ")
+                )))
+            })?;
+            tried
+        }
+    };
     Ok(HarnessVariant {
         name: file.name,
         surface: file.surface,
@@ -1152,6 +1339,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
         system_policy: file.system_policy,
         disabled: file.disabled,
         profiles,
+        policy: carried(policy),
     })
 }
 

@@ -81,6 +81,7 @@ fn baseline() -> HarnessVariant {
         system_policy: None,
         disabled: BTreeSet::new(),
         profiles: Vec::new(),
+        policy: None,
     }
 }
 

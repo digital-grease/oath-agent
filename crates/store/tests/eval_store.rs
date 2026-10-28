@@ -703,3 +703,44 @@ fn benchmark_results_are_found_by_environment_and_acceptances_kept() {
             .is_err()
     );
 }
+
+// A person's promotion from an experiment is recorded once for each thing it
+// wrote, and never changed or removed, so what reached a person's configuration
+// and on what evidence stays known.
+#[test]
+fn a_promotion_is_recorded_once_and_is_append_only() {
+    let (_dir, store) = store();
+    let mut tuned = experiment("tuned", 1);
+    tuned.surface = VariantSurface::ContextBudget;
+    store.record_experiment(&tuned).unwrap();
+    let promotion = oath_core::eval::PromotionEntry {
+        experiment_id: tuned.experiment_id.clone(),
+        subject: "harness".to_owned(),
+        surface: VariantSurface::ContextBudget,
+        version: 2,
+        digest: "blake3:00".to_owned(),
+        promoted_by: oath_core::principal::LOCAL_USER,
+        promoted_at: at(5),
+    };
+    store.record_promotion(&promotion).unwrap();
+    assert!(matches!(
+        store.record_promotion(&promotion),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let mut elsewhere = promotion.clone();
+    elsewhere.experiment_id = "experiment_unknown".to_owned();
+    assert!(store.record_promotion(&elsewhere).is_err());
+    assert_eq!(store.promotions(None).unwrap(), vec![promotion.clone()]);
+    assert_eq!(
+        store.promotions(Some(&tuned.experiment_id)).unwrap(),
+        vec![promotion]
+    );
+    assert!(store.promotions(Some("experiment_a")).unwrap().is_empty());
+
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("UPDATE promotions SET version = 3", [])
+            .is_err()
+    );
+    assert!(raw.execute("DELETE FROM promotions", []).is_err());
+}

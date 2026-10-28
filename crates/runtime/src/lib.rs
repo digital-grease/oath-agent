@@ -165,6 +165,7 @@ pub mod extensions;
 pub mod gateway;
 pub mod grant_sweep;
 pub mod grants;
+pub mod harness;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;

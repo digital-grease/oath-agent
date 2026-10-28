@@ -40,21 +40,8 @@ use oath_store::repository::memory::{self as memory_repo, IndexOwner};
 use crate::error::RuntimeResult;
 use crate::memory::{MemoryHost, Origin};
 
-/// The most memories ambient recall shows. **Provisional**: a handful of
-/// standing facts, not a briefing.
-pub const AMBIENT_LIMIT: usize = 8;
-/// The most memories proactive recall shows. **Provisional**.
-pub const PROACTIVE_LIMIT: usize = 5;
-/// The most tokens proactive recall spends. **Provisional**: a little of a
-/// context window, so recall informs and never crowds out.
-pub const PROACTIVE_TOKENS: u64 = 1_200;
 /// The most results explicit recall returns. **Provisional.**
 pub const EXPLICIT_LIMIT: usize = 20;
-/// How similar a memory must be to the query to be a candidate on that alone.
-/// **Provisional:** for the pinned model a related memory scores about 0.7
-/// and an unrelated one about 0.45; 0.6 admits the first and not the second.
-/// An endpoint's model may sit differently, which telemetry will show.
-pub const SEMANTIC_FLOOR: f64 = 0.6;
 /// How many full-text matches a recall considers before scoring.
 /// **Provisional:** enough that scoring, not the index, decides.
 const LEXICAL_CANDIDATES: usize = 50;
@@ -247,7 +234,7 @@ impl MemoryHost {
                         let contradicted = memory_repo::relations(&reader, memory.id)?
                             .iter()
                             .any(|r| r.relation == MemoryRelationKind::Contradicts);
-                        let score = Self::score_memory(
+                        let score = self.score_memory(
                             &memory,
                             origin,
                             request,
@@ -331,13 +318,16 @@ impl MemoryHost {
                     let exact = rank::exact_match(request.query, &memory.content, &memory.entities);
                     let lexical = lexical_of(IndexOwner::Memory(memory.id));
                     let semantic = similarity.get(&memory.id).copied();
-                    if !exact && lexical.is_none() && semantic.is_none_or(|s| s < SEMANTIC_FLOOR) {
+                    if !exact
+                        && lexical.is_none()
+                        && semantic.is_none_or(|s| s < self.semantic_floor.get())
+                    {
                         continue;
                     }
                     let contradicted = memory_repo::relations(&reader, memory.id)?
                         .iter()
                         .any(|r| r.relation == MemoryRelationKind::Contradicts);
-                    let score = Self::score_memory(
+                    let score = self.score_memory(
                         &memory,
                         origin,
                         request,
@@ -371,7 +361,14 @@ impl MemoryHost {
                             continue;
                         }
                     }
-                    let score = shadow_score(&proposal, request, exact, lexical, origin, now);
+                    let score = shadow_score(
+                        &proposal,
+                        request,
+                        (exact, lexical),
+                        origin,
+                        now,
+                        &self.ranking,
+                    );
                     candidates.push(Recalled::Shadow {
                         proposal: Box::new(proposal),
                         score,
@@ -480,6 +477,7 @@ impl MemoryHost {
     }
 
     fn score_memory(
+        &self,
         memory: &Memory,
         origin: &Origin,
         request: &RecallRequest<'_>,
@@ -491,7 +489,7 @@ impl MemoryHost {
         let touched = memory
             .last_accessed_at
             .map_or(memory.updated_at, |at| at.max(memory.updated_at));
-        rank::score(
+        rank::score_with(
             &Signals {
                 exact,
                 lexical,
@@ -516,6 +514,7 @@ impl MemoryHost {
             },
             request.path,
             now,
+            &self.ranking,
         )
     }
 }
@@ -523,16 +522,16 @@ impl MemoryHost {
 fn shadow_score(
     proposal: &MemoryProposal,
     request: &RecallRequest<'_>,
-    exact: bool,
-    lexical: Option<f64>,
+    (exact, lexical): (bool, Option<f64>),
     origin: &Origin,
     now: oath_core::time::Timestamp,
+    ranking: &oath_core::harness::RankingPolicy,
 ) -> Score {
     let scope = proposal
         .proposed_scope
         .clone()
         .unwrap_or_else(MemoryScope::global);
-    rank::score(
+    rank::score_with(
         &Signals {
             exact,
             lexical,
@@ -557,6 +556,7 @@ fn shadow_score(
         },
         request.path,
         now,
+        ranking,
     )
 }
 
