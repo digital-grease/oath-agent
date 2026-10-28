@@ -259,6 +259,7 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
         policy: oath_runtime::policy_files::PolicyDirectories::none(),
         resolver: None,
         bound_micros: 0,
+        left_micros: None,
     }));
     let drafts = block_on(mining::draft_recurring(
         &exports,
@@ -296,6 +297,10 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
         !text.contains("what does add do"),
         "no prompt reached the agent"
     );
+    // What it was shown names the session's tools and what it was denied,
+    // as its descriptor says.
+    assert!(text.contains("inspect.file 7 completed"), "{text}");
+    assert!(text.contains("denied: nothing"), "{text}");
 }
 
 // Content enters a case only when the person accepts a draft: the session's
@@ -325,8 +330,8 @@ fn accepting_a_draft_fills_a_case_from_its_session_that_replays() {
         case.prompt
     );
     assert!(case.labels.contains(&"mined".to_owned()));
-    let decided = exports.index().drafts().unwrap();
-    let decision = decided[0].1.as_ref().unwrap();
+    let (_, decision) = exports.index().draft(draft).unwrap().unwrap();
+    let decision = decision.unwrap();
     assert_eq!(decision.decision, DraftDecision::Accepted);
     assert_eq!(decision.case_id.as_deref(), Some(case.id.as_str()));
     let again = mining::accept(&exports, &production, draft, LOCAL_USER, clock().now());
@@ -376,4 +381,153 @@ fn history_mine_is_granted_by_the_host_alone() {
     let (budget, notices) = EvalBudget::load(&EvalDirectories::default());
     assert_eq!(budget, EvalBudget::default());
     assert!(notices.is_empty());
+}
+
+fn later(seconds: i128) -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(
+        Timestamp::from_unix_nanos(1_800_000_000_000_000_000 + seconds * 1_000_000_000).unwrap(),
+        1_000_000,
+    ))
+}
+
+// A session that recalled a memory, mined while the memory was current, is read
+// again when a person later corrects it, so the recall is found to have rested
+// on something no longer true, though the session itself never ran again.
+#[test]
+fn a_memory_corrected_after_its_session_went_quiet_is_still_found() {
+    let prod = tempfile::tempdir().unwrap();
+    let eval = tempfile::tempdir().unwrap();
+    let mut recalling = rereading("recalls");
+    recalling.prompt = "how do we run the tests with nextest?".into();
+    recalling.model = ModelFixture::Scripted {
+        script: serde_json::json!({ "turns": [answer("with cargo nextest")] }).to_string(),
+    };
+    recalling.seeds.memories = vec![oath_telemetry::eval::SeedMemory {
+        key: "runner".into(),
+        content: "the tests run with cargo nextest".into(),
+        r#type: oath_core::memory::MemoryType::Fact,
+        scope: oath_core::memory::ScopeAnswer::Project,
+        corrects: None,
+    }];
+    let lab = Lab::open(
+        prod.path(),
+        clock(),
+        Timing::Synthetic,
+        Identifiers::Seeded(0x12),
+    )
+    .unwrap();
+    block_on(lab.run(&recalling, &variant(), &full(), "recall")).expect("the session ran");
+    drop(lab);
+    let production = ReadOnlyStore::open_lab(prod.path()).unwrap();
+    let (session, memory) = production
+        .events()
+        .read(&oath_store::EventQuery::default())
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::MemoryRecalled(r) if !r.selected.is_empty() => {
+                Some((e.session_id.unwrap(), r.selected[0]))
+            }
+            _ => None,
+        })
+        .expect("the session recalled its seed");
+    let exports = exports(eval.path());
+    let contradicted = |exports: &ExportDirectory| {
+        exports
+            .index()
+            .findings(Some(MiningQuery::RecalledThenContradicted))
+            .unwrap()
+    };
+    mining::mine(&production, &exports, later(10).as_ref()).unwrap();
+    assert!(
+        contradicted(&exports).is_empty(),
+        "still current when mined"
+    );
+
+    // The person corrects it, outside any session.
+    let db = Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            prod.path().join(oath_store::paths::DATABASE_FILE),
+        ))
+        .unwrap(),
+    );
+    let host_clock = later(20);
+    let writer = Arc::new(oath_store::EventWriter::new(
+        Arc::clone(&db),
+        Arc::clone(&host_clock),
+        64,
+    ));
+    let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+        oath_store::artifact::LocalCasArtifactStore::open(
+            prod.path().join(oath_store::paths::ARTIFACT_DIR),
+            Arc::clone(&db),
+            Arc::clone(&host_clock),
+        )
+        .unwrap(),
+    );
+    let host = oath_runtime::memory::MemoryHost::new(db, writer, artifacts, host_clock);
+    let origin = oath_runtime::memory::Origin::person(
+        LOCAL_USER,
+        host.session_origin(session).unwrap().project,
+    );
+    host.correct(&origin, memory, "the tests run with cargo test")
+        .unwrap();
+
+    let pass = mining::mine(&production, &exports, later(30).as_ref()).unwrap();
+    assert_eq!(pass.run.sessions, 1, "the quiet session was read again");
+    let found = contradicted(&exports);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].session_id, session.to_string());
+}
+
+// Each draft is held to what is left of the month's evaluation budget, not only
+// the first, so a pass finding many recurring queries never spends past the
+// month: a draft the budget has no room for is a skeleton saying so, and the
+// agent is never asked.
+#[test]
+fn a_draft_the_budget_has_no_room_for_is_a_skeleton_and_costs_nothing() {
+    let prod = tempfile::tempdir().unwrap();
+    let eval = tempfile::tempdir().unwrap();
+    let production = Arc::new(production(prod.path(), 3));
+    let exports = exports(eval.path());
+    mining::mine(&production, &exports, clock().as_ref()).unwrap();
+    let agent = Drafter::Agent(Box::new(EvalAgent {
+        source: oath_runtime::ModelSource::Scripted {
+            script: serde_json::json!({ "turns": [] }).to_string(),
+        },
+        policy: oath_runtime::policy_files::PolicyDirectories::none(),
+        resolver: None,
+        bound_micros: 5,
+        left_micros: Some(4),
+    }));
+    let drafts = block_on(mining::draft_recurring(
+        &exports,
+        Arc::clone(&production),
+        &agent,
+        clock(),
+    ))
+    .unwrap();
+    assert_eq!(drafts.len(), 2, "both recurring queries are still drafted");
+    for draft in &drafts {
+        assert_eq!(draft.author, DraftAuthor::Skeleton);
+        assert_eq!(draft.spent_micros, 0);
+        let body = exports.load_draft(&draft.draft_id).unwrap();
+        assert!(
+            body.note
+                .as_deref()
+                .is_some_and(|n| n.contains("no room for another draft")),
+            "{body:?}"
+        );
+        assert!(
+            !eval.path().join("mining").join(&draft.draft_id).exists(),
+            "the agent was never run"
+        );
+    }
+    assert_eq!(
+        exports
+            .index()
+            .evaluation_spent_since(Timestamp::UNIX_EPOCH)
+            .unwrap(),
+        0
+    );
 }

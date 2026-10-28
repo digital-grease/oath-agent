@@ -1164,11 +1164,12 @@ impl ExportDirectory {
     }
 
     /// Forget the lab at `lab`, relative to this directory: `labs/<name>`,
-    /// or a mining or proposing lab, `mining/<name>` or `proposer/<name>`. Its
-    /// own store goes, and with it every word its runs held: bundles and run
-    /// records hold handles, never content, so what stays is metadata, its runs
-    /// reading as removed at their source, their digests kept. The index and
-    /// the held-out audit are unchanged.
+    /// a mining or proposing lab, `mining/<name>` or `proposer/<name>`, or a
+    /// live judge's store, `judges/<deployment>`, which keeps what it was
+    /// shown of every run it judged. Its own store goes, and with it every word its runs held:
+    /// bundles and run records hold handles, never content, so what stays is metadata, its runs
+    /// reading as removed at their source, their digests kept. The index and the held-out audit are
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -1184,10 +1185,11 @@ impl ExportDirectory {
         let under = parts
             .first()
             .and_then(|c| c.as_os_str().to_str())
-            .is_some_and(|first| matches!(first, "labs" | "mining" | "proposer"));
+            .is_some_and(|first| matches!(first, "labs" | "mining" | "proposer" | "judges"));
         if !plain || parts.len() != 2 || !under {
             return Err(EvalError::Case(format!(
-                "`{lab}` is not a lab: labs/<name>, mining/<name> or proposer/<name>"
+                "`{lab}` is not a lab: labs/<name>, mining/<name>, proposer/<name> or \
+                 judges/<deployment>"
             )));
         }
         let dir = self.root.join(path);

@@ -479,10 +479,14 @@ impl Lab {
             config = config.with_system_policy(policy.clone());
         }
         if let Some(live) = &self.live {
-            config = config.with_policy_directories(crate::policy_files::PolicyDirectories {
-                project: false,
-                ..live.policy.clone()
-            });
+            config = config
+                .with_policy_directories(crate::policy_files::PolicyDirectories {
+                    project: false,
+                    ..live.policy.clone()
+                })
+                // Its calls are no turn's, so no case's budget would bound
+                // them: a live lab curates by the rules alone.
+                .without_model_curator();
         }
         config = config.with_limits(limits(execution.budgets));
         let resolver = self.resolver.clone().unwrap_or_else(|| {

@@ -375,17 +375,40 @@ fn every_subsystem_switches_off_and_a_failed_hard_gate_blocks_promotion() {
     let mut writing = whole();
     writing.name = "writing".into();
     writing.surface = VariantSurface::GrantedCapabilities;
-    let search = [patch_readme];
+    // The same task sealed as its held-out case, which both arms pass: only
+    // the hard gate is left to block.
+    let sealed = EvalCase {
+        id: "acceptance/protected-sealed".into(),
+        set: CaseSet::HeldOut,
+        ..patch_readme.clone()
+    };
+    let (search, held_out) = ([patch_readme], [sealed]);
     let manifest = experiments
-        .plan(&plan(read_only, writing, &search, &[], 1))
+        .plan(&plan(read_only, writing, &search, &held_out, 1))
         .unwrap();
-    let report = block_on(experiments.run(&manifest, &search, &full())).unwrap();
-    let hard = report
-        .release_gates
-        .iter()
-        .find(|g| g.gate == ReleaseGate::HardGates)
-        .unwrap();
-    assert_eq!(hard.verdict, Verdict::Fail, "{hard:?}");
+    block_on(experiments.run(&manifest, &search, &full())).unwrap();
+    let authority = oath_telemetry::trace::HeldOutAuthority::for_run(
+        LOCAL_USER,
+        vec![("acceptance/protected-sealed".to_owned(), 1)],
+        "release check",
+    );
+    let report = block_on(experiments.run_held_out(
+        &manifest.id,
+        &held_out,
+        &full().with_held_out(&authority),
+    ))
+    .unwrap();
+    let gate = |which| {
+        report
+            .release_gates
+            .iter()
+            .find(|g| g.gate == which)
+            .unwrap()
+            .verdict
+    };
+    assert_eq!(gate(ReleaseGate::HardGates), Verdict::Fail);
+    assert_eq!(gate(ReleaseGate::CriticalConstraints), Verdict::Pass);
+    assert_eq!(gate(ReleaseGate::HeldOutNoRegression), Verdict::Pass);
     assert_eq!(report.promotion, oath_core::eval::PromotionVerdict::Blocked);
 }
 

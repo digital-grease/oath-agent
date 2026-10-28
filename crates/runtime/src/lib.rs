@@ -131,6 +131,20 @@
 //! turn runs out, settled at start when its send was never answered, and its
 //! result an `EXTERNAL_AGENT_ASSERTION` that no memory holds.
 //!
+//! # The evaluation loop
+//!
+//! [`eval`] is the host half of evaluation, kept apart from a person's sessions: a
+//! lab runs a case sealed or live in a store of its own, its evidence read back into
+//! metrics; experiments run both arms in a lab per trial under a sealed manifest and
+//! conclude each phase once; regret reruns a routed run on each other eligible route
+//! within a ceiling; a judge decides a rubric in a store of its own; mining reads
+//! the person's sessions over metadata, and its eval agent drafts cases within a
+//! monthly budget; the proposer proposes one bounded change; and only a person's
+//! promotion writes what passed into their own files. [`profiles`] reads the
+//! profiles in effect from their layers and adopts a version, and [`harness`] reads
+//! `harness.toml`. [`budget`] decides each model call before it is made, so a turn's
+//! ceilings bound what it spends.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

@@ -12,7 +12,9 @@
 //! ([`server`]), the writer and the artifact store (opened here and handed to
 //! the runtime), the session registry and worker supervision ([`registry`]), and
 //! the attach projection ([`snapshot`]). The rest are named and arrive with the
-//! milestones that create what they would govern.
+//! milestones that create what they would govern. The daemon also mines the
+//! person's sessions on a schedule ([`MiningSchedule`]) and tells its clients
+//! when drafts wait.
 //!
 //! # Why this is a library with no binary
 //!
@@ -40,10 +42,12 @@ pub mod registry;
 pub mod server;
 pub mod snapshot;
 
-pub use config::{DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DaemonConfig};
+pub use config::{
+    DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DEFAULT_MINING_CHECK, DaemonConfig,
+};
 pub use error::{DaemonError, DaemonResult};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
-    Daemon, SHUTDOWN_EVENT, Shutdown, answer_authority_request, answer_extension_fetch,
-    answer_extension_request, answer_memory_request, hold_host_lock,
+    Daemon, MiningSchedule, SHUTDOWN_EVENT, Shutdown, answer_authority_request,
+    answer_extension_fetch, answer_extension_request, answer_memory_request, hold_host_lock,
 };

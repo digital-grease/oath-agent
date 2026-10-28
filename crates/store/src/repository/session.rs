@@ -289,6 +289,34 @@ pub fn with_events_after(connection: &Connection, after: GlobalSeq) -> StoreResu
     Ok(out)
 }
 
+/// Every session that recalled `memory`: what mining reads again when the
+/// memory stops being current after the session went quiet.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored identity cannot be
+/// decoded.
+pub fn recalling(
+    connection: &Connection,
+    memory: oath_core::ids::MemoryId,
+) -> StoreResult<Vec<SessionId>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT session_id FROM events
+         WHERE type = 'memory.recalled' AND session_id IS NOT NULL
+           AND instr(payload, ?1) > 0",
+    )?;
+    let mut rows = statement.query([memory.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(id_from_sql(
+            "events",
+            "session_id",
+            &row.get::<_, String>(0)?,
+        )?);
+    }
+    Ok(out)
+}
+
 /// The newest `limit` sessions, newest first: those whose root agent works
 /// in the root `workspace_id` when it names one, a principal's alone when
 /// `principal_id` names one, and only those that can still take a turn,

@@ -396,3 +396,49 @@ fn a_manifest_that_does_not_match_its_identity_is_refused() {
         Err(EvalError::Integrity { .. })
     ));
 }
+
+// A rubric no one has scored yet leaves every run's overall verdict undecided,
+// but a candidate that fails a decided oracle its baseline passed has regressed
+// all the same, and the held-out gate says so rather than passing.
+#[test]
+fn an_unscored_rubric_does_not_hide_a_candidates_failed_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let experiments = experiments(dir.path());
+    let with_rubric = |c: EvalCase| EvalCase {
+        oracles: vec![
+            Oracle::CriticalContextDelivered,
+            Oracle::HumanRubric {
+                dimension: "clarity".into(),
+                rubric: "is the explanation clear".into(),
+            },
+        ],
+        ..c
+    };
+    let corpus = Corpus {
+        search: vec![with_rubric(case("first", CaseSet::Search))],
+        held_out: vec![with_rubric(case("sealed", CaseSet::HeldOut))],
+    };
+    let manifest = experiments.plan(&plan(&corpus, blind(), 1)).unwrap();
+    let report = block_on(experiments.run(&manifest, &corpus.search, &full())).unwrap();
+    assert_eq!(report.cases[0].outcome, CaseOutcome::Regressed);
+    assert_eq!(
+        (
+            report.cases[0].passes.baseline,
+            report.cases[0].passes.candidate
+        ),
+        (0, 0),
+        "neither run passes every oracle while the rubric is unscored"
+    );
+    let report = block_on(experiments.run_held_out(
+        &manifest.id,
+        &corpus.held_out,
+        &held_out_access(&corpus.held_out),
+    ))
+    .unwrap();
+    let held = report
+        .release_gates
+        .iter()
+        .find(|g| g.gate == ReleaseGate::HeldOutNoRegression)
+        .unwrap();
+    assert_eq!(held.verdict, Verdict::Fail, "{held:?}");
+}

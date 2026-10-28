@@ -451,6 +451,16 @@ impl HarnessPolicy {
 
     /// Every field with its value and bounds, in the order `harness.toml`
     /// writes them.
+    ///
+    /// Three bounds keep a value from reaching what stays authoritative: a
+    /// penalty may not be removed, ambient recall shows at least four memories,
+    /// and a search returns at most the catalog's own eight. Every other bound
+    /// is **provisional**: wide enough for an experiment to explore and narrow
+    /// enough that no value is absurd, a recency half-life of a day to ten
+    /// years, up to 32 ambient and 20 proactive memories, 100 to 8,000 tokens
+    /// of proactive recall, an optional cap of 1,000 to 200,000 tokens and a
+    /// share of a tenth to nine tenths, a tail of 4 to 100 messages, and up to
+    /// 32 selected tools.
     #[must_use]
     pub fn fields(&self) -> Vec<PolicyField> {
         let mut out = Vec::new();

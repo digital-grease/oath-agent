@@ -51,6 +51,8 @@ use oath_telemetry::experiment::{
 use oath_telemetry::redaction::TraceVisibility;
 use oath_telemetry::trace::TraceAccess;
 
+use oath_core::eval::{EvaluationSpendEntry, SpendPurpose};
+
 use super::EvalError;
 use super::export::{ExportDirectory, digest_of};
 use super::judge::Judge;
@@ -525,11 +527,17 @@ impl Experiments {
         // What the experiment has spent: every trial so far, the judge's
         // included, so a live experiment stops at its ceiling.
         let ceiling = manifest.evaluation.live.as_ref().map(|l| l.ceiling_micros);
+        // Its judging, across its phases, is kept in the spending ledger as
+        // each trial is judged: a later phase starts from it.
         let mut spent = match ceiling {
-            Some(_) => self.trials_spent(manifest, access)?,
+            Some(_) => self.trials_spent(manifest, access)?.saturating_add(
+                self.exports
+                    .index()
+                    .spent_on(SpendPurpose::Judging, manifest.id.as_str())?,
+            ),
             None => 0,
         };
-        let judge_before = self.judge_spent()?;
+        let mut judged_so_far = self.judge_spent()?;
         for (index, case) in cases.iter().enumerate() {
             for repetition in 0..manifest.evaluation.repetitions {
                 let seed = randomization.seed_of(repetition);
@@ -563,9 +571,21 @@ impl Experiments {
                                     .to_owned(),
                             )
                         })?;
-                        spent = spent.saturating_add(trial);
-                        let judged = self.judge_spent()?.saturating_sub(judge_before);
-                        if spent.saturating_add(judged) > ceiling {
+                        let judged_now = self.judge_spent()?;
+                        let judged = judged_now.saturating_sub(judged_so_far);
+                        judged_so_far = judged_now;
+                        if judged > 0 {
+                            self.exports
+                                .index()
+                                .record_spending(&EvaluationSpendEntry {
+                                    purpose: SpendPurpose::Judging,
+                                    subject: manifest.id.as_str().to_owned(),
+                                    spent_micros: judged,
+                                    spent_at: self.exports.now(),
+                                })?;
+                        }
+                        spent = spent.saturating_add(trial).saturating_add(judged);
+                        if spent > ceiling {
                             return Err(EvalError::Case(format!(
                                 "the experiment reached its ceiling of {ceiling} micro-units \
                                  and stops"
@@ -715,8 +735,15 @@ impl Experiments {
                 format!("{}@{alternative}", record.variant.name),
             );
             let ran = lab.run(&case, &variant, access, "run").await?;
-            let cost = super::cost::spent(&lab.store(), None)?;
-            spent = spent.saturating_add(cost.unwrap_or(0));
+            // A cost that cannot be told cannot be kept to the ceiling: regret
+            // stops, as an experiment does.
+            let cost = super::cost::spent(&lab.store(), None)?.ok_or_else(|| {
+                EvalError::Case(format!(
+                    "a run on {alternative} reported a cost that could not be told, so the \
+                     ceiling cannot be kept; regret stops"
+                ))
+            })?;
+            spent = spent.saturating_add(cost);
             if spent.saturating_add(self.judge_spent()?.saturating_sub(judge_before))
                 > ceiling_micros
             {
@@ -727,7 +754,7 @@ impl Experiments {
             outcomes.push(oath_telemetry::regret::RouteOutcome::of(
                 alternative,
                 &ran,
-                cost,
+                Some(cost),
             ));
         }
         let chosen = oath_telemetry::regret::RouteOutcome::of(

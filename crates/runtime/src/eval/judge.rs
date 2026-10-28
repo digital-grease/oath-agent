@@ -124,6 +124,9 @@ impl LiveJudge {
         limits.resources.max_input_tokens = Some(super::cost::JUDGE_MAX_INPUT_TOKENS);
         limits.resources.max_output_tokens = Some(super::cost::JUDGE_MAX_OUTPUT_TOKENS);
         limits.max_tool_calls = Some(0);
+        // One call, held before it is sent to its input and output (the
+        // turn's admission of each call), so `per_call` bounds a judgement.
+        limits.resources.max_calls = Some(1);
         let config = crate::config::RuntimeConfig::new(
             &workspace,
             crate::config::ModelSource::Declared(crate::config::DeclaredModels {

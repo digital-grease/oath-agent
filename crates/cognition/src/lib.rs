@@ -45,7 +45,7 @@
 //!
 //! # Scope
 //!
-//! * [`context`] — the baseline compiler an evaluation lab compiles with when
+//! * [`context`]: the baseline compiler an evaluation lab compiles with when
 //!   it switches the context compiler off: the task record and the recent tail,
 //!   each at its fullest rendering or not at all.
 //!

@@ -712,3 +712,186 @@ fn a_route_the_persons_policy_excludes_is_never_sampled() {
         "the cloud route was never eligible"
     );
 }
+
+// A priced judge's spend is entered in the evaluation spending ledger under the
+// experiment it judged, as `JUDGING`, which is where a later phase starts its
+// count from, and which the person's monthly evaluation budget does not sum.
+#[test]
+fn a_judges_spend_is_kept_under_the_experiment_it_judged() {
+    let config = Config::new();
+    config.two(r#"{"verdict": "PASS"}"#, "answer", "");
+    let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
+    std::fs::write(
+        config.dir.path().join("models.toml"),
+        models.replace(
+            "[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n",
+            &format!("[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n{PRICED}"),
+        ),
+    )
+    .unwrap();
+    // One answer for each judgement: two repetitions of two arms.
+    std::fs::write(
+        config.dir.path().join("plain.json"),
+        serde_json::json!({ "turns": vec![answer(r#"{"verdict": "PASS"}"#); 4] }).to_string(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let judge = Arc::new(
+        LiveJudge::open(
+            &dir.path().join("eval/judges/plain"),
+            &config.models("plain"),
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(judge.call_bound() > 0, "a priced judge is bounded");
+    let experiments = Experiments::new(exports(&dir.path().join("eval")), Timing::Synthetic)
+        .live(config.models("better"))
+        .with_judge(Arc::clone(&judge) as Arc<dyn Judge>);
+    let mut judged = case("answer");
+    judged.oracles.push(Oracle::ModelJudge {
+        dimension: "clarity".into(),
+        rubric: "Is the answer clear?".into(),
+    });
+    let cases = [judged];
+    let held = variant(true);
+    let manifest = experiments
+        .plan(&plan(
+            &cases,
+            held.clone(),
+            held.without(Subsystem::Memory, "held-without-memory"),
+            10_000_000,
+        ))
+        .unwrap();
+    block_on(experiments.run(&manifest, &cases, &full())).unwrap();
+
+    let spent = judge.spent().unwrap().unwrap();
+    assert!(spent > 0, "the priced judge was asked and charged");
+    let index = experiments.exports().index();
+    assert_eq!(
+        index
+            .spent_on(oath_core::eval::SpendPurpose::Judging, manifest.id.as_str())
+            .unwrap(),
+        spent
+    );
+    assert_eq!(
+        index.evaluation_spent_since(Timestamp::UNIX_EPOCH).unwrap(),
+        0,
+        "the monthly evaluation budget does not count it"
+    );
+
+    // The judge's store holds the prompts and answers it judged, and is
+    // forgotten as a lab is; what it spent stays in the ledger.
+    drop(experiments);
+    drop(judge);
+    let exports = exports(&dir.path().join("eval"));
+    exports.forget_lab("judges/plain").unwrap();
+    assert!(!dir.path().join("eval/judges/plain").exists());
+    assert_eq!(
+        exports
+            .index()
+            .spent_on(oath_core::eval::SpendPurpose::Judging, manifest.id.as_str())
+            .unwrap(),
+        spent
+    );
+}
+
+// A rerun whose cost cannot be told, here a priced deployment whose call failed
+// before it reported usage, stops the study rather than counting as free, since
+// its ceiling could no longer be kept; nothing is recorded.
+#[test]
+fn regret_stops_when_a_reruns_cost_cannot_be_told() {
+    let config = Config::new();
+    config.two("right", "wrong", "");
+    let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
+    std::fs::write(
+        config.dir.path().join("models.toml"),
+        models.replace(
+            "[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n",
+            &format!("[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n{PRICED}"),
+        ),
+    )
+    .unwrap();
+    // `plain` reads a file and then has nothing left to say: its second
+    // call fails before it reports usage, so it cannot be priced.
+    std::fs::write(
+        config.dir.path().join("plain.json"),
+        serde_json::json!({ "turns": [{
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                        "arguments": r#"{"path":"README.md"}"# }]
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exports = exports(dir.path());
+    let lab = lab_in(&exports, "routed").live(config.models("plain"));
+    // Room for both of `plain`'s calls, so the second is made.
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let record = block_on(lab.run(&roomy, &variant(false), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["better"]);
+
+    let experiments =
+        Experiments::new(exports.clone(), Timing::Synthetic).live(config.models("plain"));
+    let stopped = block_on(experiments.regret(&record.id, &full(), 1_000_000));
+    assert!(
+        matches!(&stopped, Err(EvalError::Case(why)) if why.contains("could not be told")),
+        "{stopped:?}"
+    );
+    assert!(
+        exports
+            .index()
+            .regrets(Some(record.id.as_str()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// An experiment whose trial's cost cannot be told stops, since its ceiling
+// could no longer be kept, rather than counting the trial free.
+#[test]
+fn an_experiment_stops_when_a_trials_cost_cannot_be_told() {
+    let config = Config::new();
+    config.two("right", "wrong", "");
+    let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
+    std::fs::write(
+        config.dir.path().join("models.toml"),
+        models.replace(
+            "[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n",
+            &format!("[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n{PRICED}"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.dir.path().join("plain.json"),
+        serde_json::json!({ "turns": [{
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                        "arguments": r#"{"path":"README.md"}"# }]
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let experiments =
+        Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let cases = [roomy];
+    let held = variant(true);
+    let manifest = experiments
+        .plan(&plan(
+            &cases,
+            held.clone(),
+            held.without(Subsystem::Memory, "held-without-memory"),
+            10_000_000,
+        ))
+        .unwrap();
+    let stopped = block_on(experiments.run(&manifest, &cases, &full()));
+    assert!(
+        matches!(&stopped, Err(EvalError::Case(why)) if why.contains("could not be told")),
+        "{stopped:?}"
+    );
+}

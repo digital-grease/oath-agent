@@ -1404,6 +1404,84 @@ impl EvalStore {
         Ok(out)
     }
 
+    /// Every finding no draft was made from, newest first: what drafting
+    /// reads, whole, however long the history. A page bound is for what a
+    /// person reads, not for this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn undrafted_findings(&self) -> StoreResult<Vec<MiningFindingEntry>> {
+        const TABLE: &str = "mining_findings";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT finding_id, mining_run_id, query, session_id, count, threshold, day,
+                    event_ids, recorded_at
+             FROM mining_findings f
+             WHERE NOT EXISTS (SELECT 1 FROM case_drafts d, json_each(d.finding_ids) j
+                               WHERE j.value = f.finding_id)
+             ORDER BY recorded_at DESC, finding_id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(MiningFindingEntry {
+                finding_id: column(row, 0)?,
+                mining_run_id: column(row, 1)?,
+                query: enum_from_sql(TABLE, "query", &column::<String>(row, 2)?)?,
+                session_id: column(row, 3)?,
+                count: column(row, 4)?,
+                threshold: column(row, 5)?,
+                day: column(row, 6)?,
+                event_ids: json_from_sql(TABLE, "event_ids", &column::<String>(row, 7)?)?,
+                recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One draft, with the person's decision if one was made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn draft(
+        &self,
+        draft_id: &str,
+    ) -> StoreResult<Option<(CaseDraftEntry, Option<DraftDecisionEntry>)>> {
+        Ok(self.drafts_where(Some(draft_id))?.into_iter().next())
+    }
+
+    /// How many drafts wait for the person's decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn undecided_drafts(&self) -> StoreResult<u64> {
+        let count: i64 = self.reader()?.query_row(
+            "SELECT COUNT(*) FROM case_drafts d
+             WHERE NOT EXISTS (SELECT 1 FROM draft_decisions x WHERE x.draft_id = d.draft_id)",
+            [],
+            |row| row.get(0),
+        )?;
+        u64_from_sql("case_drafts", "count", count)
+    }
+
+    /// One proposal, with its decision if one was made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn proposal(
+        &self,
+        proposal_id: &str,
+    ) -> StoreResult<Option<(ProposalEntry, Option<ProposalDecisionEntry>)>> {
+        Ok(self
+            .proposals_where(None, Some(proposal_id))?
+            .into_iter()
+            .next())
+    }
+
     /// Record a draft, once.
     ///
     /// # Errors
@@ -1430,23 +1508,33 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Every draft, oldest first, each with the person's decision if one was
-    /// made.
+    /// The drafts, newest first, a page of at most [`MAX_ROWS`] a person
+    /// reads, each with the person's decision if one was made. What the
+    /// mining pipeline itself reads is unpaged ([`Self::draft`],
+    /// [`Self::undrafted_findings`], [`Self::undecided_drafts`]).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
     pub fn drafts(&self) -> StoreResult<Vec<(CaseDraftEntry, Option<DraftDecisionEntry>)>> {
+        self.drafts_where(None)
+    }
+
+    fn drafts_where(
+        &self,
+        draft_id: Option<&str>,
+    ) -> StoreResult<Vec<(CaseDraftEntry, Option<DraftDecisionEntry>)>> {
         const TABLE: &str = "case_drafts";
         let connection = self.reader()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT d.draft_id, d.query, d.finding_ids, d.author, d.created_at,
                     x.decision, x.case_id, x.case_version, x.decided_by, x.decided_at,
                     d.spent_micros
              FROM case_drafts d LEFT JOIN draft_decisions x ON x.draft_id = d.draft_id
-             ORDER BY d.created_at, d.draft_id LIMIT ?1",
-        )?;
-        let mut rows = statement.query([MAX_ROWS])?;
+             WHERE ?1 IS NULL OR d.draft_id = ?1
+             ORDER BY d.created_at DESC, d.draft_id LIMIT {MAX_ROWS}"
+        ))?;
+        let mut rows = statement.query([draft_id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let draft = CaseDraftEntry {
@@ -1565,6 +1653,14 @@ impl EvalStore {
         &self,
         surface: Option<oath_core::eval::VariantSurface>,
     ) -> StoreResult<Vec<(ProposalEntry, Option<ProposalDecisionEntry>)>> {
+        self.proposals_where(surface, None)
+    }
+
+    fn proposals_where(
+        &self,
+        surface: Option<oath_core::eval::VariantSurface>,
+        proposal_id: Option<&str>,
+    ) -> StoreResult<Vec<(ProposalEntry, Option<ProposalDecisionEntry>)>> {
         const TABLE: &str = "proposals";
         const DECISIONS: &str = "proposal_decisions";
         let connection = self.reader()?;
@@ -1572,11 +1668,11 @@ impl EvalStore {
             "SELECT p.proposal_id, p.surface, p.author, p.experiment_id, p.spent_micros,
                     p.created_at, d.decision, d.reason, d.decided_by, d.decided_at
              FROM proposals p LEFT JOIN proposal_decisions d ON d.proposal_id = p.proposal_id
-             WHERE ?1 IS NULL OR p.surface = ?1
+             WHERE (?1 IS NULL OR p.surface = ?1) AND (?3 IS NULL OR p.proposal_id = ?3)
              ORDER BY p.created_at DESC, p.proposal_id LIMIT ?2",
         )?;
         let surface = surface.as_ref().map(enum_to_sql).transpose()?;
-        let mut rows = statement.query(params![surface, MAX_ROWS])?;
+        let mut rows = statement.query(params![surface, MAX_ROWS, proposal_id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let entry = ProposalEntry {
@@ -1625,8 +1721,29 @@ impl EvalStore {
         Ok(())
     }
 
-    /// What evaluation's models have cost since `since`, in micro-units:
-    /// the sum the person's evaluation budget counts.
+    /// What `subject` has spent for `purpose`, in micro-units: an
+    /// experiment's judging, across its phases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn spent_on(
+        &self,
+        purpose: oath_core::eval::SpendPurpose,
+        subject: &str,
+    ) -> StoreResult<u64> {
+        let total: i64 = self.reader()?.query_row(
+            "SELECT COALESCE(SUM(spent_micros), 0) FROM evaluation_spending
+             WHERE purpose = ?1 AND subject = ?2",
+            params![enum_to_sql(&purpose)?, subject],
+            |row| row.get(0),
+        )?;
+        u64_from_sql("evaluation_spending", "spent_micros", total)
+    }
+
+    /// What drafting and proposing have cost since `since`, in micro-units:
+    /// the sum the person's evaluation budget counts. Judging is an
+    /// experiment's, counted against its own ceiling.
     ///
     /// # Errors
     ///
@@ -1634,7 +1751,7 @@ impl EvalStore {
     pub fn evaluation_spent_since(&self, since: oath_core::time::Timestamp) -> StoreResult<u64> {
         let total: i64 = self.reader()?.query_row(
             "SELECT COALESCE(SUM(spent_micros), 0) FROM evaluation_spending
-             WHERE spent_at >= ?1",
+             WHERE spent_at >= ?1 AND purpose IN ('DRAFT', 'PROPOSAL')",
             [since.to_rfc3339()],
             |row| row.get(0),
         )?;

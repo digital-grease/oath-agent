@@ -2391,7 +2391,7 @@ impl InProcessSessionRuntime {
             Router::new(loaded.registry)
                 .with_health(Arc::new(oath_inference::health::Health::new())),
         );
-        let curator = loaded.curates.then(|| {
+        let curator = (loaded.curates && config.model_curator).then(|| {
             // The curator's demand is planned, as an agent's is, with the
             // most conservative estimator of the deployments that serve it;
             // its compilation uses the selected route's.

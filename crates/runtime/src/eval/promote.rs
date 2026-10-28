@@ -180,11 +180,30 @@ pub fn promote(
                     && loaded.definition == *definition
             })
         };
+        // An experiment measured each against its baseline's version of the
+        // name, so one is promoted only while that is still the version in
+        // effect, as a policy is.
+        let builtins = crate::profiles::builtin_definitions();
+        for definition in tried.iter().filter(|d| !held(d)) {
+            let measured_against = manifest
+                .baseline
+                .variant
+                .profiles
+                .iter()
+                .chain(&builtins)
+                .find(|p| p.name == definition.name);
+            let running = in_effect.get(&definition.name).map(|l| &l.definition);
+            if running != measured_against {
+                return Err(EvalError::Case(format!(
+                    "{} in effect is not the experiment's baseline, so the experiment \
+                     measured against something you no longer run: run it again",
+                    definition.name
+                )));
+            }
+        }
         // Every other one is checked before any is written.
         for definition in tried.iter().filter(|d| !held(d)) {
-            in_effect
-                .clone()
-                .with_overrides(std::slice::from_ref(*definition))
+            crate::profiles::check_adoption(&targets.profiles, definition)
                 .map_err(EvalError::Case)?;
         }
         for definition in tried {

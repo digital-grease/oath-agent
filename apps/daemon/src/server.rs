@@ -387,33 +387,13 @@ impl Daemon {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let mined = tokio::select! {
+                tokio::select! {
                     () = shutdown.wait() => return,
-                    mined = oath_runtime::eval::mining::mine_and_draft(
-                        &schedule.data_dir,
-                        &schedule.settings,
-                        Arc::clone(&daemon.clock),
-                        false,
-                    ) => mined,
-                };
-                match mined {
-                    Ok(done) => {
-                        for notice in &done.notices {
-                            tracing::warn!(%notice, "an evaluation file was set aside");
-                        }
-                        if let Some(pass) = &done.pass {
-                            tracing::info!(
-                                sessions = pass.run.sessions,
-                                findings = pass.added,
-                                drafts = done.drafts.len(),
-                                "mined the sessions"
-                            );
-                        }
-                        if !done.drafts.is_empty() {
-                            daemon.tell_drafts_waiting(done.waiting);
+                    mined = daemon.mine_once(&schedule, false) => {
+                        if let Err(error) = mined {
+                            tracing::warn!(%error, "could not mine the sessions");
                         }
                     }
-                    Err(error) => tracing::warn!(%error, "could not mine the sessions"),
                 }
                 tokio::select! {
                     () = shutdown.wait() => return,
@@ -421,6 +401,43 @@ impl Daemon {
                 }
             }
         });
+    }
+
+    /// One turn of mining on `schedule`: a pass when one is due, or whether
+    /// or not when `force`, then drafts of what recurs, connected clients
+    /// told when it leaves new drafts.
+    ///
+    /// # Errors
+    ///
+    /// Returns what reading the person's store or the evaluation store
+    /// returns.
+    pub async fn mine_once(
+        &self,
+        schedule: &MiningSchedule,
+        force: bool,
+    ) -> Result<oath_runtime::eval::mining::Scheduled, oath_runtime::eval::EvalError> {
+        let done = oath_runtime::eval::mining::mine_and_draft(
+            &schedule.data_dir,
+            &schedule.settings,
+            Arc::clone(&self.clock),
+            force,
+        )
+        .await?;
+        for notice in &done.notices {
+            tracing::warn!(%notice, "an evaluation file was set aside");
+        }
+        if let Some(pass) = &done.pass {
+            tracing::info!(
+                sessions = pass.run.sessions,
+                findings = pass.added,
+                drafts = done.drafts.len(),
+                "mined the sessions"
+            );
+        }
+        if !done.drafts.is_empty() {
+            self.tell_drafts_waiting(done.waiting);
+        }
+        Ok(done)
     }
 
     /// Tell every connected client that `waiting` drafts wait for the

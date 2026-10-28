@@ -208,6 +208,31 @@ impl Profiles {
     }
 
     fn read_layer(&mut self, dir: &Path, layer: ProfileLayer) {
+        // A project's directory, and the `.oath` that holds it, are refused
+        // when either is a link, never followed: a repository's link would
+        // otherwise make a directory outside it the project's profiles, as
+        // a linked policy directory would.
+        if layer == ProfileLayer::Project {
+            for part in [dir.parent(), Some(dir)].into_iter().flatten() {
+                match std::fs::symlink_metadata(part) {
+                    Ok(meta) if !meta.is_dir() => {
+                        self.notices.push(format!(
+                            "{}: a link or a file where a directory belongs is refused, never \
+                             followed",
+                            part.display()
+                        ));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(e) => {
+                        self.notices
+                            .push(format!("{}: cannot be read: {e}", part.display()));
+                        return;
+                    }
+                }
+            }
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -416,6 +441,14 @@ struct Inference {
     prefer_different_model_family: bool,
 }
 
+/// `definition` as its file would read back: what [`parse`] normalizes,
+/// normalized.
+#[must_use]
+pub fn normalized(mut definition: ProfileDefinition) -> ProfileDefinition {
+    definition.instructions = definition.instructions.trim().to_owned();
+    definition
+}
+
 /// The definition a profile file's text declares, `expected` its file's
 /// stem when it has one.
 ///
@@ -461,8 +494,9 @@ pub fn parse(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, St
             desired_reasoning: file.inference.reasoning,
             prefer_different_model_family: file.inference.prefer_different_model_family,
         },
-        instructions: file.instructions.trim().to_owned(),
+        instructions: file.instructions,
     };
+    let definition = normalized(definition);
     validate(&definition)?;
     Ok(definition)
 }
@@ -707,6 +741,55 @@ pub(crate) fn record(
     ))
 }
 
+/// Whether `definition` may be adopted as the person's own file in
+/// `directories`: a version above the one in effect, the person's own file
+/// included, and a ceiling within every layer above the person's, the system's
+/// and the built-in's. The person's own earlier version is not one of those: it
+/// is the file the adoption replaces.
+///
+/// # Errors
+///
+/// Says why not.
+pub fn check_adoption(
+    directories: &ProfileDirectories,
+    definition: &ProfileDefinition,
+) -> Result<(), String> {
+    let host = ProfileDirectories {
+        project: false,
+        ..directories.clone()
+    };
+    if let Some(current) = Profiles::load(&host, None).get(&definition.name)
+        && definition.version <= current.definition.version
+    {
+        return Err(format!(
+            "{}@{} is not above {}@{}, the version in effect",
+            definition.name,
+            definition.version,
+            current.definition.name,
+            current.definition.version
+        ));
+    }
+    let above = ProfileDirectories { user: None, ..host };
+    let checked = Profiles::load(&above, None).with_overrides(std::slice::from_ref(definition))?;
+    let effective = checked
+        .get(&definition.name)
+        .map_or_else(|| definition.clone(), |l| l.definition.clone());
+    if effective.capability_ceiling != definition.capability_ceiling {
+        return Err(format!(
+            "{}@{} asks for capabilities beyond a higher layer's ceiling; within it, its \
+             ceiling would be {:?}",
+            definition.name,
+            definition.version,
+            effective
+                .capability_ceiling
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
 /// Adopt `definition` as the person's own profile file: checked as a file at
 /// the person's layer, written atomically into `directories`' user directory,
 /// and its path returned. Nothing else writes a profile.
@@ -734,25 +817,7 @@ pub fn adopt(
         project: false,
         ..directories.clone()
     };
-    let checked = Profiles::load(&host, None)
-        .with_overrides(std::slice::from_ref(definition))
-        .map_err(refused)?;
-    let effective = checked
-        .get(&definition.name)
-        .map_or_else(|| definition.clone(), |l| l.definition.clone());
-    if effective.capability_ceiling != definition.capability_ceiling {
-        return Err(refused(format!(
-            "{}@{} asks for capabilities beyond a higher layer's ceiling; within it, its \
-             ceiling would be {:?}",
-            definition.name,
-            definition.version,
-            effective
-                .capability_ceiling
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        )));
-    }
+    check_adoption(&host, definition).map_err(refused)?;
     // A version the person's store recorded is that content for good.
     if let Some((db, artifacts)) = store {
         recorded(db, artifacts, definition)?;
@@ -937,6 +1002,93 @@ mod tests {
         assert!(reviewer.definition.capability_ceiling.is_empty());
         assert!(profiles.get("newcomer").is_none());
         assert_eq!(profiles.notices().len(), 2, "{:?}", profiles.notices());
+    }
+
+    // A project's profiles directory that is a link is refused, never followed,
+    // so a repository cannot make a directory outside it supply its profiles.
+    #[test]
+    fn a_linked_project_profiles_directory_is_refused_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("explorer.toml"),
+            file("explorer", 5, "instructions = \"from elsewhere\"\n")
+                .replace("REVIEWER", "EXPLORER"),
+        )
+        .unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".oath")).unwrap();
+        std::os::unix::fs::symlink(&outside, ProfileDirectories::project_dir(&project)).unwrap();
+        let profiles = Profiles::load(
+            &ProfileDirectories {
+                system: None,
+                user: None,
+                project: true,
+            },
+            Some(&project),
+        );
+        assert_eq!(
+            profiles.get("explorer").unwrap().layer,
+            ProfileLayer::Builtin
+        );
+        assert!(
+            profiles
+                .notices()
+                .iter()
+                .any(|n| n.contains("never followed")),
+            "{:?}",
+            profiles.notices()
+        );
+    }
+
+    // A person's new version is held to the layers above theirs, not to their
+    // own earlier version, which it replaces.
+    #[test]
+    fn a_persons_new_version_may_widen_their_own_earlier_narrowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let explorer = |version: u32, ceiling: &str| {
+            file(
+                "explorer",
+                version,
+                &format!("capability_ceiling = [{ceiling}]\n"),
+            )
+            .replace("REVIEWER", "EXPLORER")
+        };
+        std::fs::write(
+            user.join("explorer.toml"),
+            explorer(2, "\"filesystem.read\""),
+        )
+        .unwrap();
+        let directories = ProfileDirectories {
+            system: None,
+            user: Some(user),
+            project: false,
+        };
+        let builtin = builtin_definitions()
+            .into_iter()
+            .find(|d| d.name == "explorer")
+            .unwrap();
+        let wider = parse(
+            &explorer(
+                3,
+                &builtin
+                    .capability_ceiling
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(check_adoption(&directories, &wider), Ok(()));
+        // Not above the person's own version: refused.
+        let mut same = wider.clone();
+        same.version = 2;
+        assert!(check_adoption(&directories, &same).is_err());
     }
 
     // An evaluation variant tries a version no one adopted yet, as a person's

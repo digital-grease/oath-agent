@@ -1154,6 +1154,30 @@ pub fn evidence(connection: &Connection, memory_id: MemoryId) -> StoreResult<Vec
     Ok(out)
 }
 
+/// Every memory changed, or contradicted, at or after `since`: what may
+/// have stopped being current since a session recalled it, which mining
+/// reads back to the sessions that did.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored identity cannot be
+/// decoded.
+pub fn changed_since(connection: &Connection, since: Timestamp) -> StoreResult<Vec<MemoryId>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM memories WHERE updated_at >= ?1
+         UNION SELECT source_memory_id FROM memory_relations
+               WHERE relation = 'CONTRADICTS' AND created_at >= ?1
+         UNION SELECT target_memory_id FROM memory_relations
+               WHERE relation = 'CONTRADICTS' AND created_at >= ?1",
+    )?;
+    let mut rows = statement.query([since.to_rfc3339()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(id_from_sql("memories", "id", &row.get::<_, String>(0)?)?);
+    }
+    Ok(out)
+}
+
 /// The relations a memory takes part in, from it or to it.
 ///
 /// # Errors

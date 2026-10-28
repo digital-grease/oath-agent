@@ -707,6 +707,9 @@ pub enum SpendPurpose {
     Draft,
     /// The proposer proposing a change, whether or not it proposed one.
     Proposal,
+    /// A live judge judging an experiment's runs: counted against that
+    /// experiment's ceiling, not the monthly evaluation budget.
+    Judging,
 }
 
 /// What one run of evaluation's own models cost: the ledger the person's
@@ -716,7 +719,8 @@ pub enum SpendPurpose {
 pub struct EvaluationSpendEntry {
     /// What for.
     pub purpose: SpendPurpose,
-    /// The draft or proposal it made, or the run that made none.
+    /// The draft or proposal it made, the run that made none, or the
+    /// experiment whose runs were judged.
     pub subject: String,
     /// In micro-units: zero on a free deployment.
     pub spent_micros: u64,

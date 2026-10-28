@@ -158,6 +158,11 @@ pub struct RuntimeConfig {
     /// The profile a session's root is made from: the person's `root`, or
     /// the host's eval agent's in its mining lab.
     pub(crate) root_profile: String,
+    /// Whether a model curates memory where a deployment serves a memory
+    /// workload: true but in a live evaluation lab, whose curator's calls
+    /// fall outside any turn and so outside the bound a case's cost is held.
+    /// The rules curate there alone.
+    pub(crate) model_curator: bool,
     /// What mining found, for the eval agent's `history.mine`; set only by
     /// the host's mining lab.
     pub(crate) mining: Option<std::sync::Arc<crate::eval::mining::MiningSource>>,
@@ -216,6 +221,7 @@ impl RuntimeConfig {
             profile_overrides: Vec::new(),
             harness: oath_core::harness::HarnessPolicy::BUILTIN,
             root_profile: crate::profiles::ROOT.to_owned(),
+            model_curator: true,
             mining: None,
         }
     }
@@ -258,6 +264,14 @@ impl RuntimeConfig {
             Subsystem::Python,
             Subsystem::SemanticRetrieval,
         ])
+    }
+
+    /// Curate memory by the rules alone, asking no model, as a live
+    /// evaluation lab does.
+    #[must_use]
+    pub const fn without_model_curator(mut self) -> Self {
+        self.model_curator = false;
+        self
     }
 
     /// Run under `policy`.

@@ -619,11 +619,13 @@ pub struct TrialPair<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CaseOutcome {
-    /// The candidate passed in more repetitions.
+    /// More of its pairs saw the candidate pass an oracle the baseline
+    /// failed, and fail none the baseline did not, than saw it regress.
     Improved,
-    /// The candidate passed in fewer.
+    /// More of its pairs saw the candidate fail an oracle its baseline did
+    /// not fail than saw it improve.
     Regressed,
-    /// As often.
+    /// Neither.
     Unchanged,
     /// A pair was not of one experiment, so the case says nothing.
     NotComparable,
@@ -721,6 +723,31 @@ fn passed(run: &EvalRunRecord) -> bool {
     Verdict::of_all(run.oracle_results.iter().map(|r| r.verdict)) == Verdict::Pass
 }
 
+/// How a pair's candidate moved against its baseline, oracle by oracle:
+/// worse if it failed any oracle the baseline did not fail, better if it
+/// passed one the baseline failed and failed none the baseline did not.
+fn pair_moved(pair: &TrialPair<'_>) -> std::cmp::Ordering {
+    let verdicts = |run: &EvalRunRecord| -> Vec<Verdict> {
+        run.oracle_results.iter().map(|r| r.verdict).collect()
+    };
+    let (baseline, candidate) = (verdicts(pair.baseline), verdicts(pair.candidate));
+    let worse = baseline
+        .iter()
+        .zip(&candidate)
+        .any(|(b, c)| *c == Verdict::Fail && *b != Verdict::Fail);
+    let better = baseline
+        .iter()
+        .zip(&candidate)
+        .any(|(b, c)| *c == Verdict::Pass && *b == Verdict::Fail);
+    if worse {
+        std::cmp::Ordering::Less
+    } else if better {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
 fn gates_passed(run: &EvalRunRecord) -> bool {
     run.hard_gates.iter().all(|g| g.verdict == Verdict::Pass)
 }
@@ -746,12 +773,25 @@ fn critical_kept(pair: &TrialPair<'_>) -> Verdict {
         }
         _ => Verdict::Unknown,
     };
+    // Item by item, where the comparison aligns them: every critical item
+    // the baseline delivered, the candidate delivered too. A ratio alone
+    // would pass a candidate that lost one item and gained another.
+    let rows = &pair.comparison.context.critical;
     let critical = match (
         metric(pair.baseline, MetricName::CriticalContextRecall),
         metric(pair.candidate, MetricName::CriticalContextRecall),
     ) {
         // A case that labels nothing critical has nothing to lose.
         _ if pair.candidate.critical_context.is_empty() => Verdict::Pass,
+        _ if !rows.is_empty() => Verdict::of_all(rows.iter().map(|row| {
+            use crate::compare::SourceStatus::{Excluded, NotCandidate, Selected, Unknown};
+            match (&row.status.baseline, &row.status.candidate) {
+                (Unknown { .. }, _) | (_, Unknown { .. }) => Verdict::Unknown,
+                (Selected { .. }, Excluded | NotCandidate) => Verdict::Fail,
+                // Delivered by both, or not by the baseline: nothing lost.
+                _ => Verdict::Pass,
+            }
+        })),
         (_, Some(Measure::NotApplicable)) => Verdict::Pass,
         (Some(b), Some(c)) => match (b.ppm(), c.ppm()) {
             (Some(b), Some(c)) if c >= b => Verdict::Pass,
@@ -797,10 +837,15 @@ fn case_report(pairs: &[&TrialPair<'_>]) -> CaseReport {
         baseline: count(&|p| passed(p.baseline)),
         candidate: count(&|p| passed(p.candidate)),
     };
+    // Oracle by oracle within each pair: a candidate that fails an oracle
+    // its baseline did not fail regressed, whatever else was undecided, so
+    // an unscored rubric beside a failed check cannot hide the failure.
+    let regressed = count(&|p| pair_moved(p) == std::cmp::Ordering::Less);
+    let improved = count(&|p| pair_moved(p) == std::cmp::Ordering::Greater);
     let outcome = if pairs.iter().any(|p| not_comparable(p)) {
         CaseOutcome::NotComparable
     } else {
-        match passes.candidate.cmp(&passes.baseline) {
+        match improved.cmp(&regressed) {
             std::cmp::Ordering::Greater => CaseOutcome::Improved,
             std::cmp::Ordering::Less => CaseOutcome::Regressed,
             std::cmp::Ordering::Equal => CaseOutcome::Unchanged,

@@ -2254,3 +2254,34 @@ fn a_policy_denial_met_mid_turn_becomes_a_binding_constraint_the_next_compilatio
             .collect::<Vec<_>>()
     );
 }
+
+// A turn's token ceilings decide a call before it is made. A ceiling recorded
+// only after a call returns would let the first call spend past it; here the
+// first call's own input passes the ceiling, so no invocation starts and
+// nothing is spent.
+#[test]
+fn a_call_whose_input_passes_the_turns_ceiling_is_never_started() {
+    let harness = Harness::configured(
+        &script(&[text("never asked")]),
+        tool_capabilities(),
+        TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_input_tokens: Some(1),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&harness, "stay small");
+    let stopped = run(&harness, session, "say something");
+    assert_eq!(stopped.outcome, LoopOutcome::BudgetExhausted);
+    let started = harness
+        .all_events()
+        .into_iter()
+        .filter(|envelope| {
+            envelope.session_id == Some(session)
+                && matches!(envelope.payload, DomainEvent::InferenceInvocationStarted(_))
+        })
+        .count();
+    assert_eq!(started, 0, "the refused call was never started");
+}

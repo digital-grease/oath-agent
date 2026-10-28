@@ -476,9 +476,23 @@ pub async fn submit(
     spent_micros: u64,
 ) -> Result<ProposalOutcome, EvalError> {
     let exports = trial.experiments.exports();
+    // A profile is what its file would read back as: what runs, what is
+    // written and what a promotion checks are then one definition.
+    let mut proposal = proposal.clone();
+    if let ProposedChange::Profile { profile } = &mut proposal.change {
+        *profile = crate::profiles::normalized(profile.clone());
+    }
+    let proposal = &proposal;
     let body =
         serde_json::to_vec_pretty(proposal).map_err(|e| EvalError::Encoding(e.to_string()))?;
     let proposal_id = format!("proposal_{}", content_digest(&body).to_hex());
+    // The same proposal made again is the same proposal: said, and nothing
+    // tried twice.
+    if exports.index().proposal(&proposal_id)?.is_some() {
+        return Err(EvalError::Case(format!(
+            "this proposal was made before, as {proposal_id}: oath eval proposals show it"
+        )));
+    }
     let dir = exports.root().join("proposals");
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let path = dir.join(format!("{proposal_id}.json"));
@@ -645,9 +659,7 @@ pub fn reject(
 ) -> Result<(), EvalError> {
     let (entry, decision) = exports
         .index()
-        .proposals(None)?
-        .into_iter()
-        .find(|(p, _)| p.proposal_id == proposal_id)
+        .proposal(proposal_id)?
         .ok_or(EvalError::NotFound)?;
     if decision.is_some() {
         return Err(EvalError::Case(format!(

@@ -282,6 +282,20 @@ fn a_proposal_out_of_bounds_or_unfounded_is_refused_and_kept_with_why() {
     .unwrap();
     assert!(unfalsifiable.refused.is_some());
 
+    // The same proposal made again is refused before anything runs, naming the
+    // first, and nothing is kept twice.
+    let again = block_on(proposer::submit(
+        &trial,
+        &smaller_budget("eval-run_invented", 500_000),
+        ProposalAuthor::Proposer,
+        0,
+    ));
+    assert!(
+        matches!(&again, Err(EvalError::Case(why))
+            if why.contains("made before") && why.contains(&unfounded.entry.proposal_id)),
+        "{again:?}"
+    );
+
     let kept = experiments.exports().index().proposals(None).unwrap();
     assert_eq!(kept.len(), 3);
     for (entry, decision) in &kept {
@@ -363,6 +377,7 @@ fn the_proposer_reads_only_its_folder_and_its_proposal_is_tried() {
         policy: oath_runtime::policy_files::PolicyDirectories::none(),
         resolver: None,
         bound_micros: 0,
+        left_micros: None,
     };
     let none = Shown::default();
     let outcome = block_on(proposer::propose(
@@ -428,4 +443,112 @@ fn walk(dir: &Path) -> String {
         }
     }
     out
+}
+
+fn root_version(version: u32, instructions: &str) -> oath_core::agent::ProfileDefinition {
+    let mut root = oath_runtime::profiles::builtin_definitions()
+        .into_iter()
+        .find(|p| p.name == "root")
+        .unwrap();
+    root.version = version;
+    root.instructions = instructions.to_owned();
+    root
+}
+
+fn profile_proposal(profile: oath_core::agent::ProfileDefinition) -> Proposal {
+    Proposal {
+        observed_failure: "files are read again for what was already read".into(),
+        hypothesis: Hypothesis {
+            failure_trace_refs: vec!["eval-run_seen".into()],
+            mechanism: "a standing rule to reuse what was read prevents rereading".into(),
+            proposed_change: "give the root a working rule".into(),
+            expected_improvement: "tool calls fall".into(),
+            possible_regressions: Vec::new(),
+            falsifiers: vec!["tool calls do not fall".into()],
+        },
+        change: ProposedChange::Profile { profile },
+        cases: Vec::new(),
+    }
+}
+
+// A proposed profile is kept as its file would read back, so the version
+// adopted is the version tried; and it is promoted only while the version its
+// experiment measured against is still the one in effect, since a person's
+// later adoption makes the experiment's comparison one with something they no
+// longer run.
+#[test]
+fn a_profile_is_promoted_as_tried_and_only_while_its_baseline_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let experiments = experiments(dir.path());
+    let (search, held_out, shown) = (search(), held_out(), shown(&["eval-run_seen"]));
+    let trial = Trial {
+        experiments: &experiments,
+        baseline: &baseline(),
+        search: &search,
+        held_out: &held_out,
+        shown: &shown,
+        seed: 9,
+        by: LOCAL_USER,
+    };
+    let untidy = root_version(2, "\n  Read a file once; reuse what you read.  \n\n");
+    let outcome = block_on(proposer::submit(
+        &trial,
+        &profile_proposal(untidy),
+        ProposalAuthor::Person,
+        0,
+    ))
+    .unwrap();
+    let report = outcome.report.expect("tried");
+    let tidy = root_version(2, "Read a file once; reuse what you read.");
+    let kept = proposer::load(experiments.exports(), &outcome.entry.proposal_id).unwrap();
+    assert_eq!(
+        kept.change,
+        ProposedChange::Profile {
+            profile: tidy.clone()
+        }
+    );
+
+    let targets = PromotionTargets {
+        harness: oath_runtime::harness::HarnessDirectories::none(),
+        profiles: ProfileDirectories {
+            system: None,
+            user: Some(config.path().join("profiles")),
+            project: false,
+        },
+    };
+    // Meanwhile the person adopted a root of their own.
+    oath_runtime::profiles::adopt(
+        &targets.profiles,
+        &root_version(3, "Answer in one sentence."),
+        None,
+    )
+    .unwrap();
+    let refused = promote(
+        experiments.exports(),
+        &report.experiment_id,
+        &targets,
+        None,
+        LOCAL_USER,
+        clock().now(),
+    );
+    assert!(
+        matches!(&refused, Err(EvalError::Case(why)) if why.contains("not the experiment's baseline")),
+        "{refused:?}"
+    );
+
+    // Back on the version measured against, it is promoted as tried.
+    std::fs::remove_dir_all(config.path().join("profiles")).unwrap();
+    let promoted = promote(
+        experiments.exports(),
+        &report.experiment_id,
+        &targets,
+        None,
+        LOCAL_USER,
+        clock().now(),
+    )
+    .unwrap();
+    assert_eq!(promoted[0].0.version, 2);
+    let adopted = oath_runtime::profiles::Profiles::load(&targets.profiles, None::<&Path>);
+    assert_eq!(adopted.get("root").unwrap().definition, tidy);
 }

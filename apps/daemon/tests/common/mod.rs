@@ -145,6 +145,12 @@ impl Harness {
         Self::build_options(self.dir, script, 256, None, None, self.projects).await
     }
 
+    /// Start a daemon over `dir`, whose `data` directory a test prepared,
+    /// driven by `script`.
+    pub async fn start_over(dir: tempfile::TempDir, script: &str) -> Self {
+        Self::build_in(dir, script, 256).await
+    }
+
     async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
         // Never consolidated for being idle, and its grants swept only at
         // start, unless a test asks: background work would add events a test
@@ -220,6 +226,9 @@ impl Harness {
         config.live_buffer = live_buffer;
         config.idle_consolidation = idle;
         config.grant_sweep = grant_sweep;
+        // Never mined against the host's own evaluation configuration: a
+        // test that mines says so.
+        config.mining = None;
         let daemon = Daemon::open(&config).expect("open the daemon");
         let shutdown = Shutdown::new();
 

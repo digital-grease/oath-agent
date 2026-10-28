@@ -325,6 +325,86 @@ impl TurnBudget {
         Ok(())
     }
 
+    /// Whether the next call may be made, decided before it is: the most
+    /// output it may produce, when a ceiling holds it below `output_limit`;
+    /// or why not.
+    ///
+    /// Its output is held to what is left of the turn's output ceiling and,
+    /// at `pricing`, to what is left of its cost ceiling once its input is
+    /// paid for, each output token at the dearer of the output and
+    /// reasoning prices. It is refused when what it would send, `input`,
+    /// passes what is left of the input ceiling, or when no output is left
+    /// under either. A call is otherwise known only once its usage is
+    /// reported (`record_usage`), so this is what makes a turn's ceilings a
+    /// bound on what it spends, to the host's estimate of what it sends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetExhausted`] for a call the ceilings would not cover.
+    pub fn admit_call(
+        &self,
+        input: u64,
+        output_limit: u64,
+        pricing: Option<&oath_core::inference::Pricing>,
+    ) -> Result<Option<u64>, BudgetExhausted> {
+        let used = |own: u64, delegated: u64| own.saturating_add(delegated);
+        let resources = &self.limits.resources;
+        let input_used = used(self.spend.input_tokens, self.delegated.input_tokens);
+        if let Some(limit) = resources.max_input_tokens
+            && input_used.saturating_add(input) > limit
+        {
+            return Err(BudgetExhausted {
+                bound: "input tokens",
+                limit,
+                spent: input_used.saturating_add(input),
+            });
+        }
+        let mut cap: Option<u64> = None;
+        if let Some(limit) = resources.max_output_tokens {
+            let output_used = used(self.spend.output_tokens, self.delegated.output_tokens);
+            let left = limit.saturating_sub(output_used);
+            if left == 0 {
+                return Err(BudgetExhausted {
+                    bound: "output tokens",
+                    limit,
+                    spent: output_used,
+                });
+            }
+            cap = Some(left);
+        }
+        if let (Some(limit), Some(pricing)) = (resources.max_cost_micros, pricing) {
+            let cost_used = used(self.spend.cost_micros, self.delegated.cost_micros);
+            // In millionths of a micro-unit, as prices are per million
+            // tokens: exact, so rounding never lets a call pass the ceiling.
+            let left = u128::from(limit.saturating_sub(cost_used)) * 1_000_000;
+            let inputs = u128::from(input) * u128::from(pricing.input_micros_per_mtok);
+            let output_price = pricing
+                .output_micros_per_mtok
+                .max(pricing.reasoning_micros_per_mtok.unwrap_or(0));
+            let affordable = match left.checked_sub(inputs) {
+                None => Some(0),
+                Some(_) if output_price == 0 => None,
+                Some(rest) => {
+                    Some(u64::try_from(rest / u128::from(output_price)).unwrap_or(u64::MAX))
+                }
+            };
+            if affordable == Some(0) {
+                let worst = inputs
+                    .saturating_add(u128::from(output_price))
+                    .div_ceil(1_000_000);
+                return Err(BudgetExhausted {
+                    bound: "cost",
+                    limit,
+                    spent: u64::try_from(u128::from(cost_used) + worst).unwrap_or(u64::MAX),
+                });
+            }
+            if let Some(affordable) = affordable {
+                cap = Some(cap.map_or(affordable, |cap| cap.min(affordable)));
+            }
+        }
+        Ok(cap.map(|cap| cap.min(output_limit)))
+    }
+
     /// Record whether the last iteration changed anything.
     ///
     /// "no task-state delta across N iterations". A loop calling the same tool
@@ -456,6 +536,134 @@ mod tests {
         budget.record_progress(false).unwrap();
         let stopped = budget.record_progress(false).unwrap_err();
         assert_eq!(stopped.bound, "iterations without progress");
+    }
+
+    fn ceilings(input: u64, output: u64, cost: Option<u64>) -> TurnBudget {
+        TurnBudget::new(TurnLimits {
+            resources: ResourceLimits {
+                max_input_tokens: Some(input),
+                max_output_tokens: Some(output),
+                max_cost_micros: cost,
+                ..ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        })
+    }
+
+    fn priced(input: u64, output: u64) -> oath_core::inference::Pricing {
+        oath_core::inference::Pricing {
+            effective_from: oath_core::time::Timestamp::from_unix_nanos(0).unwrap(),
+            input_micros_per_mtok: input,
+            output_micros_per_mtok: output,
+            cached_input_micros_per_mtok: None,
+            cache_write_micros_per_mtok: None,
+            reasoning_micros_per_mtok: None,
+        }
+    }
+
+    // (U3): a ceiling recorded only after a call returns stops the next call,
+    // never the one that crosses it; admission decides before.
+    #[test]
+    fn a_call_is_refused_before_it_is_made_when_its_input_passes_what_is_left() {
+        let mut budget = ceilings(1_000, 500, None);
+        budget
+            .record_usage(&Usage {
+                input_tokens: 700,
+                output_tokens: 100,
+                ..Usage::default()
+            })
+            .unwrap();
+        assert_eq!(budget.admit_call(300, 4_000, None).unwrap(), Some(400));
+        let refused = budget.admit_call(301, 4_000, None).unwrap_err();
+        assert_eq!(refused.bound, "input tokens");
+        assert_eq!(refused.spent, 1_001);
+    }
+
+    #[test]
+    fn a_calls_output_is_capped_to_what_is_left_of_the_output_ceiling() {
+        let mut budget = ceilings(100_000, 1_000, None);
+        assert_eq!(budget.admit_call(10, 4_000, None).unwrap(), Some(1_000));
+        assert_eq!(budget.admit_call(10, 200, None).unwrap(), Some(200));
+        budget
+            .record_usage(&Usage {
+                input_tokens: 10,
+                output_tokens: 1_000,
+                ..Usage::default()
+            })
+            .unwrap_err();
+        let refused = budget.admit_call(10, 4_000, None).unwrap_err();
+        assert_eq!(refused.bound, "output tokens");
+    }
+
+    #[test]
+    fn a_calls_output_is_held_to_what_is_left_of_its_cost_and_refused_when_none_is() {
+        // Three dollars: a dollar per million tokens in, two out.
+        let mut budget = ceilings(10_000_000, 10_000_000, Some(3_000_000));
+        let pricing = priced(1_000_000, 2_000_000);
+        // A million in costs a dollar, leaving two: a million out.
+        assert_eq!(
+            budget
+                .admit_call(1_000_000, 4_000_000, Some(&pricing))
+                .unwrap(),
+            Some(1_000_000)
+        );
+        // The model's own limit, when lower, holds.
+        assert_eq!(
+            budget.admit_call(1_000_000, 500, Some(&pricing)).unwrap(),
+            Some(500)
+        );
+        // One more token in leaves room for one fewer out, never a part.
+        assert_eq!(
+            budget
+                .admit_call(1_000_001, 4_000_000, Some(&pricing))
+                .unwrap(),
+            Some(999_999)
+        );
+        // Input alone that uses what is left leaves nothing to answer with.
+        let refused = budget
+            .admit_call(3_000_000, 4_000_000, Some(&pricing))
+            .unwrap_err();
+        assert_eq!(refused.bound, "cost");
+        // What was spent counts: two dollars gone leaves one.
+        budget
+            .record_usage(&Usage {
+                cost_micros: Some(2_000_000),
+                ..Usage::default()
+            })
+            .unwrap();
+        assert_eq!(
+            budget.admit_call(0, 4_000_000, Some(&pricing)).unwrap(),
+            Some(500_000)
+        );
+        // Reasoning priced above output prices every output token.
+        let reasoning = oath_core::inference::Pricing {
+            reasoning_micros_per_mtok: Some(4_000_000),
+            ..pricing
+        };
+        assert_eq!(
+            budget.admit_call(0, 4_000_000, Some(&reasoning)).unwrap(),
+            Some(250_000)
+        );
+        // Without a price, only the output ceiling holds it before the call;
+        // the cost reported after it is held to the cost ceiling.
+        assert_eq!(
+            budget.admit_call(0, 4_000_000, None).unwrap(),
+            Some(4_000_000)
+        );
+    }
+
+    #[test]
+    fn a_turn_without_ceilings_admits_every_call_uncapped() {
+        let budget = TurnBudget::new(TurnLimits {
+            resources: ResourceLimits::default(),
+            ..TurnLimits::default()
+        });
+        assert_eq!(
+            budget
+                .admit_call(u64::MAX, u64::MAX, Some(&priced(u64::MAX, u64::MAX)))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

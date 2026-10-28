@@ -123,10 +123,22 @@ pub fn mine(
         .to_hex()
     );
     let head = production.events().head()?.map_or(0, GlobalSeq::get);
-    let sessions = session_repo::with_events_after(
-        &production.database().reader()?,
-        GlobalSeq::new(watermark),
-    )?;
+    let reader = production.database().reader()?;
+    let mut sessions = session_repo::with_events_after(&reader, GlobalSeq::new(watermark))?;
+    // A session that recalled a memory and went quiet is read again when the
+    // memory stops being current or is contradicted later, perhaps by
+    // another session: otherwise that query could never find it.
+    let since = last
+        .as_ref()
+        .map_or(Timestamp::UNIX_EPOCH, |run| run.started_at);
+    for memory in memory_repo::changed_since(&reader, since)? {
+        for session in session_repo::recalling(&reader, memory)? {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+    }
+    drop(reader);
     let mut findings = Vec::new();
     for session in &sessions {
         let Some(task) = root_task(production, *session)? else {
@@ -403,6 +415,31 @@ impl MiningSource {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        let mut denied: BTreeMap<(String, String), u32> = BTreeMap::new();
+        for authority in &bundle.activity.authority {
+            if let oath_telemetry::trace::bundle::AuthorityDecisionTrace::Denied {
+                capability,
+                reason_kind,
+                ..
+            } = &authority.decision
+            {
+                *denied
+                    .entry((capability.to_string(), reason_kind.clone()))
+                    .or_default() += 1;
+            }
+        }
+        lines.push(format!(
+            "denied: {}",
+            if denied.is_empty() {
+                "nothing".to_owned()
+            } else {
+                denied
+                    .iter()
+                    .map(|((capability, kind), n)| format!("{capability} {n} ({kind})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
         let mut routes: BTreeMap<String, u32> = BTreeMap::new();
         for route in &bundle.inference.routes {
             *routes.entry(route.deployment_id.to_string()).or_default() += 1;
@@ -513,6 +550,10 @@ pub struct EvalAgent {
     /// The most a draft may cost, in micro-units, before it runs: zero on a
     /// free deployment.
     pub bound_micros: u64,
+    /// What is left of the month's evaluation budget when it was chosen,
+    /// which each run it makes draws down: `None` for one no budget holds,
+    /// as a person's captured answers are not.
+    pub left_micros: Option<u64>,
 }
 
 /// Draft each query whose undrafted findings recur, with `drafter`, in
@@ -529,24 +570,17 @@ pub async fn draft_recurring(
     drafter: &Drafter,
     clock: Arc<dyn Clock>,
 ) -> Result<Vec<CaseDraftEntry>, EvalError> {
-    let drafted: BTreeSet<String> = exports
-        .index()
-        .drafts()?
-        .into_iter()
-        .flat_map(|(d, _)| d.finding_ids)
-        .collect();
-    let undrafted: Vec<MiningFindingEntry> = exports
-        .index()
-        .findings(None)?
-        .into_iter()
-        .filter(|f| !drafted.contains(&f.finding_id))
-        .collect();
+    let undrafted: Vec<MiningFindingEntry> = exports.index().undrafted_findings()?;
     let due = recurring(
         undrafted
             .iter()
             .map(|f| (f.query, f.day.as_str(), f.session_id.as_str())),
     );
     let mut out = Vec::new();
+    let mut left = match drafter {
+        Drafter::Agent(agent) => agent.left_micros,
+        Drafter::Skeleton(_) => None,
+    };
     for query in due {
         let mut findings: Vec<MiningFindingEntry> = undrafted
             .iter()
@@ -577,16 +611,30 @@ pub async fn draft_recurring(
             )
             .to_hex()
         );
-        let (body, spent) = match drafter {
-            Drafter::Skeleton(why) => (skeleton(&draft_id, query, &findings, why), 0),
+        let (body, spent, asked) = match drafter {
+            Drafter::Skeleton(why) => (skeleton(&draft_id, query, &findings, why), 0, false),
+            // Each draft is held to what is left of the month, as the first
+            // was: one pass may find many queries recurring.
+            Drafter::Agent(agent) if left.is_some_and(|left| agent.bound_micros > left) => (
+                skeleton(
+                    &draft_id,
+                    query,
+                    &findings,
+                    "this month's evaluation budget has no room for another draft",
+                ),
+                0,
+                false,
+            ),
             Drafter::Agent(agent) => {
-                agent
+                let (body, spent) = agent
                     .draft(exports, &draft_id, query, &findings, &production, &clock)
-                    .await
+                    .await;
+                left = left.map(|left| left.saturating_sub(spent));
+                (body, spent, true)
             }
         };
         exports.save_draft(&body)?;
-        if matches!(drafter, Drafter::Agent(_)) {
+        if asked {
             exports
                 .index()
                 .record_spending(&oath_core::eval::EvaluationSpendEntry {
@@ -871,8 +919,9 @@ fn content_text(store: &ReadOnlyStore, content: &ContentRef) -> Result<String, E
 /// read at the user and system layers only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvalBudget {
-    /// The most the eval agent may spend in a calendar month, in
-    /// micro-units. `None`: nothing that costs money.
+    /// The most evaluation's own agents, the eval agent and the proposer,
+    /// may spend in a calendar month, in micro-units. `None`: nothing that
+    /// costs money.
     pub monthly_micros: Option<u64>,
     /// The deployment it drafts with, if one is named.
     pub deployment: Option<String>,
@@ -1059,6 +1108,7 @@ impl EvalBudget {
                 policy: policy.clone(),
                 resolver: Some(resolver),
                 bound_micros: most,
+                left_micros: Some(left),
             });
         }
         Err(why)
@@ -1104,9 +1154,7 @@ pub fn accept(
 ) -> Result<EvalCase, EvalError> {
     let (entry, decision) = exports
         .index()
-        .drafts()?
-        .into_iter()
-        .find(|(d, _)| d.draft_id == draft_id)
+        .draft(draft_id)?
         .ok_or(EvalError::NotFound)?;
     if decision.is_some() {
         return Err(EvalError::Case(format!("{draft_id} was decided already")));
@@ -1155,12 +1203,7 @@ pub fn reject(
     by: PrincipalId,
     now: Timestamp,
 ) -> Result<(), EvalError> {
-    if !exports
-        .index()
-        .drafts()?
-        .iter()
-        .any(|(d, _)| d.draft_id == draft_id)
-    {
+    if exports.index().draft(draft_id)?.is_none() {
         return Err(EvalError::NotFound);
     }
     exports.index().decide_draft(&DraftDecisionEntry {
@@ -1323,12 +1366,7 @@ pub struct Scheduled {
 ///
 /// Returns the evaluation store's error.
 pub fn waiting(exports: &ExportDirectory) -> Result<usize, EvalError> {
-    Ok(exports
-        .index()
-        .drafts()?
-        .iter()
-        .filter(|(_, decision)| decision.is_none())
-        .count())
+    Ok(usize::try_from(exports.index().undecided_drafts()?).unwrap_or(usize::MAX))
 }
 
 /// Mine the person's sessions in `data_dir` if a pass is due, or whether or

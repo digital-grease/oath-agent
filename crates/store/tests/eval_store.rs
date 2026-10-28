@@ -861,6 +861,44 @@ fn a_draft_is_decided_once_and_an_acceptance_names_its_case() {
     assert!(raw.execute("DELETE FROM draft_decisions", []).is_err());
 }
 
+// The host's own reads, which findings are undrafted, one draft by its id, and
+// how many wait, are never the 500-row listings, so past them no finding is
+// drafted twice and no draft is left undecidable.
+#[test]
+fn the_hosts_reads_of_findings_and_drafts_are_never_paged() {
+    use oath_core::mining::{CaseDraftEntry, DraftAuthor};
+    let (_dir, store) = store();
+    let past = oath_store::eval::MAX_ROWS as usize + 20;
+    let findings: Vec<_> = (0..past)
+        .map(|n| finding(&format!("{n:04}"), "1", "2026-10-01"))
+        .collect();
+    store
+        .record_mining_run(&pass("1", 1, 10), &findings)
+        .unwrap();
+    assert_eq!(store.undrafted_findings().unwrap().len(), past);
+
+    for n in 0..past {
+        store
+            .record_draft(&CaseDraftEntry {
+                draft_id: format!("case-draft_{n:04}"),
+                query: oath_core::mining::MiningQuery::RepeatedFileRead,
+                finding_ids: vec![format!("mining-finding_{n:04}")],
+                author: DraftAuthor::Skeleton,
+                spent_micros: 0,
+                created_at: at(4 + n as u64),
+            })
+            .unwrap();
+    }
+    assert!(store.undrafted_findings().unwrap().is_empty());
+    assert_eq!(store.undecided_drafts().unwrap(), past as u64);
+    // The oldest draft, past the listing's page, is still found by its id.
+    assert_eq!(
+        store.drafts().unwrap().len(),
+        oath_store::eval::MAX_ROWS as usize
+    );
+    assert!(store.draft("case-draft_0000").unwrap().is_some());
+}
+
 // A proposal stays in the history with what became of it: the experiment that
 // tried it, or the host's refusal with its reason, recorded with it; the
 // person's rejection once; nothing changed or removed; and its cost counted

@@ -209,3 +209,98 @@ fn a_persons_proposal_is_tried_searched_and_rejected_with_why() {
     ));
     assert!(shown.contains("\"mechanism\""), "{shown}");
 }
+
+// A profile experiment's baseline is the person's harness as it runs, their
+// adopted profiles included, so a version proposed over the root they adopted
+// is measured against it and can be promoted; measured against the built-in
+// root instead, promotion would be refused, since that is not what they run.
+#[test]
+fn a_profile_proposal_is_measured_against_the_profile_the_person_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let corpus = corpus();
+    let corpus = corpus.to_str().unwrap();
+    let theirs = data.path().join("root.toml");
+    std::fs::write(
+        &theirs,
+        "schema_version = 1\nname = \"root\"\nversion = 2\n\
+         role = \"Works one task in one workspace\"\nepistemic_role = \"IMPLEMENTER\"\n\
+         instructions = \"Answer briefly.\"\n",
+    )
+    .unwrap();
+    ok(&oath(
+        data.path(),
+        config.path(),
+        &["profile", "adopt", theirs.to_str().unwrap()],
+    ));
+    let ran = ok(&oath(
+        data.path(),
+        config.path(),
+        &["eval", "run", "--corpus", corpus, "--seed", "3"],
+    ));
+    let evidence = ran
+        .lines()
+        .flat_map(str::split_whitespace)
+        .find(|w| w.starts_with("eval-run_"))
+        .unwrap()
+        .to_owned();
+    let file = data.path().join("proposal.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "observed_failure": "files are read again for what was already read",
+            "hypothesis": {
+                "failure_trace_refs": [evidence],
+                "mechanism": "a standing rule to reuse what was read prevents rereading",
+                "proposed_change": "give the root a working rule",
+                "expected_improvement": "tool calls fall",
+                "possible_regressions": [],
+                "falsifiers": ["tool calls do not fall"]
+            },
+            "change": {
+                "surface": "PROFILE",
+                "profile": {
+                    "name": "root",
+                    "version": 3,
+                    "role": "Works one task in one workspace",
+                    "epistemic_role": "IMPLEMENTER",
+                    "instructions": "Answer briefly. Read a file once; reuse what you read."
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tried = ok(&oath(
+        data.path(),
+        config.path(),
+        &[
+            "eval",
+            "propose",
+            "--corpus",
+            corpus,
+            "--from",
+            file.to_str().unwrap(),
+            "--seed",
+            "5",
+        ],
+    ));
+    let experiment = tried
+        .split_whitespace()
+        .find(|w| w.starts_with("experiment_"))
+        .unwrap_or_else(|| panic!("{tried}"))
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_owned();
+    let promoted = ok(&oath(
+        data.path(),
+        config.path(),
+        &["eval", "promote", &experiment],
+    ));
+    assert!(promoted.contains("root@3"), "{promoted}");
+    let shown = ok(&oath(
+        data.path(),
+        config.path(),
+        &["profile", "show", "root"],
+    ));
+    assert!(shown.contains("root@3"), "{shown}");
+}

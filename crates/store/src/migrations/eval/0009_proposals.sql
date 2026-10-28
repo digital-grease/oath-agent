@@ -26,11 +26,12 @@ CREATE TABLE proposal_decisions (
 ) STRICT;
 
 -- What evaluation's models cost, one row for each run that used one: a
--- draft, a proposal, or a proposer's run that proposed nothing. The person's
--- evaluation budget sums this ledger and nothing else.
+-- draft, a proposal, or a proposer's run that proposed nothing, which the
+-- person's monthly evaluation budget sums; and a live judge's judging of an
+-- experiment's runs, which that experiment's ceiling counts across its phases.
 CREATE TABLE evaluation_spending (
     seq            INTEGER PRIMARY KEY,
-    purpose        TEXT    NOT NULL CHECK (purpose IN ('DRAFT', 'PROPOSAL')),
+    purpose        TEXT    NOT NULL CHECK (purpose IN ('DRAFT', 'PROPOSAL', 'JUDGING')),
     subject        TEXT    NOT NULL CHECK (length(CAST(subject AS BLOB)) BETWEEN 1 AND 128),
     spent_micros   INTEGER NOT NULL CHECK (spent_micros >= 0),
     spent_at       TEXT    NOT NULL

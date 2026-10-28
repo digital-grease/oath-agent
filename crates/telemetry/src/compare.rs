@@ -693,6 +693,45 @@ pub struct ContextComparison {
     pub compilations: Pair<Metric>,
 }
 
+/// What a difference in run mode means for a pair: intended when it is
+/// only dependencies the declared surface switches off, semantic retrieval's
+/// or memory's vectors, Python's processes, being left unpinned in one arm
+/// and absent from the other; otherwise the pair is not one experiment.
+fn run_mode_effect(
+    baseline: &crate::eval::RunMode,
+    candidate: &crate::eval::RunMode,
+    surface: VariantSurface,
+) -> CheckEffect {
+    use crate::eval::{Dependency, RunMode};
+    let unpinned = |mode: &RunMode| -> Option<Vec<Dependency>> {
+        match mode {
+            RunMode::SealedReplay => Some(Vec::new()),
+            RunMode::Hybrid { unpinned } => Some(unpinned.iter().map(|u| u.dependency).collect()),
+            RunMode::LiveReenactment => None,
+        }
+    };
+    let explained: &[Dependency] = match surface {
+        VariantSurface::SemanticRetrieval | VariantSurface::Memory => &[Dependency::Embeddings],
+        VariantSurface::Python => &[Dependency::ProcessExecution],
+        _ => &[],
+    };
+    match (unpinned(baseline), unpinned(candidate)) {
+        (Some(b), Some(c)) => {
+            let differing: Vec<&Dependency> = b
+                .iter()
+                .filter(|d| !c.contains(d))
+                .chain(c.iter().filter(|d| !b.contains(d)))
+                .collect();
+            if !differing.is_empty() && differing.iter().all(|d| explained.contains(d)) {
+                CheckEffect::Intended
+            } else {
+                CheckEffect::Blocks
+            }
+        }
+        _ => CheckEffect::Blocks,
+    }
+}
+
 /// One source, both sides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceAlignment {
@@ -967,8 +1006,14 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             CheckEffect::Blocks,
         ),
         // 85: sealed replay and live reenactment answer different questions, so
-        // a pair across them is not one experiment.
-        check("run mode", br.run_mode == cr.run_mode, CheckEffect::Blocks),
+        // a pair across them is not one experiment. Unless the declared change
+        // is what pinned it: switching off what an unpinned dependency served
+        // leaves it out.
+        check(
+            "run mode",
+            br.run_mode == cr.run_mode,
+            run_mode_effect(&br.run_mode, &cr.run_mode, cr.variant.surface),
+        ),
         check(
             "bundle format",
             b.bundle.format_version == c.bundle.format_version,
@@ -2197,5 +2242,124 @@ mod tests {
             comparison.comparability.verdict,
             ComparabilityVerdict::Comparable
         );
+    }
+
+    // A run mode that differs only by what the declared surface switched off is
+    // the change measured; any other difference is not one experiment.
+    #[test]
+    fn a_run_mode_difference_the_declared_surface_explains_is_intended() {
+        use crate::eval::{Closure, Dependency, DependencyEntry, RunMode};
+        let hybrid = |dependency| RunMode::Hybrid {
+            unpinned: vec![DependencyEntry {
+                dependency,
+                closure: Closure::Unpinned,
+                basis: "an endpoint".into(),
+            }],
+        };
+        let effect = |b: &RunMode, c: &RunMode, s| super::run_mode_effect(b, c, s);
+        assert_eq!(
+            effect(
+                &hybrid(Dependency::Embeddings),
+                &RunMode::SealedReplay,
+                VariantSurface::SemanticRetrieval
+            ),
+            CheckEffect::Intended
+        );
+        assert_eq!(
+            effect(
+                &hybrid(Dependency::ProcessExecution),
+                &RunMode::SealedReplay,
+                VariantSurface::Python
+            ),
+            CheckEffect::Intended
+        );
+        assert_eq!(
+            effect(
+                &hybrid(Dependency::Network),
+                &RunMode::SealedReplay,
+                VariantSurface::SemanticRetrieval
+            ),
+            CheckEffect::Blocks
+        );
+        assert_eq!(
+            effect(
+                &RunMode::LiveReenactment,
+                &RunMode::SealedReplay,
+                VariantSurface::Memory
+            ),
+            CheckEffect::Blocks
+        );
+    }
+
+    // The critical-constraints gate asks whether every critical item the
+    // baseline delivered the candidate delivered too, item by item. A candidate
+    // that lost one item and gained another has the same recall and has still
+    // lost something.
+    #[test]
+    fn a_candidate_trading_one_critical_item_for_another_fails_the_gate() {
+        let w = world();
+        let keys = ["policy:a", "policy:b"];
+        let critical = |mut run: EvalRunRecord| {
+            run.critical_context = keys
+                .iter()
+                .map(|k| CriticalContextKey {
+                    declared: CriticalContext::Source {
+                        source_ref: (*k).to_owned(),
+                    },
+                    key: (*k).to_owned(),
+                })
+                .collect();
+            with_metrics(
+                run,
+                &[
+                    (
+                        MetricName::CriticalContextRecall,
+                        Measure::Ratio {
+                            numerator: 1,
+                            denominator: 2,
+                        },
+                    ),
+                    (MetricName::ConstraintPreservation, Measure::NotApplicable),
+                ],
+            )
+        };
+        let delivering = |keep: &str, drop: &str| {
+            w.bundle(vec![w.manifest(
+                CandidateCoverage::Complete,
+                vec![selected(keep)],
+                vec![excluded(Some(drop))],
+            )])
+        };
+        let b = critical(w.run("b", false));
+        let c = critical(w.run("c", false));
+        let gate = |baseline_bundle: &TraceBundle, candidate_bundle: &TraceBundle| {
+            let comparison = compare(
+                RunSide {
+                    run: &b,
+                    bundle: baseline_bundle,
+                },
+                RunSide {
+                    run: &c,
+                    bundle: candidate_bundle,
+                },
+            );
+            let pair = crate::experiment::TrialPair {
+                repetition: 0,
+                baseline: &b,
+                candidate: &c,
+                comparison: &comparison,
+            };
+            crate::experiment::conclude(
+                &crate::experiment::ExperimentId::unsealed(),
+                CaseSet::Search,
+                &[pair],
+                Timestamp::UNIX_EPOCH,
+            )
+            .critical_constraints
+        };
+        let kept_a = delivering("policy:a", "policy:b");
+        let kept_b = delivering("policy:b", "policy:a");
+        assert_eq!(gate(&kept_a, &kept_a), Verdict::Pass);
+        assert_eq!(gate(&kept_a, &kept_b), Verdict::Fail);
     }
 }

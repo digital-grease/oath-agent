@@ -1792,6 +1792,54 @@ impl TurnRunner<'_> {
             attempt_index = retry.map_or(first_attempt(), |(_, _, index)| index);
             let retry_of_invocation_id = retry.map(|(id, _, _)| id);
             let retry_reason = retry.map(|(_, reason, _)| reason);
+            // A route that can constrain natively is asked to; one admitted by
+            // fallback parsing is not, because it cannot honour the constraint,
+            // and is parsed instead. Either way the model was told the schema
+            // in the task contract's fragment.
+            let mechanism = progress
+                .output_contract
+                .as_ref()
+                .map(|contract| output_mechanism(adapter.as_ref(), &contract.schema));
+            let mut request = InferenceRequest::new(
+                invocation_id,
+                compiled.context.clone(),
+                route.reasoning_effort,
+            )
+            .with_tools(self.offered_tools(handle.agent_id, progress.task.id))
+            // With the cloud denied, the call connects only on this host's
+            // network, wherever its deployment's name resolves now.
+            .within_this_network(!permissions.cloud);
+            if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
+                (&progress.output_contract, mechanism)
+            {
+                request = request.with_output_schema(contract.schema.clone());
+            }
+
+            // What the host estimates it sends, against which a provider's
+            // count of an overflow corrects the route.
+            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
+            // What may still be spent decides the call before it is made: its
+            // output held to what is left of the turn's output and, at its
+            // deployment's price, of its cost once its input is paid for, and
+            // a call with no room left refused, so a turn's ceilings bound
+            // what it spends rather than stopping only the call after the one
+            // that crossed them.
+            let pricing_now = self
+                .router
+                .registry()
+                .get(route.selected_deployment_id)
+                .and_then(|entry| entry.deployment.pricing.clone());
+            if let Some(most) = budget
+                .admit_call(
+                    estimated_input,
+                    adapter.constraints().output_limit,
+                    pricing_now.as_ref(),
+                )
+                .map_err(StopReason::Budget)?
+            {
+                request.max_output_tokens =
+                    Some(request.max_output_tokens.map_or(most, |m| m.min(most)));
+            }
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -1886,32 +1934,6 @@ impl TurnRunner<'_> {
                 return Ok(LoopOutcome::Cancelled);
             }
 
-            // A route that can constrain natively is asked to; one admitted by
-            // fallback parsing is not, because it cannot honour the constraint,
-            // and is parsed instead. Either way the model was told the schema
-            // in the task contract's fragment.
-            let mechanism = progress
-                .output_contract
-                .as_ref()
-                .map(|contract| output_mechanism(adapter.as_ref(), &contract.schema));
-            let mut request = InferenceRequest::new(
-                invocation_id,
-                compiled.context.clone(),
-                route.reasoning_effort,
-            )
-            .with_tools(self.offered_tools(handle.agent_id, progress.task.id))
-            // With the cloud denied, the call connects only on this host's
-            // network, wherever its deployment's name resolves now.
-            .within_this_network(!permissions.cloud);
-            if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
-                (&progress.output_contract, mechanism)
-            {
-                request = request.with_output_schema(contract.schema.clone());
-            }
-
-            // What the host estimates it sends, against which a provider's
-            // count of an overflow corrects the route.
-            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // A cancellation that arrives while the call is in flight abandons
             // it, asks the provider to stop, and records the invocation as
             // cancelled. Partial output is never final. One of the host's model

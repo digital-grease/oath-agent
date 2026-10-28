@@ -196,7 +196,8 @@ pub(crate) enum EvalCommand {
     /// held, their metadata kept; or your whole evaluation directory.
     Forget {
         /// The lab, as `oath eval list` names it: `labs/<name>`,
-        /// `mining/<name>` or `proposer/<name>`.
+        /// `mining/<name>`, `proposer/<name>`, or a live judge's store,
+        /// `judges/<deployment>`.
         #[arg(
             long,
             conflicts_with = "everything",
@@ -768,6 +769,20 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
                 other => other.into(),
             })?;
             println!("forgot {lab}: its runs are kept as metadata, their words gone");
+            // A live judge keeps what it was shown of every run it judged, in
+            // a store of its own: said, so it can be forgotten too.
+            let judges = evaluation(cli)?.root().join("judges");
+            if !lab.starts_with("judges/")
+                && let Ok(entries) = std::fs::read_dir(&judges)
+            {
+                for entry in entries.flatten() {
+                    println!(
+                        "judges/{} keeps what it was shown of any run it judged: forget it \
+                         with --lab judges/{0}",
+                        entry.file_name().to_string_lossy()
+                    );
+                }
+            }
             Ok(())
         }
         EvalCommand::Mine => {
@@ -1546,6 +1561,7 @@ fn propose(
                 policy: oath_runtime::policy_files::PolicyDirectories::host(),
                 resolver: None,
                 bound_micros: 0,
+                left_micros: None,
             },
             None => {
                 let settings = mining_settings();
@@ -1844,8 +1860,26 @@ fn trying(baseline: &HarnessVariant, path: &Path) -> Result<HarnessVariant, CliE
     })
 }
 
+/// The profiles the person runs that are not built in: what a variant
+/// carries so its baseline is their harness as it runs, as it carries their
+/// policy.
+fn person_profiles() -> Vec<oath_core::agent::ProfileDefinition> {
+    oath_runtime::profiles::Profiles::load(
+        &oath_runtime::profiles::ProfileDirectories {
+            project: false,
+            ..oath_runtime::profiles::ProfileDirectories::host()
+        },
+        None,
+    )
+    .iter()
+    .filter(|p| p.layer != oath_runtime::profiles::ProfileLayer::Builtin)
+    .map(|p| p.definition.clone())
+    .collect()
+}
+
 fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
     let beneath = policy_in_effect();
+    let theirs = person_profiles();
     let Some(path) = path else {
         return Ok(HarnessVariant {
             name: "default".to_owned(),
@@ -1861,7 +1895,7 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
                 .collect(),
             system_policy: None,
             disabled: BTreeSet::new(),
-            profiles: Vec::new(),
+            profiles: theirs,
             policy: carried(beneath),
         });
     };
@@ -1888,7 +1922,16 @@ fn load_variant(path: Option<&Path>) -> Result<HarnessVariant, CliError> {
                 CliError::Eval(EvalError::Case(format!("{}: {why}", profile.display())))
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<oath_core::agent::ProfileDefinition>, _>>()?;
+    // The profiles it tries, over the person's own.
+    let profiles = {
+        let mut all: Vec<_> = theirs
+            .into_iter()
+            .filter(|p| !profiles.iter().any(|tried| tried.name == p.name))
+            .collect();
+        all.extend(profiles);
+        all
+    };
     // The tables a variant tries, over the policy in effect, checked against
     // their bounds; a version in the file numbers nothing in a lab.
     let policy = match &file.harness {
