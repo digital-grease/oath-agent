@@ -44,7 +44,13 @@ continues the interrupted task without asking a person again what they had
 already answered. A person runs plugins that export its trace without being
 able to stop or reach past the host, works with it from an editor that speaks
 ACP, and lets it hand a task to a remote agent over A2A, whose answer it keeps
-as that agent's claim and never as fact.
+as that agent's claim and never as fact. Its harness is measured as well as
+built: a corpus of cases runs sealed or live in balanced pairs, each metric
+from what was recorded or said to be unknown; experiments switch a subsystem
+off or try one bounded change and are gated before a person promotes anything;
+an eval agent drafts cases from the failures that recur in a person's own
+sessions, reading only their metadata; and nothing it learns changes how it
+runs until that person adopts it.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -201,6 +207,26 @@ What works today:
   `memory.note`, shown only in its own context, never evidence, screened for
   credentials before anything is recorded, and gone, words and all, when its
   task ends;
+- an evaluation loop kept apart from a person's sessions, in an evaluation
+  store of its own: a corpus of TOML cases in `tests/evals`, run by `oath eval`
+  sealed from a printed seed or live against declared deployments, each run in
+  a lab of its own; oracles from world state to a person's rubric and a
+  blinded model judge; and memory, retrieval, context, tool, latency and
+  duplicate-work metrics, each exact or unknown, never guessed;
+- controlled experiments: a manifest sealed before any trial, each subsystem
+  switched off in a lab and never in production, pairs from one seed in
+  alternating order, the frozen candidate run once on a sealed held-out set,
+  and release gates a person's promotion waits on; and routing regret over a
+  run's other eligible routes, within a ceiling the person sets;
+- `oath-bench`, nine runtime benchmarks recording their environment, compared
+  dimension by dimension with the same environment's last result, and run as a
+  smoke in CI;
+- profiles and a harness policy of four typed, bounded tables, read from the
+  system's and the person's files, a profile from a trusted project's too, and
+  changed only when the person adopts or promotes a version;
+- production trace mining by the daemon over metadata, an eval agent drafting
+  cases from what recurs within a monthly budget, the person accepting each
+  one; and a narrow proposer whose one bounded change passes the same gates;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -225,7 +251,7 @@ What works today:
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
   `context`, `agent`, `changeset`, `model`, `operation`, `doctor`, `python`,
-  `extension` and `acp` subcommands,
+  `extension`, `acp`, `eval`, `profile` and `status` subcommands,
   running each session either in process or through the daemon.
 
 What deliberately does not exist yet: project instructions, and skills and MCP
@@ -236,8 +262,10 @@ heartbeats, processes that outlive their host, a tool a person declares safe
 to query or retry, resuming from a runtime checkpoint, pausing and archiving
 a session, and a file system shim for store faults; plugin interfaces other
 than the telemetry exporter, push notifications from a remote agent, and the
-editor's own file and terminal methods; and the evaluation and optimization
-loop, which is..
+editor's own file and terminal methods; measured capability scores a person
+adopts into routing, graph retrieval, and resuming an interrupted experiment;
+and learned retrieval, learned routing and automatic profile refinement, which
+places after the evaluation loop..
 
 ## Building
 
@@ -272,6 +300,11 @@ $ cargo test -p oath-cli --features fault-injection --test fault_matrix
 
 ## Milestone records
 
+- The evaluation and optimization loop: the evaluation store, cases and the
+  runner, metrics, ablation and controlled experiments, live reenactment and
+  routing regret, the runtime benchmarks, profiles and the harness policy a
+  person adopts, production trace mining, the proposer, and what its sweep
+  found.
 - Runtime plugins and interop: the plugin host and telemetry delivery,
   streaming, editors' folders, context, approvals and servers, `oath acp`, the
   A2A client and remote delegation, the acceptance tests and fault rows, and
