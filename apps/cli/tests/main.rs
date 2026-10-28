@@ -1,0 +1,22 @@
+//! oath-cli's integration tests: each file a module of one test binary,
+//! since linking every file as a binary of its own took longer than
+//! running the tests in it. A file's tests are named `<file>::<test>`.
+
+mod acp;
+mod agent_commands;
+mod authority_commands;
+mod changeset_commands;
+mod daemon_client;
+mod detach_attach;
+mod doctor;
+mod eval_commands;
+mod harness_commands;
+mod inherited_descriptors;
+mod memory_commands;
+mod plugins_and_interop_acceptance;
+mod mining_commands;
+mod plugin_daemon;
+mod profile_commands;
+mod proposal_commands;
+mod remote_agents;
+mod vertical_slice;

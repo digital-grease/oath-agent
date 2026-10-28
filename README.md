@@ -289,6 +289,14 @@ $ cargo test --workspace
 $ cargo run -p oath-cli -- version
 ```
 
+[cargo-nextest](https://nexte.st) runs the same tests faster, every test
+binary at once, though not the doctests:
+
+```console
+$ cargo nextest run --workspace
+$ cargo test --workspace --doc
+```
+
 The fault injection matrix needs the named failpoints compiled in, which only
 a test build asks for, so `cargo test --workspace` skips it:
 

@@ -5,7 +5,7 @@
 //! started it and nobody else; it ends with its host, and a host that finds
 //! one its predecessor left records it `LOST`.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -18,7 +18,7 @@
 //! commit trees to a real database and ask the real broker, so they run over
 //! fewer.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 

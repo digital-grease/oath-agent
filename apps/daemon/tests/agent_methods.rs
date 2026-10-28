@@ -1,6 +1,6 @@
 //! `agent.inspect`, `agent.cancel` and unread results over the socket.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

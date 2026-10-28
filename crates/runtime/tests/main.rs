@@ -1,0 +1,56 @@
+//! oath-runtime's integration tests: each file a module of one test binary,
+//! since linking every file as a binary of its own took longer than
+//! running the tests in it. A file's tests are named `<file>::<test>`.
+
+mod agent_inspection;
+mod agent_loop;
+mod agent_messages;
+mod agent_profiles;
+mod approval_wait;
+mod child_agents;
+mod child_agents_regressions;
+mod child_lifecycle;
+mod concurrent_children;
+mod configured_deployments;
+mod context_checkpoints;
+mod context_inspect;
+mod context_observations;
+mod delegation_admission;
+mod editor_servers;
+mod eval_ablation;
+mod eval_cases;
+mod eval_experiments;
+mod eval_live;
+mod eval_metrics;
+mod eval_mining;
+mod eval_proposals;
+mod extension_tools;
+mod harness_experiments;
+mod harness_policy;
+mod history_tools;
+mod live_provider;
+mod local_mcp_servers;
+mod mcp_calls;
+mod memory_curator;
+mod memory_embedding;
+mod memory_host;
+mod memory_recall;
+mod memory_tools;
+mod message_wakeups;
+mod skills_and_mcp_acceptance;
+mod evaluation_acceptance;
+mod python_acceptance;
+mod memory_acceptance;
+mod context_compiler_acceptance;
+mod child_agents_acceptance;
+mod write_isolation_acceptance;
+mod plugin_host;
+mod policy_files;
+mod python_execution;
+mod remote_delegation;
+mod root_grants;
+mod skill_invocations;
+mod startup_recovery;
+mod structured_output;
+mod working_memory;
+mod write_isolated_children;

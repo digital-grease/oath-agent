@@ -5,7 +5,7 @@
 //! rather than skip when the runtime cannot be provisioned, so a host that
 //! cannot run Python cannot report that Python works.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;

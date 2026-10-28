@@ -2,7 +2,7 @@
 //! selections and activations, credential bindings, and the extension an
 //! approval names. Each is written through the event writer and read back whole.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

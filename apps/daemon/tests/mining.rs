@@ -3,7 +3,7 @@
 //! every connected client how many drafts wait for the person, as a notice with
 //! no cursor, since a draft is an evaluation record and never an event.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::Path;

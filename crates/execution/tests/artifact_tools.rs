@@ -4,7 +4,7 @@
 //! reference, under `artifact.read`; an artifact it can only name is not
 //! found.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

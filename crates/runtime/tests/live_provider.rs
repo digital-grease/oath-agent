@@ -387,7 +387,7 @@ async fn tokens_billed_for_a_refused_answer_are_accounted_for() {
 /// The acceptance criterion, against the real API. Ignored by default.
 ///
 /// Run with `OATH_LIVE_ANTHROPIC_MODEL=<model> cargo test -p oath-runtime
-/// --test live_provider live -- --ignored`, with the key in the keyring entry
+/// --test integration live_provider::live -- --ignored`, with the key in the keyring entry
 /// `oath`/`anthropic` or in `ANTHROPIC_API_KEY`. The host's own resolver reads
 /// it; this test never sees it.
 #[tokio::test]

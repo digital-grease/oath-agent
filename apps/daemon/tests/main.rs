@@ -1,0 +1,25 @@
+//! oath-daemon's integration tests: each file a module of one test binary,
+//! since linking every file as a binary of its own took longer than
+//! running the tests in it. A file's tests are named `<file>::<test>`.
+
+mod common;
+
+mod agent_methods;
+mod authority_methods;
+mod changeset_methods;
+mod client_protocol;
+mod editor_adapter;
+mod editor_approvals;
+mod editor_context;
+mod editor_servers;
+mod editor_sessions;
+mod extension_methods;
+mod grant_sweep;
+mod host_lock;
+mod interrupted_tasks;
+mod memory_methods;
+mod mining;
+mod operation_resolve;
+mod parity;
+mod remote_agents;
+mod route_pins;

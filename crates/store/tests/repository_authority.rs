@@ -8,7 +8,7 @@
 //! tried to accompany it, because a refused transition must take its event down
 //! with it.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::capability::{

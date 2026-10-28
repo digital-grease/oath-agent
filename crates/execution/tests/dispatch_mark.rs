@@ -7,7 +7,7 @@
 //! effect, so both are pinned here for a patch, which also records what it
 //! will leave so the next host can tell from the files whether it was applied.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -7,7 +7,7 @@
 //! authorizes nothing. A patch's diff can be fetched from its operation's
 //! ending.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

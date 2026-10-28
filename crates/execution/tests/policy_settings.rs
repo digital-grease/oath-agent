@@ -1,6 +1,6 @@
 //! Policy settings: what silence answers, and what a rule decides.
 
-mod common;
+use crate::common;
 
 use common::World;
 use oath_core::capability::{

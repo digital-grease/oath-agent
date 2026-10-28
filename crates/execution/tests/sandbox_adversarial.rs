@@ -19,7 +19,7 @@
 //! `crates/runtime/tests/skill_invocations.rs`, and a local MCP server in
 //! `crates/runtime/tests/skills_and_mcp_acceptance.rs`.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;

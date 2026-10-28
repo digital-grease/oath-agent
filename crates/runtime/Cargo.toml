@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
+# One test binary for every integration test file, tests/main.rs: linking
+# each file on its own cost more than the tests it held.
+autotests = false
 
 [lints]
 workspace = true
@@ -43,3 +46,7 @@ tempfile = { workspace = true }
 # use it once more: no act in this build gives a memory an end to its validity,
 # so the expiry test sets one directly as its precondition.
 rusqlite = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

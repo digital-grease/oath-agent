@@ -12,7 +12,7 @@
 //! below are split the same way, because most of what is worth asserting about
 //! the pair is that a write to one of them stays out of the other.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::LedgerCursor;

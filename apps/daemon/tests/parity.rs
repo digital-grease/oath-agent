@@ -9,7 +9,7 @@
 //! paths that agreed on what they said and disagreed on what they wrote would be
 //! the failure that matters, makes the ledger the thing a later process reads.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

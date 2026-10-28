@@ -6,7 +6,7 @@
 //! verifier (`crates/runtime/tests/write_isolated_children.rs`); here, that
 //! each method is shaped, answered by the daemon and refused as it should be.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::ids::{ChangeSetId, SessionId};

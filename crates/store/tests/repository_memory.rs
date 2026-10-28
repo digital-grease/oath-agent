@@ -7,7 +7,7 @@
 //! or withdrawn once; an episode is made once per range; and a session closes
 //! only when nothing of it runs.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::authority::EvidenceAuthority;

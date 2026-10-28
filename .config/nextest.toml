@@ -1,0 +1,15 @@
+# How `cargo nextest run` runs the workspace's tests: every test in a process
+# of its own, as many at once as there are processors, across every test
+# binary rather than one binary after another as `cargo test` does.
+#
+# `cargo test --workspace` stays what CI runs and what `just test` runs;
+# nextest is the faster way to run the same tests, and runs no doctests,
+# so the gate runs those apart.
+
+[profile.default]
+# A test past a minute is reported slow, and one past fifteen is ended as
+# hung, so a stuck test fails the run rather than stalling it. Fifteen is
+# provisional: the slowest tests, which provision the managed Python runtime
+# from the network on a first run, take several minutes.
+slow-timeout = { period = "60s", terminate-after = 15 }
+fail-fast = false

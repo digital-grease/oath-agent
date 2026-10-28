@@ -5,7 +5,7 @@
 //! call it stalls in the snapshot as in its event; and the models a session
 //! may be pinned to are listed by name.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

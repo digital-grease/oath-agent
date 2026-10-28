@@ -5,7 +5,7 @@
 //! and what is canonical never is. A healthy store finds nothing, and the
 //! checks record nothing.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::artifact::ArtifactKind;

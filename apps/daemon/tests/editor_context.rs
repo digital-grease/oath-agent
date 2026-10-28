@@ -6,7 +6,7 @@
 //! One outside the folder, holding a credential, or that the agent could not
 //! read refuses the prompt, and nothing of it is recorded.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

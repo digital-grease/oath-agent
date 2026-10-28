@@ -10,7 +10,7 @@
 //! Capability changes need attenuation and authorization tests; these are the
 //! authorization half.
 
-mod common;
+use crate::common;
 
 use common::{World, authorized};
 use oath_core::capability::{

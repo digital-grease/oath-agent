@@ -7,7 +7,7 @@
 //! protected `.git`, a link, a publish that would write through a link the
 //! target gained, and host Git asked to run what a repository configures.
 
-mod common;
+use crate::common;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

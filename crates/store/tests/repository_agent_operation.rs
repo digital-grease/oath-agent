@@ -12,7 +12,7 @@
 //! contract, so moving the work forward has to leave both the contract and the
 //! instance exactly as they were.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 

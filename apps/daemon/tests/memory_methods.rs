@@ -4,7 +4,7 @@
 //! a scope question in the snapshot and answers it; a close consolidates and
 //! ends the session; a daemon consolidates a session left idle.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

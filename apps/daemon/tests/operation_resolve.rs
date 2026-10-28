@@ -6,7 +6,7 @@
 //! one, recorded with the principal the socket identified. A settled one
 //! leaves the list and is not settled again.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

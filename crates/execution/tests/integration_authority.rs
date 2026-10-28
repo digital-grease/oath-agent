@@ -3,7 +3,7 @@
 //! alone, a policy file's `DENY` scoped to a server denies its tools, and
 //! `secrets.use` is never an agent's.
 
-mod common;
+use crate::common;
 
 use common::World;
 use oath_core::capability::{

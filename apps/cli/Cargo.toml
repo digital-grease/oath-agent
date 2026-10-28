@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
+# One test binary for every integration test file, tests/main.rs, but the
+# fault injection matrix, which needs a feature (below): linking each file on
+# its own cost more than the tests it held.
+autotests = false
 
 # One core installed executable with subcommands, rather than several unrelated
 # user-facing programs. The name comes.
@@ -53,4 +57,9 @@ tempfile = { workspace = true }
 # it.
 [[test]]
 name = "fault_matrix"
+path = "tests/fault_matrix.rs"
 required-features = ["fault-injection"]
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

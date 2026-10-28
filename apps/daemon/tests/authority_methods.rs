@@ -5,7 +5,7 @@
 //! it, the other four methods, the refusals that keep a person to what is
 //! theirs, and a connection with no peer identity acting on nothing.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -8,7 +8,7 @@
 //! nothing was kept at the provider, and that a request the deployment cannot
 //! carry was never sent.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -703,7 +703,7 @@ async fn a_cancelled_call_returns_cancelled_promptly() {
 /// A real call to the Responses API. Ignored by default.
 ///
 /// Run with `OATH_LIVE_OPENAI_MODEL=<model> cargo test -p oath-inference
-/// --test openai_adapter live -- --ignored`, with the key in
+/// --test integration openai_adapter::live -- --ignored`, with the key in
 /// `OPENAI_API_KEY`. The model is named by the person running it, never by
 /// this file.
 #[tokio::test]

@@ -5,7 +5,7 @@
 //! what each records, and what "equivalent" means to the broker: the same
 //! capability over the same resource in the same task.
 
-mod common;
+use crate::common;
 
 use common::World;
 use oath_core::authority::EvidenceAuthority;

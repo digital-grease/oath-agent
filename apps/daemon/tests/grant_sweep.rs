@@ -1,7 +1,7 @@
 //! A serving daemon sweeps the stored grants periodically, beside the sweep
 //! its recovery runs at start.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

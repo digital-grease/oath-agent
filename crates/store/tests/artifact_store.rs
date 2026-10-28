@@ -4,7 +4,7 @@
 //! filesystem store, opaque ids, digests, zstd, the catalog, text lines and
 //! search, references, and a collection skeleton.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::artifact::{

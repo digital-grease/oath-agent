@@ -7,7 +7,7 @@
 //! once however the call is made, and a denial is attributable to its
 //! operation by causation rather than by order.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

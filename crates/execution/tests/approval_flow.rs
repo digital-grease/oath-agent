@@ -6,7 +6,7 @@
 //! broker answering `APPROVAL_REQUIRED` and checks what the broker answers
 //! after the decision, because that is the only thing an approval is for.
 
-mod common;
+use crate::common;
 
 use common::{World, authorized};
 use oath_core::capability::{

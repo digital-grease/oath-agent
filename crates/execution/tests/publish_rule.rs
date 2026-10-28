@@ -3,7 +3,7 @@
 //! file's `DENY` still denies, and a plain `ALLOW` from any file does not waive
 //! it.
 
-mod common;
+use crate::common;
 
 use common::World;
 use oath_core::capability::{

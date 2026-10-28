@@ -1,7 +1,7 @@
 //! One host works in a data directory at a time: each runs recovery when it
 //! starts, and recovery ends as lost what no live host runs.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_daemon::{Daemon, DaemonConfig};

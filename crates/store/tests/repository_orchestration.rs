@@ -2,7 +2,7 @@
 //! verifiers' verdicts, and messages between a parent and its children. Each is
 //! written through the event writer and read back whole.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 

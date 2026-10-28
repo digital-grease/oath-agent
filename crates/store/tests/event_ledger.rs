@@ -3,7 +3,7 @@
 //! These are acceptance tests for persistence ("SQLite event commit test
 //! passes") plus the invariant checks event model for.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

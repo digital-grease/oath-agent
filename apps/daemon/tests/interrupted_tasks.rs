@@ -3,7 +3,7 @@
 //! process killed at a named point is the fault injection matrix's; here the
 //! stopped host's state is written as a turn leaves it.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

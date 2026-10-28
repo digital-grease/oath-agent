@@ -3,7 +3,7 @@
 //! attempt's error class and a decision's fallback step. Each is written through
 //! the event writer and read back whole.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 

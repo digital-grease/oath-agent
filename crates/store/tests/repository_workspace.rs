@@ -7,7 +7,7 @@
 //! journals open for one change set, a rule withdrawn twice, a finished turn
 //! reopened: each would let the record say something that did not happen.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::artifact::{ArtifactKind, ContentDigest, DigestAlgorithm};

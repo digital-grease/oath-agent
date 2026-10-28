@@ -7,7 +7,7 @@
 //! considered, what the model was actually given, and how little the provider
 //! handle was worth .
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 

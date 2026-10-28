@@ -10,7 +10,7 @@
 //! Deterministic: identifiers come from a seeded generator, time from a fixed
 //! clock, and the workspace from a temporary directory.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

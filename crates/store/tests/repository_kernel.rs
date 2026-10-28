@@ -5,7 +5,7 @@
 //! the latest save of a session is the one a restore reads, and a kernel is
 //! restored only from its own session's save.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::artifact::{ArtifactKind, ContentDigest, DigestAlgorithm};

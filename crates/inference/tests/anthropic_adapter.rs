@@ -7,7 +7,7 @@
 //! that memory and project text never reached the system content, and that a
 //! request the deployment cannot carry was never sent at all.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -611,7 +611,7 @@ async fn a_cancelled_call_returns_cancelled_promptly() {
 /// A real call to the Messages API. Ignored by default.
 ///
 /// Run with `OATH_LIVE_ANTHROPIC_MODEL=<model> cargo test -p oath-inference
-/// --test anthropic_adapter live -- --ignored`, with the key in the keyring
+/// --test integration anthropic_adapter::live -- --ignored`, with the key in the keyring
 /// entry `oath`/`anthropic` or in `ANTHROPIC_API_KEY`. The model is named by
 /// the person running it, never by this file.
 #[tokio::test]

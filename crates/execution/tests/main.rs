@@ -1,0 +1,23 @@
+//! oath-execution's integration tests: each file a module of one test binary,
+//! since linking every file as a binary of its own took longer than
+//! running the tests in it. A file's tests are named `<file>::<test>`.
+
+mod common;
+
+mod approval_flow;
+mod artifact_tools;
+mod attenuation;
+mod capability_sdk;
+mod denial_constraints;
+mod dispatch_mark;
+mod integration_authority;
+mod long_running_processes;
+mod operation_authorization;
+mod policy_broker;
+mod policy_settings;
+mod publish_rule;
+mod python_runtime;
+mod sandbox_adversarial;
+mod stored_credentials;
+mod view_scoped_authority;
+mod workspace_isolation;

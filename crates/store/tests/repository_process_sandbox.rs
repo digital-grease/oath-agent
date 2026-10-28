@@ -6,7 +6,7 @@
 //! process that did not exit. Each would let the record claim something about
 //! a process that did not happen.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};

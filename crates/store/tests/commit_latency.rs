@@ -4,7 +4,7 @@
 //! hand to record a measurement:
 //!
 //! ```text
-//! cargo test -p oath-store --release --test commit_latency -- --ignored --nocapture
+//! cargo test -p oath-store --release --test integration commit_latency -- --ignored --nocapture
 //! ```
 
 use std::sync::Arc;

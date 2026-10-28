@@ -7,7 +7,7 @@
 //! that plain HTTP goes beyond loopback only where the operator confined a
 //! deployment to this host's network.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

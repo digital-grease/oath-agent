@@ -7,7 +7,7 @@
 //! a folder is the person's act, and a folder that holds the host's data is
 //! never one.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

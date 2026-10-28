@@ -4,7 +4,7 @@
 //! listed for a person to read before enabling it, never with a header's
 //! value, and a connection the host cannot name offers none.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::ids::SessionId;

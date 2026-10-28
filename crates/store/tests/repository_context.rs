@@ -4,7 +4,7 @@
 //! its covered cut as a cursor, is ordered by sequence, and refuses what would
 //! make a session's chain of checkpoints ambiguous or dangling.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::artifact::ArtifactKind;

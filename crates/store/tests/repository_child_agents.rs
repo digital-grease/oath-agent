@@ -2,7 +2,7 @@
 //! memory, a delegated task's contract fields, and the agent a turn belongs to.
 //! Each is written through the event writer and read back whole.
 
-mod common;
+use crate::common;
 
 use common::{Bootstrap, Harness};
 

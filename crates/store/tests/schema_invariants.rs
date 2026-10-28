@@ -4,7 +4,7 @@
 //! invariants that a future migration could quietly break, expressed as
 //! assertions against the live schema so that breaking one fails CI.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use rusqlite::Connection;

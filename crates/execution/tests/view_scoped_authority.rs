@@ -3,7 +3,7 @@
 //! written for the workspace reaches what is done in its views, and an ephemeral
 //! view is mounted read-write whatever the grants.
 
-mod common;
+use crate::common;
 
 use common::World;
 use oath_core::agent::CapabilityCeiling;

@@ -7,7 +7,7 @@
 //! model's configured name and its provider, never by its deployment.
 //! Neither the pin's events nor routing's reach a client: each is withheld.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use oath_core::ids::SessionId;

@@ -6,7 +6,7 @@
 //! CI, and `approval` by the milestone that adds approvals, which this build
 //! reports as `NOT_IMPLEMENTED` rather than pretending to serve.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
