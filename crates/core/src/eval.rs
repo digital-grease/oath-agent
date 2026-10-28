@@ -699,6 +699,90 @@ pub struct PromotionEntry {
     pub promoted_at: Timestamp,
 }
 
+/// What evaluation used a model for. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SpendPurpose {
+    /// The eval agent drafting a case from mining's findings.
+    Draft,
+    /// The proposer proposing a change, whether or not it proposed one.
+    Proposal,
+}
+
+/// What one run of evaluation's own models cost: the ledger the person's
+/// evaluation budget sums, appended to for every run that used a model, one
+/// that produced nothing included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationSpendEntry {
+    /// What for.
+    pub purpose: SpendPurpose,
+    /// The draft or proposal it made, or the run that made none.
+    pub subject: String,
+    /// In micro-units: zero on a free deployment.
+    pub spent_micros: u64,
+    /// When.
+    pub spent_at: Timestamp,
+}
+
+/// Who proposed a change. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProposalAuthor {
+    /// The proposer, `proposer@1`, run by the person's `oath eval propose`.
+    Proposer,
+    /// The person, from a file of their own.
+    Person,
+}
+
+/// A proposed change to the harness, as the evaluation store indexes it: its
+/// surface, and the experiment that tried it, which a proposal the host refused
+/// never has. Its body, the evidence, the hypothesis, the change and its
+/// falsifiers, is a file beside the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalEntry {
+    /// Its identity, `proposal_<digest>` of its body.
+    pub proposal_id: String,
+    /// The surface it changes: a harness policy table or a profile.
+    pub surface: VariantSurface,
+    /// Who proposed it.
+    pub author: ProposalAuthor,
+    /// The experiment that tried it, when the host accepted it for trial.
+    pub experiment_id: Option<String>,
+    /// What proposing it cost, in micro-units, which the person's
+    /// evaluation budget counts.
+    pub spent_micros: u64,
+    /// When.
+    pub created_at: Timestamp,
+}
+
+/// What became of a proposal that was not promoted. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProposalDecision {
+    /// The host would not try it: out of its surface's bounds, its evidence
+    /// not what it was shown, or changing nothing (invalid output fails
+    /// closed).
+    Refused,
+    /// The person set it aside.
+    Rejected,
+}
+
+/// A proposal set aside, and why, kept so the next proposer can tell a
+/// disproven hypothesis from a broken one. Once per proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalDecisionEntry {
+    /// The proposal.
+    pub proposal_id: String,
+    /// Refused or rejected.
+    pub decision: ProposalDecision,
+    /// Why, in at most a kibibyte.
+    pub reason: String,
+    /// Who decided: the host for a refusal, the person for a rejection.
+    pub decided_by: PrincipalId,
+    /// When.
+    pub decided_at: Timestamp,
+}
+
 impl VariantSurface {
     /// Whether what an experiment changing this surface found may be
     /// promoted into a person's configuration: a profile, or a harness

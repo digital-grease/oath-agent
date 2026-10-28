@@ -39,9 +39,9 @@ use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
 use oath_core::eval::{
     BenchmarkAcceptanceEntry, BenchmarkDimensionEntry, BenchmarkResultEntry, EvalCaseEntry,
-    EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAuditEntry,
-    PromotionEntry, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
-    Verdict,
+    EvalRunEntry, EvaluationSpendEntry, ExperimentEntry, ExperimentPhaseEntry,
+    ExperimentTrialEntry, HeldOutAuditEntry, PromotionEntry, ProposalDecisionEntry, ProposalEntry,
+    RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry, Verdict,
 };
 
 use oath_core::mining::{
@@ -71,6 +71,26 @@ pub struct RunQuery {
     /// Runs with this verdict only.
     pub verdict: Option<oath_core::eval::Verdict>,
     /// At most this many, newest first. `None` is the store's bound.
+    pub limit: Option<u32>,
+}
+
+/// What an experiment search asks for: each filter left `None` asks
+/// nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExperimentSearch {
+    /// Of this surface.
+    pub surface: Option<oath_core::eval::VariantSurface>,
+    /// Recorded at or after this.
+    pub since: Option<oath_core::time::Timestamp>,
+    /// That tried a proposal, or did not.
+    pub proposed: Option<bool>,
+    /// That a person promoted, or did not.
+    pub promoted: Option<bool>,
+    /// Whose sealed held-out set has run, or has not.
+    pub held_out_run: Option<bool>,
+    /// In which some phase regressed a case, or none did.
+    pub regressed: Option<bool>,
+    /// At most this many. `None` is the store's bound.
     pub limit: Option<u32>,
 }
 
@@ -615,6 +635,77 @@ impl EvalStore {
         }
         sql.push_str(&format!(
             " ORDER BY recorded_at DESC, experiment_id DESC LIMIT {limit}"
+        ));
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(experiment_from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// The experiments `search` asks for, newest first: the history a
+    /// person or the proposer searches by more than surface. Every filter is
+    /// metadata: an experiment's entry, its phases' conclusions, its proposal
+    /// and its promotion, none naming a case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn search_experiments(
+        &self,
+        search: &ExperimentSearch,
+    ) -> StoreResult<Vec<ExperimentEntry>> {
+        let limit = search.limit.unwrap_or(MAX_ROWS).min(MAX_ROWS);
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        let bind = |value: rusqlite::types::Value, values: &mut Vec<rusqlite::types::Value>| {
+            values.push(value);
+            format!("?{}", values.len())
+        };
+        if let Some(surface) = &search.surface {
+            let at = bind(enum_to_sql(surface)?.into(), &mut values);
+            clauses.push(format!("e.surface = {at}"));
+        }
+        if let Some(since) = search.since {
+            let at = bind(since.to_rfc3339().into(), &mut values);
+            clauses.push(format!("e.recorded_at >= {at}"));
+        }
+        let exists = |sql: &str, want: Option<bool>| {
+            want.map(|want| format!("{}EXISTS ({sql})", if want { "" } else { "NOT " }))
+        };
+        clauses.extend(exists(
+            "SELECT 1 FROM proposals p WHERE p.experiment_id = e.experiment_id",
+            search.proposed,
+        ));
+        clauses.extend(exists(
+            "SELECT 1 FROM promotions m WHERE m.experiment_id = e.experiment_id",
+            search.promoted,
+        ));
+        clauses.extend(exists(
+            "SELECT 1 FROM experiment_phases f
+             WHERE f.experiment_id = e.experiment_id AND f.phase = 'HELD_OUT'",
+            search.held_out_run,
+        ));
+        clauses.extend(exists(
+            "SELECT 1 FROM experiment_phases f
+             WHERE f.experiment_id = e.experiment_id AND f.regressed_cases > 0",
+            search.regressed,
+        ));
+        let columns = EXPERIMENT_COLUMNS
+            .split(", ")
+            .map(|c| format!("e.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut sql = format!("SELECT {columns} FROM experiments e");
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(&format!(
+            " ORDER BY e.recorded_at DESC, e.experiment_id DESC LIMIT {limit}"
         ));
         let connection = self.reader()?;
         let mut statement = connection.prepare(&sql)?;
@@ -1390,21 +1481,6 @@ impl EvalStore {
         Ok(out)
     }
 
-    /// What drafting has cost since `since`, in micro-units: what the
-    /// evaluation budget counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
-    pub fn drafting_spent_since(&self, since: oath_core::time::Timestamp) -> StoreResult<u64> {
-        let total: i64 = self.reader()?.query_row(
-            "SELECT COALESCE(SUM(spent_micros), 0) FROM case_drafts WHERE created_at >= ?1",
-            [since.to_rfc3339()],
-            |row| row.get(0),
-        )?;
-        u64_from_sql("case_drafts", "spent_micros", total)
-    }
-
     /// Record the person's decision on a draft, once.
     ///
     /// # Errors
@@ -1430,6 +1506,160 @@ impl EvalStore {
             .map_err(|e| classify_insert_error("draft decision", decision.draft_id.clone(), e))?;
         Ok(())
     }
+}
+
+impl EvalStore {
+    /// Record a proposal, and when the host refused it, its refusal,
+    /// together and once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a proposal already
+    /// recorded, and [`StoreError::MissingReference`] for an experiment not
+    /// kept here.
+    pub fn record_proposal(
+        &self,
+        proposal: &ProposalEntry,
+        refusal: Option<&ProposalDecisionEntry>,
+    ) -> StoreResult<()> {
+        let mut writer = self.db.writer();
+        let tx = writer.transaction()?;
+        tx.execute(
+            "INSERT INTO proposals
+                 (proposal_id, surface, author, experiment_id, spent_micros, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                proposal.proposal_id,
+                enum_to_sql(&proposal.surface)?,
+                enum_to_sql(&proposal.author)?,
+                proposal.experiment_id,
+                u64_to_sql("proposals", "spent_micros", proposal.spent_micros)?,
+                proposal.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| classify_insert_error("proposal", proposal.proposal_id.clone(), e))?;
+        if let Some(refusal) = refusal {
+            insert_proposal_decision(&tx, refusal)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record the person's decision on a proposal, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a proposal already decided.
+    pub fn decide_proposal(&self, decision: &ProposalDecisionEntry) -> StoreResult<()> {
+        let writer = self.db.writer();
+        insert_proposal_decision(&writer, decision)
+    }
+
+    /// Every proposal, newest first, of `surface` only when it is named,
+    /// each with its decision if one was made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn proposals(
+        &self,
+        surface: Option<oath_core::eval::VariantSurface>,
+    ) -> StoreResult<Vec<(ProposalEntry, Option<ProposalDecisionEntry>)>> {
+        const TABLE: &str = "proposals";
+        const DECISIONS: &str = "proposal_decisions";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT p.proposal_id, p.surface, p.author, p.experiment_id, p.spent_micros,
+                    p.created_at, d.decision, d.reason, d.decided_by, d.decided_at
+             FROM proposals p LEFT JOIN proposal_decisions d ON d.proposal_id = p.proposal_id
+             WHERE ?1 IS NULL OR p.surface = ?1
+             ORDER BY p.created_at DESC, p.proposal_id LIMIT ?2",
+        )?;
+        let surface = surface.as_ref().map(enum_to_sql).transpose()?;
+        let mut rows = statement.query(params![surface, MAX_ROWS])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let entry = ProposalEntry {
+                proposal_id: column(row, 0)?,
+                surface: enum_from_sql(TABLE, "surface", &column::<String>(row, 1)?)?,
+                author: enum_from_sql(TABLE, "author", &column::<String>(row, 2)?)?,
+                experiment_id: column(row, 3)?,
+                spent_micros: u64_from_sql(TABLE, "spent_micros", column(row, 4)?)?,
+                created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 5)?)?,
+            };
+            let decision = match column::<Option<String>>(row, 6)? {
+                None => None,
+                Some(decision) => Some(ProposalDecisionEntry {
+                    proposal_id: entry.proposal_id.clone(),
+                    decision: enum_from_sql(DECISIONS, "decision", &decision)?,
+                    reason: column(row, 7)?,
+                    decided_by: id_from_sql(DECISIONS, "decided_by", &column::<String>(row, 8)?)?,
+                    decided_at: timestamp_from_sql(
+                        DECISIONS,
+                        "decided_at",
+                        &column::<String>(row, 9)?,
+                    )?,
+                }),
+            };
+            out.push((entry, decision));
+        }
+        Ok(out)
+    }
+
+    /// Append what one run of evaluation's models cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn record_spending(&self, spend: &EvaluationSpendEntry) -> StoreResult<()> {
+        self.db.writer().execute(
+            "INSERT INTO evaluation_spending (purpose, subject, spent_micros, spent_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                enum_to_sql(&spend.purpose)?,
+                spend.subject,
+                u64_to_sql("evaluation_spending", "spent_micros", spend.spent_micros)?,
+                spend.spent_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What evaluation's models have cost since `since`, in micro-units:
+    /// the sum the person's evaluation budget counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn evaluation_spent_since(&self, since: oath_core::time::Timestamp) -> StoreResult<u64> {
+        let total: i64 = self.reader()?.query_row(
+            "SELECT COALESCE(SUM(spent_micros), 0) FROM evaluation_spending
+             WHERE spent_at >= ?1",
+            [since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        u64_from_sql("evaluation_spending", "spent_micros", total)
+    }
+}
+
+fn insert_proposal_decision(
+    connection: &rusqlite::Connection,
+    decision: &ProposalDecisionEntry,
+) -> StoreResult<()> {
+    connection
+        .execute(
+            "INSERT INTO proposal_decisions (proposal_id, decision, reason, decided_by, decided_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                decision.proposal_id,
+                enum_to_sql(&decision.decision)?,
+                decision.reason,
+                decision.decided_by.to_string(),
+                decision.decided_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| classify_insert_error("proposal decision", decision.proposal_id.clone(), e))?;
+    Ok(())
 }
 
 const EXPERIMENT_COLUMNS: &str = "experiment_id, manifest_version, surface, baseline_variant, \

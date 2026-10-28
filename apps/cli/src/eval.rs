@@ -165,6 +165,27 @@ pub(crate) enum EvalCommand {
         /// The experiment.
         experiment: String,
     },
+    /// Propose one narrow change to the harness and try it: on the search
+    /// set, then once on the sealed held-out set. By the proposer, under
+    /// your evaluation budget, or from a proposal file of your own.
+    Propose {
+        /// The corpus directory.
+        #[arg(long, default_value = DEFAULT_CORPUS)]
+        corpus: PathBuf,
+        /// Your own proposal, a JSON or TOML file in the proposer's form.
+        #[arg(long, value_name = "FILE", conflicts_with = "proposer_script")]
+        from: Option<PathBuf>,
+        /// The proposer's answers, captured, in the scripted model's form.
+        #[arg(long, value_name = "FILE")]
+        proposer_script: Option<PathBuf>,
+        /// The seed the trials' are derived from. One is chosen and printed
+        /// when none is given.
+        #[arg(long)]
+        seed: Option<u64>,
+    },
+    /// The proposals tried and set aside, and your decisions on them.
+    #[command(subcommand)]
+    Proposals(ProposalsCommand),
     /// Mine your sessions now, whether or not a pass is due, and draft what
     /// recurs: what the daemon does once a day.
     Mine,
@@ -186,6 +207,26 @@ pub(crate) enum EvalCommand {
         oracle: u32,
         /// Your verdict.
         verdict: ScoreArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ProposalsCommand {
+    /// Every proposal, newest first, with what became of it.
+    List,
+    /// One proposal: its evidence, hypothesis, change and falsifiers.
+    Show {
+        /// The proposal.
+        proposal: String,
+    },
+    /// Set a tried proposal aside, saying why: kept with it, for the next
+    /// proposer to read.
+    Reject {
+        /// The proposal.
+        proposal: String,
+        /// Why, in at most a kibibyte.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -292,8 +333,32 @@ pub(crate) enum ExperimentCommand {
         #[arg(long, value_name = "DEPLOYMENT", conflicts_with = "judge_script")]
         judge_deployment: Option<String>,
     },
-    /// The experiments recorded, newest first.
+    /// The experiments recorded, newest first, searched by what they
+    /// changed, when, and what became of them.
     List {
+        /// Those changing this surface, as `show` names it: MEMORY,
+        /// CONTEXT_BUDGET, PROFILE and so on.
+        #[arg(long)]
+        surface: Option<String>,
+        /// Those recorded on or after this day, `YYYY-MM-DD`.
+        #[arg(long, value_name = "DAY")]
+        since: Option<String>,
+        /// Only those that tried a proposal.
+        #[arg(long)]
+        proposed: bool,
+        /// Only those a person promoted.
+        #[arg(long)]
+        promoted: bool,
+        /// Only those whose held-out set has run.
+        #[arg(long)]
+        held_out_run: bool,
+        /// Only those that regressed a case.
+        #[arg(long)]
+        regressed: bool,
+        /// Only those whose hypothesis or proposal holds every one of these
+        /// words.
+        #[arg(long)]
+        text: Option<String>,
         /// At most this many.
         #[arg(long)]
         limit: Option<u32>,
@@ -688,6 +753,19 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             Ok(())
         }
         EvalCommand::Drafts(command) => drafts(cli, command),
+        EvalCommand::Propose {
+            corpus,
+            from,
+            proposer_script,
+            seed,
+        } => propose(
+            cli,
+            corpus,
+            from.as_deref(),
+            proposer_script.as_deref(),
+            *seed,
+        ),
+        EvalCommand::Proposals(command) => proposals(cli, command),
         EvalCommand::Policy { toml } => {
             let in_effect =
                 oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
@@ -1066,8 +1144,73 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             print_report(&report);
             Ok(())
         }
-        ExperimentCommand::List { limit } => {
-            for entry in evaluation(cli)?.index().experiments(None, *limit)? {
+        ExperimentCommand::List {
+            surface,
+            since,
+            proposed,
+            promoted,
+            held_out_run,
+            regressed,
+            text,
+            limit,
+        } => {
+            let exports = evaluation(cli)?;
+            let bad = |what: &str| CliError::Eval(EvalError::Case(what.to_owned()));
+            let search = oath_store::eval::ExperimentSearch {
+                surface: surface
+                    .as_deref()
+                    .map(|s| {
+                        serde_json::from_value(serde_json::Value::String(s.to_uppercase()))
+                            .map_err(|_| bad(&format!("{s} is not a variant surface")))
+                    })
+                    .transpose()?,
+                since: since
+                    .as_deref()
+                    .map(|day| {
+                        format!("{day}T00:00:00Z")
+                            .parse()
+                            .map_err(|_| bad(&format!("{day} is not a day, YYYY-MM-DD")))
+                    })
+                    .transpose()?,
+                proposed: proposed.then_some(true),
+                promoted: promoted.then_some(true),
+                held_out_run: held_out_run.then_some(true),
+                regressed: regressed.then_some(true),
+                // Text is matched below, so the store's bound applies first
+                // only when there is none.
+                limit: if text.is_some() { None } else { *limit },
+            };
+            let words: Vec<String> = text
+                .as_deref()
+                .map(|t| t.split_whitespace().map(str::to_lowercase).collect())
+                .unwrap_or_default();
+            let proposals = exports.index().proposals(None)?;
+            let mut shown = 0u32;
+            for entry in exports.index().search_experiments(&search)? {
+                if limit.is_some_and(|l| shown >= l) {
+                    break;
+                }
+                if !words.is_empty() {
+                    let id = experiment_id(&entry.experiment_id)?;
+                    let mut haystack = exports
+                        .load_experiment(&id)?
+                        .hypothesis
+                        .map(|h| serde_json::to_string(&h).unwrap_or_default())
+                        .unwrap_or_default();
+                    if let Some((p, _)) = proposals
+                        .iter()
+                        .find(|(p, _)| p.experiment_id.as_deref() == Some(&entry.experiment_id))
+                        && let Ok(body) =
+                            oath_runtime::eval::proposer::load(&exports, &p.proposal_id)
+                    {
+                        haystack.push_str(&body.observed_failure);
+                    }
+                    let haystack = haystack.to_lowercase();
+                    if !words.iter().all(|w| haystack.contains(w)) {
+                        continue;
+                    }
+                }
+                shown += 1;
                 println!(
                     "{}  {}  {} -> {}  {} search, {} held-out, x{}  {}",
                     entry.experiment_id,
@@ -1271,6 +1414,224 @@ fn mined_cases(cli: &Cli) -> Result<Vec<oath_runtime::eval::CorpusCase>, CliErro
         });
     }
     Ok(out)
+}
+
+/// `oath eval propose`.
+fn propose(
+    cli: &Cli,
+    corpus: &Path,
+    from: Option<&Path>,
+    script: Option<&Path>,
+    seed: Option<u64>,
+) -> Result<(), CliError> {
+    use oath_runtime::eval::proposer::{self, Shown, Trial};
+    let corpus = load_corpus(corpus)?;
+    let search: Vec<oath_telemetry::eval::EvalCase> = corpus
+        .iter()
+        .filter(|c| c.case.set == CaseSet::Search)
+        .map(|c| c.case.clone())
+        .collect();
+    let held_out: Vec<oath_telemetry::eval::EvalCase> = corpus
+        .iter()
+        .filter(|c| c.case.set == CaseSet::HeldOut)
+        .map(|c| c.case.clone())
+        .collect();
+    let baseline = load_variant(None)?;
+    let experiments = Experiments::new(evaluation(cli)?, Timing::Synthetic);
+    let seed = seed.unwrap_or_else(fresh_seed);
+    println!("seed {seed}");
+    let read = |path: &Path| -> Result<String, CliError> {
+        std::fs::read_to_string(path).map_err(|source| CliError::Io {
+            what: format!("reading {}", path.display()),
+            source,
+        })
+    };
+    let outcome = if let Some(path) = from {
+        let text = read(path)?;
+        let proposal: oath_telemetry::experiment::Proposal =
+            if path.extension().is_some_and(|e| e == "toml") {
+                toml::from_str(&text).map_err(|e| {
+                    CliError::Eval(EvalError::Case(format!(
+                        "{}: not a proposal: {}",
+                        path.display(),
+                        e.message()
+                    )))
+                })?
+            } else {
+                serde_json::from_str(&text).map_err(|e| {
+                    CliError::Eval(EvalError::Case(format!(
+                        "{}: not a proposal: {e}",
+                        path.display()
+                    )))
+                })?
+            };
+        // A person cites any search run they can see.
+        let shown = Shown {
+            runs: experiments
+                .exports()
+                .index()
+                .runs(&RunQuery::default(), &BTreeSet::new())?
+                .into_iter()
+                .filter(|r| r.case_set == CaseSet::Search)
+                .map(|r| r.run_id)
+                .collect(),
+            cases: search.iter().map(|c| c.id.clone()).collect(),
+        };
+        block_on(proposer::submit(
+            &Trial {
+                experiments: &experiments,
+                baseline: &baseline,
+                search: &search,
+                held_out: &held_out,
+                shown: &shown,
+                seed,
+                by: LOCAL_USER,
+            },
+            &proposal,
+            oath_core::eval::ProposalAuthor::Person,
+            0,
+        ))??
+    } else {
+        let agent = match script {
+            Some(path) => oath_runtime::eval::mining::EvalAgent {
+                source: oath_runtime::ModelSource::Scripted {
+                    script: read(path)?,
+                },
+                policy: oath_runtime::policy_files::PolicyDirectories::host(),
+                resolver: None,
+                bound_micros: 0,
+            },
+            None => {
+                let settings = mining_settings();
+                let (budget, notices) =
+                    oath_runtime::eval::mining::EvalBudget::load(&settings.eval);
+                for notice in notices {
+                    println!("set aside: {notice}");
+                }
+                let declarations = oath_runtime::models::read_declarations(&settings.models)?;
+                let spent = experiments.exports().index().evaluation_spent_since(
+                    oath_runtime::eval::mining::month_start(SystemClock.now()),
+                )?;
+                proposer::proposer_agent(
+                    &budget,
+                    &declarations,
+                    spent,
+                    &settings.policy,
+                    &settings.models,
+                )
+                .map_err(|why| {
+                    CliError::Eval(EvalError::Case(format!(
+                        "the proposer has no deployment to run on: {why}"
+                    )))
+                })?
+            }
+        };
+        let profiles: Vec<_> = oath_runtime::profiles::Profiles::load(
+            &oath_runtime::profiles::ProfileDirectories {
+                project: false,
+                ..oath_runtime::profiles::ProfileDirectories::host()
+            },
+            None,
+        )
+        .iter()
+        .filter(|p| !oath_runtime::profiles::is_root_profile(&p.definition.name))
+        .map(|p| p.definition.clone())
+        .collect();
+        let none = Shown::default();
+        block_on(proposer::propose(
+            &Trial {
+                experiments: &experiments,
+                baseline: &baseline,
+                search: &search,
+                held_out: &held_out,
+                shown: &none,
+                seed,
+                by: LOCAL_USER,
+            },
+            &agent,
+            &profiles,
+            &baseline.policy_in_effect(),
+            Arc::new(SystemClock),
+        ))??
+    };
+    println!(
+        "proposal {}  {}",
+        outcome.entry.proposal_id,
+        to_json(&outcome.entry.surface)?.trim_matches('"')
+    );
+    match (&outcome.refused, &outcome.report) {
+        (Some(why), _) => println!("refused: {why}"),
+        (None, Some(report)) => {
+            print_report(report);
+            if outcome.held_out_runs > 1 {
+                println!(
+                    "the sealed held-out set has now run for {} experiments: tuned against \
+                     repeatedly, it is no longer held out; refresh it before trusting \
+                     its verdict",
+                    outcome.held_out_runs
+                );
+            }
+            println!(
+                "promote it with oath eval promote {}, or reject it with oath eval proposals reject",
+                report.experiment_id
+            );
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// `oath eval proposals`.
+fn proposals(cli: &Cli, command: &ProposalsCommand) -> Result<(), CliError> {
+    use oath_runtime::eval::proposer;
+    let exports = evaluation(cli)?;
+    match command {
+        ProposalsCommand::List => {
+            let promoted: BTreeSet<String> = exports
+                .index()
+                .promotions(None)?
+                .into_iter()
+                .map(|p| p.experiment_id)
+                .collect();
+            for (entry, decision) in exports.index().proposals(None)? {
+                let fate = match (&decision, &entry.experiment_id) {
+                    (Some(d), _) => {
+                        format!("{}: {}", to_json(&d.decision)?.trim_matches('"'), d.reason)
+                    }
+                    (None, Some(e)) if promoted.contains(e) => format!("PROMOTED from {e}"),
+                    (None, Some(e)) => format!("TRIED in {e}"),
+                    (None, None) => "UNTRIED".to_owned(),
+                };
+                println!(
+                    "{}  {}  {}  {}",
+                    entry.proposal_id,
+                    to_json(&entry.surface)?.trim_matches('"'),
+                    to_json(&entry.author)?.trim_matches('"'),
+                    fate
+                );
+            }
+            Ok(())
+        }
+        ProposalsCommand::Show { proposal } => {
+            let body = proposer::load(&exports, proposal).map_err(|e| match e {
+                EvalError::NotFound => not_found(proposal),
+                other => other.into(),
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&body).unwrap_or_default()
+            );
+            Ok(())
+        }
+        ProposalsCommand::Reject { proposal, reason } => {
+            proposer::reject(&exports, proposal, reason, LOCAL_USER).map_err(|e| match e {
+                EvalError::NotFound => not_found(proposal),
+                other => other.into(),
+            })?;
+            println!("rejected {proposal}");
+            Ok(())
+        }
+    }
 }
 
 /// What mining reads of the person's configuration.

@@ -220,6 +220,26 @@ impl RuntimeConfig {
         }
     }
 
+    /// The configuration of the host's proposer: its session's root made from
+    /// `proposer@1`, granted `filesystem.read` over its own folder and nothing
+    /// else, so it reaches no network, runs no process, remembers nothing and
+    /// never delegates.
+    #[must_use]
+    pub(crate) fn for_proposer(mut self) -> Self {
+        self.root_profile = crate::profiles::PROPOSER.to_owned();
+        self.granted_capabilities = vec![
+            "filesystem.read"
+                .parse()
+                .expect("filesystem.read is a capability"),
+        ];
+        self.ablating([
+            Subsystem::Memory,
+            Subsystem::Subagents,
+            Subsystem::Python,
+            Subsystem::SemanticRetrieval,
+        ])
+    }
+
     /// The configuration of the host's eval agent: its session's root made from
     /// `evaluator@1`, granted `history.mine` over `source` and nothing else,
     /// never delegating. Only the host's mining lab makes one;

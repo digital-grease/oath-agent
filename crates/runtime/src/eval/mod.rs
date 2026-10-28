@@ -36,6 +36,7 @@ pub mod export;
 pub mod judge;
 pub mod mining;
 pub mod promote;
+pub mod proposer;
 pub mod runner;
 pub mod source;
 

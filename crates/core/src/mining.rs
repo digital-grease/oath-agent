@@ -173,8 +173,9 @@ pub struct CaseDraftEntry {
     pub finding_ids: Vec<String>,
     /// Who drafted it.
     pub author: DraftAuthor,
-    /// What drafting it cost, in micro-units: what the person's evaluation
-    /// budget counts. Zero for a skeleton and on a free deployment.
+    /// What drafting it cost, in micro-units: zero for a skeleton and on a
+    /// free deployment. The evaluation budget sums the spending ledger
+    /// (`crate::eval::EvaluationSpendEntry`), where the run is entered too.
     pub spent_micros: u64,
     /// When.
     pub created_at: Timestamp,

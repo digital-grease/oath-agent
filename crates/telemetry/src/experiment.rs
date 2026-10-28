@@ -138,6 +138,166 @@ pub struct Hypothesis {
     pub falsifiers: Vec<String>,
 }
 
+/// The change a proposal makes: one table of the harness policy, whole, or
+/// one profile version. Never code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "surface",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub enum ProposedChange {
+    /// [`VariantSurface::MemoryRanking`].
+    MemoryRanking {
+        /// The table.
+        ranking: oath_core::harness::RankingPolicy,
+    },
+    /// [`VariantSurface::RecallRequests`].
+    RecallRequests {
+        /// The table.
+        recall: oath_core::harness::RecallPolicy,
+    },
+    /// [`VariantSurface::ContextBudget`].
+    ContextBudget {
+        /// The table.
+        context: oath_core::harness::ContextPolicy,
+    },
+    /// [`VariantSurface::ToolPresentation`].
+    ToolPresentation {
+        /// The table.
+        tools: oath_core::harness::ToolPolicy,
+    },
+    /// [`VariantSurface::Profile`].
+    Profile {
+        /// The profile version.
+        profile: oath_core::agent::ProfileDefinition,
+    },
+}
+
+impl ProposedChange {
+    /// The surface it changes.
+    #[must_use]
+    pub const fn surface(&self) -> VariantSurface {
+        match self {
+            Self::MemoryRanking { .. } => VariantSurface::MemoryRanking,
+            Self::RecallRequests { .. } => VariantSurface::RecallRequests,
+            Self::ContextBudget { .. } => VariantSurface::ContextBudget,
+            Self::ToolPresentation { .. } => VariantSurface::ToolPresentation,
+            Self::Profile { .. } => VariantSurface::Profile,
+        }
+    }
+
+    /// `baseline` with this change, declared as its one surface, under
+    /// `name`. A policy table must be within its bounds; whether a profile
+    /// may be put in effect is the host's to check.
+    ///
+    /// # Errors
+    ///
+    /// Says why a table is out of bounds.
+    pub fn apply(&self, baseline: &HarnessVariant, name: &str) -> Result<HarnessVariant, String> {
+        let mut candidate = baseline.clone();
+        candidate.name = name.to_owned();
+        candidate.surface = self.surface();
+        let mut policy = baseline.policy_in_effect();
+        match self {
+            Self::MemoryRanking { ranking } => policy.ranking = *ranking,
+            Self::RecallRequests { recall } => policy.recall = *recall,
+            Self::ContextBudget { context } => policy.context = *context,
+            Self::ToolPresentation { tools } => policy.tools = *tools,
+            Self::Profile { profile } => {
+                candidate.profiles.retain(|p| p.name != profile.name);
+                candidate.profiles.push(profile.clone());
+            }
+        }
+        policy.validate().map_err(|problems| problems.join("; "))?;
+        candidate.policy = (policy != oath_core::harness::HarnessPolicy::BUILTIN).then_some(policy);
+        Ok(candidate)
+    }
+}
+
+/// A proposed change to the harness: the evidence it read, the failure
+/// observed, one mechanism, the narrowest change, what it should improve and
+/// might regress, what would show it wrong, and the cases to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    /// The failure the evidence shows.
+    pub observed_failure: String,
+    /// The evidence, the mechanism, the expected improvement, the possible
+    /// regressions and the falsifiers.
+    pub hypothesis: Hypothesis,
+    /// The change.
+    pub change: ProposedChange,
+    /// The search cases to run, by id; all of them when empty.
+    #[serde(default)]
+    pub cases: Vec<String>,
+}
+
+/// The longest text a proposal's field holds, in characters.
+/// **Provisional**: a paragraph, which is what one mechanism needs.
+pub const MAX_PROPOSAL_TEXT_CHARS: usize = 2_000;
+
+/// The most entries a proposal's list holds. **Provisional.**
+pub const MAX_PROPOSAL_LIST: usize = 8;
+
+impl Proposal {
+    /// Whether it keeps discipline: every field said and bounded, its evidence
+    /// among the runs `shown`, at least one falsifier, and its cases among
+    /// `search`.
+    ///
+    /// # Errors
+    ///
+    /// Says what it lacks.
+    pub fn validate(
+        &self,
+        shown: &BTreeSet<String>,
+        search: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let h = &self.hypothesis;
+        for (what, text) in [
+            ("observed_failure", &self.observed_failure),
+            ("mechanism", &h.mechanism),
+            ("proposed_change", &h.proposed_change),
+            ("expected_improvement", &h.expected_improvement),
+        ] {
+            if text.trim().is_empty() || text.chars().count() > MAX_PROPOSAL_TEXT_CHARS {
+                return Err(format!(
+                    "its {what} is empty or over {MAX_PROPOSAL_TEXT_CHARS} characters"
+                ));
+            }
+        }
+        for (what, list) in [
+            ("failure_trace_refs", &h.failure_trace_refs),
+            ("possible_regressions", &h.possible_regressions),
+            ("falsifiers", &h.falsifiers),
+            ("cases", &self.cases),
+        ] {
+            if list.len() > MAX_PROPOSAL_LIST
+                || list
+                    .iter()
+                    .any(|t| t.trim().is_empty() || t.chars().count() > MAX_PROPOSAL_TEXT_CHARS)
+            {
+                return Err(format!(
+                    "its {what} hold more than {MAX_PROPOSAL_LIST} or an empty or overlong entry"
+                ));
+            }
+        }
+        if h.failure_trace_refs.is_empty() {
+            return Err("it names no evidence".to_owned());
+        }
+        if let Some(unseen) = h.failure_trace_refs.iter().find(|r| !shown.contains(*r)) {
+            return Err(format!("its evidence {unseen} is not a run it was shown"));
+        }
+        if h.falsifiers.is_empty() {
+            return Err("it names nothing that would show it wrong".to_owned());
+        }
+        if let Some(unknown) = self.cases.iter().find(|c| !search.contains(*c)) {
+            return Err(format!("{unknown} is not a search case"));
+        }
+        Ok(())
+    }
+}
+
 /// A case the experiment runs, by digest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

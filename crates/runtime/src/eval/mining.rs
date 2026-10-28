@@ -507,8 +507,9 @@ pub struct EvalAgent {
     pub source: crate::config::ModelSource,
     /// The person's policy files, for their routing policy.
     pub policy: crate::policy_files::PolicyDirectories,
-    /// How its credentials are resolved.
-    pub resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+    /// How its credentials are resolved: the host's keyring and environment
+    /// unless given.
+    pub resolver: Option<Arc<dyn oath_inference::credential::CredentialResolver>>,
     /// The most a draft may cost, in micro-units, before it runs: zero on a
     /// free deployment.
     pub bound_micros: u64,
@@ -585,6 +586,16 @@ pub async fn draft_recurring(
             }
         };
         exports.save_draft(&body)?;
+        if matches!(drafter, Drafter::Agent(_)) {
+            exports
+                .index()
+                .record_spending(&oath_core::eval::EvaluationSpendEntry {
+                    purpose: oath_core::eval::SpendPurpose::Draft,
+                    subject: draft_id.clone(),
+                    spent_micros: spent,
+                    spent_at: clock.now(),
+                })?;
+        }
         let entry = CaseDraftEntry {
             draft_id,
             query,
@@ -635,6 +646,13 @@ fn skeleton(
 }
 
 impl EvalAgent {
+    /// How its credentials are resolved.
+    pub(crate) fn resolver(&self) -> Arc<dyn oath_inference::credential::CredentialResolver> {
+        self.resolver.clone().unwrap_or_else(|| {
+            Arc::new(oath_execution::credential::HostCredentialResolver::system())
+        })
+    }
+
     /// Draft from `findings` in a mining lab under `exports`, and say what
     /// it cost. Falls back to a skeleton, saying why, when the agent fails.
     async fn draft(
@@ -716,7 +734,7 @@ impl EvalAgent {
             Arc::clone(&artifacts),
             Arc::clone(clock),
             config,
-            Arc::clone(&self.resolver),
+            self.resolver(),
         )
         .map_err(|e| fail(&e))?;
         let session = runtime
@@ -739,28 +757,7 @@ impl EvalAgent {
         let turn = runtime
             .prompt(session, &prompt, crate::Cancellation::new())
             .await;
-        let store = ReadOnlyStore::open_lab(root).map_err(|e| fail(&e))?;
-        let spent = match super::cost::spent(&store, Some(session)) {
-            Ok(Some(spent)) => spent,
-            // A cost that cannot be told is counted at its bound.
-            _ => self.bound_micros,
-        };
-        if let Err(e) = turn {
-            return Err((e.to_string(), spent));
-        }
-        let answer = store
-            .events()
-            .read(&oath_store::EventQuery::for_session(session))
-            .map_err(|e| (e.to_string(), spent))?
-            .into_iter()
-            .rev()
-            .find_map(|e| match e.payload {
-                DomainEvent::AssistantMessageCompleted(message) => Some(message.content),
-                _ => None,
-            })
-            .ok_or_else(|| ("it gave no answer".to_owned(), spent))?;
-        let text = content_text(&store, &answer).map_err(|e| (e.to_string(), spent))?;
-        Ok((text, spent))
+        last_answer(root, session, self.bound_micros, turn.err())
     }
 
     /// The eval agent's answer as a draft, checked: one JSON object naming
@@ -811,6 +808,38 @@ impl EvalAgent {
             findings: findings.to_vec(),
         })
     }
+}
+
+/// The last answer of `session` in the lab at `root`, and what its run
+/// cost: counted at `bound` where the cost cannot be told. A run that failed,
+/// `failure`, says so with what it cost.
+pub(crate) fn last_answer(
+    root: &Path,
+    session: SessionId,
+    bound: u64,
+    failure: Option<crate::RuntimeError>,
+) -> Result<(String, u64), (String, u64)> {
+    let store = ReadOnlyStore::open_lab(root).map_err(|e| (e.to_string(), bound))?;
+    let spent = match super::cost::spent(&store, Some(session)) {
+        Ok(Some(spent)) => spent,
+        _ => bound,
+    };
+    if let Some(e) = failure {
+        return Err((e.to_string(), spent));
+    }
+    let answer = store
+        .events()
+        .read(&oath_store::EventQuery::for_session(session))
+        .map_err(|e| (e.to_string(), spent))?
+        .into_iter()
+        .rev()
+        .find_map(|e| match e.payload {
+            DomainEvent::AssistantMessageCompleted(message) => Some(message.content),
+            _ => None,
+        })
+        .ok_or_else(|| ("it gave no answer".to_owned(), spent))?;
+    let text = content_text(&store, &answer).map_err(|e| (e.to_string(), spent))?;
+    Ok((text, spent))
 }
 
 /// The eval agent's limits for one draft.
@@ -944,8 +973,7 @@ impl EvalBudget {
     }
 
     /// How a draft is made under this budget, `spent` already this month:
-    /// by the eval agent on the deployment named, or else the first declared
-    /// one that is free, when what a draft could cost fits what is left; or
+    /// by the eval agent where [`Self::agent`] finds a deployment, or else
     /// from the query alone, saying why.
     #[must_use]
     pub fn drafter(
@@ -956,6 +984,40 @@ impl EvalBudget {
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
         directories: &oath_extensions::ExtensionDirectories,
     ) -> Drafter {
+        match self.agent(
+            declarations,
+            spent,
+            AgentBound {
+                calls: AGENT_MODEL_CALLS,
+                input: AGENT_INPUT_TOKENS,
+                output: AGENT_OUTPUT_TOKENS,
+            },
+            policy,
+            resolver,
+            directories,
+        ) {
+            Ok(agent) => Drafter::Agent(Box::new(agent)),
+            Err(why) => Drafter::Skeleton(why),
+        }
+    }
+
+    /// One of evaluation's own agents under this budget, `spent` already
+    /// this month, held to `bound`: on the deployment named, or else the
+    /// first declared by name, whose most a run could cost fits what is
+    /// left, so with no budget only a free one.
+    ///
+    /// # Errors
+    ///
+    /// Says why none qualifies.
+    pub fn agent(
+        &self,
+        declarations: &oath_inference::configuration::Declarations,
+        spent: u64,
+        bound: AgentBound,
+        policy: &crate::policy_files::PolicyDirectories,
+        resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+        directories: &oath_extensions::ExtensionDirectories,
+    ) -> Result<EvalAgent, String> {
         let prices = super::cost::Prices::of(declarations);
         let mut candidates: Vec<&str> = match &self.deployment {
             Some(name) => vec![name.as_str()],
@@ -977,30 +1039,42 @@ impl EvalBudget {
                     continue;
                 }
             };
-            let bound = super::cost::bound_tokens(
+            let most = super::cost::bound_tokens(
                 price,
-                AGENT_INPUT_TOKENS.saturating_mul(AGENT_MODEL_CALLS),
-                AGENT_OUTPUT_TOKENS.saturating_mul(AGENT_MODEL_CALLS),
+                bound.input.saturating_mul(bound.calls),
+                bound.output.saturating_mul(bound.calls),
             );
-            if bound > left {
+            if most > left {
                 why = format!(
-                    "a draft on {name} could cost {bound} micro-units, and {left} are left of \
-                     this month's evaluation budget"
+                    "a run on {name} could cost {most} micro-units, and {left} are left of this \
+                     month's evaluation budget"
                 );
                 continue;
             }
-            return Drafter::Agent(Box::new(EvalAgent {
+            return Ok(EvalAgent {
                 source: crate::config::ModelSource::Declared(crate::config::DeclaredModels {
                     directories: directories.clone(),
                     only: Some(name.to_owned()),
                 }),
                 policy: policy.clone(),
-                resolver,
-                bound_micros: bound,
-            }));
+                resolver: Some(resolver),
+                bound_micros: most,
+            });
         }
-        Drafter::Skeleton(why)
+        Err(why)
     }
+}
+
+/// The most one run of an evaluation agent may use: what its cost is
+/// bounded by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentBound {
+    /// Model calls.
+    pub calls: u64,
+    /// Input tokens a call.
+    pub input: u64,
+    /// Output tokens a call.
+    pub output: u64,
 }
 
 /// The first moment of `now`'s calendar month, in UTC.
@@ -1298,7 +1372,7 @@ pub async fn mine_and_draft(
         Ok(declarations) => {
             let spent = exports
                 .index()
-                .drafting_spent_since(month_start(clock.now()))?;
+                .evaluation_spent_since(month_start(clock.now()))?;
             budget.drafter(
                 &declarations,
                 spent,

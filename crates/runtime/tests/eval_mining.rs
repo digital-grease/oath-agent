@@ -257,7 +257,7 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
             script: script.to_string(),
         },
         policy: oath_runtime::policy_files::PolicyDirectories::none(),
-        resolver: Arc::new(oath_execution::credential::HostCredentialResolver::system()),
+        resolver: None,
         bound_micros: 0,
     }));
     let drafts = block_on(mining::draft_recurring(

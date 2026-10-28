@@ -841,8 +841,6 @@ fn a_draft_is_decided_once_and_an_acceptance_names_its_case() {
         Err(StoreError::AlreadyExists { .. })
     ));
     assert_eq!(store.drafts().unwrap(), vec![(draft.clone(), None)]);
-    assert_eq!(store.drafting_spent_since(at(4)).unwrap(), 250);
-    assert_eq!(store.drafting_spent_since(at(5)).unwrap(), 0);
 
     let mut decision = DraftDecisionEntry {
         draft_id: draft.draft_id.clone(),
@@ -861,4 +859,177 @@ fn a_draft_is_decided_once_and_an_acceptance_names_its_case() {
     assert_eq!(store.drafts().unwrap(), vec![(draft, Some(decision))]);
     let raw = rusqlite::Connection::open(store.path()).unwrap();
     assert!(raw.execute("DELETE FROM draft_decisions", []).is_err());
+}
+
+// A proposal stays in the history with what became of it: the experiment that
+// tried it, or the host's refusal with its reason, recorded with it; the
+// person's rejection once; nothing changed or removed; and its cost counted
+// with drafting's.
+#[test]
+fn a_proposal_stays_in_the_history_with_its_fate() {
+    use oath_core::eval::{ProposalAuthor, ProposalDecision, ProposalDecisionEntry, ProposalEntry};
+    let (_dir, store) = store();
+    let mut tried = experiment("tried", 1);
+    tried.surface = VariantSurface::ContextBudget;
+    store.record_experiment(&tried).unwrap();
+    let proposal = |id: &str, experiment: Option<&str>| ProposalEntry {
+        proposal_id: format!("proposal_{id}"),
+        surface: VariantSurface::ContextBudget,
+        author: ProposalAuthor::Proposer,
+        experiment_id: experiment.map(str::to_owned),
+        spent_micros: 100,
+        created_at: at(6),
+    };
+    let decision = |id: &str, decision| ProposalDecisionEntry {
+        proposal_id: format!("proposal_{id}"),
+        decision,
+        reason: "its optional share is outside 0.1 to 0.9".to_owned(),
+        decided_by: oath_core::principal::LOCAL_USER,
+        decided_at: at(7),
+    };
+    store
+        .record_proposal(&proposal("a", Some("experiment_tried")), None)
+        .unwrap();
+    store
+        .record_proposal(
+            &proposal("b", None),
+            Some(&decision("b", ProposalDecision::Refused)),
+        )
+        .unwrap();
+    // One experiment tries one proposal.
+    assert!(
+        store
+            .record_proposal(&proposal("c", Some("experiment_tried")), None)
+            .is_err()
+    );
+    store
+        .decide_proposal(&decision("a", ProposalDecision::Rejected))
+        .unwrap();
+    assert!(
+        store
+            .decide_proposal(&decision("a", ProposalDecision::Rejected))
+            .is_err()
+    );
+    let all = store.proposals(None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|(_, d)| d.is_some()));
+    assert!(
+        store
+            .proposals(Some(VariantSurface::Profile))
+            .unwrap()
+            .is_empty()
+    );
+    // The budget sums the spending ledger, a run that proposed nothing
+    // included.
+    for (purpose, subject, spent, when) in [
+        (oath_core::eval::SpendPurpose::Draft, "case-draft_x", 250, 4),
+        (
+            oath_core::eval::SpendPurpose::Proposal,
+            "proposal_a",
+            100,
+            6,
+        ),
+        (
+            oath_core::eval::SpendPurpose::Proposal,
+            "proposer-run_1",
+            40,
+            7,
+        ),
+    ] {
+        store
+            .record_spending(&oath_core::eval::EvaluationSpendEntry {
+                purpose,
+                subject: subject.to_owned(),
+                spent_micros: spent,
+                spent_at: at(when),
+            })
+            .unwrap();
+    }
+    assert_eq!(store.evaluation_spent_since(at(4)).unwrap(), 390);
+    assert_eq!(store.evaluation_spent_since(at(6)).unwrap(), 140);
+    assert!(raw_spending_is_append_only(&store));
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(raw.execute("DELETE FROM proposals", []).is_err());
+    assert!(
+        raw.execute("UPDATE proposal_decisions SET reason = 'x'", [])
+            .is_err()
+    );
+}
+
+fn raw_spending_is_append_only(store: &EvalStore) -> bool {
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    raw.execute("DELETE FROM evaluation_spending", []).is_err()
+        && raw
+            .execute("UPDATE evaluation_spending SET spent_micros = 0", [])
+            .is_err()
+}
+
+// Experiment history is searched by more than surface: what was proposed,
+// promoted, run on its held-out set or regressed, each a fact the store holds
+// as metadata.
+#[test]
+fn experiments_are_searched_by_their_fate() {
+    use oath_store::eval::ExperimentSearch;
+    let (_dir, store) = store();
+    let mut tuned = experiment("tuned", 1);
+    tuned.surface = VariantSurface::ContextBudget;
+    store.record_experiment(&tuned).unwrap();
+    store.record_experiment(&experiment("ablated", 2)).unwrap();
+    store
+        .record_phase(&concluded("ablated", CaseSet::Search))
+        .unwrap();
+    store
+        .record_promotion(&oath_core::eval::PromotionEntry {
+            experiment_id: tuned.experiment_id.clone(),
+            subject: "harness".to_owned(),
+            surface: VariantSurface::ContextBudget,
+            version: 2,
+            digest: "blake3:00".to_owned(),
+            promoted_by: oath_core::principal::LOCAL_USER,
+            promoted_at: at(5),
+        })
+        .unwrap();
+    let ids = |search: ExperimentSearch| -> Vec<String> {
+        store
+            .search_experiments(&search)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.experiment_id)
+            .collect()
+    };
+    assert_eq!(
+        ids(ExperimentSearch::default()),
+        ["experiment_ablated", "experiment_tuned"]
+    );
+    assert_eq!(
+        ids(ExperimentSearch {
+            promoted: Some(true),
+            ..ExperimentSearch::default()
+        }),
+        ["experiment_tuned"]
+    );
+    // `concluded` records one regressed case.
+    assert_eq!(
+        ids(ExperimentSearch {
+            regressed: Some(true),
+            ..ExperimentSearch::default()
+        }),
+        ["experiment_ablated"]
+    );
+    assert!(
+        ids(ExperimentSearch {
+            held_out_run: Some(true),
+            ..ExperimentSearch::default()
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        ids(ExperimentSearch {
+            surface: Some(VariantSurface::Memory),
+            since: Some(at(2)),
+            proposed: Some(false),
+            ..ExperimentSearch::default()
+        }),
+        ["experiment_ablated"]
+    );
 }

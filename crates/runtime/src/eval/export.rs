@@ -344,6 +344,12 @@ impl ExportDirectory {
         Ok(self.index.audit_for(&covered(access))?)
     }
 
+    /// Now, by the directory's clock.
+    #[must_use]
+    pub fn now(&self) -> oath_core::time::Timestamp {
+        self.clock.now()
+    }
+
     /// The directory itself.
     #[must_use]
     pub fn root(&self) -> &Path {

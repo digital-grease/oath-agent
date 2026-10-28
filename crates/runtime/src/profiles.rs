@@ -62,9 +62,13 @@ pub const ROOT: &str = "root";
 /// drafting cases from what mining found.
 pub const EVALUATOR: &str = "evaluator";
 
+/// The proposer's profile's name: the root of a proposing lab's one
+/// session, proposing one narrow harness change.
+pub const PROPOSER: &str = "proposer";
+
 /// The profiles a session's root is made from, and never a child: the
 /// person's root and the host's own agents.
-pub const ROOT_PROFILES: [&str; 2] = [ROOT, EVALUATOR];
+pub const ROOT_PROFILES: [&str; 3] = [ROOT, EVALUATOR, PROPOSER];
 
 /// Whether `name` is a root's profile, which no agent delegates to.
 #[must_use]
@@ -358,8 +362,8 @@ pub fn validate(definition: &ProfileDefinition) -> Result<(), String> {
         if definition.name == ROOT && definition.epistemic_role != EpistemicRole::Implementer {
             return Err("the root works its task, as an IMPLEMENTER".to_owned());
         }
-        if definition.name == EVALUATOR && definition.epistemic_role != EpistemicRole::Explorer {
-            return Err("the eval agent reads and drafts, as an EXPLORER".to_owned());
+        if definition.name != ROOT && definition.epistemic_role != EpistemicRole::Explorer {
+            return Err("the host's own agents read and propose, as EXPLORERs".to_owned());
         }
         if !definition.capability_ceiling.is_empty() {
             return Err(
@@ -577,6 +581,24 @@ word>, \"objective\": <one sentence: what a case built from that session \
 should test>, \"summary\": <at most three sentences on the pattern, in terms \
 of the metadata>}.";
 
+/// How the proposer works. Its authority is its lab's: reading its own
+/// folder, nothing else; these are working rules.
+const PROPOSER_INSTRUCTIONS: &str = "You propose one narrow change to the \
+harness, never code. Read the evidence in your folder: the runs show what \
+failed, and the experiments show what was tried before and why it was set \
+aside, so do not propose again what was disproven. Change one table of the \
+policy, whole and within its bounds, or one profile, at a version above the \
+one in effect. Answer with one JSON object and nothing else: \
+{\"observed_failure\": <the failure the runs show>, \"hypothesis\": \
+{\"failure_trace_refs\": [<the run ids you rely on, at least one>], \
+\"mechanism\": <one causal prediction>, \"proposed_change\": <the change \
+in words>, \"expected_improvement\": <the measure that should improve>, \
+\"possible_regressions\": [<measures that might regress>], \"falsifiers\": \
+[<what would show it wrong, at least one>]}, \"change\": {\"surface\": \
+<MEMORY_RANKING, RECALL_REQUESTS, CONTEXT_BUDGET, TOOL_PRESENTATION or \
+PROFILE>, and the table whole as ranking, recall, context or tools, or the \
+profile as profile}, \"cases\": [<search case ids to run, or none for all>]}.";
+
 /// The profiles this build compiles in, as their records have always been:
 /// a store holding one recorded before profiles were loadable finds the
 /// same content under the same version.
@@ -599,6 +621,15 @@ pub fn builtin_definitions() -> Vec<ProfileDefinition> {
         capability_ceiling: Vec::new(),
         inference_requirements: InferenceRequirements::default(),
         instructions: EVALUATOR_INSTRUCTIONS.to_owned(),
+    });
+    out.push(ProfileDefinition {
+        name: PROPOSER.to_owned(),
+        version: 1,
+        role: "Proposes one narrow change to the harness from search runs and history".to_owned(),
+        epistemic_role: EpistemicRole::Explorer,
+        capability_ceiling: Vec::new(),
+        inference_requirements: InferenceRequirements::default(),
+        instructions: PROPOSER_INSTRUCTIONS.to_owned(),
     });
     for name in crate::agents::PROFILES {
         let profile = crate::agents::builtin_profile(
