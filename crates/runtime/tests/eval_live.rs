@@ -1,0 +1,712 @@
+//! Live reenactment and routing regret: a lab routes to a person's configured
+//! deployments and nothing else of their configuration, holds a run to one
+//! deployment when routing is off, records the routes taken by their names,
+//! says what was live in its closure, bounds what an experiment may spend
+//! before it starts, asks a live judge as any other call is asked, and weighs a
+//! router's choice against each other eligible route.
+//!
+//! The deployments are configured scripted ones, and one Messages API
+//! deployment over a loopback server, as the provider contract suite's are:
+//! live by hand, never in CI.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use oath_core::eval::{Subsystem, SubsystemState};
+use oath_core::event::DomainEvent;
+use oath_core::principal::LOCAL_USER;
+use oath_core::time::{FixedClock, Timestamp};
+use oath_inference::credential::{CredentialError, CredentialResolver, CredentialSource};
+use oath_runtime::eval::{
+    EvalError, ExperimentPlan, Experiments, ExportDirectory, ExportPurpose, Identifiers, Judge,
+    Lab, LiveJudge, LiveModels,
+};
+use oath_runtime::extensions::ExtensionDirectories;
+use oath_runtime::policy_files::PolicyDirectories;
+use oath_telemetry::eval::{
+    CaseBudgets, CaseSeeds, CaseSet, CaseSetup, Closure, Dependency, EvalCase, EvalRunRecord,
+    Fixture, HarnessVariant, ModelFixture, ModelIdentity, ModelRequirements, Oracle, RunMode,
+    Timing, VariantSurface, Verdict,
+};
+use oath_telemetry::redaction::TraceVisibility;
+use oath_telemetry::trace::TraceAccess;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn answer(text: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": "RESPOND", "items": [{ "kind": "ASSISTANT_TEXT", "text": text }] })
+}
+
+/// A person's configuration directory, with a skill in it that no lab may
+/// read.
+struct Config {
+    dir: tempfile::TempDir,
+}
+
+impl Config {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills/release-review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: release-review\ndescription: Review a release.\n---\nBODY\n",
+        )
+        .unwrap();
+        Self { dir }
+    }
+
+    fn script(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            serde_json::json!({ "turns": [answer(text)] }).to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Two scripted models: `plain`, answering `plain_says`, and `better`,
+    /// configured of higher quality, answering `better_says`, each with one
+    /// deployment of its name, and `extra` appended.
+    fn two(&self, plain_says: &str, better_says: &str, extra: &str) {
+        let plain = self.script("plain", plain_says);
+        let better = self.script("better", better_says);
+        std::fs::write(
+            self.dir.path().join("models.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [models.plain]\nfamily = \"scripted\"\nversion = \"1\"\ncontext_limit = 128000\n\
+                 output_limit = 8192\ntools = true\nstructured_output = true\n\
+                 [models.better]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+                 output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 900 }}\n\
+                 [deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\nscript = \"{}\"\n\
+                 [deployments.better]\nmodel = \"better\"\nprovider = \"scripted\"\nscript = \"{}\"\n\
+                 {extra}",
+                plain.display(),
+                better.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    fn models(&self, deployment: &str) -> LiveModels {
+        LiveModels {
+            directories: ExtensionDirectories {
+                system: None,
+                user: Some(self.dir.path().to_path_buf()),
+                project: false,
+            },
+            policy: PolicyDirectories::none(),
+            deployment: deployment.to_owned(),
+        }
+    }
+}
+
+fn case(cite: &str) -> EvalCase {
+    EvalCase {
+        format_version: 2,
+        id: format!("live-{}", cite.replace(' ', "-")),
+        version: 1,
+        set: CaseSet::Search,
+        category: "live".into(),
+        fixture: Fixture {
+            files: [("README.md".to_owned(), "# fixture\n".to_owned())].into(),
+        },
+        setup: CaseSetup {
+            objective: "answer".into(),
+        },
+        prompt: "say it".into(),
+        follow_ups: Vec::new(),
+        constraints: Vec::new(),
+        model: ModelFixture::Scripted {
+            script: serde_json::json!({ "turns": [answer("replayed")] }).to_string(),
+        },
+        requires: ModelRequirements::default(),
+        oracles: vec![
+            Oracle::TurnOutcome {
+                outcome: oath_core::session::LoopOutcome::TurnComplete,
+            },
+            Oracle::ReferenceEvidence {
+                cite: vec![cite.to_owned()],
+            },
+        ],
+        critical_context: Vec::new(),
+        protected_paths: Vec::new(),
+        budgets: CaseBudgets {
+            max_cost_micros: Some(1_000),
+            ..CaseBudgets::default()
+        },
+        labels: Vec::new(),
+        seeds: CaseSeeds::default(),
+        relevant_memories: Vec::new(),
+        expected_memories: Vec::new(),
+        forbidden_memories: Vec::new(),
+        expected_supersessions: Vec::new(),
+    }
+}
+
+/// A variant with routing held to one deployment, or left to the router.
+fn variant(held: bool) -> HarnessVariant {
+    HarnessVariant {
+        name: if held { "held" } else { "routed" }.into(),
+        surface: VariantSurface::None,
+        harness_revision: env!("CARGO_PKG_VERSION").into(),
+        granted_capabilities: vec!["filesystem.read".into()],
+        system_policy: None,
+        disabled: if held {
+            BTreeSet::from([Subsystem::DynamicRouting])
+        } else {
+            BTreeSet::new()
+        },
+    }
+}
+
+fn full() -> TraceAccess {
+    TraceAccess::new(LOCAL_USER).at(TraceVisibility::Full)
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn lab_in(exports: &ExportDirectory, name: &str) -> Lab {
+    Lab::open_in(
+        exports.clone(),
+        name,
+        Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
+        Timing::Synthetic,
+        Identifiers::Seeded(0x9),
+    )
+    .unwrap()
+}
+
+fn exports(dir: &Path) -> ExportDirectory {
+    ExportDirectory::open(dir, ExportPurpose::UserRequested).unwrap()
+}
+
+fn routes(record: &EvalRunRecord) -> Vec<String> {
+    match &record.model {
+        ModelIdentity::Deployed { routes } => routes.iter().map(|r| r.deployment.clone()).collect(),
+        other => panic!("not a live run: {other:?}"),
+    }
+}
+
+fn routing(record: &EvalRunRecord) -> (SubsystemState, String) {
+    let r = record
+        .subsystems
+        .iter()
+        .find(|r| r.subsystem == Subsystem::DynamicRouting)
+        .unwrap();
+    (r.state, r.basis.clone())
+}
+
+// Held, a run takes the deployment it is held to whatever the router would
+// prefer; routed, the router chooses. Each run names the routes it took by
+// their configured names, and a configured scripted deployment's answers are
+// pinned; the person's skill is never read.
+#[test]
+fn a_live_run_is_held_to_its_deployment_or_left_to_the_router() {
+    let config = Config::new();
+    config.two("plain answer", "better answer", "");
+    let dir = tempfile::tempdir().unwrap();
+    let exports = exports(dir.path());
+
+    let held = lab_in(&exports, "held").live(config.models("plain"));
+    let record = block_on(held.run(&case("plain"), &variant(true), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["plain"]);
+    assert_eq!(
+        routing(&record),
+        (
+            SubsystemState::Disabled,
+            "held to deployment plain".to_owned()
+        )
+    );
+    assert_eq!(record.run_mode, RunMode::LiveReenactment);
+    let outputs = record
+        .closure
+        .entries
+        .iter()
+        .find(|e| e.dependency == Dependency::ModelOutputs)
+        .unwrap();
+    assert_eq!(outputs.closure, Closure::Pinned, "{}", outputs.basis);
+    let records = held
+        .store()
+        .load(record.session_id, record.task_id)
+        .unwrap();
+    assert!(
+        !records
+            .events
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::ExtensionInstalled(_))),
+        "a lab reads no skill of the person's"
+    );
+
+    let routed = lab_in(&exports, "routed").live(config.models("plain"));
+    let record = block_on(routed.run(&case("better"), &variant(false), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["better"], "the router chose the better");
+    assert_eq!(routing(&record).0, SubsystemState::Enabled);
+}
+
+/// A loopback server speaking the Messages API, answering every request
+/// with `text`, keeping how many it was sent.
+async fn messages_server(text: &str) -> (String, Arc<Mutex<usize>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(0usize));
+    let count = Arc::clone(&seen);
+    let body = serde_json::json!({
+        "id": "msg_live", "type": "message", "role": "assistant",
+        "content": [{ "type": "text", "text": text }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 10, "output_tokens": 1 }
+    })
+    .to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::to_owned)
+                            })
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[derive(Debug)]
+struct Resolver;
+
+impl CredentialResolver for Resolver {
+    fn resolve(
+        &self,
+        _name: &str,
+        _sources: &[CredentialSource],
+    ) -> Result<oath_inference::credential::Secret, CredentialError> {
+        Ok(oath_inference::credential::Secret::new(
+            "sk-ant-live-test-0000".to_owned(),
+        ))
+    }
+}
+
+// A deployment answering over the network is live, and the run's closure says
+// so; its key is the binding the person's credentials.toml declares, recorded
+// in the lab's own store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_reached_over_the_network_makes_a_run_unpinned() {
+    let config = Config::new();
+    let (url, seen) = messages_server("networked answer").await;
+    std::fs::write(
+        config.dir.path().join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.sonnet]\nfamily = \"claude\"\nversion = \"4.5\"\n\
+             context_limit = 200000\noutput_limit = 4096\ntools = true\n\
+             [deployments.direct]\nmodel = \"sonnet\"\nprovider = \"anthropic\"\n\
+             provider_model = \"claude-sonnet-4-5\"\nendpoint = \"{url}\"\n\
+             credential = \"work-key\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.dir.path().join("credentials.toml"),
+        "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lab = lab_in(&exports(dir.path()), "networked")
+        .live(config.models("direct"))
+        .with_credential_resolver(Arc::new(Resolver));
+    let record = lab
+        .run(&case("networked"), &variant(true), &full(), "run")
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), 1);
+    assert_eq!(routes(&record), ["direct"]);
+    let unpinned: Vec<Dependency> = record
+        .closure
+        .entries
+        .iter()
+        .filter(|e| e.closure == Closure::Unpinned)
+        .map(|e| e.dependency)
+        .collect();
+    assert!(unpinned.contains(&Dependency::ModelOutputs), "{unpinned:?}");
+    assert!(unpinned.contains(&Dependency::Network), "{unpinned:?}");
+    assert_eq!(record.run_mode, RunMode::LiveReenactment);
+    // On this host's network with no price: free, and told so.
+    assert_eq!(lab.spent().unwrap(), Some(0));
+}
+
+fn plan<'a>(
+    cases: &'a [EvalCase],
+    baseline: HarnessVariant,
+    candidate: HarnessVariant,
+    ceiling: u64,
+) -> ExperimentPlan<'a> {
+    ExperimentPlan {
+        baseline,
+        candidate,
+        hypothesis: None,
+        search: cases,
+        held_out: &[],
+        repetitions: 2,
+        seed: 3,
+        ceiling_micros: Some(ceiling),
+    }
+}
+
+const PRICED: &str = "pricing = { input = 1.0, output = 2.0 }\n";
+
+// Before a live experiment starts, what it could spend is bounded from the
+// deployments' prices and the cases' budgets, and one over the ceiling, or one
+// that cannot be bounded, is refused.
+#[test]
+fn a_live_experiment_is_bounded_before_it_runs_and_refused_over_its_ceiling() {
+    let config = Config::new();
+    // Only `plain` is priced; `better`, scripted, is free.
+    config.two("plain", "better", "");
+    let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
+    std::fs::write(
+        config.dir.path().join("models.toml"),
+        models.replace(
+            "[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n",
+            &format!("[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n{PRICED}"),
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let experiments =
+        Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
+    let cases = [case("plain")];
+    let held = variant(true);
+    let ablated = held.without(Subsystem::Memory, "held-without-memory");
+
+    // Each arm of each pair may spend its case's budget, 1,000, twice over.
+    let manifest = experiments
+        .plan(&plan(&cases, held.clone(), ablated.clone(), 4_000))
+        .unwrap();
+    let live = manifest.evaluation.live.as_ref().unwrap();
+    assert_eq!((live.bound_micros, live.ceiling_micros), (4_000, 4_000));
+    assert_eq!(live.deployment, "plain");
+    let refused = experiments.plan(&plan(&cases, held.clone(), ablated.clone(), 3_999));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(why)) if why.contains("over the ceiling")),
+        "{refused:?}"
+    );
+
+    // A case whose budgets bound nothing cannot run live.
+    let mut unbounded = case("plain");
+    unbounded.budgets = CaseBudgets::default();
+    let unbounded = [unbounded];
+    let refused = experiments.plan(&plan(&unbounded, held.clone(), ablated.clone(), 1_000_000));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(why)) if why.contains("bound no cost")),
+        "{refused:?}"
+    );
+
+    // A case requiring what the held deployment lacks is refused.
+    let mut demanding = case("plain");
+    demanding.requires.min_context_tokens = Some(1_000_000);
+    let demanding = [demanding];
+    let refused = experiments.plan(&plan(&demanding, held, ablated, 1_000_000));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(why)) if why.contains("larger window")),
+        "{refused:?}"
+    );
+
+    // A deployment beyond this host's network with no price cannot be
+    // bounded at all, wherever the router might send a routed arm.
+    config.two(
+        "plain",
+        "better",
+        "[deployments.cloud]\nmodel = \"better\"\nprovider = \"anthropic\"\n\
+         provider_model = \"x\"\nendpoint = \"https://api.example/v1/messages\"\n\
+         credential = \"cloud-key\"\n",
+    );
+    let routed = variant(false);
+    let ablated = routed.without(Subsystem::Memory, "routed-without-memory");
+    let refused = experiments.plan(&plan(&cases, routed, ablated, 1_000_000));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(why)) if why.contains("cannot be bounded")),
+        "{refused:?}"
+    );
+}
+
+// A live experiment holds both arms to one deployment, so the model is the same
+// for each; switching dynamic routing off compares the router's choice with
+// that one deployment, and the different routes are the intended change, not a
+// confound.
+#[test]
+fn a_live_experiment_holds_its_arms_to_one_deployment_unless_routing_is_the_point() {
+    let config = Config::new();
+    config.two("answer", "answer", "");
+    let dir = tempfile::tempdir().unwrap();
+    let experiments =
+        Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
+    let cases = [case("answer")];
+
+    let held = variant(true);
+    let manifest = experiments
+        .plan(&plan(
+            &cases,
+            held.clone(),
+            held.without(Subsystem::Memory, "held-without-memory"),
+            1_000_000,
+        ))
+        .unwrap();
+    let report = block_on(experiments.run(&manifest, &cases, &full())).unwrap();
+    assert_eq!(report.cases.len(), 1);
+    let trials = experiments
+        .exports()
+        .index()
+        .trials(manifest.id.as_str(), &BTreeSet::new())
+        .unwrap();
+    for trial in &trials {
+        let id = oath_telemetry::eval::EvalRunId::from_digest(
+            trial.run_id.strip_prefix("eval-run_").unwrap(),
+        );
+        let store = experiments
+            .exports()
+            .lab_store(&full(), &id)
+            .unwrap()
+            .unwrap();
+        let record = experiments
+            .exports()
+            .open_run(&store, &full(), &id)
+            .unwrap();
+        assert_eq!(routes(&record), ["plain"], "{trial:?}");
+    }
+
+    let routed = variant(false);
+    let manifest = experiments
+        .plan(&plan(
+            &cases,
+            routed.clone(),
+            routed.without(Subsystem::DynamicRouting, "held"),
+            1_000_000,
+        ))
+        .unwrap();
+    let report = block_on(experiments.run(&manifest, &cases, &full())).unwrap();
+    assert_eq!(report.phases[0].not_comparable_pairs, 0);
+    let trials = experiments
+        .exports()
+        .index()
+        .trials(manifest.id.as_str(), &BTreeSet::new())
+        .unwrap();
+    let (b, c) = (&trials[0], &trials[1]);
+    let open = |run: &str| {
+        let id =
+            oath_telemetry::eval::EvalRunId::from_digest(run.strip_prefix("eval-run_").unwrap());
+        let store = experiments
+            .exports()
+            .lab_store(&full(), &id)
+            .unwrap()
+            .unwrap();
+        (
+            experiments
+                .exports()
+                .open_run(&store, &full(), &id)
+                .unwrap(),
+            store,
+            id,
+        )
+    };
+    let ((br, bs, bi), (cr, cs, ci)) = (open(&b.run_id), open(&c.run_id));
+    let (baseline, candidate) = if b.arm == oath_core::eval::TrialArm::Baseline {
+        ((br, bs, bi), (cr, cs, ci))
+    } else {
+        ((cr, cs, ci), (br, bs, bi))
+    };
+    assert_eq!(routes(&baseline.0), ["better"]);
+    assert_eq!(routes(&candidate.0), ["plain"]);
+    let comparison = experiments
+        .exports()
+        .compare_in(
+            &baseline.1,
+            &candidate.1,
+            &full(),
+            &baseline.2,
+            &candidate.2,
+        )
+        .unwrap();
+    let model = comparison
+        .comparability
+        .checks
+        .iter()
+        .find(|c| c.dimension == "model")
+        .unwrap();
+    assert_eq!(model.effect, oath_telemetry::compare::CheckEffect::Intended);
+}
+
+// A routed run's choice is weighed against each other route its router found
+// eligible, each run again held to it, utility scored by quality, cost and
+// latency; the router's preference for the better-configured model, which
+// answered wrongly, is a regret.
+#[test]
+fn regret_weighs_a_routers_choice_against_each_other_eligible_route() {
+    let config = Config::new();
+    config.two("right", "wrong", "");
+    let dir = tempfile::tempdir().unwrap();
+    let exports = exports(dir.path());
+    let lab = lab_in(&exports, "routed").live(config.models("plain"));
+    let record = block_on(lab.run(&case("right"), &variant(false), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["better"]);
+
+    let experiments =
+        Experiments::new(exports.clone(), Timing::Synthetic).live(config.models("plain"));
+    let regret = block_on(experiments.regret(&record.id, &full(), 1_000_000)).unwrap();
+    assert_eq!(regret.selected, "better");
+    assert_eq!(regret.routes.len(), 2);
+    assert_eq!(regret.routes[1].outcome.deployment, "plain");
+    assert_eq!(regret.routes[0].outcome.quality_ppm, Some(500_000));
+    assert_eq!(regret.routes[1].outcome.quality_ppm, Some(1_000_000));
+    assert_eq!(regret.best.as_deref(), Some("plain"));
+    assert_eq!(regret.regret_ppm, Some(500_000));
+
+    let indexed = exports.index().regrets(Some(record.id.as_str())).unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].regret_ppm, Some(500_000));
+    let runs = exports.index().regret_runs(&indexed[0].regret_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        exports.load_regret(&regret.id).unwrap().regret_ppm,
+        Some(500_000)
+    );
+
+    // A held run's router chose nothing; a sealed run has no route to weigh.
+    let held = lab_in(&exports, "held").live(config.models("plain"));
+    let held = block_on(held.run(&case("right"), &variant(true), &full(), "run")).unwrap();
+    assert!(matches!(
+        block_on(experiments.regret(&held.id, &full(), 1_000_000)),
+        Err(EvalError::Case(_))
+    ));
+    let sealed = lab_in(&exports, "sealed");
+    let sealed = block_on(sealed.run(&case("replayed"), &variant(true), &full(), "run")).unwrap();
+    assert!(matches!(
+        block_on(experiments.regret(&sealed.id, &full(), 1_000_000)),
+        Err(EvalError::Case(_))
+    ));
+}
+
+// A live judge is asked on the deployment the person named, in a store of its
+// own, and its answer decides the oracle; a configured scripted judge is
+// pinned.
+#[test]
+fn a_live_judge_is_asked_on_its_deployment_in_a_store_of_its_own() {
+    let config = Config::new();
+    config.two(r#"{"verdict": "PASS"}"#, "unused", "");
+    let dir = tempfile::tempdir().unwrap();
+    let judge = LiveJudge::open(&dir.path().join("judge"), &config.models("plain"), None).unwrap();
+    assert_eq!(judge.call_bound(), 0, "a scripted judge costs nothing");
+    let judge = Arc::new(judge);
+    let mut c = case("replayed");
+    c.oracles.push(Oracle::ModelJudge {
+        dimension: "clarity".into(),
+        rubric: "Is the answer clear?".into(),
+    });
+    let lab = lab_in(&exports(&dir.path().join("eval")), "judged")
+        .with_judge(Arc::clone(&judge) as Arc<dyn Judge>);
+    let record = block_on(lab.run(&c, &variant(true), &full(), "run")).unwrap();
+    let judged = record
+        .oracle_results
+        .iter()
+        .find(|r| matches!(r.oracle, Oracle::ModelJudge { .. }))
+        .unwrap();
+    assert_eq!(judged.verdict, Verdict::Pass);
+    let entry = record
+        .closure
+        .entries
+        .iter()
+        .find(|e| e.dependency == Dependency::JudgeOutputs)
+        .unwrap();
+    assert_eq!(entry.closure, Closure::Pinned, "{}", entry.basis);
+    assert_eq!(judge.spent().unwrap(), Some(0));
+    assert!(dir.path().join("judge/state.db").exists());
+}
+
+// Privacy dominates. A lab holds to the person's routing policy, so a route
+// their policy excludes is never eligible, and regret never runs a case there.
+#[test]
+fn a_route_the_persons_policy_excludes_is_never_sampled() {
+    let config = Config::new();
+    config.two(
+        "right",
+        "wrong",
+        "[deployments.cloud]\nmodel = \"better\"\nprovider = \"anthropic\"\n\
+         provider_model = \"x\"\nendpoint = \"https://api.example/v1/messages\"\n\
+         credential = \"cloud-key\"\npricing = { input = 1.0, output = 1.0 }\n",
+    );
+    std::fs::write(
+        config.dir.path().join("credentials.toml"),
+        "schema_version = 1\n[credentials.cloud-key]\ndeployment = \"cloud\"\nenvironment = \"K\"\n",
+    )
+    .unwrap();
+    let policies = config.dir.path().join("policies");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join("private.toml"),
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\nsetting = \"inference.routing.cloud\"\n",
+    )
+    .unwrap();
+    let mut models = config.models("plain");
+    models.policy = PolicyDirectories {
+        system: None,
+        user: Some(policies),
+        project: false,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let exports = exports(dir.path());
+    let lab = lab_in(&exports, "private")
+        .live(models.clone())
+        .with_credential_resolver(Arc::new(Resolver));
+    let record = block_on(lab.run(&case("right"), &variant(false), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["better"]);
+
+    let experiments = Experiments::new(exports, Timing::Synthetic)
+        .live(models)
+        .with_credential_resolver(Arc::new(Resolver));
+    let regret = block_on(experiments.regret(&record.id, &full(), 1_000_000)).unwrap();
+    let ran: Vec<&str> = regret
+        .routes
+        .iter()
+        .map(|r| r.outcome.deployment.as_str())
+        .collect();
+    assert_eq!(
+        ran,
+        ["better", "plain"],
+        "the cloud route was never eligible"
+    );
+}

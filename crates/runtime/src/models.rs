@@ -135,6 +135,32 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
         .map_err(|_| "it is not UTF-8".to_owned())
 }
 
+/// What a configuration's `models.toml` files declare: the host's own
+/// directories', or another's for [`ModelSource::Declared`], held to its one
+/// deployment when it names one.
+///
+/// # Errors
+///
+/// As [`read_declarations`], and [`RuntimeError::Configuration`] for a
+/// deployment to hold to that no file declares.
+pub(crate) fn configured_declarations(config: &RuntimeConfig) -> RuntimeResult<Declarations> {
+    match &config.model {
+        ModelSource::Declared(declared) => {
+            let mut declarations = read_declarations(&declared.directories)?;
+            if let Some(only) = &declared.only {
+                declarations.deployments.retain(|d| &d.name == only);
+                if declarations.deployments.is_empty() {
+                    return Err(RuntimeError::Configuration(format!(
+                        "no models.toml declares deployment `{only}`"
+                    )));
+                }
+            }
+            Ok(declarations)
+        }
+        _ => read_declarations(&config.extension_directories),
+    }
+}
+
 /// What a host's one router chooses.
 #[derive(Debug)]
 pub(crate) struct Registries {
@@ -218,8 +244,8 @@ pub(crate) fn load(
     resolver: &Arc<dyn CredentialResolver>,
 ) -> RuntimeResult<Registries> {
     let (agent, from_files, preferences, minimums) = match &config.model {
-        ModelSource::Configured => {
-            let declarations = read_declarations(&config.extension_directories)?;
+        ModelSource::Configured | ModelSource::Declared(_) => {
+            let declarations = configured_declarations(config)?;
             let preferences = declarations.preferences();
             let minimums = declarations.minimum_quality();
             (plan_declarations(declarations), true, preferences, minimums)
@@ -233,7 +259,7 @@ pub(crate) fn load(
     };
     let curator = match &config.curator {
         None => None,
-        Some(ModelSource::Configured) => {
+        Some(ModelSource::Configured | ModelSource::Declared(_)) => {
             return Err(RuntimeError::Configuration(
                 "the curator's deployments are declared in models.toml by the memory \
                  workloads they serve, not named apart"
@@ -409,7 +435,9 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
                     deployment.model.clone(),
                 )
             }
-            ModelSource::Configured => unreachable!("the caller reads the files instead"),
+            ModelSource::Configured | ModelSource::Declared(_) => {
+                unreachable!("the caller reads the files instead")
+            }
         };
     let endpoint = match &adapter {
         AdapterPlan::Anthropic(deployment) => deployment.endpoint.clone(),

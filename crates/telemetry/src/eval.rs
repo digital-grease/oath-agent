@@ -89,6 +89,10 @@ pub struct EvalCase {
     pub constraints: Vec<String>,
     /// The model's side of the run.
     pub model: ModelFixture,
+    /// What a live run's deployment must be able to do: a capability, never a
+    /// model's name. A sealed run replays the script and needs none of it.
+    #[serde(default, skip_serializing_if = "ModelRequirements::is_empty")]
+    pub requires: ModelRequirements,
     /// How success is decided, strongest first.
     pub oracles: Vec<Oracle>,
     /// Material the model must have been given for the run to have had a fair
@@ -122,6 +126,29 @@ pub struct EvalCase {
     /// Seeded memories the run should supersede, and with what.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_supersessions: Vec<ExpectedSupersession>,
+}
+
+/// What a live run's deployment must be able to do.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRequirements {
+    /// It calls tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools: bool,
+    /// It constrains its output to a schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
+    /// Its window holds at least this many tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context_tokens: Option<u64>,
+}
+
+impl ModelRequirements {
+    /// Whether nothing is required.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.tools && !self.structured_output && self.min_context_tokens.is_none()
+    }
 }
 
 /// What a lab holds before a case's first prompt.
@@ -284,6 +311,7 @@ impl EvalCase {
                 || self.budgets.uses_format_2()
                 || self.oracles.iter().any(Oracle::needs_format_2)
                 || !self.seeds.is_empty()
+                || !self.requires.is_empty()
                 || !self.relevant_memories.is_empty()
                 || !self.expected_memories.is_empty()
                 || !self.forbidden_memories.is_empty()
@@ -863,17 +891,65 @@ pub enum Closure {
     Unpinned,
 }
 
-/// How the scripted model was identified.
+/// What answered a run.
 ///
-/// Its route's model and deployment identities are minted per runtime, so two
-/// runs of the same script never share them. What makes two scripted runs the
-/// same model is the same script and the same window.
+/// Route, model and deployment identities are minted per store, so two runs
+/// in two labs never share them. What makes two scripted runs the same model
+/// is the same script; what makes two runs on configured deployments the same
+/// is the same deployments, by the names their configuration gives them.
+///
+/// Untagged, so a record written before live runs reads and digests as it
+/// did: a scripted identity is the object it always was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelIdentity {
-    /// `scripted`.
+#[serde(untagged)]
+pub enum ModelIdentity {
+    /// The case's scripted model.
+    Scripted {
+        /// `scripted`.
+        family: String,
+        /// Digest of the script.
+        script_digest: String,
+    },
+    /// Deployments a configuration declares: every route the run's model calls
+    /// took, in the order first taken.
+    Deployed {
+        /// The routes.
+        routes: Vec<RouteIdentity>,
+    },
+}
+
+impl ModelIdentity {
+    /// The family, or the families joined, of what answered.
+    #[must_use]
+    pub fn family(&self) -> String {
+        match self {
+            Self::Scripted { family, .. } => family.clone(),
+            Self::Deployed { routes } => {
+                let mut families: Vec<&str> = routes.iter().map(|r| r.family.as_str()).collect();
+                families.dedup();
+                if families.is_empty() {
+                    "none".to_owned()
+                } else {
+                    families.join("+")
+                }
+            }
+        }
+    }
+}
+
+/// One route a run's model calls took, by its configured names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RouteIdentity {
+    /// The model's name in `models.toml`.
+    pub model: String,
+    /// Its family.
     pub family: String,
-    /// Digest of the script.
-    pub script_digest: String,
+    /// The deployment's name in `models.toml`.
+    pub deployment: String,
+    /// The provider, as the configuration names it.
+    pub provider: String,
+    /// What the provider calls the model.
+    pub provider_model: String,
 }
 
 pub use oath_core::eval::Verdict;

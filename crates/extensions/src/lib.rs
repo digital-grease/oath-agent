@@ -86,6 +86,8 @@ pub mod refusal;
 pub mod skill;
 pub mod sync;
 
-pub use discovery::{Discovery, ExtensionDirectories, Found, FoundKind, ProjectRoot, discover};
+pub use discovery::{
+    Discovery, ExtensionDirectories, Found, FoundKind, ProjectRoot, discover, discover_credentials,
+};
 pub use refusal::Refusal;
 pub use sync::{SyncReport, sync};

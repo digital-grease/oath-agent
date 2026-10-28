@@ -54,7 +54,7 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 
 use crate::interruption::Interruption;
 
-use crate::config::RuntimeConfig;
+use crate::config::{ModelSource, RuntimeConfig};
 
 /// The label shown for the principal a host acts for.
 ///
@@ -2344,6 +2344,17 @@ impl InProcessSessionRuntime {
             .filter(|_| config.runs(Subsystem::SemanticRetrieval))
             .map(|source| build_embedder(source, Arc::clone(&resolver)))
             .transpose()?;
+        // A lab routing to a person's deployments records their credential
+        // bindings, and reads nothing else of their configuration.
+        if let ModelSource::Declared(declared) = &config.model {
+            oath_extensions::sync(
+                &db,
+                &writer,
+                clock.as_ref(),
+                &oath_extensions::discover_credentials(&declared.directories),
+                oath_core::principal::LOCAL_USER,
+            )?;
+        }
         // Every deployment declared is recorded before any session runs, so
         // a route decision names a record, and one router routes every workload
         // among them, reading the host's observations of each.

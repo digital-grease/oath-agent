@@ -88,6 +88,11 @@ impl ReadOnlyStore {
         &self.db
     }
 
+    /// The ledger, for reading what a lab's runs spent.
+    pub(crate) const fn events(&self) -> &SqliteEventStore {
+        &self.events
+    }
+
     /// The session record, if it still exists.
     ///
     /// # Errors

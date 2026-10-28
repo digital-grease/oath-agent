@@ -477,6 +477,43 @@ pub struct ExperimentPhaseEntry {
     pub completed_at: Timestamp,
 }
 
+/// A routing regret study as the evaluation store indexes it: one run whose
+/// router chose among several eligible routes, run again on each of the others.
+/// Regret is measured on search cases only: a held-out case run once per route
+/// would be exposed once per route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRegretEntry {
+    /// The study's identity, `routing-regret_<digest>`.
+    pub regret_id: String,
+    /// The run whose choice is weighed.
+    pub run_id: String,
+    /// Its case.
+    pub case_id: String,
+    /// Its version.
+    pub case_version: u32,
+    /// The deployment the router chose, by its configured name.
+    pub selected_deployment: String,
+    /// The route of highest utility, when every utility is known.
+    pub best_deployment: Option<String>,
+    /// How many other routes were run.
+    pub alternatives: u32,
+    /// The regret in parts per million, when it is known.
+    pub regret_ppm: Option<u32>,
+    /// When the store recorded it.
+    pub recorded_at: Timestamp,
+}
+
+/// One route a regret study ran, and the run it made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRegretRunEntry {
+    /// The study.
+    pub regret_id: String,
+    /// The deployment, by its configured name.
+    pub deployment: String,
+    /// The run.
+    pub run_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

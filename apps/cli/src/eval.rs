@@ -27,7 +27,7 @@ use oath_core::principal::LOCAL_USER;
 use oath_core::time::{Clock, FixedClock, SystemClock, Timestamp};
 use oath_runtime::eval::{
     EvalError, ExperimentPlan, Experiments, ExportDirectory, ExportPurpose, Identifiers, Judge,
-    Lab, ScriptedJudge, load_corpus,
+    Lab, LiveJudge, LiveModels, ScriptedJudge, load_corpus,
 };
 use oath_store::eval::RunQuery;
 use oath_store::paths;
@@ -85,6 +85,26 @@ pub(crate) enum EvalCommand {
         /// per line, in order.
         #[arg(long, value_name = "FILE")]
         judge_script: Option<PathBuf>,
+        #[command(flatten)]
+        live: LiveArgs,
+    },
+    /// Weigh a live run's routing choice: run its case again on each other
+    /// route its router found eligible, and record the regret.
+    Regret {
+        /// The run.
+        run: String,
+        /// The most the other routes' runs may spend, in micro-units.
+        #[arg(long, value_name = "MICROS")]
+        max_cost: u64,
+        /// Read the system clock, so latency is weighed too.
+        #[arg(long)]
+        measured: bool,
+    },
+    /// The routing regret studies recorded, newest first.
+    Regrets {
+        /// Studies of this run only.
+        #[arg(long)]
+        run: Option<String>,
     },
     /// Search the recorded runs, newest first.
     ///
@@ -194,6 +214,8 @@ pub(crate) enum ExperimentCommand {
         /// per line, in order.
         #[arg(long, value_name = "FILE")]
         judge_script: Option<PathBuf>,
+        #[command(flatten)]
+        live: LiveArgs,
     },
     /// Run an experiment's frozen candidate, and its baseline, once on the
     /// held-out set its manifest sealed.
@@ -212,6 +234,9 @@ pub(crate) enum ExperimentCommand {
         /// Answer judged oracles with these captured answers.
         #[arg(long, value_name = "FILE")]
         judge_script: Option<PathBuf>,
+        /// Ask this deployment, live, the cases' judged oracles.
+        #[arg(long, value_name = "DEPLOYMENT", conflicts_with = "judge_script")]
+        judge_deployment: Option<String>,
     },
     /// The experiments recorded, newest first.
     List {
@@ -237,6 +262,59 @@ pub(crate) enum ExperimentCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Running live against the person's configured deployments.
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct LiveArgs {
+    /// Run live against your configured deployments rather than replaying
+    /// each case's script. Every run is then a live reenactment.
+    #[arg(long, requires_all = ["deployment", "max_cost"])]
+    live: bool,
+    /// The deployment, by its name in models.toml, a run with dynamic
+    /// routing off is held to.
+    #[arg(long, requires = "live")]
+    deployment: Option<String>,
+    /// The most it may spend, in micro-units of the deployments' prices.
+    #[arg(long, value_name = "MICROS", requires = "live")]
+    max_cost: Option<u64>,
+    /// Ask this deployment, live, the cases' judged oracles.
+    #[arg(long, value_name = "DEPLOYMENT")]
+    judge_deployment: Option<String>,
+}
+
+/// The person's configured deployments, held to `deployment` wherever
+/// routing is off, under the person's routing policy.
+fn live_models(deployment: &str) -> LiveModels {
+    LiveModels {
+        directories: oath_runtime::extensions::ExtensionDirectories::host(),
+        policy: oath_runtime::policy_files::PolicyDirectories::host(),
+        deployment: deployment.to_owned(),
+    }
+}
+
+/// The judge a command asks: captured answers, a live deployment, or none.
+fn judge_for(
+    cli: &Cli,
+    script: Option<&Path>,
+    deployment: Option<&str>,
+) -> Result<Option<Arc<dyn Judge>>, CliError> {
+    match (script, deployment) {
+        (Some(_), Some(_)) => Err(CliError::Eval(EvalError::Case(
+            "a judge answers from a script or from a deployment, not both".to_owned(),
+        ))),
+        (Some(path), None) => Ok(Some(scripted_judge(path)?)),
+        (None, Some(deployment)) => {
+            let root = evaluation(cli)?
+                .root()
+                .join("judges")
+                .join(sanitize(deployment));
+            Ok(Some(
+                Arc::new(LiveJudge::open(&root, &live_models(deployment), None)?) as Arc<dyn Judge>,
+            ))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 /// A subsystem, as a flag value.
@@ -351,6 +429,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             measured,
             held_out,
             judge_script,
+            live,
         } => run_cases(
             cli,
             &RunPlan {
@@ -361,6 +440,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
                 measured: *measured,
                 held_out: held_out.as_deref(),
                 judge_script: judge_script.as_deref(),
+                live,
             },
         ),
         EvalCommand::List {
@@ -453,6 +533,67 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             Ok(())
         }
         EvalCommand::Experiment(command) => experiment(cli, command),
+        EvalCommand::Regret {
+            run,
+            max_cost,
+            measured,
+        } => {
+            let id = run_id(run)?;
+            // Each other route's deployment replaces this one.
+            let experiments =
+                Experiments::new(evaluation(cli)?, timing(*measured)).live(live_models(""));
+            let regret = block_on(experiments.regret(&id, &reader(LevelArg::Full), *max_cost))??;
+            println!("regret {}", regret.id);
+            for route in &regret.routes {
+                println!(
+                    "  {}  {}  quality {}  cost {}  utility {}",
+                    route.outcome.deployment,
+                    route.outcome.run_id,
+                    route
+                        .outcome
+                        .quality_ppm
+                        .map_or_else(|| "unknown".to_owned(), ppm_text),
+                    route
+                        .outcome
+                        .cost_micros
+                        .map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
+                    route
+                        .utility_ppm
+                        .map_or_else(|| "unknown".to_owned(), ppm_text)
+                );
+            }
+            match (&regret.best, regret.regret_ppm) {
+                (Some(best), Some(value)) => println!(
+                    "chosen {}, best {best}, regret {}",
+                    regret.selected,
+                    ppm_text(value)
+                ),
+                _ => println!(
+                    "chosen {}, regret unknown: {}",
+                    regret.selected,
+                    regret.unknown.as_deref().unwrap_or("")
+                ),
+            }
+            Ok(())
+        }
+        EvalCommand::Regrets { run } => {
+            for entry in evaluation(cli)?.index().regrets(run.as_deref())? {
+                println!(
+                    "{}  {}  {}@{}  chosen {}  best {}  regret {}  {}",
+                    entry.regret_id,
+                    entry.run_id,
+                    entry.case_id,
+                    entry.case_version,
+                    entry.selected_deployment,
+                    entry.best_deployment.as_deref().unwrap_or("unknown"),
+                    entry
+                        .regret_ppm
+                        .map_or_else(|| "unknown".to_owned(), ppm_text),
+                    entry.recorded_at.to_rfc3339()
+                );
+            }
+            Ok(())
+        }
         EvalCommand::Score {
             run,
             oracle,
@@ -494,6 +635,7 @@ struct RunPlan<'a> {
     measured: bool,
     held_out: Option<&'a str>,
     judge_script: Option<&'a Path>,
+    live: &'a LiveArgs,
 }
 
 fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
@@ -514,7 +656,11 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
         .into_iter()
         .partition(|c| c.case.set == CaseSet::Search || plan.held_out.is_some());
 
-    let variant = load_variant(plan.variant)?;
+    let mut variant = load_variant(plan.variant)?;
+    // Live, the default variant is held to the named deployment.
+    if plan.live.live && plan.variant.is_none() {
+        variant.disabled.insert(Subsystem::DynamicRouting);
+    }
     let seed = plan.seed.unwrap_or_else(fresh_seed);
     let (clock, timing): (Arc<dyn Clock>, Timing) = if plan.measured {
         (Arc::new(SystemClock), Timing::Measured)
@@ -538,10 +684,32 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
 
     let exports = evaluation(cli)?;
     let name = lab_name(exports.root(), seed);
+    let judge = judge_for(
+        cli,
+        plan.judge_script,
+        plan.live.judge_deployment.as_deref(),
+    )?;
     let mut lab = Lab::open_in(exports, &name, clock, timing, Identifiers::Seeded(seed))?;
-    if let Some(path) = plan.judge_script {
-        lab = lab.with_judge(scripted_judge(path)?);
+    if let Some(judge) = judge {
+        lab = lab.with_judge(judge);
     }
+    let ceiling = match (&plan.live.deployment, plan.live.max_cost) {
+        (Some(deployment), Some(ceiling)) if plan.live.live => {
+            lab = lab.live(live_models(deployment));
+            let mut bound = 0u64;
+            for found in &to_run {
+                bound = bound.saturating_add(lab.bound(&found.case, &variant)?);
+            }
+            if bound > ceiling {
+                return Err(CliError::Eval(EvalError::Case(format!(
+                    "the runs could spend {bound} micro-units, over the ceiling of {ceiling}"
+                ))));
+            }
+            println!("live on {deployment}, at most {bound} of {ceiling} micro-units");
+            Some(ceiling)
+        }
+        _ => None,
+    };
 
     println!("lab {name}, seed {seed}");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -572,6 +740,18 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
             verdict_word(verdict),
             if gates { "" } else { "  HARD GATE FAILED" }
         );
+        if let Some(ceiling) = ceiling {
+            let spent = lab.spent()?.ok_or_else(|| {
+                CliError::Eval(EvalError::Case(
+                    "a run's cost could not be told, so the ceiling cannot be kept".to_owned(),
+                ))
+            })?;
+            if spent > ceiling {
+                return Err(CliError::Eval(EvalError::Case(format!(
+                    "the runs reached the ceiling of {ceiling} micro-units and stop"
+                ))));
+            }
+        }
     }
     if !skipped.is_empty() {
         println!(
@@ -611,6 +791,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             hypothesis,
             no_held_out,
             judge_script,
+            live,
         } => {
             let corpus = load_corpus(corpus)?;
             let wanted: BTreeSet<&str> = cases.iter().map(String::as_str).collect();
@@ -639,7 +820,16 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                     .map(|c| c.case.clone())
                     .collect()
             };
-            let baseline = load_variant(baseline.as_deref())?;
+            let held_routing = live.live
+                && baseline.is_none()
+                && !matches!(off, Some(SubsystemArg::DynamicRouting));
+            let mut baseline = load_variant(baseline.as_deref())?;
+            // Live, both arms are held to the named deployment, so the model
+            // is the same for each, unless routing is what the experiment
+            // switches off.
+            if held_routing {
+                baseline.disabled.insert(Subsystem::DynamicRouting);
+            }
             let candidate = match (candidate, off) {
                 (Some(path), _) => load_variant(Some(path))?,
                 (None, Some(off)) => baseline.without(
@@ -666,8 +856,15 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                 .transpose()?;
             let seed = seed.unwrap_or_else(fresh_seed);
             let mut experiments = Experiments::new(evaluation(cli)?, timing(*measured));
-            if let Some(path) = judge_script {
-                experiments = experiments.with_judge(scripted_judge(path)?);
+            if let Some(judge) = judge_for(
+                cli,
+                judge_script.as_deref(),
+                live.judge_deployment.as_deref(),
+            )? {
+                experiments = experiments.with_judge(judge);
+            }
+            if let (true, Some(deployment)) = (live.live, &live.deployment) {
+                experiments = experiments.live(live_models(deployment));
             }
             let manifest = experiments.plan(&ExperimentPlan {
                 baseline,
@@ -677,6 +874,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                 held_out: &held_out,
                 repetitions: *repetitions,
                 seed,
+                ceiling_micros: live.max_cost,
             })?;
             println!(
                 "seed {seed}, {} search case(s), {} held-out sealed",
@@ -693,6 +891,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             purpose,
             measured,
             judge_script,
+            judge_deployment,
         } => {
             let id = experiment_id(experiment)?;
             let held_out: Vec<_> = load_corpus(corpus)?
@@ -708,9 +907,17 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                     .collect::<Vec<_>>(),
                 purpose,
             ));
-            let mut experiments = Experiments::new(evaluation(cli)?, timing(*measured));
-            if let Some(path) = judge_script {
-                experiments = experiments.with_judge(scripted_judge(path)?);
+            let exports = evaluation(cli)?;
+            let manifest = exports.load_experiment(&id)?;
+            let mut experiments = Experiments::new(exports, timing(*measured));
+            if let Some(judge) =
+                judge_for(cli, judge_script.as_deref(), judge_deployment.as_deref())?
+            {
+                experiments = experiments.with_judge(judge);
+            }
+            // A live experiment's held-out set runs live, on its deployment.
+            if let Some(plan) = &manifest.evaluation.live {
+                experiments = experiments.live(live_models(&plan.deployment));
             }
             let report = block_on(experiments.run_held_out(&id, &held_out, &access))??;
             print_report(&report);
@@ -803,6 +1010,11 @@ fn delta_text(delta: oath_telemetry::metrics::MetricDelta) -> String {
             format!("{sign}{}.{:06}", by / 1_000_000, by % 1_000_000)
         }
     }
+}
+
+/// Parts per million as a fraction of one, to six places.
+fn ppm_text(value: u32) -> String {
+    format!("{}.{:06}", value / 1_000_000, value % 1_000_000)
 }
 
 fn print_report(report: &ExperimentReport) {
@@ -1030,10 +1242,24 @@ fn print_run(record: &EvalRunRecord) {
         set_word(record.case_set)
     );
     println!("variant {}", record.variant.name);
-    println!(
-        "model {} {}",
-        record.model.family, record.model.script_digest
-    );
+    match &record.model {
+        oath_telemetry::eval::ModelIdentity::Scripted {
+            family,
+            script_digest,
+        } => println!("model {family} {script_digest}"),
+        oath_telemetry::eval::ModelIdentity::Deployed { routes } => {
+            for route in routes {
+                println!(
+                    "model {} ({}) on {}, {} {}",
+                    route.model,
+                    route.family,
+                    route.deployment,
+                    route.provider,
+                    route.provider_model
+                );
+            }
+        }
+    }
     println!(
         "mode {}",
         serde_json::to_string(&record.run_mode).unwrap_or_default()

@@ -241,6 +241,12 @@ pub const EVAL_MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/eval/0003_experiments.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 4,
+        name: "routing_regret",
+        sql: include_str!("migrations/eval/0004_routing_regret.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Which database a file is: the operational store or the evaluation store.

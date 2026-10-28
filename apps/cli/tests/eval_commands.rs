@@ -334,3 +334,145 @@ fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
         String::from_utf8_lossy(&refused.stderr)
     );
 }
+
+/// `oath` reading its configuration from `config`.
+fn oath_configured(data: &Path, config: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oath"))
+        .arg("--data-dir")
+        .arg(data)
+        .args(arguments)
+        .env("XDG_CONFIG_HOME", config)
+        .output()
+        .expect("oath runs")
+}
+
+// A live run goes to the person's configured deployments, held to the one
+// named, within the most it may spend; a routed run's choice is weighed against
+// the other eligible route, and the study is listed.
+#[test]
+fn a_live_run_and_its_routing_regret_through_the_installed_binary() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let oath_dir = config.path().join("oath");
+    std::fs::create_dir_all(&oath_dir).unwrap();
+    let script = |name: &str, text: &str| {
+        let path = oath_dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"turns": [{{"kind": "RESPOND", "items": [{{"kind": "ASSISTANT_TEXT", "text": "{text}"}}]}}]}}"#
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let (plain, better) = (script("plain", "hello"), script("better", "goodbye"));
+    std::fs::write(
+        oath_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\
+             [models.plain]\nfamily = \"scripted\"\nversion = \"1\"\ncontext_limit = 128000\n\
+             output_limit = 8192\ntools = true\n\
+             [models.better]\nfamily = \"scripted\"\nversion = \"2\"\ncontext_limit = 128000\n\
+             output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = 900 }}\n\
+             [deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\nscript = \"{}\"\n\
+             [deployments.better]\nmodel = \"better\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+            plain.display(),
+            better.display()
+        ),
+    )
+    .unwrap();
+    let corpus = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(corpus.path().join("search")).unwrap();
+    std::fs::write(
+        corpus.path().join("search/greet.toml"),
+        r##"format_version = 2
+id = "greet"
+version = 1
+category = "answers"
+prompt = "greet me"
+
+[fixture.files]
+"README.md" = "# fixture\n"
+
+[setup]
+objective = "greet"
+
+[model]
+kind = "SCRIPTED"
+script = '{"turns": [{"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "hello"}]}]}'
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["hello"]
+"##,
+    )
+    .unwrap();
+    let corpus = corpus.path().to_str().unwrap();
+
+    let held = ok(&oath_configured(
+        data.path(),
+        config.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus,
+            "--seed",
+            "4",
+            "--live",
+            "--deployment",
+            "plain",
+            "--max-cost",
+            "0",
+        ],
+    ));
+    assert!(held.contains("live on plain"), "{held}");
+    assert!(held.contains("greet@1  PASS"), "{held}");
+
+    // A variant leaving routing to the router: it prefers `better`, which
+    // says goodbye.
+    let variant = data.path().join("routed.toml");
+    std::fs::write(
+        &variant,
+        "name = \"routed\"\ngranted_capabilities = [\"filesystem.read\"]\n",
+    )
+    .unwrap();
+    let routed = ok(&oath_configured(
+        data.path(),
+        config.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus,
+            "--seed",
+            "5",
+            "--live",
+            "--deployment",
+            "plain",
+            "--max-cost",
+            "0",
+            "--variant",
+            variant.to_str().unwrap(),
+        ],
+    ));
+    assert!(routed.contains("greet@1  FAIL"), "{routed}");
+    let run = run_ids(&routed).remove(0);
+
+    let regret = ok(&oath_configured(
+        data.path(),
+        config.path(),
+        &["eval", "regret", &run, "--max-cost", "0"],
+    ));
+    assert!(
+        regret.contains("chosen better, best plain, regret 1.000000"),
+        "{regret}"
+    );
+    let listed = ok(&oath_configured(
+        data.path(),
+        config.path(),
+        &["eval", "regrets"],
+    ));
+    assert!(listed.contains(&run), "{listed}");
+}

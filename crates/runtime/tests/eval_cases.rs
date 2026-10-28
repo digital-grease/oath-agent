@@ -71,6 +71,7 @@ fn case(id: &str, answers: &[&str], oracles: Vec<Oracle>) -> EvalCase {
         expected_memories: Vec::new(),
         forbidden_memories: Vec::new(),
         expected_supersessions: Vec::new(),
+        requires: Default::default(),
     }
 }
 

@@ -39,7 +39,8 @@ use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
 use oath_core::eval::{
     EvalCaseEntry, EvalRunEntry, ExperimentEntry, ExperimentPhaseEntry, ExperimentTrialEntry,
-    HeldOutAuditEntry, RubricScore, RunComparisonEntry, Verdict,
+    HeldOutAuditEntry, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
+    Verdict,
 };
 
 use crate::db::{Database, DatabaseConfig};
@@ -783,6 +784,115 @@ impl EvalStore {
                     "completed_at",
                     &column::<String>(row, 9)?,
                 )?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl EvalStore {
+    /// Record a routing regret study and the run of each route it ran,
+    /// together and once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyExists`] for a study already recorded,
+    /// and [`StoreError::MissingReference`] if a run or the case is not.
+    pub fn record_regret(
+        &self,
+        entry: &RoutingRegretEntry,
+        runs: &[RoutingRegretRunEntry],
+    ) -> StoreResult<()> {
+        let mut writer = self.db.writer();
+        let tx = writer.transaction()?;
+        tx.execute(
+            "INSERT INTO routing_regrets
+                 (regret_id, run_id, case_id, case_version, selected_deployment,
+                  best_deployment, alternatives, regret_ppm, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.regret_id,
+                entry.run_id,
+                entry.case_id,
+                entry.case_version,
+                entry.selected_deployment,
+                entry.best_deployment,
+                entry.alternatives,
+                entry.regret_ppm,
+                entry.recorded_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| classify_insert_error("routing regret", entry.regret_id.clone(), e))?;
+        for run in runs {
+            tx.execute(
+                "INSERT INTO routing_regret_runs (regret_id, deployment, run_id)
+                 VALUES (?1, ?2, ?3)",
+                params![run.regret_id, run.deployment, run.run_id],
+            )
+            .map_err(|e| classify_insert_error("routing regret run", run.run_id.clone(), e))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The regret studies of `run_id`'s choice, or every study when none is
+    /// named, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn regrets(&self, run_id: Option<&str>) -> StoreResult<Vec<RoutingRegretEntry>> {
+        const TABLE: &str = "routing_regrets";
+        let connection = self.reader()?;
+        let mut sql = "SELECT regret_id, run_id, case_id, case_version, selected_deployment,
+                              best_deployment, alternatives, regret_ppm, recorded_at
+                       FROM routing_regrets"
+            .to_owned();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(run_id) = run_id {
+            values.push(run_id.to_owned().into());
+            sql.push_str(" WHERE run_id = ?1");
+        }
+        sql.push_str(&format!(
+            " ORDER BY recorded_at DESC, regret_id DESC LIMIT {MAX_ROWS}"
+        ));
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(RoutingRegretEntry {
+                regret_id: column(row, 0)?,
+                run_id: column(row, 1)?,
+                case_id: column(row, 2)?,
+                case_version: column(row, 3)?,
+                selected_deployment: column(row, 4)?,
+                best_deployment: opt_text(row, 5)?,
+                alternatives: column(row, 6)?,
+                regret_ppm: column(row, 7)?,
+                recorded_at: timestamp_from_sql(TABLE, "recorded_at", &column::<String>(row, 8)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The runs one regret study made, by deployment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn regret_runs(&self, regret_id: &str) -> StoreResult<Vec<RoutingRegretRunEntry>> {
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT regret_id, deployment, run_id FROM routing_regret_runs
+             WHERE regret_id = ?1 ORDER BY deployment",
+        )?;
+        let mut rows = statement.query([regret_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(RoutingRegretRunEntry {
+                regret_id: column(row, 0)?,
+                deployment: column(row, 1)?,
+                run_id: column(row, 2)?,
             });
         }
         Ok(out)

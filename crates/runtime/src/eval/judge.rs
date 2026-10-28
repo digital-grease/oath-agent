@@ -33,6 +33,186 @@ pub trait Judge: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`EvalError`] when the judge could not be asked at all.
     async fn judge(&self, request: &JudgeRequest) -> Result<Verdict, EvalError>;
+
+    /// The most one judgement can cost, in micro-units, for a live
+    /// experiment's bound. Nothing, for a judge that calls no model.
+    fn call_bound(&self) -> u64 {
+        0
+    }
+
+    /// What every judgement so far cost, in micro-units, or `None` when
+    /// that cannot be told.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] when the judge's records cannot be read.
+    fn spent(&self) -> Result<Option<u64>, EvalError> {
+        Ok(Some(0))
+    }
+}
+
+/// A judge asking a configured deployment, live.
+///
+/// It is one session in a store of its own, held to the deployment the
+/// person named, with no tool, no memory, no child and its own policy,
+/// `JUDGE_POLICY`: so its call is routed, priced and recorded like any
+/// other, the person's privacy routing holds for it, and it is never the
+/// lab's. Each judgement is held to [`super::cost::JUDGE_MAX_INPUT_TOKENS`]
+/// in and [`super::cost::JUDGE_MAX_OUTPUT_TOKENS`] out, the bound a live
+/// experiment counts it at.
+pub struct LiveJudge {
+    runtime: crate::session::InProcessSessionRuntime,
+    store: super::source::ReadOnlyStore,
+    deployment: String,
+    scripted: bool,
+    per_call: u64,
+}
+
+impl std::fmt::Debug for LiveJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveJudge")
+            .field("deployment", &self.deployment)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveJudge {
+    /// A judge keeping its store under `root`, asking `models`' deployment,
+    /// its credential resolved by `resolver`, or the host's keyring and
+    /// environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] for a deployment no `models.toml`
+    /// declares, or one whose cost cannot be bounded, and other
+    /// [`EvalError`]s if its store cannot be opened.
+    pub fn open(
+        root: &std::path::Path,
+        models: &super::runner::LiveModels,
+        resolver: Option<std::sync::Arc<dyn oath_inference::credential::CredentialResolver>>,
+    ) -> Result<Self, EvalError> {
+        let resolver = resolver.unwrap_or_else(|| {
+            std::sync::Arc::new(oath_execution::credential::HostCredentialResolver::system())
+        });
+        use std::sync::Arc;
+
+        use oath_core::eval::Subsystem;
+        use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+        use oath_store::{Database, DatabaseConfig, EventWriter, SqliteEventStore};
+
+        let declarations = crate::models::read_declarations(&models.directories)?;
+        let prices = super::cost::Prices::of(&declarations);
+        let price = prices.deployment(&models.deployment)?;
+        let scripted = declarations.deployments.iter().any(|d| {
+            d.name == models.deployment
+                && d.provider == oath_core::inference::ProviderKind::Scripted
+        });
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).map_err(|e| EvalError::Io {
+            path: workspace.display().to_string(),
+            source: e,
+        })?;
+        let clock: Arc<dyn oath_core::time::Clock> = Arc::new(oath_core::time::SystemClock);
+        let db = Arc::new(Database::open(DatabaseConfig::new(root.join("state.db")))?);
+        let writer = Arc::new(EventWriter::new(Arc::clone(&db), Arc::clone(&clock), 64));
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(LocalCasArtifactStore::open(
+            root.join("artifacts"),
+            Arc::clone(&db),
+            Arc::clone(&clock),
+        )?);
+        let mut limits = crate::budget::TurnLimits::default();
+        limits.resources.max_input_tokens = Some(super::cost::JUDGE_MAX_INPUT_TOKENS);
+        limits.resources.max_output_tokens = Some(super::cost::JUDGE_MAX_OUTPUT_TOKENS);
+        limits.max_tool_calls = Some(0);
+        let config = crate::config::RuntimeConfig::new(
+            &workspace,
+            crate::config::ModelSource::Declared(crate::config::DeclaredModels {
+                directories: models.directories.clone(),
+                only: Some(models.deployment.clone()),
+            }),
+        )
+        .with_system_policy(oath_telemetry::eval::JUDGE_POLICY)
+        .with_policy_directories(crate::policy_files::PolicyDirectories {
+            project: false,
+            ..models.policy.clone()
+        })
+        .with_limits(limits)
+        .ablating([
+            Subsystem::Memory,
+            Subsystem::Subagents,
+            Subsystem::Python,
+            Subsystem::SemanticRetrieval,
+        ]);
+        let store = super::source::ReadOnlyStore::new(
+            Arc::clone(&db),
+            SqliteEventStore::from_writer(&writer),
+            Arc::clone(&artifacts),
+        );
+        let runtime = crate::session::InProcessSessionRuntime::with_credential_resolver(
+            db, writer, artifacts, clock, config, resolver,
+        )?;
+        Ok(Self {
+            runtime,
+            store,
+            deployment: models.deployment.clone(),
+            scripted,
+            per_call: price_of_call(price),
+        })
+    }
+}
+
+fn price_of_call(price: super::cost::Price) -> u64 {
+    super::cost::bound_tokens(
+        price,
+        super::cost::JUDGE_MAX_INPUT_TOKENS,
+        super::cost::JUDGE_MAX_OUTPUT_TOKENS,
+    )
+}
+
+#[async_trait::async_trait]
+impl Judge for LiveJudge {
+    fn dependency(&self) -> DependencyEntry {
+        DependencyEntry {
+            dependency: Dependency::JudgeOutputs,
+            closure: if self.scripted {
+                Closure::Pinned
+            } else {
+                Closure::Unpinned
+            },
+            basis: if self.scripted {
+                format!(
+                    "replayed by configured scripted deployment {}",
+                    self.deployment
+                )
+            } else {
+                format!("answered live by deployment {}", self.deployment)
+            },
+        }
+    }
+
+    async fn judge(&self, request: &JudgeRequest) -> Result<Verdict, EvalError> {
+        use crate::session::SessionRuntime as _;
+        let session = self
+            .runtime
+            .create_session(&format!("judge {}", request.dimension))
+            .await?;
+        let turn = self
+            .runtime
+            .prompt(session, &request.render(), crate::turn::Cancellation::new())
+            .await?;
+        Ok(turn
+            .assistant_message
+            .as_deref()
+            .map_or(Verdict::Unknown, read_judge_answer))
+    }
+
+    fn call_bound(&self) -> u64 {
+        self.per_call
+    }
+
+    fn spent(&self) -> Result<Option<u64>, EvalError> {
+        super::cost::spent(&self.store, None)
+    }
 }
 
 /// A judge whose answers were captured: each request is answered with the

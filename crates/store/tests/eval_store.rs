@@ -9,8 +9,8 @@ use oath_core::Timestamp;
 use oath_core::eval::{
     CaseOrigin, CaseSet, Comparability, EvalCaseEntry, EvalRunEntry, ExperimentEntry,
     ExperimentPhaseEntry, ExperimentTrialEntry, HeldOutAction, HeldOutAuditEntry, HeldOutOutcome,
-    PromotionVerdict, RubricScore, RunComparisonEntry, RunModeKind, TrialArm, VariantSurface,
-    Verdict,
+    PromotionVerdict, RoutingRegretEntry, RoutingRegretRunEntry, RubricScore, RunComparisonEntry,
+    RunModeKind, TrialArm, VariantSurface, Verdict,
 };
 use oath_core::ids::PrincipalId;
 use oath_core::session::LoopOutcome;
@@ -546,6 +546,65 @@ fn a_phase_is_concluded_once_and_its_conclusion_never_changes() {
     let raw = rusqlite::Connection::open(store.path()).unwrap();
     assert!(
         raw.execute("UPDATE experiment_phases SET regressed_cases = 0", [])
+            .is_err()
+    );
+}
+
+// A regret study is recorded with the run of each route it ran, together and
+// once, and is found by the run whose choice it weighs.
+#[test]
+fn a_regret_study_is_recorded_once_with_its_runs() {
+    let (_dir, store) = store();
+    let c = case("routed", 1, CaseSet::Search);
+    store.record_case(&c).unwrap();
+    let chosen = run("chosen", &c, 1, Verdict::Fail);
+    let other = run("other", &c, 2, Verdict::Pass);
+    store.record_run(&chosen).unwrap();
+    store.record_run(&other).unwrap();
+    let entry = RoutingRegretEntry {
+        regret_id: "routing-regret_a".to_owned(),
+        run_id: chosen.run_id.clone(),
+        case_id: "routed".to_owned(),
+        case_version: 1,
+        selected_deployment: "better".to_owned(),
+        best_deployment: Some("plain".to_owned()),
+        alternatives: 1,
+        regret_ppm: Some(500_000),
+        recorded_at: at(3),
+    };
+    let runs = [RoutingRegretRunEntry {
+        regret_id: "routing-regret_a".to_owned(),
+        deployment: "plain".to_owned(),
+        run_id: other.run_id.clone(),
+    }];
+    store.record_regret(&entry, &runs).unwrap();
+    assert!(matches!(
+        store.record_regret(&entry, &runs),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert_eq!(
+        store.regrets(Some(&chosen.run_id)).unwrap(),
+        std::slice::from_ref(&entry)
+    );
+    assert!(store.regrets(Some(&other.run_id)).unwrap().is_empty());
+    assert_eq!(store.regret_runs("routing-regret_a").unwrap(), runs);
+
+    // A study naming a run never recorded is refused whole.
+    let orphan = RoutingRegretEntry {
+        regret_id: "routing-regret_b".to_owned(),
+        ..entry
+    };
+    let missing = [RoutingRegretRunEntry {
+        regret_id: "routing-regret_b".to_owned(),
+        deployment: "plain".to_owned(),
+        run_id: "eval-run_nowhere".to_owned(),
+    }];
+    assert!(store.record_regret(&orphan, &missing).is_err());
+    assert_eq!(store.regrets(None).unwrap().len(), 1);
+
+    let raw = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(
+        raw.execute("UPDATE routing_regrets SET regret_ppm = 0", [])
             .is_err()
     );
 }

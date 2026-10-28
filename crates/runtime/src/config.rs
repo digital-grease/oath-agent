@@ -76,6 +76,23 @@ pub enum ModelSource {
     /// a deployment is the consent to send to it. None configured, nothing is
     /// routed to.
     Configured,
+    /// The deployments `models.toml` declares in another host's
+    /// configuration directories, with the bindings `credentials.toml`
+    /// declares beside them, and nothing else read there: no skill,
+    /// integration or plugin. For an evaluation lab, which routes to a
+    /// person's deployments and is given none of their extensions.
+    Declared(DeclaredModels),
+}
+
+/// A person's declared deployments, as a lab routes to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredModels {
+    /// The system's and the person's configuration directories; a
+    /// project's is never read, as for [`ModelSource::Configured`].
+    pub directories: oath_extensions::ExtensionDirectories,
+    /// The one deployment the runtime may route to, when routing is held
+    /// to one; every declared deployment otherwise.
+    pub only: Option<String>,
 }
 
 /// Everything a session runtime needs to be built.

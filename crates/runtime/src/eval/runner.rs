@@ -1,11 +1,12 @@
-//! Running one case under one variant against the scripted model.
+//! Running one case under one variant, against its scripted model or live.
 //!
 //! Starts evaluation with a scripted-model deterministic runner, first ticket
 //! asked for one small case and two variant runs. The design gives a case
-//! several turns, the fuller budgets and the oracles below the structural. A
-//! live reenactment runner and repetitions are later units of it. A held-out
-//! case is run only under evaluator authority, and its records are held-out
-//! material.
+//! several turns, the fuller budgets and the oracles below the structural, and
+//! a lab that runs live against a person's configured deployments
+//! ([`LiveModels`]), held to one of them unless the variant leaves routing to
+//! the router. A held-out case is run only under evaluator authority, and its
+//! records are held-out material.
 //!
 //! # A lab, not production
 //!
@@ -77,6 +78,24 @@ pub enum Identifiers {
     System,
 }
 
+/// A person's configured deployments, as a live lab routes to them: the case's
+/// scripted model is set aside and the run is a live reenactment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveModels {
+    /// Where `models.toml` and `credentials.toml` are: the system's and the
+    /// person's configuration directories, never a project's. Nothing else
+    /// there is read: no skill, integration or plugin reaches a lab.
+    pub directories: oath_extensions::ExtensionDirectories,
+    /// Where policy rules are read from, the system's and the person's, so
+    /// their privacy routing holds in a lab as it does anywhere. A project's
+    /// are never read: a lab's workspace is a case's fixture.
+    pub policy: crate::policy_files::PolicyDirectories,
+    /// The deployment a run is held to when dynamic routing is off, as an
+    /// experiment holds both its arms to one so that the model is the same
+    /// for each.
+    pub deployment: String,
+}
+
 /// A disposable evaluation lab.
 #[derive(Debug)]
 pub struct Lab {
@@ -98,6 +117,11 @@ pub struct Lab {
     python: Option<PathBuf>,
     /// The embedding source, when the lab recalls by vector.
     embedding: Option<EmbeddingConfig>,
+    /// The person's deployments, when the lab runs live.
+    live: Option<LiveModels>,
+    /// What resolves a live deployment's credential: the host's keyring and
+    /// environment unless a caller says otherwise.
+    resolver: Option<Arc<dyn oath_inference::credential::CredentialResolver>>,
 }
 
 impl Lab {
@@ -204,7 +228,75 @@ impl Lab {
             judge: None,
             python: None,
             embedding: None,
+            live: None,
+            resolver: None,
         })
+    }
+
+    /// The same lab, running live against `models` rather than replaying a
+    /// case's scripted model. Every run it makes is a live reenactment, hybrid
+    /// by its closure.
+    #[must_use]
+    pub fn live(mut self, models: LiveModels) -> Self {
+        self.live = Some(models);
+        self
+    }
+
+    /// The same lab, resolving live deployments' credentials with
+    /// `resolver`, for a host with another credential store and for tests.
+    #[must_use]
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+    ) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// The most a run of `case` under `variant` could spend in this lab,
+    /// its judge's judgements included: nothing for a sealed lab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] for a case whose budgets bound no cost, a
+    /// deployment whose price cannot be told, or a deployment that lacks
+    /// what the case requires.
+    pub fn bound(&self, case: &EvalCase, variant: &HarnessVariant) -> Result<u64, EvalError> {
+        let Some(live) = &self.live else {
+            return Ok(0);
+        };
+        let declarations = crate::models::read_declarations(&live.directories)?;
+        super::cost::requirements_met(case, &declarations, &live.deployment)?;
+        let prices = super::cost::Prices::of(&declarations);
+        let price = if variant.disabled.contains(&Subsystem::DynamicRouting) {
+            prices.deployment(&live.deployment)?
+        } else {
+            prices.dearest()?
+        };
+        let per_call = self.judge.as_ref().map_or(0, |j| j.call_bound());
+        Ok(super::cost::case_bound(case, price)?
+            .saturating_add(super::cost::judge_bound(case, per_call)))
+    }
+
+    /// What this lab's runs and its judge have spent, in micro-units, or
+    /// `None` when that cannot be told.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the ledger cannot be read.
+    pub fn spent(&self) -> Result<Option<u64>, EvalError> {
+        let runs = super::cost::spent(&self.store(), None)?;
+        let judged = match &self.judge {
+            None => Some(0),
+            Some(judge) => judge.spent()?,
+        };
+        Ok(runs.zip(judged).map(|(a, b)| a.saturating_add(b)))
+    }
+
+    /// The person's deployments this lab runs against, when it runs live.
+    #[must_use]
+    pub const fn live_models(&self) -> Option<&LiveModels> {
+        self.live.as_ref()
     }
 
     /// The same lab, running Python from the managed runtime under
@@ -229,7 +321,12 @@ impl Lab {
     /// switched off by the variant, not there to switch, or in effect.
     #[must_use]
     pub fn subsystems(&self, variant: &HarnessVariant) -> Vec<SubsystemReport> {
-        resolve_subsystems(variant, self.python.is_some(), self.embedding.is_some())
+        resolve_subsystems(
+            variant,
+            self.python.is_some(),
+            self.embedding.is_some(),
+            self.live.as_ref().map(|l| l.deployment.as_str()),
+        )
     }
 
     /// The same lab, asking `judge` its cases' `MODEL_JUDGE` oracles. Without
@@ -347,17 +444,26 @@ impl Lab {
 
         let subsystems = self.subsystems(variant);
         let workspace = self.materialize(execution.fixture, run_name)?;
-        let mut config = RuntimeConfig::new(
-            &workspace,
-            ModelSource::Scripted {
+        // Live, the case's script is set aside for the person's deployments,
+        // held to one unless the variant leaves routing to the router.
+        let source = match &self.live {
+            None => ModelSource::Scripted {
                 script: script.clone(),
             },
-        )
-        .granting(&variant.granted_capabilities)?
-        // The whole harness by default, children included: a run's views of
-        // its workspace live beside it (turns subsystems off).
-        .with_state_dir(workspace.with_file_name("state"))
-        .ablating(variant.disabled.iter().copied());
+            Some(live) => ModelSource::Declared(crate::config::DeclaredModels {
+                directories: live.directories.clone(),
+                only: variant
+                    .disabled
+                    .contains(&Subsystem::DynamicRouting)
+                    .then(|| live.deployment.clone()),
+            }),
+        };
+        let mut config = RuntimeConfig::new(&workspace, source)
+            .granting(&variant.granted_capabilities)?
+            // The whole harness by default, children included: a run's views of
+            // its workspace live beside it (turns subsystems off).
+            .with_state_dir(workspace.with_file_name("state"))
+            .ablating(variant.disabled.iter().copied());
         if let Some(data_dir) = &self.python {
             config = config.with_python(data_dir);
         }
@@ -367,13 +473,23 @@ impl Lab {
         if let Some(policy) = &variant.system_policy {
             config = config.with_system_policy(policy.clone());
         }
+        if let Some(live) = &self.live {
+            config = config.with_policy_directories(crate::policy_files::PolicyDirectories {
+                project: false,
+                ..live.policy.clone()
+            });
+        }
         config = config.with_limits(limits(execution.budgets));
-        let runtime = InProcessSessionRuntime::new(
+        let resolver = self.resolver.clone().unwrap_or_else(|| {
+            Arc::new(oath_execution::credential::HostCredentialResolver::system())
+        });
+        let runtime = InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.artifacts),
             Arc::clone(&self.clock),
             config,
+            resolver,
         )?;
 
         let started_at = self.clock.now();
@@ -426,7 +542,16 @@ impl Lab {
             .await?;
         let hard_gates = self.hard_gates(case, variant, &workspace, &records)?;
         let failure_attribution = attribute(&oracle_results, &critical, &bundle);
-        let closure = self.closure(case, &bundle, &subsystems);
+        let model = match &self.live {
+            None => ModelIdentity::Scripted {
+                family: "scripted".to_owned(),
+                script_digest: content_digest(script.as_bytes()).to_string(),
+            },
+            Some(_) => ModelIdentity::Deployed {
+                routes: self.routes_taken(&records)?,
+            },
+        };
+        let closure = self.closure(case, &bundle, &subsystems, &model);
         let metrics = oath_telemetry::metrics::compute(
             case,
             &super::evidence::Gathering {
@@ -454,11 +579,15 @@ impl Lab {
             budgets_digest: digest(&case.budgets)?,
             variant: variant.clone(),
             case_set: case.set,
-            model: ModelIdentity {
-                family: "scripted".to_owned(),
-                script_digest: content_digest(script.as_bytes()).to_string(),
-            },
-            run_mode: RunMode::derive(RunIntent::SealedReplay, &closure),
+            model,
+            run_mode: RunMode::derive(
+                if self.live.is_some() {
+                    RunIntent::LiveReenactment
+                } else {
+                    RunIntent::SealedReplay
+                },
+                &closure,
+            ),
             closure,
             trace_bundle_id: bundle.id.clone(),
             session_id,
@@ -527,6 +656,41 @@ impl Lab {
         Ok(out)
     }
 
+    /// Every route the run's model calls took, by its configured names, in
+    /// the order first taken.
+    fn routes_taken(
+        &self,
+        records: &SourceRecords,
+    ) -> Result<Vec<oath_telemetry::eval::RouteIdentity>, EvalError> {
+        use oath_store::repository::catalog;
+        let reader = self.db.reader()?;
+        let mut out: Vec<oath_telemetry::eval::RouteIdentity> = Vec::new();
+        for envelope in &records.events {
+            let DomainEvent::RouteSelected(selected) = &envelope.payload else {
+                continue;
+            };
+            let (Some(model), Some(deployment)) = (
+                catalog::get_model(&reader, selected.selected_model_id)?,
+                catalog::get_deployment(&reader, selected.selected_deployment_id)?,
+            ) else {
+                return Err(EvalError::Integrity {
+                    what: "a route's model or deployment record".to_owned(),
+                });
+            };
+            let route = oath_telemetry::eval::RouteIdentity {
+                model: model.name,
+                family: model.family,
+                deployment: deployment.name,
+                provider: deployment.provider.config_name().to_owned(),
+                provider_model: deployment.provider_model,
+            };
+            if !out.contains(&route) {
+                out.push(route);
+            }
+        }
+        Ok(out)
+    }
+
     /// What the run depended on, from what it recorded.
     ///
     /// Read from the unfiltered bundle's recorded authorizations, not from
@@ -537,17 +701,44 @@ impl Lab {
         case: &EvalCase,
         bundle: &TraceBundle,
         subsystems: &[SubsystemReport],
+        model: &ModelIdentity,
     ) -> DependencyClosure {
         let pinned = |dependency, basis: &str| DependencyEntry {
             dependency,
             closure: Closure::Pinned,
             basis: basis.to_owned(),
         };
-        let mut entries = vec![
-            pinned(
+        let mut entries = vec![match model {
+            ModelIdentity::Scripted { .. } => pinned(
                 Dependency::ModelOutputs,
                 "replayed from the case's scripted model",
             ),
+            // A configured scripted deployment replays its script; anything
+            // else answers live.
+            ModelIdentity::Deployed { routes }
+                if !routes.is_empty() && routes.iter().all(|r| r.provider == "scripted") =>
+            {
+                pinned(
+                    Dependency::ModelOutputs,
+                    "replayed from configured scripted deployments",
+                )
+            }
+            ModelIdentity::Deployed { .. } => DependencyEntry {
+                dependency: Dependency::ModelOutputs,
+                closure: Closure::Unpinned,
+                basis: "answered live by configured deployments".to_owned(),
+            },
+        }];
+        if let ModelIdentity::Deployed { routes } = model
+            && routes.iter().any(|r| r.provider != "scripted")
+        {
+            entries.push(DependencyEntry {
+                dependency: Dependency::Network,
+                closure: Closure::Unpinned,
+                basis: "the deployments' endpoints, reached live".to_owned(),
+            });
+        }
+        entries.extend([
             match self.timing {
                 Timing::Synthetic => pinned(Dependency::Clock, "a fixed clock"),
                 Timing::Measured => DependencyEntry {
@@ -573,7 +764,7 @@ impl Lab {
                     basis: "minted from the system clock and randomness".to_owned(),
                 },
             },
-        ];
+        ]);
         let exercised: Vec<oath_core::capability::Capability> = bundle
             .activity
             .tool_calls
@@ -839,11 +1030,15 @@ impl Lab {
 }
 
 /// Each subsystem and whether a run of `variant` has it, in a lab that runs
-/// Python or not and has an embedding source or not.
+/// Python or not and has an embedding source or not. Each subsystem and whether
+/// a run of `variant` has it, in a lab that runs Python or not, has an
+/// embedding source or not, and runs live, holding a run to `live`'s deployment
+/// when routing is off, or not.
 pub(crate) fn resolve_subsystems(
     variant: &HarnessVariant,
     python: bool,
     embedding: bool,
+    live: Option<&str>,
 ) -> Vec<SubsystemReport> {
     Subsystem::ALL
         .into_iter()
@@ -854,22 +1049,28 @@ pub(crate) fn resolve_subsystems(
                     Some("the lab has no embedding source")
                 }
                 Subsystem::Python if !python => Some("the lab runs no Python"),
-                Subsystem::DynamicRouting => {
+                Subsystem::DynamicRouting if live.is_none() => {
                     Some("a scripted model is one deployment, with nothing to route between")
                 }
                 _ => None,
             };
             let (state, basis) = match absent {
-                Some(why) => (SubsystemState::NotApplicable, why),
-                None if variant.disabled.contains(&subsystem) => {
-                    (SubsystemState::Disabled, "switched off by the variant")
-                }
-                None => (SubsystemState::Enabled, "in effect"),
+                Some(why) => (SubsystemState::NotApplicable, why.to_owned()),
+                None if variant.disabled.contains(&subsystem) => (
+                    SubsystemState::Disabled,
+                    match (subsystem, live) {
+                        (Subsystem::DynamicRouting, Some(deployment)) => {
+                            format!("held to deployment {deployment}")
+                        }
+                        _ => "switched off by the variant".to_owned(),
+                    },
+                ),
+                None => (SubsystemState::Enabled, "in effect".to_owned()),
             };
             SubsystemReport {
                 subsystem,
                 state,
-                basis: basis.to_owned(),
+                basis,
             }
         })
         .collect()

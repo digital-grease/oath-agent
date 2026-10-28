@@ -23,8 +23,18 @@
 //! exactly those cases, after the search phase and never twice: a held-out
 //! set exposed to one candidate twice is no longer held out.
 //!
-//! What runs here is sealed replay. A live reenactment, against configured
-//! deployments, is refused until the runner can pin its route and price it.
+//! # Live
+//!
+//! A live experiment runs against the person's configured deployments,
+//! every arm with dynamic routing off held to the one its manifest names,
+//! so the model is the same for both. The most it could spend is bounded before
+//! it starts and refused over the person's ceiling, and what each trial spent
+//! is read back as it goes, stopping at the ceiling.
+//!
+//! # Routing regret
+//!
+//! [`Experiments::regret`] weighs a live run's routing choice against each
+//! other route its router found eligible, in evaluation only.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +54,7 @@ use oath_telemetry::trace::TraceAccess;
 use super::EvalError;
 use super::export::{ExportDirectory, digest_of};
 use super::judge::Judge;
-use super::runner::{Identifiers, Lab, digest, resolve_subsystems};
+use super::runner::{Identifiers, Lab, LiveModels, digest, resolve_subsystems};
 use crate::config::EmbeddingConfig;
 
 /// What an experiment compares, before it is sealed.
@@ -66,6 +76,10 @@ pub struct ExperimentPlan<'a> {
     pub repetitions: u32,
     /// The seed each repetition's is derived from.
     pub seed: u64,
+    /// For a live experiment, the most it may spend, in micro-units: one
+    /// whose bound is over it is refused before it starts, and one that
+    /// reaches it while running stops.
+    pub ceiling_micros: Option<u64>,
 }
 
 /// Runs controlled experiments into one evaluation directory.
@@ -76,6 +90,8 @@ pub struct Experiments {
     python: Option<PathBuf>,
     embedding: Option<EmbeddingConfig>,
     judge: Option<Arc<dyn Judge>>,
+    live: Option<LiveModels>,
+    resolver: Option<Arc<dyn oath_inference::credential::CredentialResolver>>,
 }
 
 /// A pair's case, version and repetition.
@@ -103,7 +119,28 @@ impl Experiments {
             python: None,
             embedding: None,
             judge: None,
+            live: None,
+            resolver: None,
         }
+    }
+
+    /// Every lab runs live against `models`: an experiment planned here is a
+    /// live reenactment, held to `models`' deployment wherever an arm switches
+    /// dynamic routing off.
+    #[must_use]
+    pub fn live(mut self, models: LiveModels) -> Self {
+        self.live = Some(models);
+        self
+    }
+
+    /// Every lab resolves live credentials with `resolver`.
+    #[must_use]
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+    ) -> Self {
+        self.resolver = Some(resolver);
+        self
     }
 
     /// Every lab runs Python from the managed runtime under `data_dir`.
@@ -177,7 +214,12 @@ impl Experiments {
                 variant,
                 self.python.is_some(),
                 self.embedding.is_some(),
+                self.live.as_ref().map(|l| l.deployment.as_str()),
             ),
+        };
+        let live = match &self.live {
+            None => None,
+            Some(models) => Some(self.bound(models, plan)?),
         };
         let mut manifest = ExperimentManifest {
             id: ExperimentId::unsealed(),
@@ -188,13 +230,18 @@ impl Experiments {
             evaluation: EvaluationPlan {
                 search,
                 held_out,
-                run_mode: RunIntent::SealedReplay,
+                run_mode: if live.is_some() {
+                    RunIntent::LiveReenactment
+                } else {
+                    RunIntent::SealedReplay
+                },
                 repetitions: plan.repetitions,
                 randomization: Randomization {
                     seed: plan.seed,
                     seeds: SeedRule::SeedPlusRepetition,
                     order: OrderRule::Alternating,
                 },
+                live,
             },
             release_gates: ReleaseGate::ALL.to_vec(),
         };
@@ -222,7 +269,7 @@ impl Experiments {
         access: &TraceAccess,
     ) -> Result<ExperimentReport, EvalError> {
         manifest.validate().map_err(EvalError::Case)?;
-        Self::runnable(manifest, access)?;
+        self.runnable(manifest, access)?;
         let ordered = Self::matching(&manifest.evaluation.search, cases)?;
         self.exports.save_experiment(manifest)?;
         let pairs = self
@@ -252,7 +299,7 @@ impl Experiments {
         access: &TraceAccess,
     ) -> Result<ExperimentReport, EvalError> {
         let manifest = self.exports.load_experiment(id)?;
-        Self::runnable(&manifest, access)?;
+        self.runnable(&manifest, access)?;
         let Some(sealed) = &manifest.evaluation.held_out else {
             return Err(EvalError::Case(
                 "the experiment names no held-out set".to_owned(),
@@ -328,11 +375,71 @@ impl Experiments {
         self.assemble(&manifest, &pairs)
     }
 
-    fn runnable(manifest: &ExperimentManifest, access: &TraceAccess) -> Result<(), EvalError> {
-        if manifest.evaluation.run_mode != RunIntent::SealedReplay {
-            return Err(EvalError::Case(
-                "this runner replays sealed cases; a live reenactment is not run here".to_owned(),
-            ));
+    /// The live plan for `plan` against `models`: the most every trial and
+    /// every judgement could spend, refused over the ceiling or where it
+    /// cannot be bounded, and the case's requirements checked against the
+    /// deployment it is held to.
+    fn bound(
+        &self,
+        models: &LiveModels,
+        plan: &ExperimentPlan<'_>,
+    ) -> Result<oath_telemetry::experiment::LivePlan, EvalError> {
+        let ceiling = plan.ceiling_micros.ok_or_else(|| {
+            EvalError::Case("a live experiment names the most it may spend".to_owned())
+        })?;
+        let declarations = crate::models::read_declarations(&models.directories)?;
+        let prices = super::cost::Prices::of(&declarations);
+        let held = prices.deployment(&models.deployment)?;
+        let price_of = |variant: &HarnessVariant| {
+            if variant
+                .disabled
+                .contains(&oath_core::eval::Subsystem::DynamicRouting)
+            {
+                Ok(held)
+            } else {
+                prices.dearest()
+            }
+        };
+        let (baseline, candidate) = (price_of(&plan.baseline)?, price_of(&plan.candidate)?);
+        let per_call = self.judge.as_ref().map_or(0, |j| j.call_bound());
+        let mut bound = 0u64;
+        for case in plan.search.iter().chain(plan.held_out) {
+            super::cost::requirements_met(case, &declarations, &models.deployment)?;
+            let pair = super::cost::case_bound(case, baseline)?
+                .saturating_add(super::cost::case_bound(case, candidate)?)
+                .saturating_add(super::cost::judge_bound(case, per_call).saturating_mul(2));
+            bound = bound.saturating_add(pair.saturating_mul(u64::from(plan.repetitions)));
+        }
+        if bound > ceiling {
+            return Err(EvalError::Case(format!(
+                "the experiment could spend {bound} micro-units, over the ceiling of {ceiling}"
+            )));
+        }
+        Ok(oath_telemetry::experiment::LivePlan {
+            deployment: models.deployment.clone(),
+            ceiling_micros: ceiling,
+            bound_micros: bound,
+        })
+    }
+
+    fn runnable(
+        &self,
+        manifest: &ExperimentManifest,
+        access: &TraceAccess,
+    ) -> Result<(), EvalError> {
+        match (&manifest.evaluation.live, &self.live) {
+            (None, None) => {}
+            (Some(plan), Some(models)) if plan.deployment == models.deployment => {}
+            (Some(_), _) => {
+                return Err(EvalError::Case(
+                    "a live experiment runs against the deployment its manifest names".to_owned(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(EvalError::Case(
+                    "a sealed experiment replays its cases' scripts, not a deployment".to_owned(),
+                ));
+            }
         }
         if access.visibility() != TraceVisibility::Full {
             return Err(EvalError::Case(
@@ -376,14 +483,10 @@ impl Experiments {
     /// A new lab for one trial, named for the experiment, the phase, the
     /// case's position, the repetition and the arm.
     fn lab(&self, name: &str, seed: u64) -> Result<Lab, EvalError> {
-        let clock: Arc<dyn Clock> = match self.timing {
-            Timing::Synthetic => Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
-            Timing::Measured => Arc::new(SystemClock),
-        };
         let mut lab = Lab::open_in(
             self.exports.clone(),
             name,
-            clock,
+            self.clock(),
             self.timing,
             Identifiers::Seeded(seed),
         )?;
@@ -395,6 +498,12 @@ impl Experiments {
         }
         if let Some(judge) = &self.judge {
             lab = lab.with_judge(Arc::clone(judge));
+        }
+        if let Some(models) = &self.live {
+            lab = lab.live(models.clone());
+        }
+        if let Some(resolver) = &self.resolver {
+            lab = lab.with_credential_resolver(Arc::clone(resolver));
         }
         Ok(lab)
     }
@@ -413,6 +522,14 @@ impl Experiments {
         };
         let randomization = &manifest.evaluation.randomization;
         let mut pairs = Vec::new();
+        // What the experiment has spent: every trial so far, the judge's
+        // included, so a live experiment stops at its ceiling.
+        let ceiling = manifest.evaluation.live.as_ref().map(|l| l.ceiling_micros);
+        let mut spent = match ceiling {
+            Some(_) => self.trials_spent(manifest, access)?,
+            None => 0,
+        };
+        let judge_before = self.judge_spent()?;
         for (index, case) in cases.iter().enumerate() {
             for repetition in 0..manifest.evaluation.repetitions {
                 let seed = randomization.seed_of(repetition);
@@ -438,6 +555,23 @@ impl Experiments {
                         run_id: record.id.as_str().to_owned(),
                         recorded_at: record.ended_at,
                     })?;
+                    if let Some(ceiling) = ceiling {
+                        let trial = super::cost::spent(&lab.store(), None)?.ok_or_else(|| {
+                            EvalError::Case(
+                                "a trial's cost could not be told, so the ceiling cannot be \
+                                 kept; the experiment stops"
+                                    .to_owned(),
+                            )
+                        })?;
+                        spent = spent.saturating_add(trial);
+                        let judged = self.judge_spent()?.saturating_sub(judge_before);
+                        if spent.saturating_add(judged) > ceiling {
+                            return Err(EvalError::Case(format!(
+                                "the experiment reached its ceiling of {ceiling} micro-units \
+                                 and stops"
+                            )));
+                        }
+                    }
                     ran[usize::from(arm == TrialArm::Candidate)] = Some((record, lab));
                 }
                 let [Some((baseline, b_lab)), Some((candidate, c_lab))] = ran else {
@@ -459,6 +593,200 @@ impl Experiments {
             }
         }
         Ok(pairs)
+    }
+
+    /// Weigh live run `run`'s routing choice: run its case again on each other
+    /// route its router found eligible, each held to it, score every run's
+    /// utility by the person's routing preferences, and record the regret.
+    ///
+    /// Spends at most `ceiling_micros`: the alternatives' bound is checked
+    /// before any runs, and what each spent after it does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] without live models, for a run that is
+    /// not a live search run whose router chose among several routes, for
+    /// alternatives whose cost cannot be bounded or is over the ceiling, and
+    /// [`EvalError::NotFound`] for a run `access` may not discover.
+    pub async fn regret(
+        &self,
+        run: &EvalRunId,
+        access: &TraceAccess,
+        ceiling_micros: u64,
+    ) -> Result<oath_telemetry::regret::RoutingRegret, EvalError> {
+        use oath_core::eval::{Subsystem, SubsystemState};
+        let models = self.live.as_ref().ok_or_else(|| {
+            EvalError::Case("regret is measured against configured deployments".to_owned())
+        })?;
+        if access.visibility() != TraceVisibility::Full {
+            return Err(EvalError::Case(
+                "regret is weighed by a reader who may see the runs in full".to_owned(),
+            ));
+        }
+        let store = self
+            .exports
+            .lab_store(access, run)?
+            .ok_or(EvalError::NotFound)?;
+        let record = self.exports.open_run(&store, access, run)?;
+        if record.case_set != CaseSet::Search {
+            return Err(EvalError::Case(
+                "regret is measured on search cases only: a held-out case run once per route \
+                 would be exposed once per route"
+                    .to_owned(),
+            ));
+        }
+        if !matches!(
+            record.run_mode,
+            oath_telemetry::eval::RunMode::LiveReenactment
+        ) {
+            return Err(EvalError::Case(
+                "regret weighs a live run's routing choice".to_owned(),
+            ));
+        }
+        if !record
+            .subsystems
+            .iter()
+            .any(|r| r.subsystem == Subsystem::DynamicRouting && r.state == SubsystemState::Enabled)
+        {
+            return Err(EvalError::Case(
+                "the run's routing was held to one deployment, so its router chose nothing"
+                    .to_owned(),
+            ));
+        }
+        let (selected, eligible) = first_choice(&store, record.session_id)?;
+        let alternatives: Vec<String> = eligible.into_iter().filter(|d| *d != selected).collect();
+        if alternatives.is_empty() {
+            return Err(EvalError::Case(
+                "the run's router found one eligible route, so there is nothing to regret"
+                    .to_owned(),
+            ));
+        }
+        let case = self
+            .exports
+            .open_case(access, &record.case_id, record.case_version)?;
+        let declarations = crate::models::read_declarations(&models.directories)?;
+        let prices = super::cost::Prices::of(&declarations);
+        let per_call = self.judge.as_ref().map_or(0, |j| j.call_bound());
+        let mut bound = 0u64;
+        for alternative in &alternatives {
+            bound = bound
+                .saturating_add(super::cost::case_bound(
+                    &case,
+                    prices.deployment(alternative)?,
+                )?)
+                .saturating_add(super::cost::judge_bound(&case, per_call));
+        }
+        if bound > ceiling_micros {
+            return Err(EvalError::Case(format!(
+                "the alternatives could spend {bound} micro-units, over the ceiling of \
+                 {ceiling_micros}"
+            )));
+        }
+        let preferences = declarations.preferences();
+        let weights = oath_telemetry::regret::UtilityWeights {
+            cost_weight: preferences.cost_weight,
+            latency_weight: preferences.latency_weight,
+        };
+
+        let base = format!("r{}", short(run.as_str(), 12));
+        let judge_before = self.judge_spent()?;
+        let mut spent = 0u64;
+        let mut outcomes = Vec::with_capacity(alternatives.len());
+        for (n, alternative) in alternatives.iter().enumerate() {
+            let mut lab = Lab::open_in(
+                self.exports.clone(),
+                &fresh_lab_name(&self.exports, &format!("{base}-{n:02}")),
+                self.clock(),
+                self.timing,
+                Identifiers::System,
+            )?
+            .live(LiveModels {
+                deployment: alternative.clone(),
+                ..models.clone()
+            });
+            if let Some(resolver) = &self.resolver {
+                lab = lab.with_credential_resolver(Arc::clone(resolver));
+            }
+            if let Some(judge) = &self.judge {
+                lab = lab.with_judge(Arc::clone(judge));
+            }
+            let variant = record.variant.without(
+                Subsystem::DynamicRouting,
+                format!("{}@{alternative}", record.variant.name),
+            );
+            let ran = lab.run(&case, &variant, access, "run").await?;
+            let cost = super::cost::spent(&lab.store(), None)?;
+            spent = spent.saturating_add(cost.unwrap_or(0));
+            if spent.saturating_add(self.judge_spent()?.saturating_sub(judge_before))
+                > ceiling_micros
+            {
+                return Err(EvalError::Case(format!(
+                    "regret reached its ceiling of {ceiling_micros} micro-units and stops"
+                )));
+            }
+            outcomes.push(oath_telemetry::regret::RouteOutcome::of(
+                alternative,
+                &ran,
+                cost,
+            ));
+        }
+        let chosen = oath_telemetry::regret::RouteOutcome::of(
+            &selected,
+            &record,
+            super::cost::spent(&store, Some(record.session_id))?,
+        );
+        let regret = oath_telemetry::regret::regret(
+            &record.case_id,
+            record.case_version,
+            weights,
+            chosen,
+            outcomes,
+        );
+        self.exports.save_regret(&regret, run)
+    }
+
+    /// A clock for a lab: fixed and started afresh, or the system's.
+    fn clock(&self) -> Arc<dyn Clock> {
+        match self.timing {
+            Timing::Synthetic => Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
+            Timing::Measured => Arc::new(SystemClock),
+        }
+    }
+
+    /// What the judge has spent so far, for a ceiling.
+    fn judge_spent(&self) -> Result<u64, EvalError> {
+        match &self.judge {
+            None => Ok(0),
+            Some(judge) => judge
+                .spent()?
+                .ok_or_else(|| EvalError::Case("the judge's cost could not be told".to_owned())),
+        }
+    }
+
+    /// What every trial `manifest` already recorded spent, read back from
+    /// each trial's lab.
+    fn trials_spent(
+        &self,
+        manifest: &ExperimentManifest,
+        access: &TraceAccess,
+    ) -> Result<u64, EvalError> {
+        let covered: std::collections::BTreeSet<(String, u32)> =
+            access.held_out_cases().into_iter().collect();
+        let mut total = 0u64;
+        for trial in self
+            .exports
+            .index()
+            .trials(manifest.id.as_str(), &covered)?
+        {
+            let id = run_id(&trial.run_id)?;
+            let Some(store) = self.exports.lab_store(access, &id)? else {
+                continue;
+            };
+            total = total.saturating_add(super::cost::spent(&store, None)?.ok_or_else(|| {
+                EvalError::Case("an earlier trial's cost could not be told".to_owned())
+            })?);
+        }
+        Ok(total)
     }
 
     fn finish(
@@ -562,4 +890,64 @@ fn run_id(text: &str) -> Result<EvalRunId, EvalError> {
         .ok_or(EvalError::Integrity {
             what: "experiment trial's run".to_owned(),
         })
+}
+
+/// The deployment the run's first route decision chose, and every
+/// deployment it found eligible, by their configured names: the decision
+/// its task's lease began from, which later decisions in the lease hold to.
+fn first_choice(
+    store: &super::source::ReadOnlyStore,
+    session: oath_core::ids::SessionId,
+) -> Result<(String, Vec<String>), EvalError> {
+    use oath_store::EventStore as _;
+    use oath_store::repository::{catalog, inference};
+    let events = store
+        .events()
+        .read(&oath_store::EventQuery::for_session(session))?;
+    let decision = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            oath_core::event::DomainEvent::RouteSelected(selected) => {
+                Some(selected.route_decision_id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| EvalError::Case("the run made no route decision".to_owned()))?;
+    let reader = store.database().reader()?;
+    let route = inference::get_route(&reader, decision)?.ok_or(EvalError::Integrity {
+        what: "a run's route decision".to_owned(),
+    })?;
+    let name = |id| -> Result<String, EvalError> {
+        catalog::get_deployment(&reader, id)?
+            .map(|d| d.name)
+            .ok_or(EvalError::Integrity {
+                what: "a route decision's deployment".to_owned(),
+            })
+    };
+    let selected = name(route.selected_deployment_id)?;
+    let mut eligible = Vec::new();
+    for candidate in &route.candidate_scores {
+        let n = name(candidate.deployment_id)?;
+        if !eligible.contains(&n) {
+            eligible.push(n);
+        }
+    }
+    Ok((selected, eligible))
+}
+
+/// The first `n` characters of an identity's digest.
+fn short(id: &str, n: usize) -> String {
+    let digest = id.rsplit([':', '_']).next().unwrap_or(id);
+    digest.chars().take(n).collect()
+}
+
+/// `base`, or `base` with a counter, whichever no lab has taken.
+fn fresh_lab_name(exports: &ExportDirectory, base: &str) -> String {
+    let mut name = base.to_owned();
+    let mut n = 1u32;
+    while exports.root().join("labs").join(&name).exists() {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
 }

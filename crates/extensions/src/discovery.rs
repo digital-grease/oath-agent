@@ -220,6 +220,31 @@ pub fn discover(
     discovery
 }
 
+/// The credential bindings `directories` declare, and nothing else: no
+/// skill, integration or plugin is read. For a host that routes to a
+/// person's deployments without being given their extensions, as an
+/// evaluation lab does.
+///
+/// Never fails, as [`discover`] does not.
+#[must_use]
+pub fn discover_credentials(directories: &ExtensionDirectories) -> Discovery {
+    let mut discovery = Discovery::default();
+    let system = directories
+        .system
+        .as_deref()
+        .map_or_else(Declarations::default, |dir| {
+            read_credentials(dir, ExtensionSource::System, &mut discovery)
+        });
+    let user = directories
+        .user
+        .as_deref()
+        .map_or_else(Declarations::default, |dir| {
+            read_credentials(dir, ExtensionSource::User, &mut discovery)
+        });
+    discovery.credentials = credentials::merge(system, user);
+    discovery
+}
+
 fn read_host_dir(
     dir: &Path,
     source: ExtensionSource,

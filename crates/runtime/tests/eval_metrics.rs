@@ -73,6 +73,7 @@ fn case(id: &str, prompt: &str, turns: Vec<serde_json::Value>) -> EvalCase {
         expected_memories: Vec::new(),
         forbidden_memories: Vec::new(),
         expected_supersessions: Vec::new(),
+        requires: Default::default(),
     }
 }
 

@@ -225,6 +225,24 @@ pub struct EvaluationPlan {
     pub repetitions: u32,
     /// Seeds and order.
     pub randomization: Randomization,
+    /// For a live reenactment, the deployment and the money. Absent from a
+    /// sealed experiment's manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LivePlan>,
+}
+
+/// What a live experiment runs against and may spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LivePlan {
+    /// The deployment, by its configured name, every arm with dynamic
+    /// routing off is held to, so the model is the same for both.
+    pub deployment: String,
+    /// The most the person allowed the experiment to spend, in micro-units.
+    pub ceiling_micros: u64,
+    /// The most it could spend, from the deployments' prices and the cases'
+    /// budgets, at most the ceiling.
+    pub bound_micros: u64,
 }
 
 /// Release gates. Closed: every experiment has all three.
@@ -402,6 +420,22 @@ impl ExperimentManifest {
         }
         if self.release_gates != ReleaseGate::ALL {
             return Err("an experiment keeps every release gate".to_owned());
+        }
+        match (self.evaluation.run_mode, &self.evaluation.live) {
+            (RunIntent::SealedReplay, None) => {}
+            (RunIntent::LiveReenactment, Some(live)) if live.bound_micros > live.ceiling_micros => {
+                return Err(format!(
+                    "the experiment could spend {} micro-units, over the ceiling of {}",
+                    live.bound_micros, live.ceiling_micros
+                ));
+            }
+            (RunIntent::LiveReenactment, Some(_)) => {}
+            (RunIntent::SealedReplay, Some(_)) => {
+                return Err("a sealed experiment runs against no deployment".to_owned());
+            }
+            (RunIntent::LiveReenactment, None) => {
+                return Err("a live experiment names its deployment and its ceiling".to_owned());
+            }
         }
         Ok(())
     }
@@ -910,6 +944,7 @@ mod tests {
                     seeds: SeedRule::SeedPlusRepetition,
                     order: OrderRule::Alternating,
                 },
+                live: None,
             },
             release_gates: ReleaseGate::ALL.to_vec(),
         }

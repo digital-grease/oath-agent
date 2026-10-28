@@ -979,8 +979,18 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             b.bundle.projection_version == c.bundle.projection_version,
             CheckEffect::Blocks,
         ),
-        // The same model, or the difference is a confound.
-        check("model", br.model == cr.model, CheckEffect::Confounds),
+        // The same model, or the difference is a confound, unless routing
+        // itself is what the candidate changes, when the routes taken differing
+        // is the point.
+        check(
+            "model",
+            br.model == cr.model,
+            if cr.variant.surface == VariantSurface::DynamicRouting {
+                CheckEffect::Intended
+            } else {
+                CheckEffect::Confounds
+            },
+        ),
         check(
             "harness revision",
             br.variant.harness_revision == cr.variant.harness_revision,
@@ -1706,7 +1716,7 @@ mod tests {
                     disabled: BTreeSet::new(),
                 },
                 case_set: CaseSet::Search,
-                model: ModelIdentity {
+                model: ModelIdentity::Scripted {
                     family: "scripted".to_owned(),
                     script_digest: "s".to_owned(),
                 },

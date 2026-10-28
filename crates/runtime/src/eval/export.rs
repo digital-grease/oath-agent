@@ -17,6 +17,7 @@
 //! <root>/runs/<eval-run id>.json
 //! <root>/comparisons/<run-comparison id>.json
 //! <root>/experiments/<experiment id>.json
+//! <root>/regrets/<routing-regret id>.json
 //! <root>/heldout/...                  the same, per held-out case
 //! ```
 //!
@@ -54,6 +55,7 @@ use oath_store::eval::{CoveredCase, EvalStore};
 use oath_telemetry::compare::{ComparisonId, RunComparison, RunSide, compare};
 use oath_telemetry::eval::{CaseDescriptor, CaseSet, EvalCase, EvalRunId, EvalRunRecord};
 use oath_telemetry::experiment::{ExperimentId, ExperimentManifest};
+use oath_telemetry::regret::{RegretId, RoutingRegret};
 use oath_telemetry::trace::bundle::Completeness;
 use oath_telemetry::trace::{
     ArtifactState, ContentHandle, ContentLocator, Evidence, Gap, TraceAccess, TraceBundle,
@@ -260,8 +262,10 @@ impl ExportDirectory {
         }
         // An experiment's manifest names no held-out case, so manifests are
         // kept in one place.
-        let experiments = root.join("experiments");
-        std::fs::create_dir_all(&experiments).map_err(|e| io(&experiments, e))?;
+        for dir in ["experiments", "regrets"] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).map_err(|e| io(&path, e))?;
+        }
         let path = root.join("export.json");
         let wanted = Descriptor {
             format_version: 1,
@@ -858,7 +862,7 @@ impl ExportDirectory {
             case_version: run.case_version,
             case_set: run.case_set,
             variant: run.variant.name.clone(),
-            model_family: run.model.family.clone(),
+            model_family: run.model.family(),
             run_mode: run.run_mode.kind(),
             turn_outcome: run.turn_outcome,
             verdict: Verdict::of_all(seen.oracle_results.iter().map(|r| r.verdict)),
@@ -1177,6 +1181,74 @@ impl ExportDirectory {
             });
         }
         Ok(manifest)
+    }
+
+    /// Seal and keep a routing regret study, and index it with its runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Store`] for a study already recorded, or one
+    /// naming a run not recorded, and [`EvalError::Io`] or
+    /// [`EvalError::Encoding`] if it cannot be kept.
+    pub fn save_regret(
+        &self,
+        regret: &RoutingRegret,
+        run_id: &EvalRunId,
+    ) -> Result<RoutingRegret, EvalError> {
+        let mut sealed = regret.unsealed();
+        sealed.id = RegretId::from_digest(&digest_of(&regret.unsealed())?);
+        self.write(&Placement::Search, "regrets", sealed.id.as_str(), &sealed)?;
+        let id = sealed.id.as_str().to_owned();
+        self.index.record_regret(
+            &oath_core::eval::RoutingRegretEntry {
+                regret_id: id.clone(),
+                run_id: run_id.as_str().to_owned(),
+                case_id: sealed.case_id.clone(),
+                case_version: sealed.case_version,
+                selected_deployment: sealed.selected.clone(),
+                best_deployment: sealed.best.clone(),
+                alternatives: u32::try_from(sealed.routes.len().saturating_sub(1))
+                    .unwrap_or(u32::MAX),
+                regret_ppm: sealed.regret_ppm,
+                recorded_at: self.clock.now(),
+            },
+            &sealed
+                .routes
+                .iter()
+                .skip(1)
+                .map(|r| oath_core::eval::RoutingRegretRunEntry {
+                    regret_id: id.clone(),
+                    deployment: r.outcome.deployment.clone(),
+                    run_id: r.outcome.run_id.as_str().to_owned(),
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(sealed)
+    }
+
+    /// A routing regret study, after checking it matches its identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::NotFound`] for a study not kept here, and
+    /// [`EvalError::Integrity`] for a file that does not match its identity.
+    pub fn load_regret(&self, id: &RegretId) -> Result<RoutingRegret, EvalError> {
+        let path = self.path(&Placement::Search, "regrets", id.as_str());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EvalError::NotFound);
+            }
+            Err(e) => return Err(io(&path, e)),
+        };
+        let regret: RoutingRegret =
+            serde_json::from_slice(&bytes).map_err(|e| EvalError::Encoding(e.to_string()))?;
+        if &regret.id != id || RegretId::from_digest(&digest_of(&regret.unsealed())?) != *id {
+            return Err(EvalError::Integrity {
+                what: "routing regret".to_owned(),
+            });
+        }
+        Ok(regret)
     }
 
     /// A stored comparison as `access` may see it now.

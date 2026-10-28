@@ -66,6 +66,7 @@ fn case(id: &str, set: CaseSet) -> EvalCase {
         expected_memories: Vec::new(),
         forbidden_memories: Vec::new(),
         expected_supersessions: Vec::new(),
+        requires: Default::default(),
     }
 }
 
@@ -145,6 +146,7 @@ fn plan<'a>(corpus: &'a Corpus, candidate: HarnessVariant, repetitions: u32) -> 
         held_out: &corpus.held_out,
         repetitions,
         seed: 11,
+        ceiling_micros: None,
     }
 }
 

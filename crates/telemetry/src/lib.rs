@@ -20,9 +20,11 @@
 //! latency and duplicate-work metrics, decided from evidence the host reads.
 //! [`experiment`] is its controlled experiment: the manifest for, paired trials
 //! reported per case and as distributions, and the release gates that block
-//! promotion. They take records as values and return values. Reading the store,
-//! running a case and writing an export directory are host work, and live in
-//! `oath_runtime::eval`, which can reach the store and this crate cannot.
+//! promotion. [`regret`] is routing regret over a run's eligible routes,
+//! measured in evaluation only. They take records as values and return values.
+//! Reading the store, running a case and writing an export directory are host
+//! work, and live in `oath_runtime::eval`, which can reach the store and this
+//! crate cannot.
 //!
 //! # Export
 //!
@@ -38,6 +40,7 @@ pub mod experiment;
 pub mod export;
 pub mod metrics;
 pub mod redaction;
+pub mod regret;
 pub mod subscriber;
 pub mod trace;
 

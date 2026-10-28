@@ -5,8 +5,10 @@
 //! is what can: it reads canonical records ([`source`]), keeps export files,
 //! indexes them in the evaluation store and enforces access when they are read
 //! ([`export`]), reads the case corpus ([`corpus`]), runs a case against the
-//! scripted model ([`runner`]), asks a judge ([`judge`]), and runs a controlled
-//! experiment of paired trials ([`experiment`]).
+//! scripted model ([`runner`]), asks a judge ([`judge`]), runs a controlled
+//! experiment of paired trials ([`experiment`]), sealed or live against a
+//! person's deployments within a ceiling ([`cost`]), and weighs a live run's
+//! routing choice.
 //!
 //! # Why it lives here
 //!
@@ -21,10 +23,13 @@
 //!   [`source::ReadOnlyStore`], which has no write path. The only writes a lab
 //!   makes are its runs, through the ordinary runtime, into the lab's own
 //!   store, and its records, into the evaluation store.
-//! * Run a live model. That is a later unit. Held-out cases are kept and run
+//! * Read a person's configuration beyond their deployments, their
+//!   credential bindings and their routing policy. A live lab is given no
+//!   skill, integration or plugin of theirs. Held-out cases are kept and run
 //!   behind the evaluator boundary.
 
 pub mod corpus;
+pub mod cost;
 mod evidence;
 pub mod experiment;
 pub mod export;
@@ -35,9 +40,9 @@ pub mod source;
 pub use corpus::{CorpusCase, load_corpus};
 pub use experiment::{ExperimentPlan, Experiments};
 pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison, Placement};
-pub use judge::{Judge, ScriptedJudge};
+pub use judge::{Judge, LiveJudge, ScriptedJudge};
 pub use oath_core::eval::{HeldOutAction, HeldOutAuditEntry, HeldOutOutcome};
-pub use runner::{Identifiers, Lab, ProcessIsolation};
+pub use runner::{Identifiers, Lab, LiveModels, ProcessIsolation};
 pub use source::ReadOnlyStore;
 
 /// Why an evaluation step could not be completed.
