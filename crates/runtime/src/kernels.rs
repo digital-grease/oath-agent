@@ -407,19 +407,39 @@ impl PythonHost {
     }
 
     /// The handles a saved document names that the host validates for
-    /// `owner`: a process this agent started, an artifact the session's
-    /// events reference.
+    /// `owner`, each by its kind's rule: a process this agent started; an
+    /// artifact the session's events reference; a memory eligible in the
+    /// session's scope now, whatever its status, so its history can still be
+    /// read, and not forgotten; a child of this agent in this session, whatever
+    /// its status, so its result can still be read; a task of this session that
+    /// is this agent's or one of those children's; and a change set one of
+    /// those children made.
     ///
-    /// An allowlist, so it fails closed: a document the host cannot read, or
-    /// a handle it cannot parse as one kinds, yields nothing to restore it
-    /// against, and every variable holding a handle is dropped. A memory,
-    /// agent, task or change set handle parses and is dropped until the SDK
-    /// modules that make them validate them.
+    /// An allowlist, so it fails closed: a document the host cannot read, a
+    /// handle it cannot parse as one kinds, a handle of another session's, or
+    /// of something gone, yields nothing to restore it against, and every
+    /// variable holding it is dropped `HANDLE_INVALID`.
     fn valid_handles(&self, owner: &KernelOwner, document: &str) -> Vec<(String, String)> {
         use oath_core::kernel::HostHandle;
         let Ok(reader) = self.db.reader() else {
             return Vec::new();
         };
+        // This agent's children in this session, read once: what an agent,
+        // task or change set handle is checked against.
+        let children: Vec<oath_core::agent::AgentInstance> =
+            oath_store::repository::agent::list_children(&reader, owner.agent_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|child| child.session_id == owner.session_id)
+                .collect();
+        let situation = crate::memory::Origin {
+            principal_id: owner.principal_id,
+            project: Some(owner.workspace_id),
+            session_id: Some(owner.session_id),
+            task_id: Some(owner.task_id),
+            agent_id: Some(owner.agent_id),
+        }
+        .situation();
         handles_in(document)
             .into_iter()
             .filter(|(kind, id)| match HostHandle::parse(kind, id) {
@@ -431,13 +451,34 @@ impl PythonHost {
                     oath_store::artifact::referenced_in_session(&reader, id, owner.session_id)
                         .unwrap_or(false)
                 }
-                Some(
-                    HostHandle::Memory(_)
-                    | HostHandle::Agent(_)
-                    | HostHandle::Task(_)
-                    | HostHandle::ChangeSet(_),
-                )
-                | None => false,
+                Some(HostHandle::Memory(id)) => oath_store::repository::memory::get(&reader, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|memory| {
+                        memory.forgotten_at.is_none() && memory.scope.eligible_in(&situation)
+                    }),
+                Some(HostHandle::Agent(id)) => children.iter().any(|child| child.id == id),
+                Some(HostHandle::Task(id)) => oath_store::repository::task::get(&reader, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|task| {
+                        task.session_id == owner.session_id
+                            && task.assigned_agent_id.is_some_and(|agent| {
+                                agent == owner.agent_id
+                                    || children.iter().any(|child| child.id == agent)
+                            })
+                    }),
+                Some(HostHandle::ChangeSet(id)) => {
+                    oath_store::repository::changeset::get(&reader, id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|changeset| {
+                            children.iter().any(|child| {
+                                child.workspace_id == Some(changeset.source_workspace_id)
+                            })
+                        })
+                }
+                None => false,
             })
             .collect()
     }

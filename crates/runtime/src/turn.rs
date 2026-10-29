@@ -3237,6 +3237,9 @@ impl TurnRunner<'_> {
         // What its calls returned bounds what its result may claim, whether the
         // code finished or its kernel was lost.
         let evidence = calls.evidence();
+        // What its joins read, said to the model whatever became of the
+        // code: the messages they showed are read.
+        let joined = calls.joined();
         let outcome = match ran {
             Ok(execution) => {
                 let saved = python.save(&session).await;
@@ -3247,6 +3250,7 @@ impl TurnRunner<'_> {
                     .take()
                     .into_iter()
                     .collect();
+                notes.extend(joined);
                 // What could not be saved is said, every time.
                 if let Some(why) = &saved.failure {
                     notes.push(if saved.ended.is_some() {
@@ -3313,11 +3317,15 @@ impl TurnRunner<'_> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                     .map_or_else(String::new, |note| format!("\n{note}"));
+                let joined: String = joined
+                    .iter()
+                    .map(|line| format!("\n{}", bounded(line, 300)))
+                    .collect();
                 lost.observation = bounded(
                     &format!(
                         "the kernel was lost while running this ({error}); what the code did \
                          before then is not known. The next python.execute starts a new \
-                         kernel, restored from the last save{restored}"
+                         kernel, restored from the last save{restored}{joined}"
                     ),
                     crate::tools::MAX_OBSERVATION_BYTES,
                 );
@@ -5222,6 +5230,13 @@ struct SdkCalls<'r, 'a> {
     /// the tools whose results made it so.
     weakest: oath_core::authority::EvidenceAuthority,
     weakened_by: Vec<String>,
+    /// The memory proposals the code has made, bounded per execution.
+    proposals: usize,
+    /// The operations of the calls that completed, in order, but the
+    /// memory tools': what a proposal naming no citation cites.
+    completed: Vec<OperationId>,
+    /// What the code's joins read, for the execution's observation.
+    joined: Vec<String>,
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
@@ -5245,7 +5260,16 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             failure: None,
             weakest: oath_core::authority::EvidenceAuthority::ToolDirectObservation,
             weakened_by: Vec::new(),
+            proposals: 0,
+            completed: Vec::new(),
+            joined: Vec::new(),
         }
+    }
+
+    /// What the code's joins read, one line each, for the execution's
+    /// observation.
+    fn joined(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.joined)
     }
 
     /// The weakest authority among what the calls returned, with the tools
@@ -5440,7 +5464,7 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 message: e.to_string(),
             });
         };
-        let call = oath_inference::contract::ToolCall {
+        let mut call = oath_inference::contract::ToolCall {
             call_id: format!("sdk:{service}.{method}"),
             name: tool,
             arguments: arguments.to_string(),
@@ -5457,6 +5481,34 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 "`{service}.{method}` is `{}`, which this host does not carry out here",
                 call.name
             )));
+        }
+        // A memory proposal from code: at most so many per execution, so a loop
+        // cannot flood the curator; and one naming no citation cites the
+        // execution, which is in flight and has no outcome of its own yet, so
+        // it cites what its calls returned so far, each named in the call's
+        // recorded arguments, each edge then keeping its own call's authority
+        // and never more.
+        if call.name == "memory.propose" {
+            if self.proposals >= crate::sdk::MAX_PROPOSALS_PER_EXECUTION {
+                return Err(HostCallError {
+                    kind: "invalid_arguments".to_owned(),
+                    message: format!(
+                        "an execution makes at most {} memory proposals, and this one has made \
+                         them; propose the rest from a later execution or with the direct tool",
+                        crate::sdk::MAX_PROPOSALS_PER_EXECUTION
+                    ),
+                });
+            }
+            self.proposals += 1;
+            // Only an object takes a citation; anything else is refused by
+            // the tool's own parse, as the model's would be.
+            if let serde_json::Value::Object(mut object) = arguments
+                && !object.contains_key("cites")
+                && !self.completed.is_empty()
+            {
+                object.insert("cites".to_owned(), serde_json::json!(self.completed));
+                call.arguments = serde_json::Value::Object(object).to_string();
+            }
         }
         // A task-state proposal is the loop's own action, carried out by the
         // handler the model's reaches.
@@ -5499,6 +5551,22 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                     crate::sdk::result_authority(&call.name, failure, outcome.value.as_ref()),
                 );
                 if completed {
+                    // A memory tool's call is never evidence for a memory
+                    // (a note's; a recall's), so a proposal's default citation
+                    // leaves it out.
+                    if !call.name.starts_with("memory.") {
+                        self.completed.push(outcome.operation_id);
+                    }
+                    if call.name == "agents.join"
+                        && let Some(value) = &outcome.value
+                    {
+                        // Each said once, however often the code joined.
+                        for line in crate::sdk::joined_lines(value) {
+                            if !self.joined.contains(&line) {
+                                self.joined.push(line);
+                            }
+                        }
+                    }
                     Ok(crate::sdk::naming_operation(
                         outcome.value,
                         outcome.operation_id,

@@ -25,6 +25,14 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../python/runtime-sdk/src/oath/_channel.py"),
     ),
     (
+        "oath/_records.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/_records.py"),
+    ),
+    (
+        "oath/agents.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/agents.py"),
+    ),
+    (
         "oath/artifacts.py",
         include_str!("../../../../python/runtime-sdk/src/oath/artifacts.py"),
     ),
@@ -41,6 +49,18 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../python/runtime-sdk/src/oath/handles.py"),
     ),
     (
+        "oath/history.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/history.py"),
+    ),
+    (
+        "oath/integrations.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/integrations.py"),
+    ),
+    (
+        "oath/memory.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/memory.py"),
+    ),
+    (
         "oath/plugin.py",
         include_str!("../../../../python/runtime-sdk/src/oath/plugin.py"),
     ),
@@ -55,6 +75,14 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "oath/skills.py",
         include_str!("../../../../python/runtime-sdk/src/oath/skills.py"),
+    ),
+    (
+        "oath/task.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/task.py"),
+    ),
+    (
+        "oath/workspace.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/workspace.py"),
     ),
     (
         "oath_kernel/__init__.py",

@@ -94,7 +94,13 @@ What works today:
   the host; the `oath` SDK reaches files, processes and artifacts through the
   same capability checks the direct tools use, each call recorded as an
   operation; long-running processes are started, read, written to and stopped
-  as direct tools or from Python;
+  as direct tools or from Python. In progress, adds `oath.memory`,
+  `oath.history`, `oath.agents`, `oath.integrations`, `oath.workspace` and
+  `oath.task`: each method the direct tool it names, taking that tool's
+  arguments and answering a typed record, a selected MCP tool called by a
+  proxy, a group of children, proposals from code that cite what the code read
+  and stay proposals, and handles to memories, children, tasks and change sets
+  that survive a kernel's restart where the host validates them;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item

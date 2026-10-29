@@ -177,6 +177,18 @@ def _decode(value, valid, make_handle):
     return {k: _decode(v, valid, make_handle) for k, v in value.items()}
 
 
+# What each handle kind's class is called, for a dropped variable's account; a
+# kind this kernel does not know is named as a handle.
+_HANDLE_TYPES = {
+    "artifact": "ArtifactRef",
+    "process": "ProcessHandle",
+    "memory": "MemoryRef",
+    "agent": "AgentHandle",
+    "task": "TaskRef",
+    "changeset": "ChangeSetRef",
+}
+
+
 _TAGGED = {
     "$tuple": "tuple",
     "$set": "set",
@@ -199,7 +211,7 @@ def _type_of(encoded):
             (tag, inner), = encoded.items()
             if tag == "$handle":
                 kind = inner.get("kind") if isinstance(inner, dict) else None
-                return "ProcessHandle" if kind == "process" else "ArtifactRef"
+                return _HANDLE_TYPES.get(kind, "handle")
             if tag in _TAGGED:
                 return _TAGGED[tag]
         return "dict"

@@ -8,6 +8,14 @@ The Python side is thin. Convenience lives in Python; authority lives in Rust.
 | `kernel/`      | `oath_kernel`, the managed persistent interpreter, and its locked packages |
 | `skill-sdk/`   | the invocation-scoped SDK for executable skills |
 
+`oath`'s modules are `fs`, `proc`, `artifacts` and `skills` and `memory`,
+`history`, `agents`, `integrations`, `workspace` and `task`: each method is the
+direct tool it names, taking that tool's argument names, and answers a typed
+record (`_records.py`) naming the operation it was. `handles.py` holds the
+handles a saved namespace keeps by identity, `ArtifactRef`, `ProcessHandle`,
+`MemoryRef`, `AgentHandle`, `TaskRef` and `ChangeSetRef`, which the host
+validates before a restore.
+
 `runtime-sdk/` also holds `oath.plugin`, the protocol a runtime plugin
 written in Python serves: a telemetry exporter subclasses `TelemetryExporter`,
 implements `export`, and calls `serve`. It runs on the plugin's own

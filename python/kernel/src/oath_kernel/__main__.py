@@ -364,16 +364,11 @@ class Kernel:
         )
 
     def restore(self, shell, frame, document):
-        from oath.handles import ArtifactRef, ProcessHandle
-
-        def make_handle(kind, identity):
-            if kind == "process":
-                return ProcessHandle(identity)
-            return ArtifactRef(identity)
+        from oath.handles import from_handle
 
         try:
             restored, dropped = snapshots.restore(
-                document, shell.user_ns, frame.get("valid_handles", []), make_handle
+                document, shell.user_ns, frame.get("valid_handles", []), from_handle
             )
             self.channel.send(
                 {"type": "restore_result", "request_id": frame.get("request_id"), "restored": restored, "dropped": dropped}

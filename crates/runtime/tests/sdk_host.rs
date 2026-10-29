@@ -14,9 +14,11 @@
 //! identities and times, which the two stores mint at different points,
 //! set aside. Code's call must be caused by its execution's start and its
 //! result must name its operation. Every method the host's table maps has
-//! a case here, most of them on the path a store with no children, remote
-//! agents, integrations or skills reaches, which is the refusal; adds each
-//! module's other paths.
+//! a case here on a plain host, which has no children, remote agents,
+//! integrations or skills, so most of those take the refusal path; and each
+//! of those has its other path checked on a host that can take it, one with
+//! children, a lost child, verified change sets, an MCP server and a skill,
+//! or a remote agent, its servers on loopback.
 //!
 //! The managed runtime is provisioned once into the shared test target
 //! directory, as `python_execution.rs` does, and these fail rather than skip
@@ -32,7 +34,10 @@ use oath_core::capability::{
 use oath_core::event::{
     ContentRef, DomainEvent, EventEnvelope, NewEvent, PolicyRuleCreated, StreamRef,
 };
-use oath_core::ids::{EventId, IdSource, MemoryId, OperationId, SeededIds, SessionId, TaskId};
+use oath_core::ids::{
+    AgentId, ChangeSetId, EventId, IdSource, MemoryId, OperationId, RemoteTaskId, SeededIds,
+    SessionId, TaskId,
+};
 use oath_core::memory::{MemoryType, ScopeAnswer};
 use oath_core::operation::OperationStatus;
 use oath_core::principal::LOCAL_USER;
@@ -52,7 +57,7 @@ use serde_json::{Value, json};
 const SEED: u64 = 18;
 
 /// Where the managed runtime lives for every test in the workspace.
-fn python_data() -> PathBuf {
+pub(crate) fn python_data() -> PathBuf {
     let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
     oath_runtime::python::install(&data)
         .expect("the managed Python runtime provisions (needs uv, and the network once)");
@@ -60,28 +65,238 @@ fn python_data() -> PathBuf {
 }
 
 /// What both stores of a case hold before the call: a session with a turn
-/// behind it, the person's message in it, and a memory the person kept.
+/// behind it, the person's message in it, and a memory the person kept; and
+/// on a host with more, what its seed made for the case to name: an ended
+/// child, a lost one, a verified change set, a remote task.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Seeded {
-    session_id: SessionId,
-    task_id: TaskId,
-    message: EventId,
-    memory_id: MemoryId,
+pub(crate) struct Seeded {
+    pub(crate) session_id: SessionId,
+    pub(crate) task_id: TaskId,
+    pub(crate) message: EventId,
+    pub(crate) memory_id: MemoryId,
+    pub(crate) child: Option<AgentId>,
+    pub(crate) changeset: Option<ChangeSetId>,
+    pub(crate) remote_task: Option<RemoteTaskId>,
 }
 
-struct Lab {
-    dir: tempfile::TempDir,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+/// The session's current task.
+pub(crate) fn seeded_task(db: &Database, session_id: SessionId) -> TaskId {
+    session::get(&db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap()
+}
+
+/// What a case's host offers beyond the plain one: the plain host has no
+/// children, remote agents, integrations or skills, so most of those methods
+/// take their refusal path there, and each of these is set up for a module's
+/// other paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Nothing beyond memory, history and the workspace.
+    Plain,
+    /// Children, its seed's explorer ended.
+    Children,
+    /// Children, its seed's explorer lost by a host's stop.
+    LostChild,
+    /// Children, its seed's implementers' two change sets verified and the
+    /// first published under the person's answer for the session.
+    Publishing,
+    /// An MCP server's tools and a declarative skill, its seed's tool
+    /// selected and called under the person's answer for the session.
+    Extensions,
+    /// A remote agent, its seed's delegation sent under the person's answer
+    /// for the session and answered at once.
+    Remote,
+}
+
+/// A host for a case: what it offers, and where its servers listen.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Host {
+    kind: Kind,
+    mcp: u16,
+    a2a: u16,
+}
+
+impl Host {
+    pub(crate) const fn plain() -> Self {
+        Self {
+            kind: Kind::Plain,
+            mcp: 0,
+            a2a: 0,
+        }
+    }
+}
+
+/// The servers a case's two stores share, on a runtime of their own so
+/// they outlive each turn's: an MCP server and an A2A agent on loopback.
+pub(crate) struct Servers {
+    _runtime: tokio::runtime::Runtime,
+    mcp: u16,
+    a2a: u16,
+}
+
+impl Servers {
+    pub(crate) fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mcp, a2a) =
+            runtime.block_on(async { (serve(mcp_answer).await, serve(a2a_answer).await) });
+        Self {
+            _runtime: runtime,
+            mcp,
+            a2a,
+        }
+    }
+
+    pub(crate) const fn host(&self, kind: Kind) -> Host {
+        Host {
+            kind,
+            mcp: self.mcp,
+            a2a: self.a2a,
+        }
+    }
+}
+
+/// Serve HTTP on a loopback port, each request's JSON body answered by
+/// `answer` from its path and body, or `202 Accepted` with nothing.
+async fn serve(answer: fn(u16, &str, &Value) -> Option<Value>) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                let (path, body) = loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buffer).into_owned();
+                    let Some(split) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = text[..split]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= split + 4 + length {
+                        let path = text.split(' ').nth(1).unwrap_or("").to_owned();
+                        break (
+                            path,
+                            serde_json::from_slice(&buffer[split + 4..split + 4 + length])
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                };
+                let (status, body) = match answer(port, &path, &body) {
+                    Some(reply) => ("200 OK", reply.to_string()),
+                    None => ("202 Accepted", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: s-1\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// An MCP server whose read tool, `get_issue`, answers with text, beside a
+/// tool no case selects, `close_issue`.
+fn mcp_answer(_port: u16, _path: &str, message: &Value) -> Option<Value> {
+    let answer =
+        |result: Value| Some(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
+    match message["method"].as_str().unwrap_or("") {
+        "initialize" => answer(json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "tracker", "version": "1", "title": "Issue tracker"},
+        })),
+        "tools/list" => answer(json!({"tools": [
+            {"name": "get_issue", "description": "Read an issue by id.",
+             "inputSchema": {"type": "object", "required": ["id"],
+                             "properties": {"id": {"type": "integer"}}}},
+            {"name": "close_issue", "description": "Close an issue by id.",
+             "inputSchema": {"type": "object", "required": ["id"],
+                             "properties": {"id": {"type": "integer"}}}},
+        ]})),
+        "tools/call" => {
+            let id = &message["params"]["arguments"]["id"];
+            answer(json!({"content": [{"type": "text", "text": format!("issue {id} is open")}]}))
+        }
+        _ => None,
+    }
+}
+
+/// An A2A agent that answers every delegation at once, with no task to
+/// follow.
+fn a2a_answer(port: u16, path: &str, message: &Value) -> Option<Value> {
+    if path.starts_with("/.well-known/") {
+        return Some(json!({
+            "name": "Reviewer",
+            "description": "Reviews a change",
+            "version": "2.1.0",
+            "supportedInterfaces": [{"url": format!("http://127.0.0.1:{port}/a2a"),
+                                     "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+            "capabilities": {"streaming": false},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+            "skills": [{"id": "review", "name": "Review", "description": "Reviews a diff",
+                        "tags": []}]
+        }));
+    }
+    match message["method"].as_str().unwrap_or("") {
+        "SendMessage" => Some(json!({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "message": {"messageId": "m-1", "role": "ROLE_AGENT",
+                        "parts": [{"text": "the parser looks fine"}]}}})),
+        _ => None,
+    }
+}
+
+const SKILL: &str = "---\nname: release-review\ndescription: Review a release for readiness.\n---\nCheck the changelog first.\n";
+
+pub(crate) struct Lab {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
+    pub(crate) host: Host,
     /// The subsystems switched off for the turns after the seed, as an
     /// evaluation lab switches them.
-    off: std::cell::RefCell<Vec<oath_core::eval::Subsystem>>,
+    pub(crate) off: std::cell::RefCell<Vec<oath_core::eval::Subsystem>>,
+    /// A model curator's decisions, in turn, for the turns after the seed
+    /// that set it, when one curates the session's memory.
+    pub(crate) curator: std::cell::RefCell<Option<Vec<String>>>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Self::on(Host::plain())
+    }
+
+    /// A store and a workspace for `host`, with the configuration it reads.
+    pub(crate) fn on(host: Host) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -90,6 +305,37 @@ impl Lab {
             "pub fn answer() -> u8 { 42 }\n",
         )
         .unwrap();
+        let config = dir.path().join("config");
+        match host.kind {
+            Kind::Extensions => {
+                std::fs::create_dir_all(config.join("integrations")).unwrap();
+                std::fs::write(
+                    config.join("integrations/tracker.toml"),
+                    format!(
+                        "schema_version = 1\ntransport = \"http\"\n\
+                         url = \"http://127.0.0.1:{}/mcp\"\nread = [\"get_issue\"]\n",
+                        host.mcp
+                    ),
+                )
+                .unwrap();
+                let skill = config.join("skills/release-review");
+                std::fs::create_dir_all(&skill).unwrap();
+                std::fs::write(skill.join("SKILL.md"), SKILL).unwrap();
+            }
+            Kind::Remote => {
+                std::fs::create_dir_all(config.join("integrations")).unwrap();
+                std::fs::write(
+                    config.join("integrations/reviewer.toml"),
+                    format!(
+                        "schema_version = 1\nprotocol = \"a2a\"\n\
+                         card = \"http://127.0.0.1:{}/.well-known/agent-card.json\"\n",
+                        host.a2a
+                    ),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
         let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
@@ -111,21 +357,48 @@ impl Lab {
             writer,
             artifacts,
             clock,
+            host,
             off: std::cell::RefCell::default(),
+            curator: std::cell::RefCell::default(),
         }
     }
 
     /// A runtime that runs Python, driven by `turns`, granted `grants`.
-    fn runtime(&self, turns: &[Value], grants: Vec<&str>) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, turns: &[Value], grants: Vec<&str>) -> InProcessSessionRuntime {
+        // The publishing host's children deliver their results as
+        // structured values, which its scripted model says it produces.
+        let mut script = json!({ "turns": turns });
+        if self.host.kind == Kind::Publishing {
+            script["structured_output"] = json!(true);
+        }
         let mut config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
-                script: json!({ "turns": turns }).to_string(),
+                script: script.to_string(),
             },
         )
         .granting(grants)
         .unwrap()
         .with_python(python_data());
+        if matches!(
+            self.host.kind,
+            Kind::Children | Kind::LostChild | Kind::Publishing | Kind::Remote
+        ) {
+            config = config.with_state_dir(self.dir.path().join("state"));
+        }
+        if matches!(self.host.kind, Kind::Extensions | Kind::Remote) {
+            config = config.with_extension_directories(oath_extensions::ExtensionDirectories {
+                system: None,
+                user: Some(self.dir.path().join("config")),
+                project: false,
+            });
+        }
+        if let Some(decisions) = self.curator.borrow().as_ref() {
+            config = config.with_curator(ModelSource::Scripted {
+                script: json!({ "turns": decisions.iter().map(|d| text(d)).collect::<Vec<_>>() })
+                    .to_string(),
+            });
+        }
         config.ablation.extend(self.off.borrow().iter().copied());
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
@@ -137,7 +410,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn memory(&self) -> MemoryHost {
+    pub(crate) fn memory(&self) -> MemoryHost {
         MemoryHost::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -147,7 +420,7 @@ impl Lab {
     }
 
     /// Commit a global policy rule with `effect` on `capability`.
-    fn rule(&self, capability: &str, effect: PolicyEffect) {
+    pub(crate) fn rule(&self, capability: &str, effect: PolicyEffect) {
         let rule = PolicyRule {
             id: self.writer.ids().next(),
             scope: PolicyScope::Global,
@@ -178,9 +451,25 @@ impl Lab {
             .unwrap();
     }
 
+    /// What this lab's host grants a session: the direct tools', and for a
+    /// host with extensions, reading their catalog and skills.
+    pub(crate) fn grants(&self) -> Vec<&'static str> {
+        let mut grants = tool_capabilities();
+        if self.host.kind == Kind::Extensions {
+            grants.extend(["integration.catalog.read", "integration.skill.read"]);
+        }
+        grants
+    }
+
     /// The store before the call: a memory the person kept everywhere, and
-    /// a session whose first turn heard the person and answered.
-    fn seed(&self) -> Seeded {
+    /// a session whose first turn heard the person and answered; then what
+    /// the host's kind adds, named by `names` where its children must name
+    /// what an earlier run made.
+    pub(crate) fn seed(&self) -> Seeded {
+        self.seed_naming(&Names::placeholders())
+    }
+
+    pub(crate) fn seed_naming(&self, names: &Names) -> Seeded {
         let me = Origin::person(LOCAL_USER, None);
         let memory_id = match self
             .memory()
@@ -198,7 +487,7 @@ impl Lab {
             } => id,
             other => panic!("{other:?}"),
         };
-        let first = self.runtime(&[text("noted")], tool_capabilities());
+        let first = self.runtime(&[text("noted")], self.grants());
         let session_id = block_on(async {
             let session_id = first.create_session("parity").await.unwrap();
             first
@@ -212,27 +501,235 @@ impl Lab {
             first.shutdown().await;
             session_id
         });
-        let task_id = session::get(&self.db.reader().unwrap(), session_id)
-            .unwrap()
-            .unwrap()
-            .current_task_id
-            .unwrap();
         let message = self
             .events(session_id)
             .iter()
             .find(|e| matches!(e.payload, DomainEvent::UserMessageReceived(_)))
             .unwrap()
             .id;
-        Seeded {
+        let mut seeded = Seeded {
             session_id,
-            task_id,
+            task_id: seeded_task(&self.db, session_id),
             message,
             memory_id,
+            child: None,
+            changeset: None,
+            remote_task: None,
+        };
+        self.seed_kind(&mut seeded, names);
+        seeded.task_id = seeded_task(&self.db, session_id);
+        seeded
+    }
+
+    /// What the host's kind adds to the seed.
+    fn seed_kind(&self, seeded: &mut Seeded, names: &Names) {
+        let session_id = seeded.session_id;
+        match self.host.kind {
+            Kind::Plain => {}
+            Kind::Children => {
+                // A child delegated, joined by the host as the turn would
+                // end, and ended.
+                let done = self.go_on(
+                    session_id,
+                    &[
+                        explore(),
+                        text("asked a child"),
+                        text("nothing to add"),
+                        text("done"),
+                        text("done"),
+                    ],
+                );
+                assert_eq!(done, LoopOutcome::TurnComplete);
+                seeded.child = Some(self.only_child(session_id));
+            }
+            Kind::LostChild => {
+                // A child admitted while its parent waits on a question of
+                // its own, and lost by a host starting over the store; the
+                // question answered for the session, and the turn finished.
+                self.rule("filesystem.read", PolicyEffect::RequireApproval);
+                let waited = self.go_on(
+                    session_id,
+                    &[
+                        explore(),
+                        call("inspect.file", &json!({"path": "src/lib.rs"})),
+                    ],
+                );
+                assert_eq!(waited, LoopOutcome::Waiting);
+                let restarted = self.runtime(&[], self.grants());
+                restarted
+                    .recover_children(&oath_store::DeferredCause::none())
+                    .unwrap();
+                block_on(restarted.shutdown());
+                self.answer_for_the_session(session_id);
+                assert_eq!(
+                    self.resume(session_id, &[text("done")]),
+                    LoopOutcome::TurnComplete
+                );
+                let lost = self.only_child(session_id);
+                assert_eq!(
+                    oath_store::repository::agent::get_agent(&self.db.reader().unwrap(), lost)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    oath_core::agent::AgentStatus::Lost
+                );
+                seeded.child = Some(lost);
+            }
+            Kind::Publishing => {
+                // Two implementers' change sets, each verified; the first
+                // published under the person's answer for the session.
+                let waited = self.go_on(session_id, &publishing_before(names));
+                if waited == LoopOutcome::Waiting {
+                    self.answer_for_the_session(session_id);
+                    self.resume(session_id, &[text("published")]);
+                    self.go_on(session_id, &publishing_after(names));
+                }
+                seeded.changeset = Some(names.changesets[1]);
+            }
+            Kind::Extensions => {
+                // The MCP tool found, selected and called, the person
+                // answering for the session.
+                let waited = self.go_on(
+                    session_id,
+                    &[
+                        call("integrations.search_tools", &json!({"query": "issue"})),
+                        call(
+                            "integrations.use",
+                            &json!({"tool": "mcp.tracker.get_issue"}),
+                        ),
+                        call("mcp.tracker.get_issue", &json!({"id": 7})),
+                    ],
+                );
+                assert_eq!(waited, LoopOutcome::Waiting);
+                self.answer_for_the_session(session_id);
+                assert_eq!(
+                    self.resume(session_id, &[text("done")]),
+                    LoopOutcome::TurnComplete
+                );
+            }
+            Kind::Remote => {
+                // The remote agent read and enabled, as a person does, and
+                // delegated to once under the person's answer for the
+                // session, which it answered at once.
+                let rt = self.runtime(&[], self.grants());
+                block_on(async {
+                    let host = rt.extensions().expect("a host that reads extensions");
+                    let id = oath_store::repository::extension::remote_agents(
+                        &self.db.reader().unwrap(),
+                    )
+                    .unwrap()
+                    .first()
+                    .expect("the remote agent was found")
+                    .extension_id;
+                    let fetched = host.fetch_card(id).await.unwrap();
+                    let digest = fetched.recorded.agent.card.clone().unwrap().digest;
+                    host.enable(id, LOCAL_USER, Some(&digest), None).unwrap();
+                    rt.shutdown().await;
+                });
+                let waited = self.go_on(session_id, &[delegate_remote()]);
+                assert_eq!(waited, LoopOutcome::Waiting);
+                self.answer_for_the_session(session_id);
+                assert_eq!(
+                    self.resume(session_id, &[text("done")]),
+                    LoopOutcome::TurnComplete
+                );
+                let tasks = oath_store::repository::remote_task::for_session(
+                    &self.db.reader().unwrap(),
+                    session_id,
+                )
+                .unwrap();
+                assert_eq!(tasks.len(), 1, "{tasks:?}");
+                seeded.remote_task = Some(tasks[0].id);
+            }
         }
     }
 
+    /// Another prompt of `session_id`, driven by `turns`, as the seed's.
+    pub(crate) fn go_on(&self, session_id: SessionId, turns: &[Value]) -> LoopOutcome {
+        let runtime = self.runtime(turns, self.grants());
+        block_on(async {
+            let outcome = runtime
+                .prompt(session_id, "and then", Cancellation::new())
+                .await;
+            runtime.shutdown().await;
+            outcome.map_or(LoopOutcome::Failed, |o| o.outcome)
+        })
+    }
+
+    /// The waiting turn of `session_id` resumed, driven by `turns`.
+    pub(crate) fn resume(&self, session_id: SessionId, turns: &[Value]) -> LoopOutcome {
+        let runtime = self.runtime(turns, self.grants());
+        block_on(async {
+            let outcome = runtime.resume(session_id, Cancellation::new()).await;
+            runtime.shutdown().await;
+            outcome.map_or(LoopOutcome::Failed, |o| o.outcome)
+        })
+    }
+
+    /// Answer every question pending in `session_id` for the session, as
+    /// the person would: a standing answer, which waives the next ask.
+    pub(crate) fn answer_for_the_session(&self, session_id: SessionId) {
+        let pending = oath_store::repository::approval::list_pending_for_session(
+            &self.db.reader().unwrap(),
+            session_id,
+        )
+        .unwrap();
+        assert!(!pending.is_empty(), "a question is pending");
+        for question in pending {
+            oath_execution::ApprovalDesk::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.writer),
+                self.clock.clone() as Arc<dyn Clock>,
+            )
+            .resolve(
+                question.id,
+                oath_core::capability::ApprovalResolution::AllowedSession,
+                LOCAL_USER,
+            )
+            .unwrap();
+        }
+    }
+
+    /// The session's root.
+    pub(crate) fn root(&self, session_id: SessionId) -> AgentId {
+        session::get(&self.db.reader().unwrap(), session_id)
+            .unwrap()
+            .unwrap()
+            .root_agent_id
+            .unwrap()
+    }
+
+    /// The root's one child.
+    pub(crate) fn only_child(&self, session_id: SessionId) -> AgentId {
+        let children = oath_store::repository::agent::list_children(
+            &self.db.reader().unwrap(),
+            self.root(session_id),
+        )
+        .unwrap();
+        assert_eq!(children.len(), 1, "{children:?}");
+        children[0].id
+    }
+
+    /// The root's children of `profile`, in admission order.
+    pub(crate) fn children_of(
+        &self,
+        session_id: SessionId,
+        profile: &str,
+    ) -> Vec<oath_core::agent::AgentInstance> {
+        let reader = self.db.reader().unwrap();
+        oath_store::repository::agent::list_children(&reader, self.root(session_id))
+            .unwrap()
+            .into_iter()
+            .filter(|child| {
+                oath_store::repository::agent::get_profile(&reader, child.profile_id)
+                    .unwrap()
+                    .is_some_and(|p| p.name == profile)
+            })
+            .collect()
+    }
+
     /// Run one more turn of the seeded session, driven by `turns`.
-    fn turn(&self, seeded: &Seeded, turns: &[Value], grants: Vec<&str>) -> LoopOutcome {
+    pub(crate) fn turn(&self, seeded: &Seeded, turns: &[Value], grants: Vec<&str>) -> LoopOutcome {
         let runtime = self.runtime(turns, grants);
         block_on(async {
             let outcome = runtime
@@ -244,14 +741,14 @@ impl Lab {
         })
     }
 
-    fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session_id))
             .unwrap()
     }
 
     /// The last execution's start, and what its code printed as a result.
-    fn execution(&self, session_id: SessionId) -> (EventEnvelope, Value, String) {
+    pub(crate) fn execution(&self, session_id: SessionId) -> (EventEnvelope, Value, String) {
         let events = self.events(session_id);
         let started = events
             .iter()
@@ -282,7 +779,7 @@ impl Lab {
     /// The operation a call of `tool` became, after `after`, caused by
     /// `cause` when it is given: the model's call has its turn's events
     /// before it, and code's its execution's start.
-    fn call_of(
+    pub(crate) fn call_of(
         &self,
         session_id: SessionId,
         tool: &str,
@@ -385,7 +882,7 @@ struct Decided {
     refusals: usize,
 }
 
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(crate) fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -394,21 +891,21 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         .block_on(future)
 }
 
-fn inline(content: &ContentRef) -> String {
+pub(crate) fn inline(content: &ContentRef) -> String {
     match content {
         ContentRef::Inline { text, .. } => text.clone(),
         ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
     }
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "STOP",
         "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
     })
 }
 
-fn call(name: &str, arguments: &Value) -> Value {
+pub(crate) fn call(name: &str, arguments: &Value) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
@@ -416,8 +913,169 @@ fn call(name: &str, arguments: &Value) -> Value {
     })
 }
 
-fn python(code: &str) -> Value {
+pub(crate) fn python(code: &str) -> Value {
     call("python.execute", &json!({ "code": code }))
+}
+
+/// The root delegating to an explorer.
+fn explore() -> Value {
+    call(
+        "agents.delegate",
+        &json!({"profile": "explorer", "objective": "find where answer is defined",
+                "budget": {"max_calls": 4}}),
+    )
+}
+
+/// The root delegating to the remote agent.
+fn delegate_remote() -> Value {
+    call(
+        "agents.delegate_remote",
+        &json!({"agent": "reviewer", "objective": "review the parser change"}),
+    )
+}
+
+/// What the publishing host's children must name: their own tasks, which
+/// each completes with `task.update`, and the change sets their parent hands
+/// a verifier and publishes. Seeded identities are the same run to run, so
+/// probe runs learn them ([`learned_names`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Names {
+    implementers: [TaskId; 2],
+    verifiers: [TaskId; 2],
+    changesets: [ChangeSetId; 2],
+}
+
+impl Names {
+    fn placeholders() -> Self {
+        let task = |n: u8| {
+            format!("task_00000000-0000-7000-8000-0000000000{n:02}")
+                .parse()
+                .unwrap()
+        };
+        let changeset = |n: u8| {
+            format!("changeset_00000000-0000-7000-8000-0000000000{n:02}")
+                .parse()
+                .unwrap()
+        };
+        Self {
+            implementers: [task(1), task(2)],
+            verifiers: [task(3), task(4)],
+            changesets: [changeset(1), changeset(2)],
+        }
+    }
+}
+
+/// A child's closing answer, delivering its result and completing its task
+/// at the version it saw.
+fn complete(task_id: TaskId, details: Option<Value>) -> Value {
+    let mut result = json!({"summary": "done", "findings": [], "unresolved": []});
+    if let Some(details) = details {
+        result["details"] = details;
+    }
+    json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [
+            {"kind": "STRUCTURED_OUTPUT", "value": result},
+            {"kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+             "arguments": json!({"task_id": task_id, "expected_task_state_version": 2,
+                                 "status": "COMPLETED"}).to_string()}
+        ]
+    })
+}
+
+/// An implementer writing `file`, and a verifier passing its change set.
+fn implement_and_verify(names: &Names, at: usize, file: &str) -> Vec<Value> {
+    let pass = json!({"verdict": "PASS", "checks": [
+        {"subject": format!("cat {file}"), "outcome": "PASSED", "detail": "it is there"}]});
+    vec![
+        call(
+            "agents.delegate",
+            &json!({"profile": "implementer", "objective": format!("add {file}"),
+                    "budget": {"max_calls": 6}}),
+        ),
+        call("agents.join", &json!({})),
+        call(
+            "patch",
+            &json!({"path": file, "operations": [{"op": "CREATE_FILE", "content": "notes\n"}]}),
+        ),
+        complete(names.implementers[at], None),
+        text("written"),
+        call(
+            "agents.delegate",
+            &json!({"profile": "verifier", "objective": format!("check {file}"),
+                    "inputs": [{"kind": "CHANGESET", "id": names.changesets[at]}],
+                    "budget": {"max_calls": 3}}),
+        ),
+        call("agents.join", &json!({})),
+        call(
+            "exec",
+            &json!({"argv": ["cat", file], "timeout_ms": 10_000}),
+        ),
+        complete(names.verifiers[at], Some(pass)),
+        text("checked"),
+    ]
+}
+
+/// The publishing seed until the first publish waits on the person.
+fn publishing_before(names: &Names) -> Vec<Value> {
+    let mut turns = implement_and_verify(names, 0, "notes.txt");
+    turns.push(call(
+        "changeset.publish",
+        &json!({"changeset_id": names.changesets[0]}),
+    ));
+    turns
+}
+
+/// The publishing seed's next turn, once the person has answered and the
+/// first published: a second change set, verified and left for the case to
+/// publish.
+fn publishing_after(names: &Names) -> Vec<Value> {
+    let mut turns = implement_and_verify(names, 1, "more-notes.txt");
+    turns.push(text("two change sets verified"));
+    turns.push(text("done"));
+    turns
+}
+
+/// The names the publishing seed's children use, learned by probe runs
+/// until a run names what it was told to.
+pub(crate) fn learned_names(host: Host) -> Names {
+    let mut names = Names::placeholders();
+    if host.kind != Kind::Publishing {
+        return names;
+    }
+    for _ in 0..12 {
+        let probe = Lab::on(host);
+        let seeded = probe.seed_naming(&names);
+        let mut learned = names;
+        let reader = probe.db.reader().unwrap();
+        for (at, child) in probe
+            .children_of(seeded.session_id, "implementer")
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            learned.implementers[at] = child.task_id;
+            if let Some(made) = oath_store::repository::agent::result_for_agent(&reader, child.id)
+                .unwrap()
+                .and_then(|result| result.changesets.first().copied())
+            {
+                learned.changesets[at] = made;
+            }
+        }
+        for (at, child) in probe
+            .children_of(seeded.session_id, "verifier")
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            learned.verifiers[at] = child.task_id;
+        }
+        if learned == names {
+            return names;
+        }
+        names = learned;
+    }
+    panic!("the publishing seed's identities never settled: {names:?}");
 }
 
 /// Code that calls `service.method` with `arguments` through the channel
@@ -503,47 +1161,56 @@ struct Case {
     arguments: fn(&Seeded) -> Value,
     expect: Expect,
     shown: Shown,
+    /// The host both stores run on.
+    host: Kind,
+    /// The evidence authority the execution's result must say it carries,
+    /// weaker than a direct observation, or none.
+    evidence: Option<&'static str>,
 }
 
 /// An identity of kind `T` that no store of a case holds.
-fn unknown<T: oath_core::ids::TypedId>() -> String {
+pub(crate) fn unknown<T: oath_core::ids::TypedId>() -> String {
     let ids = SeededIds::new(SEED + 1_000);
     (&ids as &dyn IdSource).next::<T>().to_string()
 }
 
 /// Run `case` both ways and compare.
 fn parity(case: &Case) {
-    let direct = Lab::new();
-    let code = Lab::new();
-    let seeded = direct.seed();
-    assert_eq!(code.seed(), seeded, "the two stores are seeded alike");
+    let servers = (case.host != Kind::Plain).then(Servers::start);
+    let host = servers
+        .as_ref()
+        .map_or_else(Host::plain, |servers| servers.host(case.host));
+    let names = learned_names(host);
+    let direct = Lab::on(host);
+    let code = Lab::on(host);
+    let seeded = direct.seed_naming(&names);
+    assert_eq!(
+        code.seed_naming(&names),
+        seeded,
+        "the two stores are seeded alike"
+    );
     let arguments = (case.arguments)(&seeded);
+    // What the case's call leads to after it, the same for both: the
+    // turn's closing word, and where a child was admitted, the host's join
+    // at the turn's end running it, and the parent's closing word again.
+    let after = [
+        text("done"),
+        text("nothing to add"),
+        text("done"),
+        text("done"),
+    ];
+    let mark = direct.events(seeded.session_id).pop().unwrap();
 
-    direct.turn(
-        &seeded,
-        &[
-            call(
-                case.tool,
-                &model_arguments(&(case.service, case.method), &arguments),
-            ),
-            text("done"),
-        ],
-        tool_capabilities(),
-    );
-    code.turn(
-        &seeded,
-        &[
-            python(&probe(case.service, case.method, &arguments)),
-            text("done"),
-        ],
-        tool_capabilities(),
-    );
+    let mut model_turns = vec![call(
+        case.tool,
+        &model_arguments(&(case.service, case.method), &arguments),
+    )];
+    model_turns.extend(after.iter().cloned());
+    direct.turn(&seeded, &model_turns, direct.grants());
+    let mut code_turns = vec![python(&probe(case.service, case.method, &arguments))];
+    code_turns.extend(after.iter().cloned());
+    code.turn(&seeded, &code_turns, code.grants());
 
-    let mark = direct
-        .events(seeded.session_id)
-        .into_iter()
-        .rfind(|e| e.event_type.as_str() == "turn.started")
-        .unwrap();
     let theirs = direct.decided(
         seeded.session_id,
         direct.call_of(seeded.session_id, case.tool, Some(&mark), None),
@@ -615,8 +1282,14 @@ fn parity(case: &Case) {
         }
     }
     // An execution that read nothing but direct observations records no weaker
-    // authority.
-    assert!(!execution.contains("evidence: "), "{label}: {execution}");
+    // authority, and one that read a third party's words says whose.
+    match case.evidence {
+        None => assert!(!execution.contains("evidence: "), "{label}: {execution}"),
+        Some(word) => assert!(
+            execution.contains(&format!("evidence: {word}")),
+            "{label}: {execution}"
+        ),
+    }
 }
 
 macro_rules! parity {
@@ -636,10 +1309,83 @@ macro_rules! parity {
                     arguments: $arguments,
                     expect: $expect,
                     shown: $shown,
+                    host: Kind::Plain,
+                    evidence: None,
                 });
             }
         )*
     };
+}
+
+/// The other paths of the methods a plain host refuses, each on a host that
+/// can take them.
+macro_rules! parity_on {
+    ($($name:ident: $service:literal . $method:literal is $tool:literal on $kind:ident,
+        $arguments:expr, $expect:expr, $evidence:expr;)*) => {
+        /// Every case run on a host beyond the plain one.
+        const PATH_CASES: &[(&str, &str)] = &[$(($service, $method)),*];
+        $(
+            // Item 3: the method is its direct tool on a host where the tool
+            // succeeds, decided, recorded and shown alike.
+            #[test]
+            fn $name() {
+                parity(&Case {
+                    service: $service,
+                    method: $method,
+                    tool: $tool,
+                    arguments: $arguments,
+                    expect: $expect,
+                    shown: Shown::Same,
+                    host: Kind::$kind,
+                    evidence: $evidence,
+                });
+            }
+        )*
+    };
+}
+
+parity_on! {
+    agents_delegate_admits_a_child_as_agents_delegate_does:
+        "agents"."delegate" is "agents.delegate" on Children,
+        |_| json!({"profile": "explorer", "objective": "look again", "budget": {"max_calls": 4}}),
+        Expect::Completed, None;
+    agents_join_reads_an_ended_childs_result_as_agents_join_does:
+        "agents"."join" is "agents.join" on Children,
+        |s| json!({"agent_ids": [s.child]}), Expect::Completed, Some("SUBAGENT_INFERENCE");
+    agents_join_reads_a_remote_tasks_result_as_agents_join_does:
+        "agents"."join" is "agents.join" on Remote,
+        |s| json!({"remote_task_ids": [s.remote_task]}),
+        Expect::Completed, Some("EXTERNAL_AGENT_ASSERTION");
+    agents_cancel_of_an_ended_child_is_answered_as_agents_cancel_is:
+        "agents"."cancel" is "agents.cancel" on Children,
+        |s| json!({"agent_id": s.child}), Expect::Completed, None;
+    agents_restart_of_a_lost_child_restarts_it_as_agents_restart_does:
+        "agents"."restart" is "agents.restart" on LostChild,
+        |s| json!({"agent_id": s.child}), Expect::Completed, None;
+    agents_message_to_a_child_is_sent_as_agents_message_sends_it:
+        "agents"."message" is "agents.message" on Children,
+        |s| json!({"to": s.child, "type": "STATUS", "body": "thanks, that is all"}),
+        Expect::Completed, None;
+    agents_delegate_remote_sends_as_its_tool_does_under_the_persons_answer:
+        "agents"."delegate_remote" is "agents.delegate_remote" on Remote,
+        |_| json!({"agent": "reviewer", "objective": "review it again"}),
+        Expect::Completed, Some("EXTERNAL_AGENT_ASSERTION");
+    integrations_search_tools_finds_what_its_tool_finds:
+        "integrations"."search_tools" is "integrations.search_tools" on Extensions,
+        |_| json!({"query": "issue"}), Expect::Completed, None;
+    integrations_use_selects_as_its_tool_does:
+        "integrations"."use" is "integrations.use" on Extensions,
+        |_| json!({"tool": "mcp.tracker.get_issue"}), Expect::Completed, None;
+    integrations_activate_skill_takes_up_a_skill_as_skills_activate_does:
+        "integrations"."activate_skill" is "skills.activate" on Extensions,
+        |_| json!({"skill": "release-review"}), Expect::Completed, None;
+    integrations_call_of_a_selected_tool_is_its_call_under_the_persons_answer:
+        "integrations"."call" is "mcp.tracker.get_issue" on Extensions,
+        |_| json!({"tool": "mcp.tracker.get_issue", "arguments": {"id": 8}}),
+        Expect::Completed, Some("EXTERNAL_SOURCE");
+    workspace_publish_of_a_verified_change_set_publishes_as_changeset_publish_does:
+        "workspace"."publish" is "changeset.publish" on Publishing,
+        |s| json!({"changeset_id": s.changeset}), Expect::Completed, None;
 }
 
 parity! {
@@ -806,18 +1552,35 @@ fn every_method_the_host_maps_has_a_parity_check() {
         .map(|row| (row.service, row.method))
         .collect();
     assert_eq!(checked, mapped);
+    // Every method a plain host refuses for want of children, a remote agent or
+    // an extension has its other path checked on a host that has them.
+    let paths: std::collections::BTreeSet<(&str, &str)> = PATH_CASES.iter().copied().collect();
+    let wanting: std::collections::BTreeSet<(&str, &str)> = mapped
+        .iter()
+        .copied()
+        .filter(|(service, _)| ["agents", "integrations", "workspace"].contains(service))
+        .collect();
+    assert_eq!(
+        wanting.difference(&paths).collect::<Vec<_>>(),
+        Vec::<&(&str, &str)>::new()
+    );
 }
 
 /// Run `code` as one execution in the seeded session of `lab`, under
 /// `grants`, and return its start and what it printed.
-fn run_code(lab: &Lab, seeded: &Seeded, code: &str, grants: Vec<&str>) -> (EventEnvelope, String) {
+pub(crate) fn run_code(
+    lab: &Lab,
+    seeded: &Seeded,
+    code: &str,
+    grants: Vec<&str>,
+) -> (EventEnvelope, String) {
     lab.turn(seeded, &[python(code), text("done")], grants);
     let (started, _, observation) = lab.execution(seeded.session_id);
     (started, observation)
 }
 
 /// What the code printed on the line beginning `prefix`, as JSON.
-fn printed(observation: &str, prefix: &str) -> Value {
+pub(crate) fn printed(observation: &str, prefix: &str) -> Value {
     let line = observation
         .lines()
         .find(|line| line.starts_with(prefix))

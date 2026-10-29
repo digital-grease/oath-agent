@@ -542,8 +542,21 @@ impl MemoryHost {
         // A working-memory note is never evidence: an agent's own tentative
         // words cannot become the support for a memory.
         for cited in &propose.cites {
-            let note = oath_store::repository::operation::get(&reader, *cited)?
-                .is_some_and(|operation| operation.kind == "memory.note");
+            let operation = oath_store::repository::operation::get(&reader, *cited)?;
+            // Only an operation of this session is cited: one of another
+            // session's, or none at all, is refused rather than dropped in
+            // silence, naming nothing about it.
+            let of_session = match operation.as_ref().and_then(|op| op.task_id) {
+                Some(task) => oath_store::repository::task::get(&reader, task)?
+                    .is_some_and(|task| task.session_id == session),
+                None => false,
+            };
+            if !of_session {
+                return Err(CapabilityError::InvalidArguments {
+                    detail: format!("operation {cited} is not an operation of this session"),
+                });
+            }
+            let note = operation.is_some_and(|operation| operation.kind == "memory.note");
             if note {
                 return Err(CapabilityError::InvalidArguments {
                     detail: format!(

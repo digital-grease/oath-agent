@@ -146,6 +146,79 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("task", "update", "task.update"),
 ];
 
+/// The most memory proposals one execution's code may make.
+///
+/// **Provisional**, number: enough for code that distils a few findings from a
+/// loop, short of a loop that would flood the curator with one proposal per
+/// item. Past it a call fails `invalid_arguments`, saying so, and reaches no
+/// tool.
+pub const MAX_PROPOSALS_PER_EXECUTION: usize = 16;
+
+/// The most of a message's words the execution's observation quotes when
+/// the code's join read it. **Provisional**: enough to say what a question
+/// asks, inside the 300 bytes a note of the observation keeps.
+const JOINED_MESSAGE_CHARS: usize = 120;
+
+/// What the code's join read, for the execution's observation, one line
+/// each: the children and remote tasks whose results reached the code, and how
+/// each ended; and each message the join showed the code, which it marked read,
+/// its sender, type and opening words. The model is not shown the results the
+/// code read, but it is told of them, and a question its code consumed is never
+/// one it misses: the loop's own join at the turn's end shows a message once,
+/// and this one was shown to the code. The words are the sender's, said so.
+#[must_use]
+pub fn joined_lines(value: &serde_json::Value) -> Vec<String> {
+    let word = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_owned();
+    let mut lines = Vec::new();
+    let mut ended: Vec<String> = value["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|result| {
+            let who = if result["remote_task_id"].is_null() {
+                format!("child agent {}", word(&result["agent_id"]))
+            } else {
+                format!("remote task {}", word(&result["remote_task_id"]))
+            };
+            format!("{who} ended {}", word(&result["status"]))
+        })
+        .collect();
+    ended.extend(
+        value["ended_without_result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|lost| {
+                format!(
+                    "remote task {} ended {} with no result",
+                    word(&lost["remote_task_id"]),
+                    word(&lost["ending"])
+                )
+            }),
+    );
+    if !ended.is_empty() {
+        lines.push(format!(
+            "the code's agents.join read the results of: {}; they reached the code, not you, \
+             and the turn's end does not join them again",
+            ended.join(", ")
+        ));
+    }
+    for message in value["messages"].as_array().into_iter().flatten() {
+        let body: String = word(&message["body"])
+            .chars()
+            .take(JOINED_MESSAGE_CHARS)
+            .collect();
+        lines.push(format!(
+            "the code's agents.join read message {} from {} [{}], now marked read, in their \
+             words: {body}",
+            word(&message["message_id"]),
+            word(&message["from"]),
+            word(&message["type"]),
+        ));
+    }
+    lines
+}
+
 /// The row for `service.method`, if the table has one.
 #[must_use]
 pub fn method(service: &str, method: &str) -> Option<&'static SdkMethod> {
@@ -560,6 +633,40 @@ mod tests {
         assert!(weaker_than_direct(A::ToolDirectObservation, &[]).is_none());
         let said = weaker_than_direct(A::ExternalSource, &["mcp.github.list".into()]).unwrap();
         assert!(said.contains("EXTERNAL_SOURCE"), "{said}");
+    }
+
+    // ('s judgment call 8): what the code's join read is named for the model,
+    // each child's and remote task's ending and each message it showed the
+    // code, with the sender's words cut to a bound, so a question the code
+    // consumed is one the model is told of.
+    #[test]
+    fn what_the_codes_join_read_is_named_for_the_model() {
+        let words = "w".repeat(JOINED_MESSAGE_CHARS + 40);
+        let value = serde_json::json!({
+            "results": [
+                {"agent_id": "agent_a", "status": "COMPLETED"},
+                {"agent_id": null, "remote_task_id": "remote_r", "status": "FAILED"}
+            ],
+            "ended_without_result": [{"remote_task_id": "remote_s", "ending": "NOT_TAKEN"}],
+            "messages": [{"message_id": "message_m", "from": "child agent agent_a",
+                          "type": "QUESTION", "body": words}],
+        });
+        let lines = joined_lines(&value);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("child agent agent_a ended COMPLETED"));
+        assert!(lines[0].contains("remote task remote_r ended FAILED"));
+        assert!(lines[0].contains("remote task remote_s ended NOT_TAKEN with no result"));
+        assert!(lines[1].contains("message message_m from child agent agent_a [QUESTION]"));
+        assert!(lines[1].ends_with(&"w".repeat(JOINED_MESSAGE_CHARS)));
+        assert!(!lines[1].contains(&"w".repeat(JOINED_MESSAGE_CHARS + 1)));
+        // A join that read nothing says nothing.
+        assert!(joined_lines(&serde_json::json!({"results": [], "messages": []})).is_empty());
+    }
+
+    // The bound is, sixteen.
+    #[test]
+    fn an_execution_proposes_at_most_sixteen_memories() {
+        assert_eq!(MAX_PROPOSALS_PER_EXECUTION, 16);
     }
 
     // Every result names its operation.

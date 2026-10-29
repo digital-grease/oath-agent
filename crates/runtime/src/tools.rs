@@ -468,10 +468,23 @@ impl ToolCatalog {
                  weigh it as a claim. Remote agents you may delegate to, in their own \
                  words:{listed}"
             ),
-            input_schema: serde_json::json!({
+            input_schema: Self::remote_input_schema(
+                &agents
+                    .iter()
+                    .map(|a| a.agent.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        })
+    }
+
+    /// `agents.delegate_remote`'s input schema, naming `agents`, the remote
+    /// agents that take part: what the SDK's `agents.delegate_remote` takes.
+    #[must_use]
+    pub fn remote_input_schema(agents: &[String]) -> serde_json::Value {
+        serde_json::json!({
                 "type": "object", "required": ["agent", "objective"], "additionalProperties": false,
                 "properties": {
-                    "agent": { "type": "string", "enum": agents.iter().map(|a| a.agent.name.clone()).collect::<Vec<_>>() },
+                    "agent": { "type": "string", "enum": agents },
                     "objective": { "type": "string", "maxLength": crate::remote_tasks::MAX_TEXT_BYTES },
                     "deliverable": { "type": "string", "maxLength": crate::remote_tasks::MAX_TEXT_BYTES },
                     "success_criteria": { "type": "array", "maxItems": crate::remote_tasks::MAX_CRITERIA,
@@ -486,7 +499,6 @@ impl ToolCatalog {
                                           "minimum": crate::remote_tasks::MIN_WALL_TIME_MS,
                                           "maximum": crate::remote_tasks::MAX_WALL_TIME_MS }
                 }
-            }),
         })
     }
 
@@ -1153,10 +1165,19 @@ impl ToolCatalog {
         ToolDescriptor {
             name: "python.execute".into(),
             description: "Run Python in this session's persistent kernel. Variables persist \
-                          between runs, and durable ones survive a restart. The `oath` \
-                          package reaches the workspace and processes under the same \
-                          authority as the direct tools: `await oath.fs.read(path)`, \
-                          `await oath.proc.run([...])`, `await oath.proc.start([...])`. \
+                          between runs, and durable ones survive a restart, host handles \
+                          among them. The `oath` package reaches the host under the same \
+                          authority as the direct tools, each method the tool it names: \
+                          `oath.fs` (inspect.file, inspect.search, patch), `oath.proc` (exec, \
+                          process.*), `oath.artifacts`, `oath.memory` (memory.*), \
+                          `oath.history` (history.*), `oath.agents` (agents.*, with \
+                          `agents.group()`), `oath.integrations` (integrations.*, \
+                          skills.activate, and a selected MCP tool as \
+                          `integrations.mcp.<server>.<tool>(...)`), `oath.workspace.publish` \
+                          (changeset.publish), `oath.task` (`current()`, task.update) and \
+                          `oath.skills`. For example `await oath.fs.read(path)`, \
+                          `await oath.memory.search(query)`. A call that needs a person's \
+                          approval raises `oath.ApprovalRequired`: ask with the direct tool. \
                           Top-level `await` works. Each result ends with a catalog of the \
                           namespace."
                 .into(),
