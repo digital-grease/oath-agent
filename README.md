@@ -104,7 +104,12 @@ What works today:
   python restart` restarts a session's kernel at its person's asking,
   interrupting what runs in it and saving its namespace for the next, or with
   `--clean` setting the namespace aside so the next kernel starts empty, the
-  processes its code started going on;
+  processes its code started going on; and what code displays, with `display()`
+  or an object's rich representations, an image, HTML, Markdown, JSON or text,
+  kept as artifacts, recorded as each display is made and shown to clients: an
+  editor sees an image in the tool call, the shell a line with the display's
+  text form, the model a line per display, and `artifact.get` reads any
+  artifact's bytes in bounded slices;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item

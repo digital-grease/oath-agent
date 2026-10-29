@@ -174,6 +174,7 @@ async fn an_attachment_is_stored_named_by_its_message_and_shown_as_evidence() {
         .call(Request::ArtifactGet(ArtifactGetParams {
             artifact_id,
             line_range: Some((1, 1)),
+            byte_range: None,
         }))
         .await
         .unwrap()

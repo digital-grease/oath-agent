@@ -343,6 +343,7 @@ async fn a_patch_names_its_diff_for_the_editor_to_show() {
             .call(Request::ArtifactGet(ArtifactGetParams {
                 artifact_id,
                 line_range: Some((1, 20)),
+                byte_range: None,
             }))
             .await
             .unwrap()

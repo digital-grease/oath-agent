@@ -1187,6 +1187,17 @@
           ],
           "minItems": 2,
           "maxItems": 2
+        },
+        "byte_range": {
+          "description": "A slice of the artifact's bytes, for any artifact, an image a display holds\namong them. Answered in [`ArtifactGetResult::bytes`], base64, at most\n[`ArtifactBytes::MAX_LENGTH`] bytes a call however long a slice is asked\nfor. Absent from what an older client sends, and asked for alone: a request\nnaming a line range too is refused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ByteRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1197,6 +1208,28 @@
       "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
       "type": "string",
       "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ByteRange": {
+      "description": "A slice of an artifact's decompressed bytes, from zero (`artifact.get`'s\n`byte_range`).",
+      "type": "object",
+      "properties": {
+        "offset": {
+          "description": "Where the slice starts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "length": {
+          "description": "How many bytes are asked for; the host answers at most\n[`ArtifactBytes::MAX_LENGTH`], and none past the artifact's end.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset",
+        "length"
+      ]
     },
     "AgentInspectParams": {
       "description": "Parameters for [`Method::AgentInspect`].",

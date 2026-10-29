@@ -165,26 +165,14 @@ impl ManagedPython {
     /// The digest of the locked packages and the host's Python sources.
     #[must_use]
     pub fn package_fingerprint() -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(REQUIREMENTS_LOCK.as_bytes());
-        for (path, text) in SOURCES {
-            hasher.update(path.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(text.as_bytes());
-            hasher.update(&[0]);
-        }
-        format!("blake3:{}", hasher.finalize().to_hex())
+        fingerprint_of(REQUIREMENTS_LOCK, SOURCES)
     }
 
     /// The digest naming the runtime this build provisions: its CPython
     /// version and its package fingerprint.
     #[must_use]
     pub fn runtime_id() -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(PYTHON_VERSION.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(Self::package_fingerprint().as_bytes());
-        hasher.finalize().to_hex()[..32].to_owned()
+        runtime_id_of(PYTHON_VERSION, &Self::package_fingerprint())
     }
 
     fn dir_of(&self, id: &str) -> PathBuf {
@@ -458,9 +446,75 @@ pub(crate) fn run(step: &'static str, command: &mut Command) -> Result<(), Provi
     Err(ProvisionError::Failed { step, detail: tail })
 }
 
+/// The package fingerprint of a lock and the sources written beside it:
+/// every source's path and text, so changing any of them, the kernel's
+/// display publisher among them, names another runtime, which a host then
+/// provisions on first use.
+fn fingerprint_of(lock: &str, sources: &[(&str, &str)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(lock.as_bytes());
+    for (path, text) in sources {
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(text.as_bytes());
+        hasher.update(&[0]);
+    }
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+/// The runtime's name from its CPython version and package fingerprint.
+fn runtime_id_of(version: &str, fingerprint: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(version.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(fingerprint.as_bytes());
+    hasher.finalize().to_hex()[..32].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The runtime's digest changes with its sources, the kernel's display
+    // publisher among them, so a host whose installed runtime holds the sources
+    // of an earlier build finds none installed and provisions again on first
+    // use, never running a kernel without the publisher.
+    #[test]
+    fn changed_kernel_sources_name_another_runtime_which_is_provisioned_again() {
+        let display = SOURCES
+            .iter()
+            .position(|(path, _)| *path == "oath_kernel/display.py")
+            .expect("the display publisher is embedded and digested");
+        let mut changed: Vec<(&str, String)> = SOURCES
+            .iter()
+            .map(|(path, text)| (*path, (*text).to_owned()))
+            .collect();
+        changed[display]
+            .1
+            .push_str("\n# an earlier build's publisher\n");
+        let changed: Vec<(&str, &str)> = changed
+            .iter()
+            .map(|(path, text)| (*path, text.as_str()))
+            .collect();
+        let earlier = runtime_id_of(PYTHON_VERSION, &fingerprint_of(REQUIREMENTS_LOCK, &changed));
+        assert_ne!(earlier, ManagedPython::runtime_id());
+        assert_eq!(
+            ManagedPython::runtime_id(),
+            runtime_id_of(PYTHON_VERSION, &ManagedPython::package_fingerprint())
+        );
+        // A data directory holding only the earlier build's runtime, whole,
+        // has none of this build's installed: `install` provisions it.
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("python").join(&earlier);
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("COMPLETE"), "").unwrap();
+        std::fs::write(
+            installed.join("MANIFEST"),
+            "interpreter=/opt/oath/python/bin/python3\n",
+        )
+        .unwrap();
+        assert!(ManagedPython::new(dir.path()).installed().is_none());
+    }
 
     #[test]
     fn a_runtime_is_named_by_everything_it_holds() {

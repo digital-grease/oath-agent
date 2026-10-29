@@ -5,6 +5,7 @@
 mod common;
 
 mod agent_methods;
+mod artifact_bytes;
 mod authority_methods;
 mod changeset_methods;
 mod client_protocol;

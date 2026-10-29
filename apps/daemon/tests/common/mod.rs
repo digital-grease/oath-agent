@@ -53,6 +53,8 @@ pub struct Harness {
     server: tokio::task::JoinHandle<()>,
     /// Whether its sessions' folders' project policy files are read.
     projects: bool,
+    /// Whether it runs Python, in the managed runtime every test shares.
+    python: bool,
 }
 
 impl Harness {
@@ -89,6 +91,23 @@ impl Harness {
             256,
             None,
             None,
+            true,
+            false,
+        )
+        .await
+    }
+
+    /// Start a daemon that runs Python, in the managed runtime every test in
+    /// the workspace shares, driven by `script` (what an execution displays
+    /// reaches a client).
+    pub async fn start_with_python(script: &str) -> Self {
+        Self::build_options(
+            tempfile::tempdir().expect("temp dir"),
+            script,
+            256,
+            None,
+            None,
+            false,
             true,
         )
         .await
@@ -129,7 +148,16 @@ impl Harness {
             .expect("the daemon wound down when it was asked to")
             .expect("the server task did not panic");
         drop(self.daemon);
-        Self::build_options(self.dir, script, 256, None, None, self.projects).await
+        Self::build_options(
+            self.dir,
+            script,
+            256,
+            None,
+            None,
+            self.projects,
+            self.python,
+        )
+        .await
     }
 
     /// Stop this daemon, run `between` while no daemon serves, then start
@@ -142,7 +170,16 @@ impl Harness {
             .expect("the server task did not panic");
         drop(self.daemon);
         between();
-        Self::build_options(self.dir, script, 256, None, None, self.projects).await
+        Self::build_options(
+            self.dir,
+            script,
+            256,
+            None,
+            None,
+            self.projects,
+            self.python,
+        )
+        .await
     }
 
     /// Start a daemon over `dir`, whose `data` directory a test prepared,
@@ -165,7 +202,7 @@ impl Harness {
         idle: Option<std::time::Duration>,
         grant_sweep: Option<std::time::Duration>,
     ) -> Self {
-        Self::build_options(dir, script, live_buffer, idle, grant_sweep, false).await
+        Self::build_options(dir, script, live_buffer, idle, grant_sweep, false, false).await
     }
 
     async fn build_options(
@@ -175,6 +212,7 @@ impl Harness {
         idle: Option<std::time::Duration>,
         grant_sweep: Option<std::time::Duration>,
         projects: bool,
+        python: bool,
     ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
@@ -208,7 +246,14 @@ impl Harness {
         // As `oath daemon run` configures it: views for child agents live
         // beside the host's other state.
         .with_state_dir(&data_dir);
-        let mut runtime = runtime;
+        let mut runtime = if python {
+            let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+            oath_runtime::python::install(&data)
+                .expect("the managed Python runtime provisions (needs uv, and the network once)");
+            runtime.with_python(data)
+        } else {
+            runtime
+        };
         if projects {
             runtime.policy_directories = oath_runtime::policy_files::PolicyDirectories {
                 system: None,
@@ -249,6 +294,7 @@ impl Harness {
             daemon,
             server,
             projects,
+            python,
         }
     }
 

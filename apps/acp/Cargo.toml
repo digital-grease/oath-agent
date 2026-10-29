@@ -19,6 +19,8 @@ oath-core = { workspace = true }
 oath-protocol = { workspace = true }
 
 async-trait = { workspace = true }
+# A displayed image's bytes, base64 both from the host and to the editor.
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

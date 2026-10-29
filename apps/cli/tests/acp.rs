@@ -47,6 +47,16 @@ impl Host {
     }
 
     async fn start_in(dir: tempfile::TempDir, script: &str) -> Self {
+        Self::start_configured(dir, script, false).await
+    }
+
+    /// A host that runs Python, in the managed runtime every test in the
+    /// workspace shares (what an execution displays).
+    async fn start_with_python(script: &str) -> Self {
+        Self::start_configured(tempfile::tempdir().unwrap(), script, true).await
+    }
+
+    async fn start_configured(dir: tempfile::TempDir, script: &str, python: bool) -> Self {
         let data = dir.path().join("data");
         let own = dir.path().join("host");
         std::fs::create_dir_all(&data).unwrap();
@@ -76,6 +86,12 @@ impl Host {
             user: None,
             project: true,
         };
+        if python {
+            let runtimes = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+            oath_runtime::python::install(&runtimes)
+                .expect("the managed Python runtime provisions (needs uv, and the network once)");
+            runtime = runtime.with_python(runtimes);
+        }
         let config = DaemonConfig::new(endpoint.clone(), data, runtime);
         let daemon = Daemon::open(&config).unwrap();
         let shutdown = Shutdown::new();
@@ -331,6 +347,85 @@ fn patches_notes() -> String {
           "items": [{ "kind": "ASSISTANT_TEXT", "text": "and then" }] }
     ]})
     .to_string()
+}
+
+/// A one-pixel PNG, base64.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+// What an execution displays is shown in its tool call as it is made, a PNG as
+// an image of exactly the bytes displayed, and HTML, which can carry script, as
+// a link to its artifact naming no active media type and its text form, never
+// as an image; the call's completion keeps both before its outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_sees_an_image_display_as_an_image_and_html_as_a_link() {
+    let code = format!(
+        "import base64\n\
+         from IPython.display import Image, HTML, display\n\
+         display(Image(data=base64.b64decode('{PNG}')))\n\
+         display(HTML('<script>alert(1)</script><b>bold</b>'))"
+    );
+    let script = json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
+                      "arguments": json!({ "code": code }).to_string() }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "drawn" }] }
+    ]})
+    .to_string();
+    let host = Host::start_with_python(&script).await;
+    let folder = host.folder("drawing", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let mut seen = Vec::new();
+    let ended = editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "draw" }] }),
+            &mut seen,
+        )
+        .await
+        .expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    let held: Vec<Value> = editor.held.drain(..).collect();
+    seen.extend(held);
+    let completed = updates(&seen, "tool_call_update")
+        .find(|u| u["params"]["update"]["status"] == "completed")
+        .expect("the execution completed");
+    let content = completed["params"]["update"]["content"].as_array().unwrap();
+    let blocks: Vec<&Value> = content.iter().map(|c| &c["content"]).collect();
+    let image = blocks
+        .iter()
+        .find(|b| b["type"] == "image")
+        .expect("the PNG shown as an image");
+    assert_eq!(image["mimeType"], "image/png");
+    assert_eq!(image["data"], PNG);
+    let link = blocks
+        .iter()
+        .find(|b| b["type"] == "resource_link")
+        .expect("the HTML shown as a link");
+    assert!(
+        link["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("artifact://artifact_")
+    );
+    assert!(link.get("mimeType").is_none(), "{link}");
+    assert!(link["name"].as_str().unwrap().contains("text/html"));
+    assert!(
+        blocks.iter().filter(|b| b["type"] == "image").count() == 1,
+        "nothing but the PNG is an image: {blocks:?}"
+    );
+    // Shown while it ran, before its completion.
+    assert!(
+        updates(&seen, "tool_call_update").any(|u| u["params"]["update"]["status"].is_null()
+            && u["params"]["update"]["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["content"]["type"] == "image"))),
+        "the display was shown as it was made"
+    );
+    editor.close().await;
+    host.stop().await;
 }
 
 // Third criterion: the editor prompts and sees the answer as it streams, once,

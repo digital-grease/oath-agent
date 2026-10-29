@@ -97,6 +97,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../python/kernel/src/oath_kernel/catalog.py"),
     ),
     (
+        "oath_kernel/display.py",
+        include_str!("../../../../python/kernel/src/oath_kernel/display.py"),
+    ),
+    (
         "oath_kernel/snapshot.py",
         include_str!("../../../../python/kernel/src/oath_kernel/snapshot.py"),
     ),

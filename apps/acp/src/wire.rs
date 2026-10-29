@@ -368,6 +368,15 @@ pub(crate) enum ContentBlock {
         /// It.
         text: String,
     },
+    /// An image, its bytes base64: only a PNG, JPEG, GIF or WebP an
+    /// execution displayed, never SVG, which can carry script.
+    Image {
+        /// Its bytes, standard base64.
+        data: String,
+        /// Its media type.
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
     /// A pointer to a resource.
     ResourceLink {
         /// Where it is.

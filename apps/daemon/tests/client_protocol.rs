@@ -1021,6 +1021,7 @@ async fn bulk_content_is_fetched_by_reference_and_in_bounded_pieces() {
             oath_protocol::command::ArtifactGetParams {
                 artifact_id,
                 line_range: Some((1, 5)),
+                byte_range: None,
             },
         ))
         .await
@@ -1039,6 +1040,7 @@ async fn bulk_content_is_fetched_by_reference_and_in_bounded_pieces() {
             oath_protocol::command::ArtifactGetParams {
                 artifact_id,
                 line_range: Some((1, u64::MAX)),
+                byte_range: None,
             },
         ))
         .await

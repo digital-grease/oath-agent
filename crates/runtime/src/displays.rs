@@ -1,0 +1,433 @@
+//! What a Python execution displays: kept as it arrives, and said to the
+//! model as a line per display.
+//!
+//! The kernel's frames are put together and bounded by the execution crate
+//! ([`oath_execution::python::display`]); a display whole and within its
+//! bounds reaches [`record`], which stores each representation as a
+//! `DISPLAY` artifact, `STANDARD` retention, and records
+//! `kernel.display.produced` on the session's stream, caused by the
+//! execution's `operation.started`, the event declaring every artifact so
+//! the history retains it and a deletion of the session removes it with the
+//! rest. No table holds a display: it is immutable output, read by replay.
+//!
+//! What the model reads of a display is [`section`]'s line, its media types,
+//! sizes and artifacts, and its plain-text form cut to
+//! [`DISPLAY_TEXT_BYTES`]: the line holds s A and C, and under B whenever the
+//! route does not take `IMAGE`. Neither the tool-result image of B nor
+//! `artifact.view` of C is built; the seam each would fill is named where it
+//! is.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use oath_core::artifact::ArtifactKind;
+use oath_core::event::{DomainEvent, EventEnvelope, KernelDisplayProduced, NewEvent, StreamRef};
+use oath_core::ids::{ArtifactId, EventId, KernelId, OperationId, TurnId};
+use oath_core::kernel::DisplayRepresentation;
+use oath_execution::python::display::{Display, Displays, MAX_DISPLAYS};
+use oath_store::EventWriter;
+use oath_store::artifact::{ArtifactStore, PutRequest};
+
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::session::SessionHandle;
+
+/// The most of a display's plain-text form its line in the observation
+/// carries.
+///
+/// **Provisional**: enough to say what a table or a value is at a glance, while
+/// the whole form is its `text/plain` artifact.
+pub(crate) const DISPLAY_TEXT_BYTES: usize = 200;
+
+/// The most of an execution's observation its display lines may take.
+///
+/// **Provisional**, inside [`crate::tools::MAX_OBSERVATION_BYTES`]: about
+/// four displays of an image and its text form. What does not fit is listed
+/// whole in an artifact the observation names, so no display goes unsaid.
+pub(crate) const DISPLAY_BYTES: usize = 700;
+
+/// Who a display is recorded as: the turn's session, agent and task.
+pub(crate) struct Recorder<'a> {
+    pub(crate) writer: &'a EventWriter,
+    pub(crate) artifacts: &'a Arc<dyn ArtifactStore>,
+    pub(crate) handle: &'a SessionHandle,
+    pub(crate) turn_id: TurnId,
+    pub(crate) task_id: oath_core::ids::TaskId,
+    pub(crate) at: oath_core::time::Timestamp,
+}
+
+/// Keep `display`, display `index` of the execution `operation_id` in the
+/// kernel `kernel_id`, caused by the execution's `operation.started`
+/// (`caused_by`): each representation stored, then the event recorded. Its
+/// answer is where each representation is.
+///
+/// A representation that cannot be stored keeps nothing of the display,
+/// those stored before it deleted, and says why as the inner error; a
+/// ledger that refuses the event, which stops the turn, is the outer one,
+/// the artifacts again deleted first. So a display is either recorded
+/// whole or not at all.
+///
+/// # Errors
+///
+/// Returns the ledger's refusal of the event.
+pub(crate) fn record(
+    recorder: &Recorder<'_>,
+    caused_by: EventId,
+    kernel_id: KernelId,
+    operation_id: OperationId,
+    display: Display,
+) -> Result<Result<Vec<DisplayRepresentation>, String>, RuntimeError> {
+    let text = display.text();
+    let mut stored: Vec<DisplayRepresentation> = Vec::new();
+    for representation in &display.representations {
+        let put = recorder.artifacts.put(
+            &representation.bytes,
+            PutRequest::new(ArtifactKind::Display, representation.media_type.as_str()),
+        );
+        match put {
+            Ok(artifact) => stored.push(DisplayRepresentation {
+                media_type: representation.media_type,
+                size: artifact.size,
+                artifact_id: artifact.id,
+            }),
+            Err(error) => {
+                forget(recorder.artifacts.as_ref(), &stored);
+                return Ok(Err(format!(
+                    "its {} could not be stored ({error})",
+                    representation.media_type.as_str()
+                )));
+            }
+        }
+    }
+    let handle = recorder.handle;
+    let built = NewEvent::builder(
+        StreamRef::session(handle.session_id),
+        recorder.at,
+        DomainEvent::KernelDisplayProduced(KernelDisplayProduced::new(
+            kernel_id,
+            operation_id,
+            display.index,
+            stored.clone(),
+            text.as_deref(),
+        )),
+    )
+    .principal(handle.principal_id)
+    .session(handle.session_id)
+    .turn(recorder.turn_id)
+    .task(recorder.task_id)
+    .agent(handle.agent_id)
+    .workspace(handle.workspace_id)
+    .caused_by(caused_by)
+    .build();
+    let committed: Result<EventEnvelope, _> = recorder.writer.commit(built, Vec::new());
+    match committed {
+        Ok(_) => Ok(Ok(stored)),
+        Err(error) => {
+            forget(recorder.artifacts.as_ref(), &stored);
+            Err(error.into())
+        }
+    }
+}
+
+/// Delete the artifacts of a display not recorded: nothing references
+/// them yet. One that cannot be deleted is left for the store's own
+/// collection of what nothing references.
+fn forget(artifacts: &dyn ArtifactStore, stored: &[DisplayRepresentation]) {
+    for representation in stored {
+        if let Err(error) = artifacts.delete(representation.artifact_id) {
+            tracing::warn!(%error, artifact = %representation.artifact_id, "a display's artifact was left");
+        }
+    }
+}
+
+/// The lines an execution's observation says of its displays, and the
+/// artifact listing them all when they do not fit `room`.
+#[derive(Debug, Default)]
+pub(crate) struct Section {
+    /// The lines, each ending in a newline.
+    pub(crate) text: String,
+    /// The listing, when not every line fit.
+    pub(crate) artifacts: Vec<ArtifactId>,
+}
+
+/// What the model reads of an execution's `displays`, within `room`: a line
+/// per display kept, naming each representation's media type, size and
+/// artifact, and its plain-text form cut to [`DISPLAY_TEXT_BYTES`] on one
+/// line; then what was dropped, past a bound or of a media type a display
+/// does not keep, and what was refused, each named. Lines that do not fit
+/// are counted, and every line is listed in a `text/plain` artifact the
+/// observation names.
+///
+/// The model reads a display as text under every answer. Under B, an image
+/// display up to its bound would also be sent to a route that takes `IMAGE` as
+/// a tool-result image, from the stored artifacts this line names; under C,
+/// `artifact.view` would show one on request. Neither is built until the
+/// maintainer answers, and this line is all the model reads.
+///
+/// # Errors
+///
+/// Returns the store's refusal of the listing.
+pub(crate) fn section(
+    artifacts: &Arc<dyn ArtifactStore>,
+    displays: &Displays,
+    room: usize,
+) -> RuntimeResult<Section> {
+    let mut section = Section::default();
+    if displays.is_empty() {
+        return Ok(section);
+    }
+    let lines = lines(displays);
+    // Room for the line that names the listing, when one is needed.
+    const MORE_BYTES: usize = 120;
+    let mut shown = 0;
+    for line in &lines {
+        let last = shown + 1 == lines.len();
+        let needs = section.text.len() + line.len() + 1 + if last { 0 } else { MORE_BYTES };
+        if needs > room {
+            break;
+        }
+        section.text.push_str(line);
+        section.text.push('\n');
+        shown += 1;
+    }
+    if shown < lines.len() {
+        let every: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let artifact = artifacts.put(
+            every.as_bytes(),
+            PutRequest::new(ArtifactKind::Report, "text/plain"),
+        )?;
+        section.artifacts.push(artifact.id);
+        let _ = writeln!(
+            section.text,
+            "… and {} more display line(s), every one listed in {}",
+            lines.len() - shown,
+            artifact.id
+        );
+    }
+    Ok(section)
+}
+
+/// Every line [`section`] may say, in order.
+fn lines(displays: &Displays) -> Vec<String> {
+    let mut lines = Vec::new();
+    for kept in &displays.kept {
+        let mut line = format!("display {}:", kept.index);
+        for (at, representation) in kept.representations.iter().enumerate() {
+            let _ = write!(
+                line,
+                "{} {} ({} bytes, {})",
+                if at == 0 { "" } else { "," },
+                representation.media_type.as_str(),
+                representation.size,
+                representation.artifact_id
+            );
+        }
+        if let Some(text) = &kept.text {
+            let _ = write!(line, "; text: {}", one_line(text, DISPLAY_TEXT_BYTES));
+        }
+        lines.push(line);
+    }
+    // What a display left out, one line for each display that left any out.
+    let mut by_display: Vec<(u32, Vec<String>)> = Vec::new();
+    for dropped in &displays.dropped {
+        let said = format!("{} ({})", dropped.media_type, dropped.reason.said());
+        match by_display.last_mut() {
+            Some((index, said_of)) if *index == dropped.index => said_of.push(said),
+            _ => by_display.push((dropped.index, vec![said])),
+        }
+    }
+    for (index, said) in by_display {
+        lines.push(format!("display {index} left out {}", said.join(", ")));
+    }
+    if displays.dropped_unlisted > 0 {
+        lines.push(format!(
+            "{} more representation(s) were left out of displays",
+            displays.dropped_unlisted
+        ));
+    }
+    if displays.past_count > 0 {
+        lines.push(format!(
+            "{} more display(s) dropped: an execution keeps at most {MAX_DISPLAYS}",
+            displays.past_count
+        ));
+    }
+    for refused in &displays.refused {
+        lines.push(format!(
+            "display {} refused, nothing of it kept: {}",
+            refused.index, refused.why
+        ));
+    }
+    if displays.refused_unlisted > 0 {
+        lines.push(format!(
+            "{} more display(s) refused, nothing of them kept",
+            displays.refused_unlisted
+        ));
+    }
+    if displays.foreign > 0 {
+        lines.push(format!(
+            "{} display frame(s) naming another execution refused",
+            displays.foreign
+        ));
+    }
+    lines
+}
+
+/// `text` on one line, its runs of whitespace and control characters each
+/// one space, cut to at most `limit` bytes, quoted.
+fn one_line(text: &str, limit: usize) -> String {
+    let mut flat = String::new();
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() {
+            space = !flat.is_empty();
+            continue;
+        }
+        if space {
+            flat.push(' ');
+            space = false;
+        }
+        flat.push(c);
+    }
+    if flat.len() > limit {
+        let mut end = limit;
+        while !flat.is_char_boundary(end) {
+            end -= 1;
+        }
+        flat.truncate(end);
+        flat.push('…');
+    }
+    format!("\"{flat}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::kernel::DisplayMediaType;
+    use oath_execution::python::display::{Dropped, Kept, Refused};
+    use oath_execution::python::protocol::DropReason;
+
+    fn store() -> (tempfile::TempDir, Arc<dyn ArtifactStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn oath_core::time::Clock> = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                dir.path().join("state.db"),
+            ))
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(dir.path().join("a"), db, clock)
+                .unwrap(),
+        );
+        (dir, artifacts)
+    }
+
+    fn kept(index: u32, text: &str) -> Kept {
+        Kept {
+            index,
+            representations: vec![
+                DisplayRepresentation {
+                    media_type: DisplayMediaType::ImagePng,
+                    size: 1234,
+                    artifact_id: ArtifactId::generate(),
+                },
+                DisplayRepresentation {
+                    media_type: DisplayMediaType::TextPlain,
+                    size: text.len() as u64,
+                    artifact_id: ArtifactId::generate(),
+                },
+            ],
+            text: Some(text.to_owned()),
+        }
+    }
+
+    // The model reads a line per display, naming each representation's media
+    // type, size and artifact, with the plain-text form on one line and cut to
+    // 200 bytes.
+    #[test]
+    fn the_model_reads_a_line_per_display_its_text_cut_to_its_bound() {
+        let (_dir, artifacts) = store();
+        let long = format!("first\nsecond\t\u{1b}[31m{}", "x".repeat(400));
+        let displays = Displays {
+            kept: vec![kept(0, "<Figure size 640x480>"), kept(1, &long)],
+            ..Displays::default()
+        };
+        let section = section(&artifacts, &displays, DISPLAY_BYTES).unwrap();
+        let lines: Vec<&str> = section.text.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", section.text);
+        assert!(lines[0].starts_with("display 0: image/png (1234 bytes, artifact_"));
+        assert!(lines[0].contains("text/plain (21 bytes, artifact_"));
+        assert!(lines[0].ends_with("; text: \"<Figure size 640x480>\""));
+        let (_, text) = lines[1].split_once("; text: ").unwrap();
+        assert!(text.starts_with("\"first second [31mxxx"), "{text}");
+        assert!(
+            text.len() <= DISPLAY_TEXT_BYTES + "\"\"…".len(),
+            "{}",
+            text.len()
+        );
+        assert!(
+            !text.contains('\u{1b}'),
+            "no control character reaches the model"
+        );
+        assert!(section.artifacts.is_empty());
+    }
+
+    // What was dropped and refused is named, and lines past the room are listed
+    // whole in an artifact the observation names, so the observation's bound
+    // holds and nothing goes unsaid.
+    #[test]
+    fn what_does_not_fit_is_listed_in_an_artifact_and_the_room_holds() {
+        let (_dir, artifacts) = store();
+        let displays = Displays {
+            kept: (0..16).map(|index| kept(index, "a value")).collect(),
+            dropped: vec![
+                Dropped {
+                    index: 3,
+                    media_type: "application/javascript".into(),
+                    reason: DropReason::MediaType,
+                },
+                Dropped {
+                    index: 3,
+                    media_type: "image/png".into(),
+                    reason: DropReason::TooLarge,
+                },
+            ],
+            past_count: 5,
+            refused: vec![Refused {
+                index: 20,
+                why: "its pieces were sent and no display_data closed it".into(),
+            }],
+            foreign: 2,
+            ..Displays::default()
+        };
+        let section = section(&artifacts, &displays, DISPLAY_BYTES).unwrap();
+        assert!(
+            section.text.len() <= DISPLAY_BYTES,
+            "{}",
+            section.text.len()
+        );
+        assert_eq!(section.artifacts.len(), 1);
+        let listing = String::from_utf8(artifacts.get(section.artifacts[0]).unwrap()).unwrap();
+        assert_eq!(
+            listing
+                .lines()
+                .filter(|l| l.starts_with("display "))
+                .count(),
+            16 + 1 + 1
+        );
+        assert!(listing.contains(
+            "display 3 left out application/javascript (a media type a display does not keep), \
+             image/png (larger than a representation may be)"
+        ));
+        assert!(listing.contains("5 more display(s) dropped: an execution keeps at most 16"));
+        assert!(listing.contains("display 20 refused, nothing of it kept"));
+        assert!(listing.contains("2 display frame(s) naming another execution refused"));
+        assert!(
+            section
+                .text
+                .contains(&format!("every one listed in {}", section.artifacts[0]))
+        );
+    }
+}

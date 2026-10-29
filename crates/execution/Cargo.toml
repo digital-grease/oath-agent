@@ -24,6 +24,8 @@ oath-core = { workspace = true }
 oath-store = { workspace = true }
 
 async-trait = { workspace = true }
+# A display's pieces, base64 on the kernel's channel.
+base64 = { workspace = true }
 blake3 = { workspace = true }
 # The host's credential resolver: the Secret Service keyring.
 keyring-core = { workspace = true }

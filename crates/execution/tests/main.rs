@@ -11,6 +11,7 @@ mod capability_sdk;
 mod denial_constraints;
 mod dispatch_mark;
 mod integration_authority;
+mod kernel_displays;
 mod long_running_processes;
 mod operation_authorization;
 mod policy_broker;

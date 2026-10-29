@@ -27,6 +27,8 @@ oath-runtime = { workspace = true }
 oath-store = { workspace = true }
 oath-telemetry = { workspace = true }
 
+# `artifact.get`'s bytes, base64 on the wire.
+base64 = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

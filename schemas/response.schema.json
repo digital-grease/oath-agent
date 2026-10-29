@@ -2560,6 +2560,17 @@
           "items": {
             "type": "string"
           }
+        },
+        "bytes": {
+          "description": "The requested bytes, when a byte range was asked for; absent\notherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactBytes"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2595,6 +2606,33 @@
         "mime_type",
         "size",
         "preview"
+      ]
+    },
+    "ArtifactBytes": {
+      "description": "A slice of an artifact's bytes, as `artifact.get` answers a `byte_range`.",
+      "type": "object",
+      "properties": {
+        "offset": {
+          "description": "Where the slice starts, as asked.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "length": {
+          "description": "How many bytes it holds: what was asked for, cut at\n[`Self::MAX_LENGTH`] and at the artifact's end, and zero for an offset\nat or past the end.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "data": {
+          "description": "The bytes, standard base64, padded.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "offset",
+        "length",
+        "data"
       ]
     },
     "AgentInspectResult": {

@@ -85,6 +85,20 @@ pub(crate) struct Session {
     /// Questions that ended, so a snapshot read before the ending does not
     /// bring one back.
     ended: VecDeque<ApprovalRequestId>,
+    /// What each running tool call has shown of its execution's displays,
+    /// sent again whole with each update, since an update's content replaces
+    /// what was shown; let go when the call ends.
+    displays: HashMap<OperationId, Displayed>,
+}
+
+/// A tool call's displays, as shown so far.
+#[derive(Debug, Default)]
+pub(crate) struct Displayed {
+    /// The content, in the order displayed.
+    content: Vec<ToolCallContent>,
+    /// The image bytes shown inline, or set aside for an image being
+    /// fetched, against [`translate::MAX_IMAGE_BYTES_PER_CALL`].
+    inline: u64,
 }
 
 /// An attach's replay, as it arrives.
@@ -225,6 +239,16 @@ pub(crate) enum Effect {
         /// Whether the person said it.
         user: bool,
     },
+    /// An execution displayed something: fetch its image if it is shown as
+    /// one, then update its tool call with every display shown so far.
+    Display {
+        /// The tool call.
+        tool_call_id: String,
+        /// The operation it is.
+        operation: OperationId,
+        /// How it is shown.
+        shown: translate::Shown,
+    },
     /// Put a question to the editor.
     Present(Question),
     /// Withdraw a question the editor was asked and the host no longer
@@ -252,6 +276,7 @@ impl Session {
             awaiting_turn: None,
             endings: VecDeque::new(),
             ended: VecDeque::new(),
+            displays: HashMap::new(),
         }
     }
 
@@ -309,9 +334,32 @@ impl Session {
     /// history again from its beginning.
     pub(crate) fn show_again(&mut self) {
         self.calls.clear();
+        self.displays.clear();
         self.streamed.clear();
         self.finished.clear();
         self.last_invocation = None;
+    }
+
+    /// Add `content`, how one of its displays is shown, to what the tool call
+    /// for `operation` shows, and answer the whole, for the update that shows
+    /// it; nothing once the call has ended or was never shown.
+    pub(crate) fn displayed(
+        &mut self,
+        operation: OperationId,
+        content: Vec<ToolCallContent>,
+    ) -> Option<Vec<ToolCallContent>> {
+        let shown = self.displays.get_mut(&operation)?;
+        shown.content.extend(content);
+        Some(shown.content.clone())
+    }
+
+    /// What the tool call for `operation` has shown of its displays, let go
+    /// as the call ends: its last update's content begins with it.
+    fn displays_of(&mut self, operation: OperationId) -> Vec<ToolCallContent> {
+        self.displays
+            .remove(&operation)
+            .map(|shown| shown.content)
+            .unwrap_or_default()
     }
 
     /// Whether the editor has been shown the tool call for `operation`;
@@ -640,14 +688,42 @@ impl Session {
                     effects.push(update(operation, Some(ToolCallStatus::InProgress), None));
                 }
             }
+            // What an execution displayed, shown in its tool call as it is
+            // made: an image as one, anything else as a link to its artifact
+            // and its text form.
+            PublicEvent::KernelDisplayProduced => {
+                if let (Some(operation), Some(body)) = (
+                    self.shown_operation(frame, show),
+                    body::<bodies::Display>(frame),
+                ) {
+                    let shown = self.displays.entry(operation).or_default();
+                    let room = translate::MAX_IMAGE_BYTES_PER_CALL.saturating_sub(shown.inline);
+                    let how = translate::display(
+                        body.index,
+                        &body.representations,
+                        body.text.as_deref(),
+                        room,
+                    );
+                    if let translate::Shown::Image { size, .. } = &how {
+                        shown.inline += size;
+                    }
+                    effects.push(Effect::Display {
+                        tool_call_id: operation.to_string(),
+                        operation,
+                        shown: how,
+                    });
+                }
+            }
             PublicEvent::OperationCompleted => {
                 if let (Some(operation), Some(body)) = (
                     self.shown_operation(frame, show),
                     body::<bodies::OperationCompleted>(frame),
                 ) {
+                    let mut content = self.displays_of(operation);
+                    content.extend(observed(&body.observation));
                     effects.push(Effect::Completed {
                         tool_call_id: operation.to_string(),
-                        content: observed(&body.observation),
+                        content,
                         artifacts: body.artifacts,
                     });
                 }
@@ -657,13 +733,14 @@ impl Session {
                     self.shown_operation(frame, show),
                     body::<bodies::OperationFailed>(frame),
                 ) {
+                    let displayed = self.displays_of(operation);
                     effects.push(if body.status == OperationState::Unknown {
-                        unknown(operation, &body.error)
+                        unknown(operation, displayed, &body.error)
                     } else {
                         update(
                             operation,
                             Some(ToolCallStatus::Failed),
-                            Some(vec![ToolCallContent::text(body.error)]),
+                            Some(with(displayed, ToolCallContent::text(body.error))),
                         )
                     });
                 }
@@ -673,13 +750,14 @@ impl Session {
                     self.shown_operation(frame, show),
                     body::<bodies::OperationReason>(frame),
                 ) {
+                    let displayed = self.displays_of(operation);
                     effects.push(update(
                         operation,
                         Some(ToolCallStatus::Failed),
-                        Some(vec![ToolCallContent::text(format!(
-                            "Cancelled: {}",
-                            body.reason
-                        ))]),
+                        Some(with(
+                            displayed,
+                            ToolCallContent::text(format!("Cancelled: {}", body.reason)),
+                        )),
                     ));
                 }
             }
@@ -688,7 +766,8 @@ impl Session {
                     self.shown_operation(frame, show),
                     body::<bodies::OperationReason>(frame),
                 ) {
-                    effects.push(unknown(operation, &body.reason));
+                    let displayed = self.displays_of(operation);
+                    effects.push(unknown(operation, displayed, &body.reason));
                 }
             }
             PublicEvent::OperationResolved => {
@@ -793,15 +872,25 @@ fn update(
 /// An operation whose effect the host cannot confirm: said so, its status
 /// left as it was, since ACP has no status for not knowing and neither
 /// "failed" nor "completed" would be true.
-fn unknown(operation: OperationId, why: &str) -> Effect {
+fn unknown(operation: OperationId, displayed: Vec<ToolCallContent>, why: &str) -> Effect {
     update(
         operation,
         None,
-        Some(vec![ToolCallContent::text(format!(
-            "Whether this happened is not known: {why}. The host will not repeat it; \
-             a person settles it with `oath operation resolve`."
-        ))]),
+        Some(with(
+            displayed,
+            ToolCallContent::text(format!(
+                "Whether this happened is not known: {why}. The host will not repeat it; \
+                 a person settles it with `oath operation resolve`."
+            )),
+        )),
     )
+}
+
+/// What a tool call displayed, then `last`: an ending's content, which
+/// replaces what was shown, keeps the displays shown before it.
+fn with(mut displayed: Vec<ToolCallContent>, last: ToolCallContent) -> Vec<ToolCallContent> {
+    displayed.push(last);
+    displayed
 }
 
 /// What an operation observed, as tool call content.
@@ -910,6 +999,15 @@ mod bodies {
         pub(super) operation_id: OperationId,
         pub(super) tool_name: String,
         pub(super) arguments: Content,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Display {
+        pub(super) index: u32,
+        #[serde(default)]
+        pub(super) representations: Vec<crate::translate::Representation>,
+        #[serde(default)]
+        pub(super) text: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1286,5 +1384,84 @@ mod tests {
             .map(|q| q.approval_id)
             .collect();
         assert_eq!(presented, [open]);
+    }
+
+    // A display of a tool call the editor was shown is shown in it as it is
+    // made, every display so far sent whole with each update; an image up to
+    // its bound is fetched to show, and past the call's room is a link; the
+    // call's ending keeps the displays before its outcome; and a display of a
+    // call never shown is not shown.
+    #[test]
+    fn a_tool_call_shows_its_displays_and_its_ending_keeps_them() {
+        let (mut session, root) = session();
+        let operation = OperationId::generate();
+        session.observe(&frame(
+            PublicEvent::ToolCallRequested,
+            Some(1),
+            Some(root),
+            json!({ "operation_id": operation, "tool_name": "python.execute",
+                    "arguments": { "text": "{}" } }),
+        ));
+        let image = |at: u64, size: u64| {
+            frame(
+                PublicEvent::KernelDisplayProduced,
+                Some(at),
+                Some(root),
+                json!({ "operation_id": operation, "index": at - 2,
+                        "representations": [
+                            { "media_type": "image/png", "size": size,
+                              "artifact_id": oath_core::ids::ArtifactId::generate() },
+                            { "media_type": "text/plain", "size": 8,
+                              "artifact_id": oath_core::ids::ArtifactId::generate() }],
+                        "text": "<Figure>" }),
+            )
+        };
+        let mut shown = Vec::new();
+        for at in 2..8 {
+            let effects = session.observe(&image(at, translate::MAX_IMAGE_BYTES));
+            let [
+                Effect::Display {
+                    shown: how,
+                    operation: of,
+                    ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("{effects:?}")
+            };
+            assert_eq!(*of, operation);
+            shown.push(matches!(how, translate::Shown::Image { .. }));
+            let content = vec![ToolCallContent::text(format!("display {}", at - 2))];
+            let all = session
+                .displayed(operation, content)
+                .expect("the call runs");
+            assert_eq!(all.len() as u64, at - 1, "every display so far, whole");
+        }
+        assert_eq!(
+            shown,
+            [true, true, true, true, false, false],
+            "four images of 1 MiB fill the call's room"
+        );
+        let completed = session.observe(&frame(
+            PublicEvent::OperationCompleted,
+            Some(9),
+            Some(root),
+            json!({ "operation_id": operation, "observation": { "text": "kernel ok" } }),
+        ));
+        let [Effect::Completed { content, .. }] = completed.as_slice() else {
+            panic!("{completed:?}")
+        };
+        assert_eq!(content.len(), 7, "six displays, then the observation");
+        assert_eq!(content[0], ToolCallContent::text("display 0"));
+        assert!(session.displayed(operation, Vec::new()).is_none(), "let go");
+
+        let unshown = OperationId::generate();
+        let effects = session.observe(&frame(
+            PublicEvent::KernelDisplayProduced,
+            Some(10),
+            Some(root),
+            json!({ "operation_id": unshown, "index": 0, "representations": [] }),
+        ));
+        assert!(effects.is_empty(), "{effects:?}");
     }
 }

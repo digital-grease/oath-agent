@@ -155,6 +155,11 @@ pub enum FromKernel {
         status: String,
         /// The namespace's bounded catalog.
         catalog: Catalog,
+        /// How many displays the kernel sent nothing of, past its bound on an
+        /// execution's displays (protocol 1.1); absent from a kernel that
+        /// displays nothing, and from a 1.0 kernel.
+        #[serde(default)]
+        displays_dropped: u32,
     },
     /// A call to the host.
     HostCall {
@@ -243,6 +248,11 @@ pub enum FromKernel {
         index: u32,
         /// Each representation sent, in the order the kernel gave them.
         representations: Vec<WireRepresentation>,
+        /// Each representation the kernel left out of the display, and why:
+        /// a media type a display does not keep, one past a bound, or one it
+        /// could not read. Absent when it left none out.
+        #[serde(default)]
+        dropped: Vec<WireDropped>,
     },
     /// The kernel did not understand a message.
     ProtocolError {
@@ -261,6 +271,48 @@ pub struct WireRepresentation {
     /// The metadata IPython gave it, such as an image's width and height.
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A representation the kernel left out of a display, as `display_data`
+/// names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDropped {
+    /// Its media type, as IPython gave it, cut by the kernel to a hundred
+    /// characters.
+    pub media_type: String,
+    /// Why.
+    pub reason: DropReason,
+}
+
+/// Why a representation of a display was not kept: the kernel's reasons,
+/// which the host's own bounds reuse. Closed: a reason this build does not
+/// know is a protocol error, as an unknown frame is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DropReason {
+    /// A media type a display does not keep, a script's or a widget's among
+    /// them.
+    MediaType,
+    /// Larger than one representation may be.
+    TooLarge,
+    /// Past what an execution's displays may hold in all.
+    Total,
+    /// A value the kernel could not turn into bytes, such as an image given
+    /// as something other than bytes or base64.
+    Unreadable,
+}
+
+impl DropReason {
+    /// Why, in words, for an execution's result.
+    #[must_use]
+    pub const fn said(self) -> &'static str {
+        match self {
+            Self::MediaType => "a media type a display does not keep",
+            Self::TooLarge => "larger than a representation may be",
+            Self::Total => "past what an execution's displays may hold",
+            Self::Unreadable => "a value the kernel could not read",
+        }
+    }
 }
 
 /// A skipped or dropped variable, as the kernel reports it.
@@ -466,13 +518,33 @@ mod tests {
         )
         .unwrap();
         let FromKernel::DisplayData {
-            representations, ..
+            representations,
+            dropped,
+            ..
         } = whole
         else {
             panic!()
         };
         assert_eq!(representations[0].metadata["width"], 640);
         assert!(representations[1].metadata.is_empty());
+        assert!(dropped.is_empty(), "absent means none left out");
+        let named: FromKernel = serde_json::from_str(
+            r#"{"type":"display_data","execution_id":"e","index":1,"representations":[],
+                "dropped":[{"media_type":"application/javascript","reason":"MEDIA_TYPE"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            named,
+            FromKernel::DisplayData { ref dropped, .. } if dropped[0].reason == DropReason::MediaType
+        ));
+        assert!(
+            serde_json::from_str::<FromKernel>(
+                r#"{"type":"display_data","execution_id":"e","index":1,"representations":[],
+                    "dropped":[{"media_type":"x","reason":"BECAUSE"}]}"#,
+            )
+            .is_err(),
+            "a reason this build does not know is an error"
+        );
         assert_eq!(super::PROTOCOL_VERSION, "1.1");
     }
 

@@ -32,6 +32,15 @@ in its binary and writes them out when it provisions the managed runtime with
 names, every one pinned and hashed. So the Python a kernel runs is the Python
 its host was built with.
 
+The kernel's display publisher (`kernel/src/oath_kernel/display.py`) replaces
+IPython's, so `display()`, an object's rich representations and a final value's
+forms other than text are sent to the host as display frames, bounded: nine
+media types, sixteen displays an execution, 4 MiB a representation and 16 MiB
+in all, what does not fit left out and named. The host bounds them again and
+keeps each representation as an artifact. Nothing plots by itself: the
+runtime's packages hold no plotting library, so an image is one the code made
+or read.
+
 `kernel/requirements.in` is what the lock is made from. To change it:
 
 ```console

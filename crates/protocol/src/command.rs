@@ -1013,6 +1013,24 @@ pub struct ArtifactGetParams {
     /// Bulk content is never returned whole by default; a client asks for the
     /// part it will show.
     pub line_range: Option<(u64, u64)>,
+    /// A slice of the artifact's bytes, for any artifact, an image a
+    /// display holds among them. Answered in [`ArtifactGetResult::bytes`],
+    /// base64, at most [`ArtifactBytes::MAX_LENGTH`] bytes a call however long
+    /// a slice is asked for. Absent from what an older client sends, and asked
+    /// for alone: a request naming a line range too is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_range: Option<ByteRange>,
+}
+
+/// A slice of an artifact's decompressed bytes, from zero (`artifact.get`'s
+/// `byte_range`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ByteRange {
+    /// Where the slice starts.
+    pub offset: u64,
+    /// How many bytes are asked for; the host answers at most
+    /// [`ArtifactBytes::MAX_LENGTH`], and none past the artifact's end.
+    pub length: u64,
 }
 
 /// Result of [`Method::ArtifactGet`].
@@ -1022,6 +1040,36 @@ pub struct ArtifactGetResult {
     pub artifact: ArtifactSummary,
     /// The requested lines, when a range was asked for.
     pub lines: Vec<String>,
+    /// The requested bytes, when a byte range was asked for; absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<ArtifactBytes>,
+}
+
+/// A slice of an artifact's bytes, as `artifact.get` answers a
+/// `byte_range`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArtifactBytes {
+    /// Where the slice starts, as asked.
+    pub offset: u64,
+    /// How many bytes it holds: what was asked for, cut at
+    /// [`Self::MAX_LENGTH`] and at the artifact's end, and zero for an offset
+    /// at or past the end.
+    pub length: u64,
+    /// The bytes, standard base64, padded.
+    pub data: String,
+}
+
+impl ArtifactBytes {
+    /// The most bytes one `artifact.get` answers.
+    ///
+    /// **Provisional.** The design asks for at most 1 MiB a call inside one
+    /// frame; base64 makes a slice a third larger, and a frame is 1 MiB with
+    /// its envelope ([`crate::transport::MAX_FRAME_BYTES`]), so the bound is on
+    /// the slice's bytes and is half that: 512 KiB, about 683 KiB of base64,
+    /// with room for the artifact's summary beside it. A client reads a larger
+    /// artifact in several calls.
+    pub const MAX_LENGTH: u64 = 512 * 1024;
 }
 
 /// Parameters for [`Method::ApprovalResolve`].
@@ -2525,6 +2573,7 @@ mod tests {
             Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: ArtifactId::generate(),
                 line_range: Some((1, 20)),
+                byte_range: None,
             }),
             Request::KernelRestart(KernelRestartParams {
                 session_id: SessionId::generate(),
@@ -2589,11 +2638,48 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_range_is_additive_and_its_answer_fits_one_frame() {
+        // An older client's request, which names no byte range, still reads,
+        // and an answer at the bound, base64 with its envelope, fits one frame.
+        let older: ArtifactGetParams = serde_json::from_value(serde_json::json!({
+            "artifact_id": ArtifactId::generate(),
+            "line_range": [1, 5]
+        }))
+        .unwrap();
+        assert!(older.byte_range.is_none());
+        assert!(
+            serde_json::to_value(&older)
+                .unwrap()
+                .get("byte_range")
+                .is_none()
+        );
+        let asked: ArtifactGetParams = serde_json::from_value(serde_json::json!({
+            "artifact_id": ArtifactId::generate(),
+            "line_range": null,
+            "byte_range": { "offset": 10, "length": 20 }
+        }))
+        .unwrap();
+        assert_eq!(
+            asked.byte_range,
+            Some(ByteRange {
+                offset: 10,
+                length: 20
+            })
+        );
+        let largest = (ArtifactBytes::MAX_LENGTH as usize).div_ceil(3) * 4;
+        assert!(
+            largest + 64 * 1024 < crate::transport::MAX_FRAME_BYTES,
+            "{largest}"
+        );
+    }
+
+    #[test]
     fn an_artifact_fetch_asks_for_a_range_rather_than_everything() {
         // Bulk content enters through bounded representations.
         let params = ArtifactGetParams {
             artifact_id: ArtifactId::generate(),
             line_range: Some((800, 900)),
+            byte_range: None,
         };
         assert_eq!(params.line_range, Some((800, 900)));
     }

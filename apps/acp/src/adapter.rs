@@ -892,6 +892,48 @@ impl Adapter {
                     self.update(session_id, update).await;
                 }
             }
+            Effect::Display {
+                tool_call_id,
+                operation,
+                shown,
+            } => {
+                let content = match shown {
+                    translate::Shown::Image {
+                        artifact,
+                        mime_type,
+                        size,
+                        otherwise,
+                    } => match read_bytes(client, artifact, size).await {
+                        Some(bytes) => {
+                            use base64::Engine as _;
+                            vec![ToolCallContent::Content {
+                                content: ContentBlock::Image {
+                                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                    mime_type,
+                                },
+                            }]
+                        }
+                        None => otherwise,
+                    },
+                    translate::Shown::Content(content) => content,
+                };
+                let all = self
+                    .state()
+                    .sessions
+                    .get_mut(&session_id)
+                    .and_then(|session| session.displayed(operation, content));
+                if let Some(all) = all {
+                    self.update(
+                        session_id,
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                            tool_call_id,
+                            status: None,
+                            content: Some(all),
+                        }),
+                    )
+                    .await;
+                }
+            }
             Effect::Present(question) => self.present(client, session_id, question).await,
             Effect::Withdraw(request) => self.withdraw(request).await,
         }
@@ -936,6 +978,7 @@ impl Adapter {
             .call(Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: artifact,
                 line_range: None,
+                byte_range: None,
             }))
             .await
         else {
@@ -1132,6 +1175,45 @@ async fn pump(me: Weak<Adapter>, client: Arc<Client>, mut events: EventStream) {
     }
 }
 
+/// The `size` bytes of an artifact, read in `artifact.get`'s byte slices;
+/// `None` when they cannot all be read, or the artifact holds other than
+/// `size` bytes, or more than an image shown inline may.
+async fn read_bytes(client: &Client, artifact: ArtifactId, size: u64) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    if size > translate::MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let Ok(Response::ArtifactGet(got)) = client
+            .call(Request::ArtifactGet(ArtifactGetParams {
+                artifact_id: artifact,
+                line_range: None,
+                byte_range: Some(oath_protocol::command::ByteRange {
+                    offset: bytes.len() as u64,
+                    length: size - bytes.len() as u64,
+                }),
+            }))
+            .await
+        else {
+            return None;
+        };
+        if got.artifact.size != size {
+            return None;
+        }
+        let slice = base64::engine::general_purpose::STANDARD
+            .decode(got.bytes?.data)
+            .ok()?;
+        if slice.is_empty() || bytes.len() + slice.len() > size as usize {
+            return (bytes.len() as u64 == size).then_some(bytes);
+        }
+        bytes.extend(slice);
+        if bytes.len() as u64 == size {
+            return Some(bytes);
+        }
+    }
+}
+
 /// Up to `max` bytes of a text artifact, and whether it was cut; `None`
 /// when it cannot be read.
 async fn read_text(client: &Client, artifact: ArtifactId, max: usize) -> Option<(String, bool)> {
@@ -1142,6 +1224,7 @@ async fn read_text(client: &Client, artifact: ArtifactId, max: usize) -> Option<
             .call(Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: artifact,
                 line_range: Some((first, first + ARTIFACT_PAGE - 1)),
+                byte_range: None,
             }))
             .await
         else {

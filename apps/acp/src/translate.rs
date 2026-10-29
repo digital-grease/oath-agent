@@ -11,8 +11,118 @@ use serde_json::Value;
 
 use crate::rpc::RpcError;
 use crate::wire::{
-    PermissionOption, PermissionOptionKind, StopReason, ToolCallContent, ToolCallLocation, ToolKind,
+    ContentBlock, PermissionOption, PermissionOptionKind, StopReason, ToolCallContent,
+    ToolCallLocation, ToolKind,
 };
+
+/// The largest image display shown as an image in its tool call; a larger one
+/// is a link to its artifact.
+pub(crate) const MAX_IMAGE_BYTES: u64 = 1024 * 1024;
+
+/// The most image bytes one tool call shows inline, across its displays: a
+/// tool call's content is sent whole with each update, so this bounds what
+/// an execution's sixteen displays make of one line to the editor, inside
+/// what an editor reads of a line. **Provisional**: four images at the
+/// largest shown, under 6 MiB of base64.
+pub(crate) const MAX_IMAGE_BYTES_PER_CALL: u64 = 4 * 1024 * 1024;
+
+/// The media types shown as an image: raster ones, which carry no script.
+/// SVG, which can, and HTML are never images here: they are links, or their
+/// text form.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Media types that can carry script, named in a link's name but never
+/// given as its media type, so an editor that renders by media type has no
+/// reason to render one.
+const ACTIVE_TYPES: [&str; 2] = ["text/html", "image/svg+xml"];
+
+/// One representation of a display, as `kernel.display.produced` names it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct Representation {
+    /// Its media type.
+    pub(crate) media_type: String,
+    /// Its size in bytes.
+    pub(crate) size: u64,
+    /// The artifact holding it.
+    pub(crate) artifact_id: oath_core::ids::ArtifactId,
+}
+
+/// How a display is shown in its tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// As an image, once its bytes are fetched; as `otherwise` if they
+    /// cannot be.
+    Image {
+        /// The artifact holding it.
+        artifact: oath_core::ids::ArtifactId,
+        /// Its media type.
+        mime_type: String,
+        /// Its size, at most [`MAX_IMAGE_BYTES`].
+        size: u64,
+        /// What to show if it cannot be fetched.
+        otherwise: Vec<ToolCallContent>,
+    },
+    /// As this content: a link to its artifact, its text form, or both.
+    Content(Vec<ToolCallContent>),
+}
+
+/// How display `index` of a tool call is shown, given its representations,
+/// its text form and how many image bytes the call may still show inline:
+/// the first PNG, JPEG, GIF or WebP up to [`MAX_IMAGE_BYTES`] that fits as
+/// an image; any other display as a link to its first representation other
+/// than plain text, and its text form, fenced. HTML and SVG, which can carry
+/// script, are only ever links or text.
+pub(crate) fn display(
+    index: u32,
+    representations: &[Representation],
+    text: Option<&str>,
+    room: u64,
+) -> Shown {
+    let mut otherwise = Vec::new();
+    if let Some(primary) = representations
+        .iter()
+        .find(|r| r.media_type != "text/plain")
+    {
+        let active = ACTIVE_TYPES.contains(&primary.media_type.as_str());
+        otherwise.push(ToolCallContent::Content {
+            content: ContentBlock::ResourceLink {
+                uri: format!("artifact://{}", primary.artifact_id),
+                name: format!(
+                    "display {index} ({}, {} bytes)",
+                    primary.media_type, primary.size
+                ),
+                mime_type: (!active).then(|| primary.media_type.clone()),
+            },
+        });
+    }
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        otherwise.push(ToolCallContent::text(fenced(text)));
+    }
+    match representations.iter().find(|r| {
+        IMAGE_TYPES.contains(&r.media_type.as_str()) && r.size <= MAX_IMAGE_BYTES && r.size <= room
+    }) {
+        Some(image) => Shown::Image {
+            artifact: image.artifact_id,
+            mime_type: image.media_type.clone(),
+            size: image.size,
+            otherwise,
+        },
+        None => Shown::Content(otherwise),
+    }
+}
+
+/// `text` in a code fence longer than any run of backticks in it, so
+/// nothing in it is read as Markdown by an editor that renders it.
+pub(crate) fn fenced(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
 
 /// The longest a title quotes of what a tool call names.
 ///
@@ -333,6 +443,123 @@ mod tests {
             describe("mcp.issues.create", None, Path::new("/p")).kind,
             ToolKind::Other
         );
+    }
+
+    fn representation(media_type: &str, size: u64) -> Representation {
+        Representation {
+            media_type: media_type.into(),
+            size,
+            artifact_id: oath_core::ids::ArtifactId::generate(),
+        }
+    }
+
+    // A PNG, JPEG, GIF or WebP display up to 1 MiB is shown as an image, while
+    // there is room in its tool call; a larger one, or one past the call's
+    // room, is a link to its artifact with its text form.
+    #[test]
+    fn a_raster_image_up_to_its_bound_is_an_image_and_any_other_a_link() {
+        for media_type in IMAGE_TYPES {
+            let image = representation(media_type, MAX_IMAGE_BYTES);
+            let shown = display(
+                0,
+                &[image.clone(), representation("text/plain", 9)],
+                Some("<Figure>"),
+                MAX_IMAGE_BYTES_PER_CALL,
+            );
+            let Shown::Image {
+                artifact,
+                mime_type,
+                otherwise,
+                ..
+            } = shown
+            else {
+                panic!("{media_type}: {shown:?}")
+            };
+            assert_eq!(
+                (artifact, mime_type.as_str()),
+                (image.artifact_id, media_type)
+            );
+            assert_eq!(
+                otherwise.len(),
+                2,
+                "a link and the text form if it cannot be fetched"
+            );
+        }
+        let large = representation("image/png", MAX_IMAGE_BYTES + 1);
+        let Shown::Content(content) = display(
+            1,
+            std::slice::from_ref(&large),
+            None,
+            MAX_IMAGE_BYTES_PER_CALL,
+        ) else {
+            panic!("a larger image is a link")
+        };
+        assert_eq!(
+            content,
+            vec![ToolCallContent::Content {
+                content: ContentBlock::ResourceLink {
+                    uri: format!("artifact://{}", large.artifact_id),
+                    name: format!("display 1 (image/png, {} bytes)", MAX_IMAGE_BYTES + 1),
+                    mime_type: Some("image/png".into()),
+                }
+            }]
+        );
+        assert!(matches!(
+            display(2, &[representation("image/png", 100)], None, 99),
+            Shown::Content(_)
+        ));
+    }
+
+    // HTML and SVG can carry script, so neither is ever an image, nor a link an
+    // editor is told is HTML or SVG; the text form is fenced so nothing in it
+    // renders as Markdown.
+    #[test]
+    fn html_and_svg_are_never_images_and_their_links_name_no_active_type() {
+        for media_type in ["image/svg+xml", "text/html"] {
+            let shown = display(
+                0,
+                &[
+                    representation(media_type, 100),
+                    representation("text/plain", 5),
+                ],
+                Some("```![x](http://example.invalid/x.png)"),
+                MAX_IMAGE_BYTES_PER_CALL,
+            );
+            let Shown::Content(content) = shown else {
+                panic!("{media_type} shown as an image")
+            };
+            let ToolCallContent::Content {
+                content:
+                    ContentBlock::ResourceLink {
+                        mime_type, name, ..
+                    },
+            } = &content[0]
+            else {
+                panic!("{content:?}")
+            };
+            assert_eq!(*mime_type, None);
+            assert!(name.contains(media_type));
+            let ToolCallContent::Content {
+                content: ContentBlock::Text { text },
+            } = &content[1]
+            else {
+                panic!("{content:?}")
+            };
+            assert!(
+                text.starts_with("````\n") && text.ends_with("\n````"),
+                "{text}"
+            );
+        }
+        // Plain text alone is its text form, and nothing else.
+        let Shown::Content(content) = display(
+            0,
+            &[representation("text/plain", 2)],
+            Some("42"),
+            MAX_IMAGE_BYTES_PER_CALL,
+        ) else {
+            panic!()
+        };
+        assert_eq!(content, vec![ToolCallContent::text("```\n42\n```")]);
     }
 
     #[test]

@@ -37,6 +37,7 @@ import io
 
 from . import PROTOCOL_VERSION
 from .catalog import catalog
+from .display import Displays, publisher
 from . import snapshot as snapshots
 
 # The most characters one output or snapshot frame carries. **Provisional**:
@@ -87,6 +88,26 @@ class Channel:
                 % (len(data), _MAX_FRAME_BYTES)
             )
         self._outbox.put(data)
+
+    def send_all(self, frames):
+        """Queue several frames as one write, so nothing comes between them
+        and an interrupt cannot leave some of them unsent: a display's pieces
+        and the frame that closes it (`display.py`).
+
+        Raises `ValueError`, before anything is queued, for any frame larger
+        than the channel carries.
+        """
+        encoded = []
+        for frame in frames:
+            data = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+            if len(data) > _MAX_FRAME_BYTES:
+                raise ValueError(
+                    "a message of %d bytes is larger than the channel carries (%d)"
+                    % (len(data), _MAX_FRAME_BYTES)
+                )
+            encoded.append(data)
+        if encoded:
+            self._outbox.put(b"".join(encoded))
 
     def _write(self):
         while True:
@@ -155,6 +176,11 @@ class Kernel:
         self._drained = {name: threading.Event() for name in pipes}
         # Whether user code is running, which is when SIGINT raises.
         self.in_user_code = False
+        # What the execution displays (`display.py`), and the rich
+        # representations of its final expression's value, which IPython's
+        # display hook formats and `_run` publishes as a display.
+        self.displays = Displays(channel)
+        self.final = None
 
     # ── Output ────────────────────────────────────────────────────────────
 
@@ -293,6 +319,7 @@ class Kernel:
             interrupted_early = execution_id in self._early_interrupts
             self._early_interrupts.discard(execution_id)
         host.set_execution(execution_id)
+        self.displays.begin(execution_id)
         self.channel.send({"type": "execution_started", "execution_id": execution_id})
         status = "interrupted" if interrupted_early else "ok"
         if not interrupted_early:
@@ -313,17 +340,20 @@ class Kernel:
         with self._lock:
             self.execution = None
         host.set_execution(None)
+        displays_dropped = self.displays.finish()
         self.channel.send(
             {
                 "type": "execution_completed",
                 "execution_id": execution_id,
                 "status": status,
                 "catalog": catalog(shell.user_ns, shell.user_ns_hidden),
+                "displays_dropped": displays_dropped,
             }
         )
 
     def _run(self, shell, execution_id, code):
         """Run the cell, interruptible, and report what it did."""
+        self.final = None
         self.in_user_code = True
         try:
             result = shell.run_cell(code, store_history=False, silent=False)
@@ -356,6 +386,14 @@ class Kernel:
                 self.channel.send(
                     {"type": "execution_result", "execution_id": execution_id, "repr": shown[:_CHUNK]}
                 )
+                # Its text form is the result; any other representation, a
+                # table's HTML for instance, is a display, sent with the text
+                # form so a client that shows none of the others has it.
+                final, self.final = self.final, None
+                if final is not None:
+                    format_dict, md_dict = final
+                    if any(media_type != "text/plain" for media_type in format_dict):
+                        self.displays.publish(format_dict, md_dict)
             return "ok"
         except KeyboardInterrupt:
             return "interrupted"
@@ -499,9 +537,18 @@ def main():
     from IPython.core.interactiveshell import InteractiveShell
 
     shell = InteractiveShell.instance(colors="NoColor")
-    # The value of a final expression is reported as a result, not printed.
+    # The value of a final expression is reported as a result, not printed;
+    # what IPython formatted of it is kept for `_run`, which sends its rich
+    # representations as a display.
     shell.displayhook.write_output_prompt = lambda: None
-    shell.displayhook.write_format_data = lambda *args, **kwargs: None
+
+    def _keep_final(format_dict, md_dict=None):
+        kernel.final = (dict(format_dict), md_dict or {})
+
+    shell.displayhook.write_format_data = _keep_final
+    # `display()` and every published representation become display frames
+    # rather than text on standard output (`display.py`, display hooks).
+    shell.display_pub = publisher(kernel.displays, shell)
 
     import platform
 

@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use super::display::{Assembly, Display, Displays, Kept};
 use super::protocol::{
     Catalog, ChannelError, FrameReader, FrameWriter, FromKernel, HostCallError, PROTOCOL_VERSION,
     ToKernel, WireSkipped,
@@ -126,6 +127,9 @@ pub struct Execution {
     pub catalog: Catalog,
     /// How many host calls it made.
     pub host_calls: u32,
+    /// What it displayed: each display kept, as the handler stored it, and
+    /// what was dropped or refused.
+    pub displays: Displays,
 }
 
 /// A saved namespace.
@@ -169,6 +173,24 @@ pub trait HostCallHandler: Send {
         arguments: serde_json::Value,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<serde_json::Value, HostCallError>;
+
+    /// Keep a display the execution made, whole and within its bounds
+    /// ([`super::display`]), as it arrives, and answer with where each
+    /// representation is: its media type, size and artifact. A refusal says
+    /// why, and the display is named in the execution's result as not kept;
+    /// whatever the handler did keep of it, it undoes first, so no display
+    /// is left half recorded.
+    ///
+    /// By default a handler keeps nothing: one with nowhere to record a
+    /// display, a skill's runner's or a test's, refuses every one, failing
+    /// closed.
+    async fn display(
+        &mut self,
+        display: Display,
+    ) -> Result<Vec<oath_core::kernel::DisplayRepresentation>, String> {
+        let _ = display;
+        Err("this host keeps no displays".to_owned())
+    }
 }
 
 /// A launched kernel and the channel to it.
@@ -315,7 +337,11 @@ impl Kernel {
             error: None,
             catalog: Catalog::default(),
             host_calls: 0,
+            displays: Displays::default(),
         };
+        // This execution's displays, put together as their frames arrive
+        // and each kept as it is whole.
+        let mut assembly = Assembly::new(execution_id);
         let deadline = tokio::time::Instant::now() + timeout;
         let mut grace_until: Option<tokio::time::Instant> = None;
         let mut restart = self.restart.subscribe();
@@ -393,9 +419,11 @@ impl Kernel {
                     execution_id: done,
                     status,
                     catalog,
+                    displays_dropped,
                 } if done == execution_id => {
                     execution.status = status;
                     execution.catalog = catalog;
+                    execution.displays = assembly.finish(displays_dropped);
                     return Ok(execution);
                 }
                 // An earlier execution's, late.
@@ -477,10 +505,26 @@ impl Kernel {
                         .await?;
                     }
                 }
-                // Protocol 1.1's display frames are the kernel's to send;
-                // assembling and keeping a display is. Until then no kernel this
-                // host ships sends one, and one that arrives is not kept.
-                FromKernel::DisplayChunk { .. } | FromKernel::DisplayData { .. } => {}
+                // Protocol 1.1's display frames: put together per display and
+                // media type, bounded and checked, and each display handed to
+                // the handler to keep once it is whole. One naming another
+                // execution is refused there.
+                FromKernel::DisplayChunk {
+                    execution_id: id,
+                    index,
+                    media_type,
+                    data,
+                } => assembly.chunk(&id, index, &media_type, &data),
+                FromKernel::DisplayData {
+                    execution_id: id,
+                    index,
+                    representations,
+                    dropped,
+                } => {
+                    if let Some(display) = assembly.data(&id, index, &representations, &dropped) {
+                        keep_display(&mut assembly, handler, display).await;
+                    }
+                }
                 FromKernel::ProtocolError { detail } => {
                     return Err(KernelError::Protocol(detail));
                 }
@@ -717,6 +761,33 @@ impl Kernel {
     pub async fn stop(&self) {
         self.control.stop();
         let _ = self.control.ended().await;
+    }
+}
+
+/// Hand a whole display to `handler` to keep, and say in the execution's
+/// displays where it went, or why it was not kept.
+async fn keep_display(
+    assembly: &mut Assembly,
+    handler: &mut dyn HostCallHandler,
+    display: Display,
+) {
+    let index = display.index;
+    let text = display.text().map(|text| {
+        match text
+            .char_indices()
+            .nth(oath_core::event::KernelDisplayProduced::TEXT_CHARS)
+        {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text,
+        }
+    });
+    match handler.display(display).await {
+        Ok(representations) => assembly.kept(Kept {
+            index,
+            representations,
+            text,
+        }),
+        Err(why) => assembly.not_kept(index, format!("it could not be kept: {why}")),
     }
 }
 

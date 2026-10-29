@@ -3231,7 +3231,8 @@ impl TurnRunner<'_> {
         // its kernel next, so it is marked dispatched now.
         let started = progress.last_event;
         self.record_dispatch(handle, turn_id, progress, operation_id, Vec::new())?;
-        let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None);
+        let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None)
+            .displaying(session.record.id, operation_id);
         let ran = session
             .kernel
             .execute(
@@ -5323,6 +5324,10 @@ struct SdkCalls<'r, 'a> {
     completed: Vec<OperationId>,
     /// What the code's joins read, for the execution's observation.
     joined: crate::sdk::JoinRead,
+    /// The kernel and the execution whose displays these calls' code makes,
+    /// recorded as they arrive; `None` for a skill's invocation, whose runner
+    /// displays nothing, so a display it sends is refused.
+    displaying: Option<(oath_core::ids::KernelId, OperationId)>,
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
@@ -5349,7 +5354,18 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             proposals: 0,
             completed: Vec::new(),
             joined: crate::sdk::JoinRead::new(),
+            displaying: None,
         }
+    }
+
+    /// Record the displays of `operation_id`, an execution in `kernel_id`.
+    const fn displaying(
+        mut self,
+        kernel_id: oath_core::ids::KernelId,
+        operation_id: OperationId,
+    ) -> Self {
+        self.displaying = Some((kernel_id, operation_id));
+        self
     }
 
     /// What the code's joins read, for the execution's observation.
@@ -5694,6 +5710,43 @@ impl HostCallHandler for SdkCalls<'_, '_> {
             }
         }
     }
+
+    /// Keep a display the execution's code made, as it arrives: its
+    /// representations stored and `kernel.display.produced` recorded, caused by
+    /// the execution's start. A ledger that refuses the record stops the turn,
+    /// as a call's does.
+    async fn display(
+        &mut self,
+        display: oath_execution::python::display::Display,
+    ) -> Result<Vec<oath_core::kernel::DisplayRepresentation>, String> {
+        if self.failure.is_some() {
+            return Err("the host can no longer record".to_owned());
+        }
+        let Some((kernel_id, operation_id)) = self.displaying else {
+            return Err("a skill's invocation keeps no displays".to_owned());
+        };
+        let recorder = crate::displays::Recorder {
+            writer: self.runner.writer,
+            artifacts: self.runner.artifacts,
+            handle: self.handle,
+            turn_id: self.turn_id,
+            task_id: self.progress.task.id,
+            at: self.runner.clock.now(),
+        };
+        match crate::displays::record(
+            &recorder,
+            self.execution_started,
+            kernel_id,
+            operation_id,
+            display,
+        ) {
+            Ok(kept) => kept,
+            Err(error) => {
+                self.failure = Some(StopReason::Host(error));
+                Err("the host could not record the display".to_owned())
+            }
+        }
+    }
 }
 
 /// The line an execution's observation gains when a person restarted its
@@ -5787,6 +5840,12 @@ fn python_outcome(
     if let Some(result) = &execution.result {
         let _ = writeln!(said, "result: {}", bounded(result, PYTHON_RESULT_BYTES));
     }
+    // What it displayed, a line each, after its value and before its output:
+    // the model reads a display as this line under every answer so far built.
+    let room = crate::displays::DISPLAY_BYTES
+        .min(crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(said.len() + AFTER_DISPLAY_BYTES));
+    let displayed = crate::displays::section(artifacts, &execution.displays, room)?;
+    said.push_str(&displayed.text);
     for (name, text, total, limit, kind) in [
         (
             "stdout",
@@ -5853,6 +5912,7 @@ fn python_outcome(
     if shown < catalog.total {
         let _ = writeln!(said, "… and {} more", catalog.total - shown);
     }
+    stored.extend(displayed.artifacts);
 
     Ok(ToolOutcome {
         operation_id,
@@ -5882,6 +5942,10 @@ fn python_outcome(
         evidence_authority: None,
     })
 }
+
+/// What the display lines of an execution's observation leave after them:
+/// the start of its output and of its namespace's catalog. **Provisional.**
+const AFTER_DISPLAY_BYTES: usize = 300;
 
 /// The most of an execution's observation the lines naming what its code's
 /// joins read may take.
@@ -6475,6 +6539,7 @@ mod tests {
             error: Some(("KeyboardInterrupt".into(), String::new(), String::new())),
             catalog: Default::default(),
             host_calls: 0,
+            displays: Default::default(),
         };
         let call = oath_inference::contract::ToolCall {
             call_id: "1".into(),
@@ -6659,6 +6724,7 @@ mod tests {
                 total: 500,
             },
             host_calls: 3,
+            displays: Default::default(),
         };
         let call = oath_inference::contract::ToolCall {
             call_id: "c".into(),

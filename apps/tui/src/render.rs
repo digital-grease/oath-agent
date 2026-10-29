@@ -216,6 +216,11 @@ pub fn describe(frame: &EventFrame) -> String {
             .get("waiting")
             .and_then(serde_json::Value::as_u64)
             .map(|n| format!("  {n} mined case draft(s) wait for you: oath eval drafts")),
+        // What an execution displayed: a line naming each representation and
+        // its artifact, and the display's text form. The shell prints text and
+        // nothing else, so HTML and SVG, which can carry script, are named,
+        // never rendered.
+        "kernel.display.produced" => Some(display(frame)),
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -224,6 +229,54 @@ pub fn describe(frame: &EventFrame) -> String {
         _ => None,
     };
     detail.unwrap_or_else(|| format!("  {}", frame.event))
+}
+
+/// How a display reads: its index, each representation's media type, size
+/// and artifact, and its text form, its control characters but newlines
+/// and tabs made visible, so a display's text, which the model's code
+/// wrote, cannot move the cursor or recolour the terminal.
+fn display(frame: &EventFrame) -> String {
+    let field = |value: &serde_json::Value, name: &str| {
+        value
+            .get(name)
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .unwrap_or_else(|| "?".to_owned())
+    };
+    let representations: Vec<String> = frame
+        .data
+        .get("representations")
+        .and_then(serde_json::Value::as_array)
+        .map(|all| {
+            all.iter()
+                .map(|r| {
+                    format!(
+                        "{} {} bytes in {}",
+                        field(r, "media_type"),
+                        field(r, "size"),
+                        field(r, "artifact_id")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut line = format!(
+        "  display {}: {}",
+        field(&frame.data, "index"),
+        if representations.is_empty() {
+            "nothing kept".to_owned()
+        } else {
+            representations.join(", ")
+        }
+    );
+    if let Some(text) = frame.data.get("text").and_then(|t| t.as_str()) {
+        line.push('\n');
+        line.extend(text.chars().map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        }));
+    }
+    line
 }
 
 /// A content reference's inline text, when it has one.
@@ -291,6 +344,38 @@ mod tests {
         fn line(&mut self, text: &str) {
             self.0.push(text.to_owned());
         }
+    }
+
+    // A display reads as a line naming each representation and its artifact,
+    // then its text form, printed as text with nothing in it that drives the
+    // terminal, and HTML only named.
+    #[test]
+    fn a_display_reads_as_its_representations_and_its_text_form() {
+        let shown = describe(&frame(
+            PublicEvent::KernelDisplayProduced,
+            serde_json::json!({
+                "operation_id": "operation_1",
+                "index": 2,
+                "representations": [
+                    { "media_type": "text/html", "size": 40, "artifact_id": "artifact_h" },
+                    { "media_type": "text/plain", "size": 12, "artifact_id": "artifact_t" }
+                ],
+                "text": "a\tb\n\u{1b}[2Jcleared?"
+            }),
+        ));
+        assert_eq!(
+            shown,
+            "  display 2: text/html 40 bytes in artifact_h, text/plain 12 bytes in artifact_t\n\
+             a\tb\n\u{fffd}[2Jcleared?"
+        );
+        assert!(!shown.contains('\u{1b}'));
+        let bare = describe(&frame(
+            PublicEvent::KernelDisplayProduced,
+            serde_json::json!({ "operation_id": "operation_1", "index": 0,
+                                "representations": [
+                                    { "media_type": "image/png", "size": 70, "artifact_id": "artifact_p" }] }),
+        ));
+        assert_eq!(bare, "  display 0: image/png 70 bytes in artifact_p");
     }
 
     // The shell shows a session's unknown operations from its snapshot, as

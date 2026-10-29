@@ -30,7 +30,10 @@
 //! direct tool uses. [`python`] provisions the managed runtime. [`sdk`] is the
 //! host's side of the SDK: the closed table of `(service, method)` to the direct
 //! tool each method is, the one method with no tool, and the evidence authority an
-//! execution's result carries.
+//! execution's result carries. What an execution displays is kept by `displays`:
+//! each representation a `DISPLAY` artifact, each display recorded as
+//! `kernel.display.produced` as it arrives, and a line per display in the
+//! execution's observation.
 //!
 //! # Native memory
 //!
@@ -209,6 +212,7 @@ pub mod budget;
 pub mod checkpoint;
 pub mod config;
 pub mod curator;
+mod displays;
 pub mod doctor;
 pub mod editor;
 pub mod error;

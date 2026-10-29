@@ -456,6 +456,7 @@ async fn a_client_cannot_read_a_working_memory_notes_words() {
             oath_protocol::command::ArtifactGetParams {
                 artifact_id: words,
                 line_range: Some((1, 5)),
+                byte_range: None,
             },
         ))
         .await;
@@ -464,5 +465,20 @@ async fn a_client_cannot_read_a_working_memory_notes_words() {
         "nothing of it reaches the client"
     );
     assert_eq!(refusal(asked), ProtocolErrorCode::NotFound);
+    // Its bytes are refused alike: a byte range is the same method, reaching
+    // what a line range reaches and nothing more.
+    let sliced = client
+        .call(Request::ArtifactGet(
+            oath_protocol::command::ArtifactGetParams {
+                artifact_id: words,
+                line_range: None,
+                byte_range: Some(oath_protocol::command::ByteRange {
+                    offset: 0,
+                    length: 64,
+                }),
+            },
+        ))
+        .await;
+    assert_eq!(refusal(sliced), ProtocolErrorCode::NotFound);
     harness.stop().await;
 }
