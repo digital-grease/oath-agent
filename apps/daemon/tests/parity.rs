@@ -80,6 +80,8 @@ fn expected_events() -> Vec<&'static str> {
             "inference.invocation.completed",
             "session.assistant_message.completed",
             "turn.completed",
+            // Each root turn's end is a quiescent point, checkpointed.
+            "runtime.checkpoint.created",
         ]);
     }
     expected

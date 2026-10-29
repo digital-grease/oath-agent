@@ -676,8 +676,10 @@ impl Daemon {
         // unknown stays unsettled for the recovery pass owns, rather than being
         // guessed at here.
         //
-        // Three five steps. The other two are deferred rather than forgotten:
-        // there is nothing to checkpoint `RuntimeCheckpoint` is written, and the
+        // Four five steps. The checkpoint is the runtime's: a continuation the
+        // cancel stops checkpoints its session where its root's turn ends, and a
+        // session with nothing running was checkpointed at its last quiescent
+        // point already. The fifth is deferred rather than forgotten: the
         // database writer closes when the process exits, since every commit is
         // already durable on its own (`synchronous=NORMAL`) and there is no
         // buffered write for a close to flush. "Pause or terminate workers per

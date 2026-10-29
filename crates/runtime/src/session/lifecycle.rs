@@ -8,6 +8,8 @@
 //! restart until its person resumes it. An archive ends what the session
 //! holds as a close does, through the one sequence both use, and an
 //! unarchive restores the status the archive kept and restarts nothing.
+//! A pause with nothing of the session running, and an archive, are
+//! quiescent points, each checkpointed (`checkpoints`).
 
 use oath_core::event::{
     DomainEvent, NewEvent, PersonQuestionWithdrawn, SessionArchived, SessionPaused, SessionResumed,
@@ -68,7 +70,8 @@ impl InProcessSessionRuntime {
     /// Pause a session as `by`: `ACTIVE` to `PAUSED`, with `session.paused`.
     /// Nothing in flight is interrupted: a turn running finishes its model call
     /// or tool call and waits at the next model call it would start, and a
-    /// continuation running children is told, and stops scheduling them.
+    /// continuation running children is told, and stops scheduling them. With
+    /// no turn running, the pause is a quiescent point and is checkpointed.
     ///
     /// # Errors
     ///
@@ -97,6 +100,9 @@ impl InProcessSessionRuntime {
             vec![StateMutation::PauseSession { session_id }],
         )?;
         self.pauses.send_modify(|n| *n = n.wrapping_add(1));
+        // A quiescent point when nothing of the session runs; a turn still
+        // running is checkpointed when it stops at the pause.
+        self.checkpoint_quiescent(session_id);
         Ok(())
     }
 
@@ -137,7 +143,8 @@ impl InProcessSessionRuntime {
     /// tasks, servers, kernel (saved first), processes, leases and grants, and
     /// the questions it put to its person. Its work is consolidated unless it
     /// was closed, which consolidated it already. Its root agent is not ended,
-    /// since an unarchive may restore it to work.
+    /// since an unarchive may restore it to work. Then it is checkpointed, a
+    /// quiescent point.
     ///
     /// # Errors
     ///
@@ -206,6 +213,9 @@ impl InProcessSessionRuntime {
             session_id,
             Some(archived.id),
         )?;
+        // A quiescent point, taken once what the session held has ended, so it
+        // names the kernel's last save, made as it closed.
+        self.checkpoint_quiescent(session_id);
         Ok(Archived {
             archived_from,
             consolidation,

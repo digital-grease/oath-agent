@@ -390,6 +390,73 @@ fn a_runtime_checkpoint_round_trips_and_is_found_by_position() {
     );
 }
 
+// A checkpoint taken now is cut at the session's last event, and its memory
+// watermark is the session's latest memory event at or before that cut: neither
+// another session's events nor one after the cut move either.
+#[test]
+fn a_cut_is_the_sessions_last_event_and_its_memory_watermark_stops_there() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let other = another_session(&h, &b);
+    let reader = || h.db.reader().unwrap();
+    let silent: SessionId = h.world.next_id();
+    assert_eq!(
+        runtime_checkpoint::session_cut(&reader(), silent).unwrap(),
+        None
+    );
+
+    let said = h
+        .writer
+        .commit(h.user_message(b.session_id, "first"), Vec::new())
+        .expect("message");
+    let consolidating = |session_id: SessionId| {
+        h.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(session_id),
+                    h.now(),
+                    DomainEvent::MemoryConsolidationStarted(
+                        oath_core::event::MemoryConsolidationStarted {
+                            session_id,
+                            first_event_id: said.id,
+                            last_event_id: said.id,
+                        },
+                    ),
+                )
+                .id(h.world.next_id())
+                .session(session_id)
+                .build(),
+                Vec::new(),
+            )
+            .expect("memory event")
+    };
+    let remembered = consolidating(b.session_id);
+    let after = h
+        .writer
+        .commit(h.user_message(b.session_id, "second"), Vec::new())
+        .expect("message");
+    // Another session's, later than everything of this one's.
+    consolidating(other);
+    h.writer
+        .commit(h.user_message(other, "elsewhere"), Vec::new())
+        .expect("message");
+
+    assert_eq!(
+        runtime_checkpoint::session_cut(&reader(), b.session_id).unwrap(),
+        Some(LedgerCursor::new(after.id, after.global_seq)),
+        "the session's last event, not the ledger's"
+    );
+    assert_eq!(
+        runtime_checkpoint::memory_watermark(&reader(), b.session_id, after.global_seq).unwrap(),
+        Some(remembered.global_seq)
+    );
+    assert_eq!(
+        runtime_checkpoint::memory_watermark(&reader(), b.session_id, said.global_seq).unwrap(),
+        None,
+        "a memory event after the cut is not in it"
+    );
+}
+
 // A cursor's halves must agree, and a mismatch is corruption, refused rather
 // than repaired by trusting one half.
 #[test]

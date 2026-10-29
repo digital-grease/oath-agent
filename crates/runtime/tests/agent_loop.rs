@@ -298,6 +298,9 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
         "inference.invocation.completed",
         "session.assistant_message.completed",
         "turn.completed",
+        // A root turn's end with nothing running is a quiescent point, and
+        // is checkpointed.
+        "runtime.checkpoint.created",
     ]);
     assert_eq!(types, expected, "got {types:?}");
 }
@@ -388,6 +391,8 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
         "inference.route.lease.started",
         "inference.route.lease.ended",
         "inference.deployment.health.changed",
+        // The design checkpoints a session where its root's turn ends.
+        "runtime.checkpoint.created",
     ];
     for envelope in h.all_events() {
         assert!(

@@ -181,6 +181,63 @@ pub fn at_or_before(
         .transpose()
 }
 
+/// The session's last event: the cut a checkpoint taken now is taken at. `None`
+/// for a session with no events.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn session_cut(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<LedgerCursor>> {
+    connection
+        .query_row(
+            "SELECT id, global_seq FROM events WHERE session_id = ?1
+             ORDER BY global_seq DESC LIMIT 1",
+            [session_id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .map(|(id, seq)| {
+            Ok(LedgerCursor::new(
+                id_from_sql::<EventId>("events", "id", &id)?,
+                GlobalSeq::new(u64_from_sql("events", "global_seq", seq)?),
+            ))
+        })
+        .transpose()
+}
+
+/// The position of the session's latest memory event at or before
+/// `through`: a checkpoint's `memory_watermark`. A memory event is one whose
+/// type is `memory.` family, and it is the session's when it was recorded for
+/// the session, as a proposal, a recall and a consolidation of it are.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn memory_watermark(
+    connection: &Connection,
+    session_id: SessionId,
+    through: GlobalSeq,
+) -> StoreResult<Option<GlobalSeq>> {
+    // `memory/` is the first string after every `memory.` one, so the range
+    // is the family, read along `events_type_idx`'s order.
+    let latest: Option<i64> = connection.query_row(
+        "SELECT MAX(global_seq) FROM events
+         WHERE session_id = ?1 AND global_seq <= ?2
+           AND type >= 'memory.' AND type < 'memory/'",
+        params![
+            session_id.to_string(),
+            u64_to_sql("events", "global_seq", through.get())?
+        ],
+        |row| row.get(0),
+    )?;
+    latest
+        .map(|raw| u64_from_sql("events", "global_seq", raw).map(GlobalSeq::new))
+        .transpose()
+}
+
 /// A session's checkpoints, oldest first: its history of quiescent points.
 ///
 /// # Errors

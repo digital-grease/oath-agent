@@ -38,10 +38,10 @@ impl InProcessSessionRuntime {
 
     /// The last `turn.waiting` `turn` wrote: what it waits for now.
     pub(super) fn last_wait(&self, turn: &Turn) -> RuntimeResult<Option<TurnWaiting>> {
-        use oath_store::EventStore as _;
+        // Written after the turn began, so read from the latest checkpoint
+        // before it.
         Ok(self
-            .events
-            .read(&oath_store::EventQuery::for_session(turn.session_id))?
+            .events_for_turn(turn)?
             .into_iter()
             .rev()
             .find_map(|event| match event.payload {

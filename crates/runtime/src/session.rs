@@ -51,8 +51,11 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 
 use crate::interruption::Interruption;
 
+mod checkpoints;
 mod lifecycle;
 mod waits;
+
+pub use checkpoints::checkpoint_task_state;
 
 use crate::config::{ModelSource, RuntimeConfig};
 
@@ -915,6 +918,9 @@ impl InProcessSessionRuntime {
         // still followed with it.
         self.end_remote_of_ended_turns(session_id).await?;
         self.curate_after_turn(session_id, &after).await;
+        // A root turn's end, waiting or ended, is a quiescent point once
+        // nothing of the session runs.
+        self.checkpoint_quiescent(session_id);
         Ok(outcome)
     }
 
@@ -3654,7 +3660,12 @@ impl SessionRuntime for InProcessSessionRuntime {
         }
         self.curate_after_turn(session_id, &after).await;
         match outcome {
-            Some(outcome) => Ok(outcome),
+            Some(outcome) => {
+                // The root's turn moved and stopped again: a quiescent point
+                // once nothing of the session runs.
+                self.checkpoint_quiescent(session_id);
+                Ok(outcome)
+            }
             None => {
                 Err(RuntimeError::Refused(refusal.unwrap_or_else(|| {
                     "no turn of this session is waiting".to_owned()
@@ -3732,7 +3743,10 @@ impl SessionRuntime for InProcessSessionRuntime {
         let Some(turn) = self.waiting_turn(session_id)? else {
             return Ok(None);
         };
-        self.end_waiting_turn(&identity, &turn).map(Some)
+        let ended = self.end_waiting_turn(&identity, &turn)?;
+        // The root's turn has ended.
+        self.checkpoint_quiescent(session_id);
+        Ok(Some(ended))
     }
 
     fn expire_lapsed_approvals(&self) -> RuntimeResult<Vec<oath_core::ids::ApprovalRequestId>> {
@@ -4379,9 +4393,9 @@ impl InProcessSessionRuntime {
         // until a person resumes the session, and one of an archived session
         // not at all.
         self.refuse_unless_scheduled(session_id, "continues no turn")?;
-        let all = self
-            .events
-            .read(&oath_store::EventQuery::for_session(session_id))?;
+        // From the latest checkpoint before the turn began, not the whole
+        // session: what it reads was all recorded since.
+        let all = self.events_for_turn(turn)?;
         // Whether its last wait was on its session's pause: over once the
         // session is active again, as it is here.
         let paused_wait = all.iter().rev().find_map(|event| match &event.payload {
@@ -4750,8 +4764,7 @@ impl InProcessSessionRuntime {
             .or(resumed_by)
             // Or by the last awaited child's recorded result.
             .or_else(|| {
-                self.events
-                    .read(&oath_store::EventQuery::for_session(session_id))
+                self.events_for_turn(turn)
                     .ok()?
                     .into_iter()
                     .filter(|event| match &event.payload {

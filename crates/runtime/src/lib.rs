@@ -163,7 +163,12 @@
 //! was archived. A turn waits durably on a background process, `process.wait` held
 //! until any one it names ends, which the execution layer tells once recorded; and a
 //! root's turn on its person, `person.ask`'s question ([`questions`]) answered by
-//! `question.answer` or their next prompt, an answer that grants nothing.
+//! `question.answer` or their next prompt, an answer that grants nothing. A session
+//! is checkpointed at its quiescent points, a root turn's end with nothing of it
+//! running, a pause and an archive, its root task's state at the cut kept whole as
+//! an artifact; a waiting turn's resumption reads the ledger from the latest
+//! checkpoint before the turn began, and what follows a checkpoint always wins over
+//! it.
 //!
 //! # What is deliberately absent
 //!
@@ -255,7 +260,7 @@ pub mod embedding {
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, InProcessSessionRuntime,
-    InitialTask, SessionHandle, SessionRecords, SessionRuntime,
+    InitialTask, SessionHandle, SessionRecords, SessionRuntime, checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};
