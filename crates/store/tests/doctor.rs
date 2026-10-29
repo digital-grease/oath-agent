@@ -313,6 +313,60 @@ fn a_compressed_artifact_is_judged_by_its_content_not_its_blob() {
     assert_eq!(kinds(&findings), vec![FindingKind::ArtifactCorrupt]);
 }
 
+/// A zstd frame the store wrote under the `zstd` 0.13 crate (zstd-safe 7.2.4,
+/// zstd-sys 2.0.16, libzstd 1.5.7): `zstd::stream::encode_all` at the store's
+/// level 3 over [`ZSTD_013_CONTENT`]. Frozen here, never regenerated, so the
+/// store's readers are held to frames already on disk from before the move to
+/// 0.14, not only to frames the current crate writes.
+const ZSTD_013_FRAME: [u8; 59] = [
+    0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58, 0x95, 0x01, 0x00, 0x94, 0x02, 0x61, 0x6e, 0x20, 0x61, 0x72,
+    0x74, 0x69, 0x66, 0x61, 0x63, 0x74, 0x20, 0x6c, 0x69, 0x6e, 0x65, 0x20, 0x77, 0x72, 0x69, 0x74,
+    0x74, 0x65, 0x6e, 0x20, 0x75, 0x6e, 0x64, 0x65, 0x72, 0x20, 0x7a, 0x73, 0x74, 0x64, 0x20, 0x30,
+    0x2e, 0x31, 0x33, 0x0a, 0x01, 0x00, 0xa1, 0x87, 0xfd, 0xaa, 0x0c,
+];
+
+/// What [`ZSTD_013_FRAME`] decompresses to: this line, 32 times.
+const ZSTD_013_CONTENT: &str = "an artifact line written under zstd 0.13\n";
+
+// Artifact store: a compressed artifact stays readable across a change of the
+// compression library. Its blob, written before the upgrade, is read whole,
+// verified, ranged and rehashed by `oath doctor` as it was.
+#[test]
+fn an_artifact_compressed_by_zstd_0_13_still_reads_and_verifies() {
+    let h = Harness::new();
+    let root = h.dir.path().join("artifacts");
+    let content = ZSTD_013_CONTENT.repeat(32);
+    assert_eq!(
+        zstd::stream::decode_all(ZSTD_013_FRAME.as_slice()).unwrap(),
+        content.as_bytes(),
+        "the frozen frame decodes under the current crate"
+    );
+
+    let artifact = h
+        .artifacts
+        .put(
+            content.as_bytes(),
+            PutRequest::new(ArtifactKind::ProcessStdout, "text/plain"),
+        )
+        .unwrap();
+    assert_eq!(artifact.compression, oath_core::artifact::Compression::Zstd);
+    // The blob the current crate wrote is replaced by the one 0.13 wrote for
+    // the same content, as if it had been on disk since before the upgrade.
+    std::fs::write(
+        root.join("blobs").join(&artifact.storage_key),
+        ZSTD_013_FRAME,
+    )
+    .unwrap();
+
+    assert_eq!(h.artifacts.get(artifact.id).unwrap(), content.as_bytes());
+    h.artifacts.verify(artifact.id).unwrap();
+    assert_eq!(
+        h.artifacts.range(artifact.id, 3, 8).unwrap(),
+        &content.as_bytes()[3..11]
+    );
+    assert_eq!(found(&h, ArtifactDepth::Rehash), Vec::new());
+}
+
 // A turn a stopped host left running is what its recovery settles, and
 // `--repair` runs that recovery.
 #[test]
