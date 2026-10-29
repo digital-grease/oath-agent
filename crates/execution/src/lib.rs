@@ -71,6 +71,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod approval;
 pub mod authority;
 pub mod background;

@@ -14,6 +14,11 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+# A fake ChatGPT issuer and the key its ID tokens are signed with, for other
+# crates' tests alone; never in a build that serves a person.
+test-issuer = []
+
 [dependencies]
 oath-core = { workspace = true }
 

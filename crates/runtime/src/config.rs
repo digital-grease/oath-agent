@@ -132,6 +132,10 @@ pub struct RuntimeConfig {
     /// data and configuration: a daemon's client socket, which a sandbox
     /// given the folder that holds it could connect to as the person.
     pub reserved_paths: Vec<PathBuf>,
+    /// The person's signed-in ChatGPT accounts, which a deployment on a
+    /// plan is served. `None` for a runtime given none: such a deployment then
+    /// refuses the runtime, naming its account.
+    pub accounts: Option<oath_execution::account::AccountStore>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -213,6 +217,7 @@ impl RuntimeConfig {
             python_data_dir: None,
             state_dir: None,
             reserved_paths: Vec::new(),
+            accounts: None,
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -314,6 +319,15 @@ impl RuntimeConfig {
     #[must_use]
     pub fn runs(&self, subsystem: Subsystem) -> bool {
         !self.ablation.contains(&subsystem)
+    }
+
+    /// Serve deployments on a plan with the accounts in `store`, and keep
+    /// every session out of the state directory that holds them.
+    #[must_use]
+    pub fn with_accounts(mut self, store: oath_execution::account::AccountStore) -> Self {
+        self.reserved_paths.push(store.state().root().to_owned());
+        self.accounts = Some(store);
+        self
     }
 
     /// Keep every session out of `path` and any folder that holds it.

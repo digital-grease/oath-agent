@@ -28,6 +28,37 @@ use oath_core::ids::CredentialBindingId;
 pub enum CredentialKind {
     /// A static API key.
     ApiKey,
+    /// A plan a signed-in account holds, its access renewed by a
+    /// [`TokenSource`].
+    Subscription,
+}
+
+/// Why a plan's access could not be had.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    /// The account is signed out, its session has ended, or its plan's use
+    /// is off: the person signs in again. Never retried by the host.
+    #[error("{0}")]
+    SignedOut(String),
+    /// Access could not be had now, the issuer being unreachable: the call
+    /// is retried as an unavailable provider's is.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// A signed-in account's current access, renewed as it is used, by the host
+/// and never the agent loop.
+#[async_trait::async_trait]
+pub trait TokenSource: Send + Sync + std::fmt::Debug {
+    /// The account's name.
+    fn account(&self) -> &str;
+
+    /// A current access token, renewed first when it is about to expire.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenError`].
+    async fn access(&self) -> Result<Secret, TokenError>;
 }
 
 /// A provider's credential, as a deployment's configuration names it.

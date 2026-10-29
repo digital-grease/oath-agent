@@ -79,8 +79,13 @@ impl SecretServiceKeyring {
     }
 }
 
-impl Keyring for SecretServiceKeyring {
-    fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, String> {
+impl SecretServiceKeyring {
+    /// The entry for `service` and `account`, connecting on first use.
+    pub(crate) fn entry(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<keyring_core::Entry, String> {
         use keyring_core::api::CredentialStoreApi as _;
 
         let store = self
@@ -90,9 +95,15 @@ impl Keyring for SecretServiceKeyring {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let entry = store
+        store
             .build(service, account, None)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Keyring for SecretServiceKeyring {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, String> {
+        let entry = self.entry(service, account)?;
         match entry.get_password() {
             Ok(material) => Ok(Some(Secret::new(material))),
             Err(keyring_core::Error::NoEntry) => Ok(None),

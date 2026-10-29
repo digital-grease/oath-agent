@@ -165,6 +165,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod action;
 pub mod agents;
 pub mod budget;

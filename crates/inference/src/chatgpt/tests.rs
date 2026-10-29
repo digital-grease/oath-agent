@@ -10,37 +10,11 @@ use async_trait::async_trait;
 use super::*;
 use crate::http::HttpResponse;
 
-/// A 2048-bit RSA key in PKCS #8, made for these tests.
-const TEST_KEY_PKCS8: &[&str] = &[
-    "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCqZzjrnuGCNTNbPXb1vyWi1J7X",
-    "wDZASl/NjEJX5Z9GiPg3FZeYcZeLAuHKHeyWhKwrO3Ucq/5L83TfEG4ToFyH13+pB6J7LQz6oPmJ",
-    "+i14cRQGlAuorOpTSqNZ54eG45FjzhiZ8U0ecUDC2WZNxrHofaHu7Zv6NlVJp124Fjfl1Dg4cG1Q",
-    "qKf37p8uvyxAVjwwkcYQCESEYYfqb/bKCrR1cnxBI8PUuVqvMQYh0pyoaW5yQL4H9tyn7XpWKL1A",
-    "IObgcczsHtJ7/mZpzbGXYblkTnruDESTSmeLXOZK8OeIppnsXdexDVKmWO4mL6yrN6UzbrAlx3II",
-    "V0YoLpaTXHYZAgMBAAECggEAJbsV4iwrrDBZ9wOw1cC1lWylYEnd6VXeiS2bmglMv2pAJbhI+Rb7",
-    "0mq4so92LaziT29Koubdd5VIZUTmzr81BdocWQHJAyOqSkt+/YNw8oh9QeihfT+OYhN2gIdw3ZgB",
-    "fxspHNsOc6VpjMtk6OdMSNmak8Q2g4xozZZ6vLJkvaVnr6kzyXwOMOGrfUmaCvJoSz8Hn8TxXUEp",
-    "YJi2I76HTkDsyrz47CbGZmSb980fIN4rkADT5Nz4AEAZU6PKHLQu0lMZ8FBD5qZrJcpHn82t5Jjd",
-    "Nx/BoF5p1Oc3fnt84ugi4TMTsgtX+pWwvdTDS7eb/RFKjLnvs6z3BOVkX/bQ9QKBgQDR5tiVEUmN",
-    "M7KAb1kIHHD+UNg/+sQGFAJVe24pFe2ZKgo3WvIhAjn4evd+EJxnTaios/Kihhmatz4k9dH/yzQD",
-    "gx9Yltd5A4uMw4gLUxS/48cFHYVEV8+9Oh3rvzSGp/U1R1lB2RIWdYGjhQw/5fsCb9zEjfUrwP7P",
-    "UkGA3ycJBQKBgQDP063TsVe6MZntM8l+ACwe9XvyzWF5NmWmxlAtEv/3ZwMcr9y+C5heEYqZ2xhM",
-    "a8IwfAqNGzO7752mpXyrUkf1G3oCxH7wPZPo1KqB4lmMrhsVQ07JS2eAzAVk8CkLIPOff97AJ5aA",
-    "eBDEIWDwQdhBq8Djf+0eCDZqx7ern7J1BQKBgHfyrjPJVDm/oDLq7nrHHf8Gnf05xQkgKBFHXrVV",
-    "1ZggQQRPEWyxhAUt5/5/aZFS/J2jb3VWoo0aSAYA/8doDMoxBRmv4WRDFV0UY8rs6D+b36BZtU1P",
-    "zOP6sRyGAHMuyd5vbl9Ft6Nj9PhH0K83MlC7MfKUmNUvDa3V+J63ZuwtAoGBAKZDRJdNE0/kCq7X",
-    "dWUWIjYKUkTmxgpA2IXZtZ65yolUogq7Lq/jetwW0HlR7FiHBO3g7lgA4RyDD+6YCerNgr+2YaAB",
-    "L0RnHwNvz5DlUprXVtdl54vmhUFm9xHPiCZdEEoT9FJp2V+hrlgaFAFhy+6Nx1y5pSsXiuFWMbxd",
-    "oFk5AoGBAMUpcM//0r4rrHaXsfzWkcCib1CGST01R5LlKRU4/Yp5VtCXhwlf24f1nTiHR9A1eq83",
-    "qFMszIjPt6KBmzFnkk3ZZyEhOuCM1oe7TaqNkJeKS4gChHRhgtlHpur13IAhvgX2AOC+3cRVf8EJ",
-    "AcjBHAthaPtmwDmFmz93cCR50Fi7",
-];
-const TEST_KEY_N: &str = "qmc4657hgjUzWz129b8lotSe18A2QEpfzYxCV-WfRoj4NxWXmHGXiwLhyh3sloSsKzt1HKv-S_N03xBuE6Bch9d_qQeiey0M-qD5ifoteHEUBpQLqKzqU0qjWeeHhuORY84YmfFNHnFAwtlmTcax6H2h7u2b-jZVSadduBY35dQ4OHBtUKin9-6fLr8sQFY8MJHGEAhEhGGH6m_2ygq0dXJ8QSPD1LlarzEGIdKcqGluckC-B_bcp-16Vii9QCDm4HHM7B7Se_5mac2xl2G5ZE567gxEk0pni1zmSvDniKaZ7F3XsQ1SpljuJi-sqzelM26wJcdyCFdGKC6Wk1x2GQ";
-const TEST_KEY_E: &str = "AQAB";
+use super::testing::{TEST_KEY_E, TEST_KEY_N};
 
 fn test_key() -> ring::signature::RsaKeyPair {
     let der = base64::engine::general_purpose::STANDARD
-        .decode(TEST_KEY_PKCS8.concat())
+        .decode(super::testing::TEST_KEY_PKCS8.concat())
         .unwrap();
     ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap()
 }

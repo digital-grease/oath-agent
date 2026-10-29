@@ -868,5 +868,8 @@ fn issuer_error_text(status: u16, code: Option<&str>) -> String {
     )
 }
 
+#[cfg(any(test, feature = "test-issuer"))]
+pub mod testing;
+
 #[cfg(test)]
 mod tests;
