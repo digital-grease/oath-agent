@@ -153,6 +153,15 @@
 //! under the account's lock. [`models`] builds such a deployment on the plan route
 //! only, and keeps every session out of the state directory that holds the accounts.
 //!
+//! # The session lifecycle
+//!
+//! A person pauses a session, and it starts no model call: a turn finishes what it
+//! has in flight and waits durably on the pause, its children's turns too, while its
+//! processes and kernel keep running; their `session.resume` continues it, and no
+//! host's own resume does. A person archives a session, which ends what it holds as
+//! a close does and hides it from the listing, and unarchives it to the status it
+//! was archived.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -241,8 +250,8 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
-    AgentCancellation, ChangesetPublication, InProcessSessionRuntime, InitialTask, SessionHandle,
-    SessionRecords, SessionRuntime,
+    AgentCancellation, Archived, ChangesetPublication, InProcessSessionRuntime, InitialTask,
+    SessionHandle, SessionRecords, SessionRuntime,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

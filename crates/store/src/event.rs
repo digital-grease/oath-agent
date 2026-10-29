@@ -593,6 +593,36 @@ pub enum StateMutation {
         /// Which session.
         session_id: oath_core::ids::SessionId,
     },
+    /// Pause an active session. Commits with `session.paused`; refused unless
+    /// it is `ACTIVE`.
+    PauseSession {
+        /// Which session.
+        session_id: oath_core::ids::SessionId,
+    },
+    /// Resume a paused session. Commits with `session.resumed`; refused unless
+    /// it is `PAUSED`.
+    ResumeSession {
+        /// Which session.
+        session_id: oath_core::ids::SessionId,
+    },
+    /// Archive a session, keeping the status it was archived from in the
+    /// same write. Commits with `session.archived`; refused unless it is still
+    /// `archived_from` and no turn of it runs or waits.
+    ArchiveSession {
+        /// Which session.
+        session_id: oath_core::ids::SessionId,
+        /// The status `ARCHIVED` overwrites.
+        archived_from: oath_core::session::SessionStatus,
+    },
+    /// Restore an archived session to the status it was archived from,
+    /// clearing `archived_from` in the same write. Commits with
+    /// `session.unarchived`.
+    UnarchiveSession {
+        /// Which session.
+        session_id: oath_core::ids::SessionId,
+        /// The status restored, which must be the one it was archived from.
+        restored: oath_core::session::SessionStatus,
+    },
     /// Record a root agent's question to its person. Commits with
     /// `session.question.asked`.
     InsertPersonQuestion(Box<oath_core::session::PersonQuestion>),
@@ -1387,6 +1417,16 @@ fn apply_mutation(
         StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
         StateMutation::WaitTurn { turn_id } => session::wait_turn(tx, *turn_id)?,
         StateMutation::CloseSession { session_id } => session::close(tx, *session_id, now)?,
+        StateMutation::PauseSession { session_id } => session::pause(tx, *session_id, now)?,
+        StateMutation::ResumeSession { session_id } => session::resume(tx, *session_id, now)?,
+        StateMutation::ArchiveSession {
+            session_id,
+            archived_from,
+        } => session::archive(tx, *session_id, *archived_from, now)?,
+        StateMutation::UnarchiveSession {
+            session_id,
+            restored,
+        } => session::unarchive(tx, *session_id, *restored, now)?,
         StateMutation::InsertPersonQuestion(q) => person_question::insert(tx, q)?,
         StateMutation::AnswerPersonQuestion {
             question_id,

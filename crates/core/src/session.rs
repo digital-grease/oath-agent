@@ -200,6 +200,30 @@ impl PersonQuestionStatus {
     }
 }
 
+/// One stretch a session spent `PAUSED`: from its `session.paused` to the
+/// `session.resumed` that followed, or still paused when that is `None`.
+pub type PausedSpan = (Timestamp, Option<Timestamp>);
+
+/// How much of `from` to `to` a session spent paused, in milliseconds, given
+/// its paused stretches in order, one still paused running to `to`.
+///
+/// Time paused counts as waiting, not as working time, so a task's wall-time
+/// limit leaves it out, read from the session's pause and resume events. Pure,
+/// so a host reading the events and a test reading a fixed clock agree on it.
+#[must_use]
+pub fn paused_ms(spans: &[PausedSpan], from: Timestamp, to: Timestamp) -> u64 {
+    let (from, to) = (from.unix_nanos(), to.unix_nanos());
+    let total: i128 = spans
+        .iter()
+        .map(|(paused, resumed)| {
+            let start = paused.unix_nanos().max(from);
+            let end = resumed.map_or(to, |r| r.unix_nanos()).min(to);
+            (end - start).max(0)
+        })
+        .sum();
+    u64::try_from(total / 1_000_000).unwrap_or(u64::MAX)
+}
+
 /// What a pin holds a session's routing. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -395,6 +419,27 @@ mod tests {
     fn a_session_outlives_its_clients_by_default() {
         // Expressed as a default rather than a convention.
         assert_eq!(SessionLifecycle::default(), SessionLifecycle::HostOwned);
+    }
+
+    #[test]
+    fn only_the_paused_part_of_an_interval_is_left_out_of_its_time() {
+        // A pause before the interval, one straddling either end, and one still
+        // running each count only for what lies within it.
+        let at = |seconds: i128| Timestamp::from_unix_nanos(seconds * 1_000_000_000).unwrap();
+        let spans = [
+            (at(0), Some(at(5))),
+            (at(8), Some(at(12))),
+            (at(20), Some(at(25))),
+            (at(28), None),
+        ];
+        assert_eq!(paused_ms(&spans, at(10), at(30)), 2_000 + 5_000 + 2_000);
+        assert_eq!(paused_ms(&spans, at(5), at(8)), 0, "between pauses");
+        assert_eq!(paused_ms(&[], at(0), at(30)), 0);
+        assert_eq!(
+            paused_ms(&[(at(28), None)], at(0), at(40)),
+            12_000,
+            "a pause not yet resumed runs to the end of the interval"
+        );
     }
 
     #[test]

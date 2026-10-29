@@ -1338,7 +1338,8 @@ impl MemoryHost {
 
     /// The active sessions whose last work is older than `idle`: what a
     /// daemon consolidates. A session whose work was already consolidated is
-    /// among them, and consolidating it again does nothing.
+    /// among them, and consolidating it again does nothing. A paused or
+    /// archived session is not.
     ///
     /// # Errors
     ///
@@ -1346,11 +1347,27 @@ impl MemoryHost {
     pub fn idle_sessions(&self, idle: std::time::Duration) -> RuntimeResult<Vec<SessionId>> {
         let now = self.clock.now();
         let cutoff = now.unix_nanos() - i128::try_from(idle.as_nanos()).unwrap_or(i128::MAX);
-        Ok(memory_repo::last_work(&self.db.reader()?)?
-            .into_iter()
-            .filter(|(_, last)| last.unix_nanos() <= cutoff)
-            .map(|(session, _)| session)
-            .collect())
+        let reader = self.db.reader()?;
+        let mut idle = Vec::new();
+        for (session, last) in memory_repo::last_work(&reader)? {
+            if last.unix_nanos() > cutoff {
+                continue;
+            }
+            // A paused session is not idle but held, and consolidating it
+            // would start the curator's model call, which a pause stops; an
+            // archived one was consolidated when it was archived.
+            let held = oath_store::repository::session::get(&reader, session)?.is_some_and(|s| {
+                matches!(
+                    s.status,
+                    oath_core::session::SessionStatus::Paused
+                        | oath_core::session::SessionStatus::Archived
+                )
+            });
+            if !held {
+                idle.push(session);
+            }
+        }
+        Ok(idle)
     }
 
     // ── Scope questions ────────────────────────────────────────

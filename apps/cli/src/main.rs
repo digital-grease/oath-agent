@@ -966,10 +966,12 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Resume a turn that waited for an approval, once it is answered.
+    /// Resume a turn that waited for an approval, once it is answered, or a
+    /// paused session.
     ///
-    /// A daemon also resumes one on its own, when the last approval it waits
-    /// on is answered and when it starts; this asks it to now.
+    /// A daemon also resumes a turn on its own, when the last approval it
+    /// waits on is answered and when it starts; this asks it to now. A
+    /// paused session only you resume: it then continues where it stopped.
     Resume {
         /// The session.
         session: SessionId,
@@ -997,6 +999,53 @@ enum SessionCommand {
 
         #[command(flatten)]
         run: RunArgs,
+    },
+    /// Pause a session: it starts no model call until you resume it.
+    ///
+    /// A model call or tool already running finishes, and the turn then
+    /// waits, across a restart, until `oath session resume`. Its background
+    /// processes and Python kernel keep running, and its approvals may still
+    /// be answered. `oath session cancel` still stops everything.
+    Pause {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Archive a session: end what it holds and hide it from `oath session
+    /// list`.
+    ///
+    /// Refused while a turn runs or waits. Its children, servers, kernel
+    /// (saved first) and processes end, and a session not closed is
+    /// consolidated into memory as a close would. It stays readable with
+    /// `oath session show`.
+    Archive {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Unarchive a session, restoring the status it was archived from.
+    ///
+    /// Nothing the archive ended is restarted.
+    Unarchive {
+        /// The session.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// List sessions, newest first, without the archived ones unless asked.
+    List {
+        /// Include archived sessions.
+        #[arg(long)]
+        archived: bool,
+
+        /// At most this many.
+        #[arg(long, value_name = "N", default_value_t = 50)]
+        limit: u32,
     },
     /// Pin a session's routing to one model or one provider.
     ///
@@ -1355,6 +1404,140 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 ),
             )?;
             print_closed(closed.and_then(|c| c.episode_id));
+            Ok(())
+        }
+
+        Command::Session(
+            SessionCommand::Pause { session, .. }
+            | SessionCommand::Archive { session, .. }
+            | SessionCommand::Unarchive { session, .. },
+        ) if remote.is_some() => {
+            // The person's acts on their own session, through the daemon that
+            // hosts it.
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            let request = match &cli.command {
+                Command::Session(SessionCommand::Pause { .. }) => {
+                    Request::SessionPause(oath_protocol::command::SessionPauseParams { session_id })
+                }
+                Command::Session(SessionCommand::Archive { .. }) => {
+                    Request::SessionArchive(oath_protocol::command::SessionArchiveParams {
+                        session_id,
+                    })
+                }
+                _ => Request::SessionUnarchive(oath_protocol::command::SessionUnarchiveParams {
+                    session_id,
+                }),
+            };
+            let response =
+                block_on_client(
+                    &endpoint,
+                    |client| async move { client.call(request).await },
+                )?;
+            print_lifecycle(&response, session_id);
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Pause { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            runtime.pause(oath_core::principal::LOCAL_USER, *session)?;
+            print_lifecycle(
+                &Response::SessionPause(oath_protocol::command::SessionPauseResult {
+                    status: oath_core::session::SessionStatus::Paused.into(),
+                }),
+                *session,
+            );
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Archive { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let archived = run_then_shut_down(
+                &runtime,
+                runtime.archive(
+                    oath_core::principal::LOCAL_USER,
+                    *session,
+                    Cancellation::new(),
+                ),
+            )?;
+            print_lifecycle(
+                &Response::SessionArchive(oath_protocol::command::SessionArchiveResult {
+                    archived_from: archived.archived_from.into(),
+                    episode_id: archived.consolidation.and_then(|c| c.episode_id),
+                }),
+                *session,
+            );
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Unarchive { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let restored = runtime.unarchive(oath_core::principal::LOCAL_USER, *session)?;
+            print_lifecycle(
+                &Response::SessionUnarchive(oath_protocol::command::SessionUnarchiveResult {
+                    status: restored.into(),
+                }),
+                *session,
+            );
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::List { archived, limit }) => {
+            let sessions = match &remote {
+                Some(endpoint) => {
+                    let params = oath_protocol::command::SessionListParams {
+                        limit: Some(*limit),
+                        archived: *archived,
+                        ..oath_protocol::command::SessionListParams::default()
+                    };
+                    match block_on_client(endpoint, |client| async move {
+                        client.call(Request::SessionList(params)).await
+                    })? {
+                        Response::SessionList(listed) => listed.sessions,
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    // Read from the store, as `session show` reads, hiding
+                    // archived sessions unless asked.
+                    let db = open_database(cli)?;
+                    let reader = db.reader().map_err(CliError::Store)?;
+                    let mut sessions = Vec::new();
+                    for session in oath_store::repository::session::list_where(
+                        &reader, None, None, false, *archived, *limit,
+                    )
+                    .map_err(CliError::Store)?
+                    {
+                        sessions.push(
+                            oath_protocol::dto::SessionSummary::from_domain(&session).in_workspace(
+                                oath_store::repository::workspace::of_session(&reader, session.id)
+                                    .map_err(CliError::Store)?
+                                    .and_then(|w| w.host_path),
+                            ),
+                        );
+                    }
+                    sessions
+                }
+            };
+            if sessions.is_empty() {
+                println!("no sessions");
+            }
+            for session in &sessions {
+                println!(
+                    "{}  {:<9}  {}  {}",
+                    session.session_id,
+                    erased_serialize::Word::word(&session.status),
+                    session.created_at.to_rfc3339(),
+                    session.workspace.as_deref().unwrap_or("-")
+                );
+            }
             Ok(())
         }
 
@@ -2044,9 +2227,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            let outcome =
-                run_then_shut_down(&runtime, runtime.resume(*session, Cancellation::new()));
-            report_turn(&outcome?, *session)
+            // As the person: a paused session is resumed first.
+            let outcome = run_then_shut_down(
+                &runtime,
+                runtime.resume_as(
+                    oath_core::principal::LOCAL_USER,
+                    *session,
+                    Cancellation::new(),
+                ),
+            )?;
+            match outcome {
+                Some(outcome) => report_turn(&outcome, *session),
+                None => {
+                    println!("resumed; no turn was waiting");
+                    Ok(())
+                }
+            }
         }
 
         Command::Session(SessionCommand::Show { session }) if remote.is_some() => {
@@ -3466,6 +3662,14 @@ fn report_turn(outcome: &oath_runtime::TurnOutcome, session: SessionId) -> Resul
     match outcome.status {
         oath_core::session::TurnStatus::Completed => Ok(()),
         // Not a failure: the turn holds a call for an approval.
+        oath_core::session::TurnStatus::Waiting if outcome.paused => {
+            // The session was paused while the turn ran: what was in flight
+            // finished, and it waits for its person.
+            println!();
+            println!("waiting   the session is paused");
+            println!("run `oath session resume {session}` to continue it");
+            Ok(())
+        }
         oath_core::session::TurnStatus::Waiting => {
             println!();
             for approval_id in &outcome.waiting_on {
@@ -3734,6 +3938,35 @@ fn ask_scope(content: &str) -> Result<oath_protocol::dto::ScopeAnswer, CliError>
             "e" | "everywhere" => return Ok(oath_protocol::dto::ScopeAnswer::Everywhere),
             _ => {}
         }
+    }
+}
+
+/// What a pause, an archive or an unarchive did.
+fn print_lifecycle(response: &Response, session: SessionId) {
+    match response {
+        Response::SessionPause(_) => {
+            println!("paused");
+            println!(
+                "what is running finishes and starts no model call; run \
+                 `oath session resume {session}` to continue it"
+            );
+        }
+        Response::SessionArchive(result) => {
+            println!(
+                "archived; it was {}",
+                erased_serialize::Word::word(&result.archived_from)
+            );
+            if let Some(episode) = result.episode_id {
+                println!("episode   {episode}");
+            }
+        }
+        Response::SessionUnarchive(result) => {
+            println!(
+                "unarchived; it is {}",
+                erased_serialize::Word::word(&result.status)
+            );
+        }
+        _ => {}
     }
 }
 

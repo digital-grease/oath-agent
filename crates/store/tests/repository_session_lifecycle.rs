@@ -4,7 +4,10 @@
 //! its answer exactly while answered; a runtime checkpoint commits with its
 //! event, its cut checked against the ledger and found again by position; and
 //! a deleted session's tombstone stands only for a session that is gone and
-//! keeps its ranges and nothing else.
+//! keeps its ranges and nothing else. A session pauses only while active and
+//! resumes only while paused, an archive keeps the status it overwrote in the
+//! same write and is refused while a turn runs or waits, and a listing hides
+//! archived sessions unless asked.
 
 use crate::common;
 
@@ -13,7 +16,8 @@ use oath_core::artifact::ArtifactKind;
 use oath_core::checkpoint::{GlobalSeqRange, LedgerCursor, RuntimeCheckpoint};
 use oath_core::event::{
     DomainEvent, EventEnvelope, GlobalSeq, NewEvent, PersonQuestionAnswered, PersonQuestionAsked,
-    PersonQuestionWithdrawn, RuntimeCheckpointCreated, SessionCreated, SessionDeleted, StreamRef,
+    PersonQuestionWithdrawn, RuntimeCheckpointCreated, SessionArchived, SessionCreated,
+    SessionDeleted, SessionPaused, SessionResumed, SessionUnarchived, StreamRef,
 };
 use oath_core::ids::{ArtifactId, PersonQuestionId, SessionId};
 use oath_core::session::{
@@ -527,4 +531,317 @@ fn a_tombstone_is_refused_for_a_living_session_or_twice() {
         tombstone(&h, &gone),
         Err(StoreError::AlreadyExists { .. })
     ));
+}
+
+// --------------------------------------------------------------------------------
+// Pausing and archiving
+// --------------------------------------------------------------------------------
+
+/// Commit `payload` on `session_id`'s stream with `mutation`.
+fn lifecycle(
+    h: &Harness,
+    session_id: SessionId,
+    payload: DomainEvent,
+    mutation: StateMutation,
+) -> Result<EventEnvelope, StoreError> {
+    h.writer.commit(
+        NewEvent::builder(StreamRef::session(session_id), h.now(), payload)
+            .id(h.world.next_id())
+            .session(session_id)
+            .build(),
+        vec![mutation],
+    )
+}
+
+fn pause(h: &Harness, b: &common::Bootstrap, id: SessionId) -> Result<EventEnvelope, StoreError> {
+    lifecycle(
+        h,
+        id,
+        DomainEvent::SessionPaused(SessionPaused {
+            session_id: id,
+            paused_by: b.principal_id,
+        }),
+        StateMutation::PauseSession { session_id: id },
+    )
+}
+
+fn resume(h: &Harness, b: &common::Bootstrap, id: SessionId) -> Result<EventEnvelope, StoreError> {
+    lifecycle(
+        h,
+        id,
+        DomainEvent::SessionResumed(SessionResumed {
+            session_id: id,
+            resumed_by: b.principal_id,
+        }),
+        StateMutation::ResumeSession { session_id: id },
+    )
+}
+
+fn archive(
+    h: &Harness,
+    b: &common::Bootstrap,
+    id: SessionId,
+    from: SessionStatus,
+) -> Result<EventEnvelope, StoreError> {
+    lifecycle(
+        h,
+        id,
+        DomainEvent::SessionArchived(SessionArchived {
+            session_id: id,
+            archived_from: from,
+            archived_by: b.principal_id,
+        }),
+        StateMutation::ArchiveSession {
+            session_id: id,
+            archived_from: from,
+        },
+    )
+}
+
+fn unarchive(
+    h: &Harness,
+    b: &common::Bootstrap,
+    id: SessionId,
+    restored: SessionStatus,
+) -> Result<EventEnvelope, StoreError> {
+    lifecycle(
+        h,
+        id,
+        DomainEvent::SessionUnarchived(SessionUnarchived {
+            session_id: id,
+            restored,
+            unarchived_by: b.principal_id,
+        }),
+        StateMutation::UnarchiveSession {
+            session_id: id,
+            restored,
+        },
+    )
+}
+
+fn status_of(h: &Harness, id: SessionId) -> (SessionStatus, Option<SessionStatus>) {
+    let stored = oath_store::repository::session::get(&h.db.reader().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    (stored.status, stored.archived_from)
+}
+
+// `ACTIVE ⇄ PAUSED`, and nothing else: a pause of a session that is not active,
+// or a resume of one that is not paused, is refused with its event, so the
+// ledger never says a session was paused that was not.
+#[test]
+fn a_session_is_paused_only_while_active_and_resumed_only_while_paused() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let id = another_session(&h, &b);
+
+    assert!(matches!(
+        resume(&h, &b, id),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    pause(&h, &b, id).expect("an active session pauses");
+    assert_eq!(status_of(&h, id), (SessionStatus::Paused, None));
+    assert!(matches!(
+        pause(&h, &b, id),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    resume(&h, &b, id).expect("a paused session resumes");
+    assert_eq!(status_of(&h, id), (SessionStatus::Active, None));
+    use oath_store::EventStore as _;
+    let moved = oath_store::SqliteEventStore::from_writer(&h.writer)
+        .read(&oath_store::EventQuery::for_session(id))
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.event_type.as_str(), "session.paused" | "session.resumed"))
+        .count();
+    assert_eq!(moved, 2, "only the two that moved it are recorded");
+    // The bootstrapped session has not started.
+    assert!(matches!(
+        pause(&h, &b, b.session_id),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+}
+
+// An archive keeps what it overwrote in the same write, and an unarchive
+// restores exactly that and clears it; the table's CHECK holds `archived_from`
+// set exactly while `ARCHIVED`.
+#[test]
+fn an_archive_keeps_the_status_it_overwrote_and_an_unarchive_restores_it() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let id = another_session(&h, &b);
+    pause(&h, &b, id).unwrap();
+
+    assert!(
+        matches!(
+            archive(&h, &b, id, SessionStatus::Active),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "archived from what it is, not from what a caller thought"
+    );
+    archive(&h, &b, id, SessionStatus::Paused).expect("archived");
+    assert_eq!(
+        status_of(&h, id),
+        (SessionStatus::Archived, Some(SessionStatus::Paused))
+    );
+    assert!(matches!(
+        archive(&h, &b, id, SessionStatus::Archived),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    assert!(matches!(
+        unarchive(&h, &b, id, SessionStatus::Active),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    unarchive(&h, &b, id, SessionStatus::Paused).expect("unarchived");
+    assert_eq!(status_of(&h, id), (SessionStatus::Paused, None));
+    assert!(matches!(
+        unarchive(&h, &b, id, SessionStatus::Paused),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    // A session not yet started is not archived.
+    assert!(matches!(
+        archive(&h, &b, b.session_id, SessionStatus::Created),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+}
+
+// An archive is refused while a turn of the session waits, as a close is, in
+// the same write that would archive it.
+#[test]
+fn an_archive_is_refused_while_a_turn_of_the_session_waits() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    lifecycle(
+        &h,
+        b.session_id,
+        h.user_message(b.session_id, "start").payload,
+        StateMutation::SetSessionStatus {
+            session_id: b.session_id,
+            status: SessionStatus::Active,
+            expected_version: 1,
+        },
+    )
+    .unwrap();
+    let turn = oath_core::session::Turn {
+        agent_id: Some(b.agent_id),
+        id: common::turn_id(&h.world),
+        session_id: b.session_id,
+        task_id: Some(b.task_id),
+        root_agent_id: b.agent_id,
+        status: oath_core::session::TurnStatus::Running,
+        trigger_event_id: h.world.next_id(),
+        started_at: h.now(),
+        completed_at: None,
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn.id),
+                h.now(),
+                DomainEvent::TurnStarted(oath_core::event::TurnStarted {
+                    turn_id: turn.id,
+                    trigger_event_id: turn.trigger_event_id,
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .build(),
+            vec![StateMutation::InsertTurn(Box::new(turn.clone()))],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            archive(&h, &b, b.session_id, SessionStatus::Active),
+            Err(StoreError::InvalidTransition { .. })
+        ),
+        "nor while one runs"
+    );
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn.id),
+                h.now(),
+                DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                    turn_id: turn.id,
+                    approval_ids: Vec::new(),
+                    message_id: None,
+                    agent_ids: Vec::new(),
+                    remote_task_ids: Vec::new(),
+                    process_ids: Vec::new(),
+                    question_id: None,
+                    paused: true,
+                }),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .build(),
+            vec![StateMutation::WaitTurn { turn_id: turn.id }],
+        )
+        .unwrap();
+    assert!(matches!(
+        archive(&h, &b, b.session_id, SessionStatus::Active),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    assert_eq!(status_of(&h, b.session_id), (SessionStatus::Active, None));
+}
+
+// The stretches a session spent paused are read from its pause and resume
+// events in order, one not yet resumed left open.
+#[test]
+fn a_sessions_paused_stretches_are_read_from_its_events() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let id = another_session(&h, &b);
+    let first = pause(&h, &b, id).unwrap();
+    let back = resume(&h, &b, id).unwrap();
+    let second = pause(&h, &b, id).unwrap();
+
+    let spans = oath_store::repository::session::paused_spans(&h.db.reader().unwrap(), id).unwrap();
+    assert_eq!(
+        spans,
+        vec![
+            (first.recorded_at, Some(back.recorded_at)),
+            (second.recorded_at, None)
+        ]
+    );
+    assert!(
+        oath_store::repository::session::paused_spans(&h.db.reader().unwrap(), b.session_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// A person's listing hides archived sessions unless asked, and an open listing
+// never shows one.
+#[test]
+fn a_listing_hides_archived_sessions_unless_asked() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let kept = another_session(&h, &b);
+    let archived = another_session(&h, &b);
+    archive(&h, &b, archived, SessionStatus::Active).unwrap();
+
+    let listed = |open: bool, include: bool| -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = oath_store::repository::session::list_where(
+            &h.db.reader().unwrap(),
+            None,
+            Some(b.principal_id),
+            open,
+            include,
+            50,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+        ids.sort();
+        ids
+    };
+    let mut without = vec![b.session_id, kept];
+    without.sort();
+    let mut with = vec![b.session_id, kept, archived];
+    with.sort();
+    assert_eq!(listed(false, false), without);
+    assert_eq!(listed(false, true), with);
+    assert_eq!(listed(true, true), without);
 }

@@ -23,3 +23,4 @@ mod operation_resolve;
 mod parity;
 mod remote_agents;
 mod route_pins;
+mod session_lifecycle;

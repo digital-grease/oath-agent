@@ -45,12 +45,14 @@ use oath_protocol::command::{
     ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, MemoryActResult,
     MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryConsolidateResult, MemoryCorrectParams,
     MemoryForgetParams, MemoryPinParams, MemoryRememberParams, Method, PolicyExplainParams,
-    PolicyExplainResult, Request, Response, SessionAttachParams, SessionAttachResult,
-    SessionCancelParams, SessionCloseParams, SessionCloseResult, SessionCreateParams,
-    SessionCreateResult, SessionDetachParams, SessionListParams, SessionListResult,
+    PolicyExplainResult, Request, Response, SessionArchiveParams, SessionArchiveResult,
+    SessionAttachParams, SessionAttachResult, SessionCancelParams, SessionCloseParams,
+    SessionCloseResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
+    SessionListParams, SessionListResult, SessionPauseParams, SessionPauseResult,
     SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams, SessionPromptResult,
-    SessionResumeParams, SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams,
-    TaskInspectResult, WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
+    SessionResumeParams, SessionUnarchiveParams, SessionUnarchiveResult, SessionUnpinRouteParams,
+    SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
+    WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -1053,6 +1055,7 @@ impl Daemon {
                 limit,
                 workspace,
                 open,
+                archived,
             }) => {
                 let reader = self.db.reader()?;
                 // **Provisional.** Declares `session.list` and gives it no
@@ -1076,12 +1079,22 @@ impl Daemon {
                                 Some(root.id),
                                 principal_id,
                                 open,
+                                archived,
                                 limit,
                             )?,
                             None => Vec::new(),
                         }
                     }
-                    None => session_repo::list_where(&reader, None, principal_id, open, limit)?,
+                    // A person's listing hides archived sessions unless it
+                    // asks for them.
+                    None => session_repo::list_where(
+                        &reader,
+                        None,
+                        principal_id,
+                        open,
+                        archived,
+                        limit,
+                    )?,
                 };
                 let mut summaries = Vec::with_capacity(sessions.len());
                 for session in &sessions {
@@ -1317,17 +1330,100 @@ impl Daemon {
                 // Through the session's worker, behind anything it is doing,
                 // as a prompt is. A turn still waiting on an answer, or none
                 // waiting, is refused with the runtime's reason, which names
-                // the approvals.
+                // the approvals. A paused session is resumed first, as the
+                // identified person's act, and only by them; a connection the
+                // host could not identify resumes what it resumed before and no
+                // pause.
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
+                let principal = connection.principal;
                 let resumed = worker
                     .run_turn(Cancellation::new(), |cancellation| async move {
-                        runtime.resume(session_id, cancellation).await
+                        match principal {
+                            Some(by) => runtime
+                                .resume_as(by, session_id, cancellation)
+                                .await
+                                .map(|_| ()),
+                            None => runtime.resume(session_id, cancellation).await.map(|_| ()),
+                        }
                     })
                     .await;
                 self.registry.release(session_id);
                 resumed?;
                 Ok((Response::SessionResume, None))
+            }
+
+            Request::SessionPause(SessionPauseParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Not through the session's worker, which a running turn
+                // holds: the pause is a status the turn reads where it would
+                // start a model call, so it reaches a turn already running.
+                self.runtime.pause(by, session_id)?;
+                Ok((
+                    Response::SessionPause(SessionPauseResult {
+                        status: oath_core::session::SessionStatus::Paused.into(),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionArchive(SessionArchiveParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Refused while the session is doing anything, as a close is;
+                // then through its worker, so nothing starts while what it
+                // holds ends.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is busy, with a turn or its memory; archive it once it is \
+                         idle"
+                            .to_owned(),
+                    )));
+                }
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let archived = worker
+                    .run_turn(Cancellation::new(), |cancellation| async move {
+                        runtime.archive(by, session_id, cancellation).await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                let archived = archived?;
+                Ok((
+                    Response::SessionArchive(SessionArchiveResult {
+                        archived_from: archived.archived_from.into(),
+                        episode_id: archived.consolidation.and_then(|c| c.episode_id),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::SessionUnarchive(SessionUnarchiveParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Through the worker, so it cannot race an archive still
+                // ending what the session held. It restarts nothing.
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let restored = worker
+                    .run_turn(Cancellation::new(), |_| async move {
+                        runtime.unarchive(by, session_id)
+                    })
+                    .await;
+                self.registry.release(session_id);
+                Ok((
+                    Response::SessionUnarchive(SessionUnarchiveResult {
+                        status: restored?.into(),
+                    }),
+                    None,
+                ))
             }
 
             Request::TaskInspect(TaskInspectParams { task_id }) => {

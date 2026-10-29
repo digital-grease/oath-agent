@@ -177,6 +177,7 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
                     limit: None,
                     workspace,
                     open: false,
+                    archived: false,
                 }))
                 .await
                 .unwrap()
@@ -229,6 +230,7 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
             limit: Some(1),
             workspace: Some(one.to_str().unwrap().to_owned()),
             open: true,
+            archived: false,
         }))
         .await
         .unwrap()

@@ -50,6 +50,7 @@ mod policy_files;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;
+mod session_pause_archive;
 mod skill_invocations;
 mod startup_recovery;
 mod structured_output;

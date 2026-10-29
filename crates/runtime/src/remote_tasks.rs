@@ -1682,7 +1682,17 @@ impl ExtensionHost {
             .flatten()
             .and_then(|budget| budget.limits.max_wall_time_ms)
             .unwrap_or(DEFAULT_WALL_TIME_MS);
-        Ok(remote.created_at.unix_nanos() + i128::from(wall) * 1_000_000)
+        // Time its session spent paused since it was sent is not its wall
+        // time: a long pause does not end it as overdue. A pause still running
+        // moves the deadline with it.
+        let paused = oath_core::session::paused_ms(
+            &oath_store::repository::session::paused_spans(&reader, remote.session_id)?,
+            remote.created_at,
+            self.clock.now(),
+        );
+        Ok(remote.created_at.unix_nanos()
+            + i128::from(wall) * 1_000_000
+            + i128::from(paused) * 1_000_000)
     }
 
     /// Ask the remote agent to cancel `remote`, recording the asking as an

@@ -102,6 +102,10 @@ pub struct TurnOutcome {
     pub waiting_on_agents: Vec<oath_core::ids::AgentId>,
     /// The remote tasks it waits for, when it stopped to join them.
     pub waiting_on_remote: Vec<oath_core::ids::RemoteTaskId>,
+    /// Whether it waits on its session's pause, at a point where it would
+    /// have started a model call: a person's `session.resume` continues it.
+    /// False unless [`TurnOutcome::outcome`] is [`LoopOutcome::Waiting`].
+    pub paused: bool,
 }
 
 /// A cooperative cancellation signal.
@@ -303,6 +307,9 @@ struct TurnProgress {
     /// interrupted: what stopped and what each call came. In every compilation
     /// of the turn.
     notice: Option<FragmentSource>,
+    /// Whether the loop stopped because its session is paused: what
+    /// `turn.waiting` names.
+    paused: bool,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -475,6 +482,7 @@ impl TurnRunner<'_> {
             profile_instructions: None,
             compacted: false,
             notice: None,
+            paused: false,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.interruption_notice(&progress.task)?;
@@ -542,7 +550,7 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
-                        paused: false,
+                        paused: progress.paused,
                         process_ids: Vec::new(),
                         question_id: None,
                         message_id: progress.awaiting,
@@ -652,6 +660,7 @@ impl TurnRunner<'_> {
             } else {
                 Vec::new()
             },
+            paused: outcome == LoopOutcome::Waiting && progress.paused,
         })
     }
 
@@ -989,6 +998,17 @@ impl TurnRunner<'_> {
         }
     }
 
+    /// Whether this turn's session is `PAUSED`, read from the store each time
+    /// the loop would start a model call, so a pause from any client reaches a
+    /// turn already running.
+    fn session_paused(&self, handle: &SessionHandle) -> Result<bool, StopReason> {
+        Ok(oath_store::repository::session::get(
+            &self.writer.database().reader()?,
+            handle.session_id,
+        )?
+        .is_some_and(|session| session.status == oath_core::session::SessionStatus::Paused))
+    }
+
     /// The caller's children still running and the remote tasks it still
     /// follows: what the host's own join at a turn's end waits for.
     fn running_children(
@@ -1197,6 +1217,7 @@ impl TurnRunner<'_> {
             profile_instructions: None,
             compacted: false,
             notice: None,
+            paused: false,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for result in &history.observations {
@@ -1443,6 +1464,14 @@ impl TurnRunner<'_> {
             self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
+            }
+            // A paused session starts no model call: here, where the loop would
+            // start one, whatever was in flight has finished, and the turn
+            // waits durably on the pause until a person resumes the session. A
+            // child's turn too: it belongs to the paused session.
+            if self.session_paused(handle)? {
+                progress.paused = true;
+                return Ok(LoopOutcome::Waiting);
             }
             // Each answer is its own: a delivery excuses only its own update.
             progress.delivered_from = None;

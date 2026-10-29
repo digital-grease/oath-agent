@@ -340,6 +340,19 @@ fn span_of(envelope: &EventEnvelope, lookup: &dyn SpanLookup) -> Option<SpanMark
         DomainEvent::SessionClosed(e) => {
             end(SpanKind::Session, e.session_id.to_string(), None, None)
         }
+        // An archive ends a session's span unless a close already did: a
+        // session archived from `COMPLETED` was closed. An unarchive opens none
+        // again; what follows it is still in the session's trace.
+        DomainEvent::SessionArchived(e)
+            if e.archived_from != oath_core::session::SessionStatus::Completed =>
+        {
+            end(
+                SpanKind::Session,
+                e.session_id.to_string(),
+                None,
+                Some("ARCHIVED".into()),
+            )
+        }
         DomainEvent::AgentStarted(e) => start(
             SpanKind::Agent,
             e.agent_id.to_string(),
@@ -695,6 +708,31 @@ mod tests {
         assert_eq!(mark.span_id, turn.to_string());
         assert_eq!(mark.status.as_deref(), Some("COMPLETED"));
         assert_eq!(mark.started_at, Timestamp::from_unix_nanos(1).ok());
+    }
+
+    // An archive ends a session's span, unless the session was closed, whose
+    // close ended it.
+    #[test]
+    fn an_archive_ends_the_session_span_a_close_did_not() {
+        let archived = |from| {
+            let event = envelope(
+                DomainEvent::SessionArchived(oath_core::event::SessionArchived {
+                    session_id: SessionId::generate(),
+                    archived_from: from,
+                    archived_by: oath_core::principal::LOCAL_USER,
+                }),
+                Sensitivity::Normal,
+            );
+            project_event(&event, ExportVisibility::Metadata, &NoLookup).span
+        };
+        let mark = archived(oath_core::session::SessionStatus::Active).expect("a span end");
+        assert_eq!(mark.kind, SpanKind::Session);
+        assert_eq!(mark.phase, SpanPhase::End);
+        assert_eq!(mark.status.as_deref(), Some("ARCHIVED"));
+        assert!(
+            archived(oath_core::session::SessionStatus::Completed).is_none(),
+            "a closed session's span ended with its close"
+        );
     }
 
     #[test]

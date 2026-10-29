@@ -51,6 +51,8 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 
 use crate::interruption::Interruption;
 
+mod lifecycle;
+
 use crate::config::{ModelSource, RuntimeConfig};
 
 /// The label shown for the principal a host acts for.
@@ -298,17 +300,94 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     }
 
     /// Resume the session's waiting turn, once every question it raised has
-    /// been answered.
+    /// been answered. A host's resume: it never resumes a paused session, which
+    /// only its person's [`SessionRuntime::resume_as`] does, nor an archived
+    /// one.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Refused`] when no turn is waiting, or one still
-    /// waits on an answer, naming the approval.
+    /// waits on an answer, naming the approval, and for a paused or archived
+    /// session.
     async fn resume(
         &self,
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome>;
+
+    /// A person's `session.resume`, as `by`: a paused session is resumed first,
+    /// `session.resumed` recorded as `by`'s act, and then what
+    /// [`SessionRuntime::resume`] does is done. `None` when it resumed a paused
+    /// session and nothing then waited to go on. On a session that is not
+    /// paused, it is [`SessionRuntime::resume`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a paused session that is not
+    /// `by`'s, and as [`SessionRuntime::resume`] otherwise.
+    async fn resume_as(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        let _ = by;
+        self.resume(session_id, cancellation).await.map(Some)
+    }
+
+    /// Pause a session as `by`, its person: `ACTIVE` to `PAUSED`, recorded
+    /// as `session.paused`. It starts no model call from then on: a call or
+    /// tool in flight finishes, and a turn then waits durably on the pause. Its
+    /// processes and kernel keep running, and its approvals may still be
+    /// answered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a session that is not `by`'s or
+    /// not active, or a runtime that does not pause sessions.
+    fn pause(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<()> {
+        let _ = (by, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime does not pause sessions".to_owned(),
+        ))
+    }
+
+    /// Archive a session as `by`: refused while a turn of it runs or waits;
+    /// `session.archived` names the status it was archived from, and then what
+    /// it holds ends as a close ends it, its work consolidated unless it was
+    /// closed. It stays inspectable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a session that is not `by`'s,
+    /// not yet started or already archived, or with a turn running or
+    /// waiting, or a runtime that does not archive sessions.
+    async fn archive(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Archived> {
+        let _ = (by, session_id, cancellation);
+        Err(RuntimeError::Refused(
+            "this runtime does not archive sessions".to_owned(),
+        ))
+    }
+
+    /// Unarchive a session as `by`, restoring the status it was archived
+    /// from, recorded as `session.unarchived`, and returning it. Nothing the
+    /// archive ended is restarted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a session that is not `by`'s or
+    /// not archived, or a runtime that does not archive sessions.
+    fn unarchive(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<SessionStatus> {
+        let _ = (by, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime does not archive sessions".to_owned(),
+        ))
+    }
 
     /// Read a session's current state.
     ///
@@ -456,6 +535,17 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// What a person's archive did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Archived {
+    /// The status the session was archived from, which an unarchive
+    /// restores.
+    pub archived_from: SessionStatus,
+    /// What consolidating it did, for a session archived without being
+    /// closed, if it did anything.
+    pub consolidation: Option<crate::memory::Consolidation>,
+}
+
 /// What became of a person's publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesetPublication {
@@ -519,6 +609,9 @@ pub struct InProcessSessionRuntime {
     /// Told of every message an agent sends, so a continuation running
     /// children hears of one that may wake their parent.
     messages_sent: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Told of every pause, so a continuation running children or following
+    /// remote tasks stops scheduling them.
+    pauses: Arc<tokio::sync::watch::Sender<u64>>,
     /// What resolves a live deployment's credential, kept for a probe, which
     /// builds an adapter of its own.
     resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
@@ -559,6 +652,10 @@ impl InProcessSessionRuntime {
         // Loaded from the store, never carried between calls. A restarted
         // process reaches exactly this code path.
         let identity = self.identity(session_id)?;
+        // A paused session takes no prompt, which would start a model call,
+        // and an archived one none at all: said before anything about a turn it
+        // may be waiting in.
+        self.refuse_unless_scheduled(session_id, "takes no prompt")?;
         // One continuation at a time, and a waiting turn is one: its question
         // is answered, or withdrawn, before anything new starts.
         if self.waiting_turn(session_id)?.is_some() {
@@ -1085,6 +1182,10 @@ impl InProcessSessionRuntime {
         let gate = &gate;
         let mut sent = self.messages_sent.subscribe();
         sent.mark_unchanged();
+        // Told of every pause, so a loop following only remote tasks hears
+        // that its session was paused.
+        let mut pauses = self.pauses.subscribe();
+        pauses.mark_unchanged();
         let mut active: Vec<AgentId> = Vec::new();
         let mut running: FuturesUnordered<Running<'_>> = FuturesUnordered::new();
         let mut moved = false;
@@ -1131,7 +1232,12 @@ impl InProcessSessionRuntime {
             }
         };
         loop {
-            while running.len() < slots {
+            // A paused session starts no child and resumes none: those running
+            // park at their next model call, and the loop ends once none runs,
+            // leaving the remote tasks it follows to be followed again when the
+            // session is resumed.
+            let paused = self.session_status(identity.session_id)? == SessionStatus::Paused;
+            while !paused && running.len() < slots {
                 let taken: Vec<AgentId> = active.iter().chain(&gave_up).copied().collect();
                 let Some(next) = self.next_child(identity, &taken)? else {
                     break;
@@ -1159,7 +1265,7 @@ impl InProcessSessionRuntime {
                 };
                 running.push(future);
             }
-            if let Some(extensions) = &self.extensions {
+            if let Some(extensions) = self.extensions.as_ref().filter(|_| !paused) {
                 for remote in extensions.open_remote_tasks(identity.session_id)? {
                     if followed.contains(&remote.id) || stopped_following.contains(&remote.id) {
                         continue;
@@ -1175,13 +1281,14 @@ impl InProcessSessionRuntime {
                     }));
                 }
             }
-            if running.is_empty() && following.is_empty() {
+            if running.is_empty() && (following.is_empty() || paused) {
                 break;
             }
             // A message is heard before another step is taken.
             tokio::select! {
                 biased;
                 Ok(()) = sent.changed() => {}
+                Ok(()) = pauses.changed() => {}
                 Some(done) = running.next(), if !running.is_empty() => {
                     finished(done, &mut active, &mut gave_up, &mut first_failure);
                 }
@@ -1408,6 +1515,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                paused: false,
             });
         let ended = agent_repo::get_agent(&self.db.reader()?, child_id)?
             .is_none_or(|agent| agent.status.is_terminal());
@@ -1600,6 +1708,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                paused: false,
             });
         let host = self.agent_host().ok_or_else(|| {
             RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
@@ -1679,6 +1788,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                paused: false,
             });
         }
         Ok(last)
@@ -2469,6 +2579,7 @@ impl InProcessSessionRuntime {
             running_children: RunningChildren::default(),
             model_slots,
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
+            pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
             resolver,
         };
         built.python = built.python_host();
@@ -2505,6 +2616,14 @@ impl InProcessSessionRuntime {
     /// proposals wait for the next pass, or a consolidation.
     async fn curate_after_turn(&self, session_id: SessionId, cancellation: &Cancellation) {
         if self.memory_in_effect().is_none() {
+            return;
+        }
+        // The curator's call is a model call, which a paused session does
+        // not start: its proposals wait for the next pass after it is resumed.
+        if self
+            .session_status(session_id)
+            .is_ok_and(|status| status == SessionStatus::Paused)
+        {
             return;
         }
         if let Err(error) = self
@@ -2554,49 +2673,11 @@ impl InProcessSessionRuntime {
             ));
         }
         drop(reader);
-        // Every remote task it still follows is asked to cancel, while the
-        // session still holds the credential to ask.
-        self.cancel_remote_tasks(session_id).await?;
-        // A session's servers end with it.
-        if let Some(extensions) = &self.extensions {
-            extensions.close_session(session_id).await;
-        }
-        // No turn runs or waits, so a child still unended was admitted and
-        // never run: it ends `CANCELLED` before its root does.
-        self.cancel_children(&self.identity(session_id)?)?;
-
-        self.memory.withdraw_questions(session_id)?;
-        if let Some(python) = &self.python {
-            python.close(session_id).await;
-        }
-        self.supervisor.shutdown_session(session_id).await;
-        self.memory
-            .extract_with_model(session_id, cancellation)
+        // What it holds ends, and its work is consolidated, as an archive
+        // ends them.
+        let consolidation = self
+            .end_held(by, &session, true, None, cancellation)
             .await?;
-        self.memory
-            .curate_with_model(session_id, cancellation)
-            .await?;
-        // The root's working memory ends with the session, whether or not its
-        // task had: before the consolidation, so its expiry is inside the range
-        // consolidated rather than after the close.
-        if let (Some(root), Some(task_id)) = (session.root_agent_id, session.current_task_id) {
-            self.working_memory()
-                .expire_all(crate::working_memory::NoteOwner {
-                    principal_id: session.principal_id,
-                    session_id,
-                    agent_id: root,
-                    task_id,
-                })?;
-        }
-        let consolidation = self.memory.consolidate(session_id)?;
-        // Nothing of the session holds a route past it.
-        crate::leases::end_for_session(
-            &self.db,
-            &self.writer,
-            self.clock.as_ref(),
-            by,
-            session_id,
-        )?;
         // The root agent ends with its session, caused by its close: its
         // children have all ended, cancelled above if need be.
         let closed: oath_core::ids::EventId = self.writer.ids().next();
@@ -3440,6 +3521,11 @@ impl SessionRuntime for InProcessSessionRuntime {
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
+        // A paused session is resumed by its person, through
+        // [`SessionRuntime::resume_as`], never by a host's own resumes, at
+        // start or after an answer; an archived one by nobody until it is
+        // unarchived.
+        self.refuse_unless_scheduled(session_id, "is not resumed by its host")?;
         // A question past its time is expired before a turn is judged
         // resumable: an expiry is an end, and resumes the turn.
         self.expire_lapsed_approvals()?;
@@ -3465,6 +3551,37 @@ impl SessionRuntime for InProcessSessionRuntime {
                 })))
             }
         }
+    }
+
+    async fn resume_as(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        let unpaused = self.resume_paused(by, session_id)?;
+        match self.resume(session_id, cancellation).await {
+            // Resumed with nothing waiting: the resume was the whole act.
+            Err(RuntimeError::Refused(_)) if unpaused => Ok(None),
+            resumed => resumed.map(Some),
+        }
+    }
+
+    fn pause(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<()> {
+        self.pause_session(by, session_id)
+    }
+
+    async fn archive(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Archived> {
+        self.archive_session(by, session_id, &cancellation).await
+    }
+
+    fn unarchive(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<SessionStatus> {
+        self.unarchive_session(by, session_id)
     }
 
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
@@ -3627,6 +3744,12 @@ impl SessionRuntime for InProcessSessionRuntime {
             if out.contains(&turn.session_id) {
                 continue;
             }
+            // A paused or archived session is never resumed by its host.
+            if session_repo::get(&reader, turn.session_id)?
+                .is_none_or(|session| session.status != SessionStatus::Active)
+            {
+                continue;
+            }
             // A session waits through its root's latest turn; a child's
             // waiting turn is reached through it, since resuming a session
             // moves every turn whose wait is over.
@@ -3660,6 +3783,13 @@ impl SessionRuntime for InProcessSessionRuntime {
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
+        // Consolidating calls the curator's model, which a paused session
+        // does not start.
+        if self.session_status(session_id)? == SessionStatus::Paused {
+            return Err(RuntimeError::Refused(
+                "the session is paused and is not consolidated; resume it first".to_owned(),
+            ));
+        }
         if session_repo::list_turns(&self.db.reader()?, session_id)?
             .iter()
             .any(|t| matches!(t.status, TurnStatus::Running | TurnStatus::Waiting))
@@ -3967,6 +4097,7 @@ impl InProcessSessionRuntime {
             waiting_on: Vec::new(),
             waiting_on_agents: Vec::new(),
             waiting_on_remote: Vec::new(),
+            paused: false,
         })
     }
 
@@ -4062,9 +4193,19 @@ impl InProcessSessionRuntime {
         use oath_core::event::DomainEvent as E;
         use oath_store::EventStore as _;
 
+        // Whatever it waits for, a turn of a paused session does not go on
+        // until a person resumes the session, and one of an archived session
+        // not at all.
+        self.refuse_unless_scheduled(session_id, "continues no turn")?;
         let all = self
             .events
             .read(&oath_store::EventQuery::for_session(session_id))?;
+        // Whether its last wait was on its session's pause: over once the
+        // session is active again, as it is here.
+        let paused_wait = all.iter().rev().find_map(|event| match &event.payload {
+            E::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting.paused),
+            _ => None,
+        }) == Some(true);
         // The children its last wait named: what a held join runs against.
         // Read by the payload's turn, since `turn.waiting` is written on the
         // turn's stream rather than tagged with it.
@@ -4263,11 +4404,17 @@ impl InProcessSessionRuntime {
                 }
             }
         }
-        if held.is_empty() && held_joins.is_empty() && answer.is_none() {
+        if held.is_empty() && held_joins.is_empty() && answer.is_none() && !paused_wait {
             return Err(RuntimeError::Refused(
                 "the waiting turn holds no call to resume".to_owned(),
             ));
         }
+        // Resumed from a pause, it is caused by the person's resume.
+        let resumed_by = all
+            .iter()
+            .rev()
+            .find(|event| paused_wait && matches!(event.payload, E::SessionResumed(_)))
+            .map(|event| event.id);
         // Woken early by a child's message, the turn is caused by the last of
         // them.
         let woke_by = all
@@ -4298,6 +4445,7 @@ impl InProcessSessionRuntime {
             .next_back()
             .or(answered_by)
             .or(woke_by)
+            .or(resumed_by)
             // Or by the last awaited child's recorded result.
             .or_else(|| {
                 self.events

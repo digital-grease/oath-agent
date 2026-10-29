@@ -464,6 +464,7 @@ impl Adapter {
                 // an editor opens is one that can still take a turn, and the
                 // host chooses those before the limit applies.
                 open: true,
+                archived: false,
             }))
             .await
             .map_err(host_error)?

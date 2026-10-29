@@ -140,6 +140,57 @@
       ]
     },
     {
+      "description": "See [`SessionPauseParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.pause"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionPauseParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionArchiveParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.archive"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionArchiveParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionUnarchiveParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.unarchive"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionUnarchiveParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -816,6 +867,10 @@
         "open": {
           "description": "Only the sessions that can still take a turn, chosen before the limit\napplies, as an editor lists them. Absent or false: every session, ended ones\nincluded.",
           "type": "boolean"
+        },
+        "archived": {
+          "description": "Archived sessions as well. Absent or false: a person's listing hides them.\nNever with `open`, since an archived session takes no turn.",
+          "type": "boolean"
         }
       }
     },
@@ -938,6 +993,45 @@
     },
     "SessionResumeParams": {
       "description": "Parameters for [`Method::SessionResume`].\n\nResumes the session's turn that waited for approvals, once none of them is\nstill pending. Refused, naming them, while any is.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionPauseParams": {
+      "description": "Parameters for [`Method::SessionPause`].\n\nThe person's act: an active session of theirs starts no model call from then\non. What is in flight finishes, a turn then waits on the pause, and its\nprocesses and kernel keep running. `session.resume` continues it.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionArchiveParams": {
+      "description": "Parameters for [`Method::SessionArchive`].\n\nThe person's act: refused while a turn of the session runs or waits, as\n`session.close` is. What the session holds ends as a close ends it, and a\nperson's `session.list` hides it unless asked; it stays inspectable.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionUnarchiveParams": {
+      "description": "Parameters for [`Method::SessionUnarchive`].\n\nThe person's act: the session returns to the status it was archived from,\nand nothing the archive ended is restarted.",
       "type": "object",
       "properties": {
         "session_id": {

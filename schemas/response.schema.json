@@ -128,6 +128,57 @@
       ]
     },
     {
+      "description": "See [`SessionPauseResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.pause"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionPauseResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionArchiveResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.archive"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionArchiveResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionUnarchiveResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.unarchive"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionUnarchiveResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`TaskInspectResult`].",
       "type": "object",
       "properties": {
@@ -1844,6 +1895,61 @@
         "cursor"
       ]
     },
+    "SessionPauseResult": {
+      "description": "Result of [`Method::SessionPause`].",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The session's status afterwards, `PAUSED`.",
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "SessionArchiveResult": {
+      "description": "Result of [`Method::SessionArchive`].",
+      "type": "object",
+      "properties": {
+        "archived_from": {
+          "description": "The status it was archived from, which `session.unarchive` restores.",
+          "$ref": "#/$defs/SessionState"
+        },
+        "episode_id": {
+          "description": "The episode its consolidation made, for a session archived without\nbeing closed, if it made one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "archived_from"
+      ]
+    },
+    "MemoryId": {
+      "description": "Opaque durable identifier of the form `memory_<uuid>`.",
+      "type": "string",
+      "pattern": "^memory_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SessionUnarchiveResult": {
+      "description": "Result of [`Method::SessionUnarchive`].",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The status restored.",
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
     "TaskInspectResult": {
       "description": "Result of [`Method::TaskInspect`].",
       "type": "object",
@@ -2897,11 +3003,6 @@
           ]
         }
       }
-    },
-    "MemoryId": {
-      "description": "Opaque durable identifier of the form `memory_<uuid>`.",
-      "type": "string",
-      "pattern": "^memory_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "SessionPinRouteResult": {
       "description": "Result of [`Method::SessionPinRoute`].",

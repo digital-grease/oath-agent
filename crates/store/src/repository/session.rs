@@ -327,7 +327,8 @@ pub fn recalling(
 /// in the root `workspace_id` when it names one, a principal's alone when
 /// `principal_id` names one, and only those that can still take a turn,
 /// `CREATED`, `ACTIVE` or `PAUSED`, when `open_only`, chosen before the
-/// limit applies.
+/// limit applies. An `ARCHIVED` one only when `archived` asks for them too, and
+/// never with `open_only`, since an archived session takes no turn.
 ///
 /// # Errors
 ///
@@ -337,6 +338,7 @@ pub fn list_where(
     workspace_id: Option<WorkspaceId>,
     principal_id: Option<PrincipalId>,
     open_only: bool,
+    archived: bool,
     limit: u32,
 ) -> StoreResult<Vec<Session>> {
     let mut statement = connection.prepare(&format!(
@@ -344,12 +346,14 @@ pub fn list_where(
          WHERE (?1 IS NULL OR root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1))
            AND (?2 IS NULL OR principal_id = ?2)
            AND (?3 = 0 OR status IN ('CREATED', 'ACTIVE', 'PAUSED'))
-         ORDER BY created_at DESC, id DESC LIMIT ?4"
+           AND (?4 = 1 OR status <> 'ARCHIVED')
+         ORDER BY created_at DESC, id DESC LIMIT ?5"
     ))?;
     let mut rows = statement.query(params![
         workspace_id.map(|id| id.to_string()),
         principal_id.map(|id| id.to_string()),
         open_only,
+        archived,
         limit
     ])?;
     let mut out = Vec::new();
@@ -722,4 +726,213 @@ pub(crate) fn close(
                      running or waiting takes",
         }),
     }
+}
+
+/// Pause a session: `ACTIVE` to `PAUSED`. Commits with `session.paused`. A turn
+/// running or waiting is left as it is: what it has in flight finishes, and it
+/// waits where it would start a model call.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown session and
+/// [`StoreError::InvalidTransition`] for one not active.
+pub(crate) fn pause(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    now: Timestamp,
+) -> StoreResult<()> {
+    move_status(
+        tx,
+        session_id,
+        SessionStatus::Active,
+        SessionStatus::Paused,
+        now,
+        "PAUSED, which only an active session takes",
+    )
+}
+
+/// Resume a paused session: `PAUSED` to `ACTIVE`. Commits with
+/// `session.resumed`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown session and
+/// [`StoreError::InvalidTransition`] for one not paused.
+pub(crate) fn resume(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    now: Timestamp,
+) -> StoreResult<()> {
+    move_status(
+        tx,
+        session_id,
+        SessionStatus::Paused,
+        SessionStatus::Active,
+        now,
+        "ACTIVE by a resume, which only a paused session takes",
+    )
+}
+
+/// Archive a session that is `from`, keeping `from` as its `archived_from`.
+/// Commits with `session.archived`. Refused unless the session is still `from`,
+/// a status a session may be archived from, and no turn of it runs or waits, as
+/// a close is.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown session and
+/// [`StoreError::InvalidTransition`] otherwise.
+pub(crate) fn archive(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    from: SessionStatus,
+    now: Timestamp,
+) -> StoreResult<()> {
+    const TARGET: &str = "ARCHIVED, which a started session not already archived takes while no \
+                          turn of it runs or waits";
+    let id = session_id.to_string();
+    if !from.may_be_archived() {
+        return Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual: enum_to_sql(&from)?,
+            target: TARGET,
+        });
+    }
+    let changed = tx.execute(
+        "UPDATE sessions SET status = ?1, archived_from = ?2, updated_at = ?3,
+                             version = version + 1
+         WHERE id = ?4 AND status = ?2
+           AND NOT EXISTS (SELECT 1 FROM turns
+                           WHERE session_id = ?4 AND status IN (?5, ?6))",
+        params![
+            enum_to_sql(&SessionStatus::Archived)?,
+            enum_to_sql(&from)?,
+            now.to_rfc3339(),
+            &id,
+            enum_to_sql(&TurnStatus::Running)?,
+            enum_to_sql(&TurnStatus::Waiting)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(session_refused(tx, session_id, TARGET)?)
+}
+
+/// Unarchive a session, restoring `restored`, the status it was archived
+/// from, and clearing `archived_from` in the same write. Commits with
+/// `session.unarchived`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown session and
+/// [`StoreError::InvalidTransition`] for one not archived from `restored`.
+pub(crate) fn unarchive(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    restored: SessionStatus,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let id = session_id.to_string();
+    let changed = tx.execute(
+        "UPDATE sessions SET status = ?1, archived_from = NULL, updated_at = ?2,
+                             version = version + 1
+         WHERE id = ?3 AND status = ?4 AND archived_from = ?1",
+        params![
+            enum_to_sql(&restored)?,
+            now.to_rfc3339(),
+            &id,
+            enum_to_sql(&SessionStatus::Archived)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(session_refused(
+        tx,
+        session_id,
+        "the status it was archived from, which only an archived session returns to",
+    )?)
+}
+
+/// Move a session from `from` to `to`, refused unless it is `from`.
+fn move_status(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    from: SessionStatus,
+    to: SessionStatus,
+    now: Timestamp,
+    target: &'static str,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE sessions SET status = ?1, updated_at = ?2, version = version + 1
+         WHERE id = ?3 AND status = ?4",
+        params![
+            enum_to_sql(&to)?,
+            now.to_rfc3339(),
+            session_id.to_string(),
+            enum_to_sql(&from)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(session_refused(tx, session_id, target)?)
+}
+
+/// The error for a session transition that changed no row: absent, or not
+/// in a state it may move from.
+fn session_refused(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    target: &'static str,
+) -> StoreResult<StoreError> {
+    let id = session_id.to_string();
+    let status: Option<String> = tx
+        .query_row("SELECT status FROM sessions WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(match status {
+        None => StoreError::NotFound { entity: ENTITY, id },
+        Some(actual) => StoreError::InvalidTransition {
+            entity: ENTITY,
+            id,
+            actual,
+            target,
+        },
+    })
+}
+
+/// The stretches `session_id` spent paused, in order: each `session.paused`
+/// with the `session.resumed` that followed it, if one did. What a task's wall
+/// time leaves out, read from the ledger rather than kept beside it.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored time cannot be
+/// decoded.
+pub fn paused_spans(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Vec<oath_core::session::PausedSpan>> {
+    let mut statement = connection.prepare(
+        "SELECT type, recorded_at FROM events
+         WHERE session_id = ?1 AND type IN ('session.paused', 'session.resumed')
+         ORDER BY global_seq",
+    )?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut spans: Vec<oath_core::session::PausedSpan> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let at = timestamp_from_sql("events", "recorded_at", &row.get::<_, String>(1)?)?;
+        match (kind.as_str(), spans.last_mut()) {
+            ("session.paused", Some((_, None))) => {}
+            ("session.paused", _) => spans.push((at, None)),
+            ("session.resumed", Some((_, resumed @ None))) => *resumed = Some(at),
+            _ => {}
+        }
+    }
+    Ok(spans)
 }

@@ -88,7 +88,7 @@
           "const": "session.archive"
         },
         {
-          "description": "Restore an archived session to the status it was archived. Declared ahead of\nits shape.",
+          "description": "Restore an archived session to the status it was archived.",
           "type": "string",
           "const": "session.unarchive"
         },

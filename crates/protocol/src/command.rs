@@ -34,7 +34,7 @@ use crate::dto::{
     RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
 use crate::dto::{ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect};
-use crate::dto::{OperationResolution, OperationState, RoutePinSummary, RouteTarget};
+use crate::dto::{OperationResolution, OperationState, RoutePinSummary, RouteTarget, SessionState};
 use crate::envelope::{Hello, HelloResult};
 
 /// Every command name the protocol defines.
@@ -94,8 +94,7 @@ pub enum Method {
     /// Retain a session but stop scheduling it.
     #[serde(rename = "session.archive")]
     SessionArchive,
-    /// Restore an archived session to the status it was archived. Declared
-    /// ahead of its shape.
+    /// Restore an archived session to the status it was archived.
     #[serde(rename = "session.unarchive")]
     SessionUnarchive,
     /// Delete a session and everything it held, leaving a tombstone: the
@@ -358,6 +357,9 @@ impl Method {
                 | Self::SessionPrompt
                 | Self::SessionCancel
                 | Self::SessionResume
+                | Self::SessionPause
+                | Self::SessionArchive
+                | Self::SessionUnarchive
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
@@ -441,6 +443,10 @@ pub struct SessionListParams {
     /// ones included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
+    /// Archived sessions as well. Absent or false: a person's listing hides
+    /// them. Never with `open`, since an archived session takes no turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// Result of [`Method::SessionList`].
@@ -535,6 +541,62 @@ pub struct SessionCancelParams {
 pub struct SessionResumeParams {
     /// Which session.
     pub session_id: SessionId,
+}
+
+/// Parameters for [`Method::SessionPause`].
+///
+/// The person's act: an active session of theirs starts no model call from then
+/// on. What is in flight finishes, a turn then waits on the pause, and its
+/// processes and kernel keep running. `session.resume` continues it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPauseParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionPause`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionPauseResult {
+    /// The session's status afterwards, `PAUSED`.
+    pub status: SessionState,
+}
+
+/// Parameters for [`Method::SessionArchive`].
+///
+/// The person's act: refused while a turn of the session runs or waits, as
+/// `session.close` is. What the session holds ends as a close ends it, and a
+/// person's `session.list` hides it unless asked; it stays inspectable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionArchiveParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionArchive`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionArchiveResult {
+    /// The status it was archived from, which `session.unarchive` restores.
+    pub archived_from: SessionState,
+    /// The episode its consolidation made, for a session archived without
+    /// being closed, if it made one.
+    pub episode_id: Option<MemoryId>,
+}
+
+/// Parameters for [`Method::SessionUnarchive`].
+///
+/// The person's act: the session returns to the status it was archived
+/// from, and nothing the archive ended is restarted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUnarchiveParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionUnarchive`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUnarchiveResult {
+    /// The status restored.
+    pub status: SessionState,
 }
 
 /// Parameters for [`Method::TaskInspect`].
@@ -1560,6 +1622,15 @@ pub enum Request {
     /// See [`SessionResumeParams`].
     #[serde(rename = "session.resume")]
     SessionResume(SessionResumeParams),
+    /// See [`SessionPauseParams`].
+    #[serde(rename = "session.pause")]
+    SessionPause(SessionPauseParams),
+    /// See [`SessionArchiveParams`].
+    #[serde(rename = "session.archive")]
+    SessionArchive(SessionArchiveParams),
+    /// See [`SessionUnarchiveParams`].
+    #[serde(rename = "session.unarchive")]
+    SessionUnarchive(SessionUnarchiveParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -1668,6 +1739,9 @@ impl Request {
             Self::SessionPrompt(_) => Method::SessionPrompt,
             Self::SessionCancel(_) => Method::SessionCancel,
             Self::SessionResume(_) => Method::SessionResume,
+            Self::SessionPause(_) => Method::SessionPause,
+            Self::SessionArchive(_) => Method::SessionArchive,
+            Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -1724,6 +1798,11 @@ impl Request {
                 // headers they hold.
                 | Self::SessionOfferServers(_)
                 | Self::SessionClose(_)
+                // Pausing, archiving and unarchiving are the person's acts
+                // on their own session.
+                | Self::SessionPause(_)
+                | Self::SessionArchive(_)
+                | Self::SessionUnarchive(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
                 | Self::MemoryRemember(_)
@@ -1772,6 +1851,15 @@ pub enum Response {
     /// Resuming returns nothing; the resumed turn's events say what happened.
     #[serde(rename = "session.resume")]
     SessionResume,
+    /// See [`SessionPauseResult`].
+    #[serde(rename = "session.pause")]
+    SessionPause(SessionPauseResult),
+    /// See [`SessionArchiveResult`].
+    #[serde(rename = "session.archive")]
+    SessionArchive(SessionArchiveResult),
+    /// See [`SessionUnarchiveResult`].
+    #[serde(rename = "session.unarchive")]
+    SessionUnarchive(SessionUnarchiveResult),
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -1880,6 +1968,9 @@ impl Response {
             Self::SessionPrompt(_) => Method::SessionPrompt,
             Self::SessionCancel => Method::SessionCancel,
             Self::SessionResume => Method::SessionResume,
+            Self::SessionPause(_) => Method::SessionPause,
+            Self::SessionArchive(_) => Method::SessionArchive,
+            Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -1989,11 +2080,7 @@ mod tests {
         // The records unit declares these, and the units that build them give
         // them shapes. Until then a request for one is `NOT_IMPLEMENTED`, never
         // guessed at.
-        for method in [
-            Method::SessionUnarchive,
-            Method::SessionDelete,
-            Method::QuestionAnswer,
-        ] {
+        for method in [Method::SessionDelete, Method::QuestionAnswer] {
             assert!(Method::all().contains(&method));
             assert!(!method.has_typed_shape(), "{method:?}");
         }
@@ -2030,6 +2117,15 @@ mod tests {
             Request::SessionResume(SessionResumeParams {
                 session_id: SessionId::generate(),
             }),
+            Request::SessionPause(SessionPauseParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::SessionArchive(SessionArchiveParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::SessionUnarchive(SessionUnarchiveParams {
+                session_id: SessionId::generate(),
+            }),
             Request::TaskInspect(TaskInspectParams {
                 task_id: TaskId::generate(),
             }),
@@ -2052,6 +2148,29 @@ mod tests {
                 request.method()
             );
         }
+    }
+
+    #[test]
+    fn a_listing_written_before_archives_existed_hides_them() {
+        // The flag is additive, absent from what an older client sends, and
+        // absent means archived sessions are hidden.
+        let params: SessionListParams = serde_json::from_value(serde_json::json!({
+            "principal_id": null,
+            "limit": 10
+        }))
+        .unwrap();
+        assert!(!params.archived);
+        let asked = SessionListParams {
+            archived: true,
+            ..SessionListParams::default()
+        };
+        assert_eq!(serde_json::to_value(&asked).unwrap()["archived"], true);
+        assert!(
+            serde_json::to_value(SessionListParams::default())
+                .unwrap()
+                .get("archived")
+                .is_none()
+        );
     }
 
     #[test]
