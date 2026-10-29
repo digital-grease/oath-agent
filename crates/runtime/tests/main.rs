@@ -51,6 +51,7 @@ mod python_execution;
 mod remote_delegation;
 mod root_grants;
 mod session_pause_archive;
+mod session_waits;
 mod skill_invocations;
 mod startup_recovery;
 mod structured_output;

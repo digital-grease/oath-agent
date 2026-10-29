@@ -811,6 +811,15 @@ pub struct SessionSnapshot {
     /// `operation.resolve`.
     #[serde(default)]
     pub unknown_operations: Vec<UnknownOperationSummary>,
+    /// The session's processes that have not ended, oldest first: never a
+    /// command line, an environment or a sandbox.
+    #[serde(default)]
+    pub processes: Vec<RunningProcess>,
+    /// The questions the session's root agent put to its person and that
+    /// wait for their answer, oldest first: what a client answers with
+    /// `question.answer`.
+    #[serde(default)]
+    pub pending_questions: Vec<PendingQuestion>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -2072,6 +2081,8 @@ mod tests {
             route: None,
             route_pin: None,
             unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2080,6 +2091,83 @@ mod tests {
             serde_json::from_value::<SessionSnapshot>(json).unwrap(),
             snapshot
         );
+    }
+
+    #[test]
+    fn a_snapshot_written_before_processes_and_questions_still_reads() {
+        // The two lists are additive, absent from what an older host sends.
+        let snapshot = SessionSnapshot {
+            session: SessionSummary::from_domain(&domain_session()),
+            root_task: None,
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: UsageSummary::default(),
+            pending_approvals: Vec::new(),
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
+            cursor: EventCursor::BEGINNING,
+        };
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("processes");
+        object.remove("pending_questions");
+        assert_eq!(
+            serde_json::from_value::<SessionSnapshot>(json).unwrap(),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn a_running_process_is_shown_without_its_command_or_sandbox() {
+        // Identity, agent, call, class and start, and never what it runs.
+        let process = oath_core::process::Process {
+            id: oath_core::ids::ProcessId::generate(),
+            owner_agent_id: Some(AgentId::generate()),
+            task_id: Some(TaskId::generate()),
+            workspace_id: Some(oath_core::ids::WorkspaceId::generate()),
+            plugin_instance_id: None,
+            sandbox_id: oath_core::ids::SandboxId::generate(),
+            operation_id: Some(oath_core::ids::OperationId::generate()),
+            command: oath_core::process::CommandLine {
+                program: "server".into(),
+                args: vec!["--token=secret".into()],
+            },
+            lifecycle_class: oath_core::process::ProcessLifecycleClass::Attached,
+            supervisor_backend: None,
+            supervisor_identity: None,
+            status: oath_core::process::ProcessStatus::Running,
+            started_at: Timestamp::UNIX_EPOCH,
+            ended_at: None,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+            exit_code: None,
+        };
+        let shown = RunningProcess::from_domain(&process).unwrap();
+        let json = serde_json::to_string(&shown).unwrap();
+        for withheld in [
+            "server",
+            "secret",
+            "sandbox",
+            &process.sandbox_id.to_string(),
+        ] {
+            assert!(
+                !json.contains(withheld),
+                "{withheld} reached the wire: {json}"
+            );
+        }
+        assert!(json.contains("\"ATTACHED\""));
+        let plugins = oath_core::process::Process {
+            owner_agent_id: None,
+            ..process
+        };
+        assert!(RunningProcess::from_domain(&plugins).is_none());
     }
 
     #[test]
@@ -2332,6 +2420,95 @@ impl From<ScopeAnswer> for oath_core::memory::ScopeAnswer {
         match answer {
             ScopeAnswer::Project => Self::Project,
             ScopeAnswer::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
+/// A process of a session's that has not ended, as a client is shown it: which
+/// it is, the agent and the tool call that started it, how durable it is and
+/// when it started. Never its command line, its environment or its sandbox,
+/// which is why `process.started` and `process.ended` stay withheld from
+/// clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RunningProcess {
+    /// The process.
+    pub process_id: oath_core::ids::ProcessId,
+    /// The agent that started it.
+    pub agent_id: AgentId,
+    /// The operation of the tool call that started it; absent for one no
+    /// call started, such as a Python kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<oath_core::ids::OperationId>,
+    /// How durable it is.
+    pub lifecycle_class: ProcessLifecycle,
+    /// When it started.
+    pub started_at: Timestamp,
+}
+
+impl RunningProcess {
+    /// The client's view of a process an agent started; `None` for one a
+    /// plugin's run owns, which belongs to no session.
+    #[must_use]
+    pub fn from_domain(process: &oath_core::process::Process) -> Option<Self> {
+        Some(Self {
+            process_id: process.id,
+            agent_id: process.owner_agent_id?,
+            operation_id: process.operation_id,
+            lifecycle_class: process.lifecycle_class.into(),
+            started_at: process.started_at,
+        })
+    }
+}
+
+/// How durable a process is, as the wire spells it. A deliberate copy: a
+/// durable vocabulary crossing the boundary is converted, never passed through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessLifecycle {
+    /// It ends with the supervisor that holds it.
+    Attached,
+    /// A supervisor may reattach to it across its own restart.
+    SupervisedDurable,
+}
+
+impl From<oath_core::process::ProcessLifecycleClass> for ProcessLifecycle {
+    fn from(class: oath_core::process::ProcessLifecycleClass) -> Self {
+        use oath_core::process::ProcessLifecycleClass as C;
+        match class {
+            C::Attached => Self::Attached,
+            C::SupervisedDurable => Self::SupervisedDurable,
+        }
+    }
+}
+
+/// A question a session's root agent put to its person, waiting for their
+/// answer: the agent's words and the choices offered, which constrain nothing.
+/// A client answers it with `question.answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PendingQuestion {
+    /// What `question.answer` names.
+    pub question_id: oath_core::ids::PersonQuestionId,
+    /// The root agent that asked.
+    pub agent_id: AgentId,
+    /// What it asked.
+    pub question: String,
+    /// The answers it offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// When it was asked.
+    pub asked_at: Timestamp,
+}
+
+impl PendingQuestion {
+    /// The client's view of a pending question.
+    #[must_use]
+    pub fn from_domain(question: &oath_core::session::PersonQuestion) -> Self {
+        Self {
+            question_id: question.id,
+            agent_id: question.agent_id,
+            question: question.question.clone(),
+            choices: question.choices.clone(),
+            asked_at: question.asked_at,
         }
     }
 }

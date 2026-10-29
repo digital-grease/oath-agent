@@ -58,6 +58,21 @@ pub trait Renderer: Send {
                 unknown.operation_id,
             ));
         }
+        // Its root's questions waiting for the person, whose next line
+        // answers the oldest, and its processes still running, by identity
+        // alone.
+        for question in &snapshot.pending_questions {
+            self.line(&format!(
+                "question  {} {} (your next line answers it)",
+                question.question_id, question.question
+            ));
+        }
+        for process in &snapshot.processes {
+            self.line(&format!(
+                "process   {} started by {} at {}",
+                process.process_id, process.agent_id, process.started_at
+            ));
+        }
         self.line(&format!(
             "cursor    {}{}",
             snapshot.cursor,
@@ -162,6 +177,29 @@ pub fn describe(frame: &EventFrame) -> String {
                 )
             })
         }
+        // The root agent's question to the person: the shell needs nothing new
+        // to answer it, since the person's next line is the answer.
+        "session.question.asked" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("question").map(|question| {
+                let choices: Vec<&str> = frame
+                    .data
+                    .get("choices")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|choices| choices.iter().filter_map(|c| c.as_str()).collect())
+                    .unwrap_or_default();
+                if choices.is_empty() {
+                    format!("? {question} (your next line answers it)")
+                } else {
+                    format!(
+                        "? {question} [{}] (your next line answers it)",
+                        choices.join(" / ")
+                    )
+                }
+            })
+        }
+        "session.question.answered" => Some("  answered".to_owned()),
+        "session.question.withdrawn" => Some("  the question was withdrawn".to_owned()),
         "approval.granted" => frame
             .data
             .get("resolution")
@@ -290,6 +328,8 @@ mod tests {
                 started_at: Some(now),
                 reason: None,
             }],
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -324,6 +364,27 @@ mod tests {
             serde_json::json!({ "approval_id": "apr_1", "resolution": "ALLOWED_ONCE" }),
         ));
         assert_eq!(ended, "  allowed, ALLOWED_ONCE");
+    }
+
+    #[test]
+    fn the_agents_question_to_the_person_says_their_next_line_answers_it() {
+        // The shell needs nothing new to answer, since the person's next line
+        // does.
+        let shown = describe(&frame(
+            PublicEvent::PersonQuestionAsked,
+            serde_json::json!({
+                "question_id": "question_1", "question": "Which branch?",
+                "choices": ["main", "dev"],
+            }),
+        ));
+        assert!(shown.contains("Which branch?"), "{shown}");
+        assert!(shown.contains("main / dev"), "{shown}");
+        assert!(shown.contains("next line answers it"), "{shown}");
+        let answered = describe(&frame(
+            PublicEvent::PersonQuestionAnswered,
+            serde_json::json!({ "question_id": "question_1", "answer": "dev" }),
+        ));
+        assert_eq!(answered, "  answered");
     }
 
     #[test]

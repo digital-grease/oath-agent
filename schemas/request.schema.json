@@ -327,6 +327,23 @@
       ]
     },
     {
+      "description": "See [`QuestionAnswerParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "question.answer"
+        },
+        "params": {
+          "$ref": "#/$defs/QuestionAnswerParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`PolicyExplainParams`].",
       "type": "object",
       "properties": {
@@ -1260,6 +1277,29 @@
           "const": "ALLOWED_POLICY"
         }
       ]
+    },
+    "QuestionAnswerParams": {
+      "description": "Parameters for [`Method::QuestionAnswer`].\n\nThe session's own principal's act: who answers is the connection's\nidentified principal, never a field here. The answer is the person's words,\nbounded, and grants nothing: an effect it agrees to still needs its grant\nand, where policy says so, an approval. A choice the question offered\nconstrains nothing.",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "Which question.",
+          "$ref": "#/$defs/PersonQuestionId"
+        },
+        "answer": {
+          "description": "The person's words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ]
+    },
+    "PersonQuestionId": {
+      "description": "Opaque durable identifier of the form `question_<uuid>`.",
+      "type": "string",
+      "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "PolicyExplainParams": {
       "description": "Parameters for [`Method::PolicyExplain`].",

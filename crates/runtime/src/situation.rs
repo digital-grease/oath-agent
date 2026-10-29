@@ -152,6 +152,26 @@ pub fn recent_from(
                 speaker: "assistant",
                 text: render_content(&message.content),
             },
+            // A root's question to its person and their answer are said
+            // between them, as a prompt and its reply are, and later turns
+            // are shown them so. The turn that asked is shown the answer as its
+            // call's result instead.
+            DomainEvent::PersonQuestionAsked(asked) if envelope.turn_id != current => {
+                TranscriptEntry {
+                    speaker: "assistant",
+                    text: crate::questions::as_asked(
+                        asked.question_id,
+                        &asked.question,
+                        &asked.choices,
+                    ),
+                }
+            }
+            DomainEvent::PersonQuestionAnswered(answered) if envelope.turn_id != current => {
+                TranscriptEntry {
+                    speaker: "user",
+                    text: crate::questions::as_answered(answered.question_id, &answered.answer),
+                }
+            }
             _ => continue,
         };
         messages.push((index, entry));

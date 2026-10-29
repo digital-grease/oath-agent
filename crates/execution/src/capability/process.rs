@@ -192,6 +192,32 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ControlOutcome>;
 
+    /// Whether any of `process_ids`, each the caller's, has ended, under an
+    /// authorization for [`ProcessControl::Wait`]: whether a `process.wait`
+    /// answers at once or its turn waits durably for one to end. Reads only, so
+    /// the authorization is borrowed rather than spent; the call itself is
+    /// [`ProcessCapability::control_authorized`] when it runs.
+    ///
+    /// The default refuses: an implementation that holds no processes has
+    /// none to wait on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NotAuthorized`] if the authorization does
+    /// not cover `process.spawn_background`, [`CapabilityError::NotFound`]
+    /// for a process this agent did not start, and
+    /// [`CapabilityError::UnsupportedOperation`] from the default.
+    fn any_ended(
+        &self,
+        authorization: &Authorization,
+        process_ids: &[oath_core::ids::ProcessId],
+    ) -> CapabilityResult<bool> {
+        let _ = (authorization, process_ids);
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this process capability holds no processes to wait on".to_owned(),
+        })
+    }
+
     /// The workspace access a Python kernel runs with, under an
     /// authorization to run a process (running Python is `process.exec`).
     ///
@@ -256,6 +282,12 @@ pub const DEFAULT_STOP_GRACE_MS: u64 = 5_000;
 /// The longest grace a caller may ask for. **Provisional**, a bound on a
 /// bound, as [`MAX_TIMEOUT_MS`] is.
 pub const MAX_STOP_GRACE_MS: u64 = 60_000;
+
+/// The most processes one `process.wait` names.
+///
+/// **Provisional**: as many as a session may have running at once, so a wait
+/// can name every one.
+pub const MAX_WAITED: usize = crate::background::MAX_RUNNING_PER_SESSION;
 
 /// The most standard input one write carries. **Provisional**: a write is a
 /// tool argument, which an event bounds.
@@ -325,6 +357,14 @@ pub enum ProcessControl {
         /// How long to wait before ending it.
         grace_ms: Option<u64>,
     },
+    /// Where each of several is, read at once: what `process.wait` answers
+    /// with once any has ended. It waits for nothing itself; a turn's wait
+    /// for one to end is the runtime's, durable in the ledger.
+    /// `process.spawn_background`, as a status is.
+    Wait {
+        /// Which processes, at least one and at most [`MAX_WAITED`].
+        process_ids: Vec<oath_core::ids::ProcessId>,
+    },
 }
 
 impl ProcessControl {
@@ -332,7 +372,7 @@ impl ProcessControl {
     #[must_use]
     pub fn capability(&self) -> Capability {
         match self {
-            Self::Read { .. } | Self::Stdin { .. } | Self::Status { .. } => {
+            Self::Read { .. } | Self::Stdin { .. } | Self::Status { .. } | Self::Wait { .. } => {
                 spawn_background_capability()
             }
             Self::Signal { .. } | Self::Stop { .. } => signal_capability(),
@@ -358,6 +398,8 @@ pub enum ControlOutcome {
     Signalled,
     /// Where it is, after a status or a stop.
     Report(crate::background::Report),
+    /// Where each is, after a wait, in the order asked.
+    Reports(Vec<crate::background::Report>),
 }
 
 /// The extensions' directories an agent's processes see, read-only: an
@@ -610,6 +652,16 @@ impl ProcessCapability for LocalProcess {
             ProcessControl::Status { process_id } => Ok(ControlOutcome::Report(
                 held.report(*process_id, owner).map_err(held_error)?,
             )),
+            ProcessControl::Wait { process_ids } => {
+                let process_ids = waited(process_ids)?;
+                Ok(ControlOutcome::Reports(
+                    process_ids
+                        .iter()
+                        .map(|process_id| held.report(*process_id, owner))
+                        .collect::<Result<_, _>>()
+                        .map_err(held_error)?,
+                ))
+            }
             ProcessControl::Signal { process_id, signal } => {
                 mark.dispatched(Vec::new())?;
                 held.signal(*process_id, owner, *signal)
@@ -641,6 +693,28 @@ impl ProcessCapability for LocalProcess {
                 ))
             }
         }
+    }
+
+    fn any_ended(
+        &self,
+        authorization: &Authorization,
+        process_ids: &[oath_core::ids::ProcessId],
+    ) -> CapabilityResult<bool> {
+        authorization.require(&[spawn_background_capability()])?;
+        let owner = authorization.context().agent_id;
+        let held = self.supervisor.held();
+        let mut ended = false;
+        // Every one is looked up, so another agent's is not found whether or
+        // not one before it has ended.
+        for process_id in waited(process_ids)? {
+            let report =
+                held.report(process_id, owner)
+                    .map_err(|error| CapabilityError::NotFound {
+                        detail: error.to_string(),
+                    })?;
+            ended |= report.status.is_terminal();
+        }
+        Ok(ended)
     }
 
     fn python_access(&self, authorization: &Authorization) -> CapabilityResult<WorkspaceAccess> {
@@ -726,6 +800,25 @@ impl ProcessCapability for LocalProcess {
 }
 
 /// The program and its arguments from an argument vector, checked.
+/// The processes a wait names, each once, in the order first named: at
+/// least one and at most [`MAX_WAITED`].
+fn waited(
+    process_ids: &[oath_core::ids::ProcessId],
+) -> CapabilityResult<Vec<oath_core::ids::ProcessId>> {
+    let mut unique = Vec::with_capacity(process_ids.len());
+    for process_id in process_ids {
+        if !unique.contains(process_id) {
+            unique.push(*process_id);
+        }
+    }
+    if unique.is_empty() || unique.len() > MAX_WAITED {
+        return Err(CapabilityError::InvalidArguments {
+            detail: format!("a wait names between 1 and {MAX_WAITED} processes"),
+        });
+    }
+    Ok(unique)
+}
+
 fn command_of(argv: &[String]) -> CapabilityResult<(&String, &[String])> {
     let Some((program, arguments)) = argv.split_first() else {
         return Err(CapabilityError::InvalidArguments {

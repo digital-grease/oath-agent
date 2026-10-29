@@ -1037,6 +1037,26 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Answer a question the session's agent asked you, and let its turn go
+    /// on with your words as the answer.
+    ///
+    /// Prompting the session answers it too. A paused session's turn goes on
+    /// once you resume it. An answer grants nothing: what the agent does
+    /// next still needs its permissions, and your approval where policy asks
+    /// for it.
+    Answer {
+        /// The session.
+        session: SessionId,
+
+        /// The question, as `oath session show` names it.
+        question: oath_core::ids::PersonQuestionId,
+
+        /// Your answer.
+        answer: String,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// List sessions, newest first, without the archived ones unless asked.
     List {
         /// Include archived sessions.
@@ -1483,6 +1503,111 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 *session,
             );
             Ok(())
+        }
+
+        Command::Session(SessionCommand::Answer {
+            session,
+            question,
+            answer,
+            ..
+        }) if remote.is_some() => {
+            // The person's answer, through the daemon that hosts the session,
+            // which resumes the turn that waits on it. The question is checked
+            // to be the session's first, from its snapshot, so an answer never
+            // reaches another session.
+            let endpoint = remote.clone().expect("guarded above");
+            let (session_id, question_id) = (*session, *question);
+            let answer = answer.clone();
+            let answered = block_on_multi(async move {
+                let (client, _events) =
+                    Client::connect(&endpoint, "oath session answer", Vec::new()).await?;
+                let attached = client
+                    .call(Request::SessionAttach(
+                        oath_protocol::command::SessionAttachParams {
+                            session_id,
+                            cursor: None,
+                        },
+                    ))
+                    .await?;
+                client
+                    .call(Request::SessionDetach(
+                        oath_protocol::command::SessionDetachParams { session_id },
+                    ))
+                    .await?;
+                let asks = match attached {
+                    Response::SessionAttach(result) => result
+                        .snapshot
+                        .pending_questions
+                        .iter()
+                        .any(|q| q.question_id == question_id),
+                    other => {
+                        return Err(CliError::UnexpectedResponse {
+                            method: other.method().as_str(),
+                        });
+                    }
+                };
+                if !asks {
+                    return Err(CliError::NotFound {
+                        entity: "pending question of this session",
+                        id: question_id.to_string(),
+                    });
+                }
+                Ok(client
+                    .call(Request::QuestionAnswer(
+                        oath_protocol::command::QuestionAnswerParams {
+                            question_id,
+                            answer,
+                        },
+                    ))
+                    .await?)
+            })?;
+            if let Response::QuestionAnswer(_) = answered {
+                println!("answered; the session's turn goes on, and its events say what it did");
+            }
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Answer {
+            session,
+            question,
+            answer,
+            run,
+        }) => {
+            // This process resumes the turn, so it needs a model, as a resume
+            // does.
+            required_model(run)?;
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let db = open_database(cli)?;
+            let asked = oath_store::repository::person_question::get(
+                &db.reader().map_err(CliError::Store)?,
+                *question,
+            )
+            .map_err(CliError::Store)?
+            .filter(|asked| asked.session_id == *session)
+            .ok_or(CliError::NotFound {
+                entity: "question of this session",
+                id: question.to_string(),
+            })?;
+            runtime
+                .answer_question(oath_core::principal::LOCAL_USER, asked.id, answer)
+                .map_err(CliError::Runtime)?;
+            let paused = oath_store::repository::session::get(
+                &db.reader().map_err(CliError::Store)?,
+                *session,
+            )
+            .map_err(CliError::Store)?
+            .is_some_and(|record| record.status == oath_core::session::SessionStatus::Paused);
+            if paused {
+                println!("answered; the session is paused");
+                println!("run `oath session resume {session}` to let its turn go on");
+                return Ok(());
+            }
+            let outcome = run_then_shut_down(
+                &runtime,
+                SessionRuntime::resume(&runtime, *session, Cancellation::new()),
+            )?;
+            report_turn(&outcome, *session, cli)
         }
 
         Command::Session(SessionCommand::List { archived, limit }) => {
@@ -2153,7 +2278,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &runtime,
                 runtime.prompt(*session, instruction, Cancellation::new()),
             );
-            report_turn(&outcome?, *session)
+            report_turn(&outcome?, *session, cli)
         }
 
         Command::Session(SessionCommand::Resume { session, .. }) if remote.is_some() => {
@@ -2237,7 +2362,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 ),
             )?;
             match outcome {
-                Some(outcome) => report_turn(&outcome, *session),
+                Some(outcome) => report_turn(&outcome, *session, cli),
                 None => {
                     println!("resumed; no turn was waiting");
                     Ok(())
@@ -2360,6 +2485,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     request,
                     extension.as_ref(),
                 ));
+            }
+            // The questions its agent asked you, and its processes still
+            // running.
+            for asked in
+                oath_store::repository::person_question::list_pending_for_session(&reader, *session)
+                    .map_err(CliError::Store)?
+            {
+                print_question(&oath_protocol::dto::PendingQuestion::from_domain(&asked));
+            }
+            for process in
+                oath_store::repository::process::list_unended_for_session(&reader, *session)
+                    .map_err(CliError::Store)?
+                    .iter()
+                    .filter_map(oath_protocol::dto::RunningProcess::from_domain)
+            {
+                print_process(&process);
             }
             drop(reader);
             // Its children, and what they returned that no turn has read.
@@ -2721,6 +2862,12 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     for pending in &snapshot.pending_approvals {
         print_pending(pending);
+    }
+    for asked in &snapshot.pending_questions {
+        print_question(asked);
+    }
+    for process in &snapshot.processes {
+        print_process(process);
     }
     for unread in &snapshot.unread_results {
         println!("unread    agent {}", unread.agent_id);
@@ -3646,7 +3793,11 @@ fn block_on<T>(
 }
 
 /// Print how a turn ended, and fail the command if it produced no result.
-fn report_turn(outcome: &oath_runtime::TurnOutcome, session: SessionId) -> Result<(), CliError> {
+fn report_turn(
+    outcome: &oath_runtime::TurnOutcome,
+    session: SessionId,
+    cli: &Cli,
+) -> Result<(), CliError> {
     println!(
         "turn {} {:?} ({} model call(s), {} tool call(s))",
         outcome.turn_id, outcome.outcome, outcome.model_calls, outcome.tool_calls
@@ -3668,6 +3819,43 @@ fn report_turn(outcome: &oath_runtime::TurnOutcome, session: SessionId) -> Resul
             println!();
             println!("waiting   the session is paused");
             println!("run `oath session resume {session}` to continue it");
+            Ok(())
+        }
+        // The agent asked its person a question: its words, and how to answer.
+        oath_core::session::TurnStatus::Waiting if outcome.waiting_on_question.is_some() => {
+            let question_id = outcome.waiting_on_question.expect("guarded above");
+            let asked = oath_store::repository::person_question::get(
+                &open_database(cli)?.reader().map_err(CliError::Store)?,
+                question_id,
+            )
+            .map_err(CliError::Store)?;
+            println!();
+            println!("question  {question_id}");
+            if let Some(asked) = asked {
+                println!("{}", asked.question);
+                for choice in &asked.choices {
+                    println!("  - {choice}");
+                }
+            }
+            println!();
+            println!(
+                "answer with `oath session answer {session} {question_id} <answer>`, or \
+                 prompt the session with your answer"
+            );
+            Ok(())
+        }
+        // It waits for a background process to end: a host that stays up
+        // resumes it when one does; this one ends its processes as it stops, so
+        // the turn goes on at the next resume.
+        oath_core::session::TurnStatus::Waiting if !outcome.waiting_on_processes.is_empty() => {
+            println!();
+            for process_id in &outcome.waiting_on_processes {
+                println!("waiting   process {process_id}");
+            }
+            println!(
+                "the turn goes on once one ends; a daemon resumes it then, or run \
+                 `oath session resume {session}`"
+            );
             Ok(())
         }
         oath_core::session::TurnStatus::Waiting => {
@@ -3968,6 +4156,23 @@ fn print_lifecycle(response: &Response, session: SessionId) {
         }
         _ => {}
     }
+}
+
+/// A question the session's agent asked its person, and how to answer it.
+fn print_question(asked: &oath_protocol::dto::PendingQuestion) {
+    println!("question  {} {}", asked.question_id, asked.question);
+    for choice in &asked.choices {
+        println!("          - {choice}");
+    }
+}
+
+/// A process of the session's still running, by identity alone: never what it
+/// runs.
+fn print_process(process: &oath_protocol::dto::RunningProcess) {
+    println!(
+        "process   {} by agent {} since {}",
+        process.process_id, process.agent_id, process.started_at
+    );
 }
 
 fn print_closed(episode: Option<oath_core::ids::MemoryId>) {

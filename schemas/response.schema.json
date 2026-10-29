@@ -311,6 +311,23 @@
       ]
     },
     {
+      "description": "See [`QuestionAnswerResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "question.answer"
+        },
+        "result": {
+          "$ref": "#/$defs/QuestionAnswerResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`PolicyExplainResult`].",
       "type": "object",
       "properties": {
@@ -1130,6 +1147,22 @@
           },
           "default": []
         },
+        "processes": {
+          "description": "The session's processes that have not ended, oldest first: never a command\nline, an environment or a sandbox.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunningProcess"
+          },
+          "default": []
+        },
+        "pending_questions": {
+          "description": "The questions the session's root agent put to its person and that wait for\ntheir answer, oldest first: what a client answers with `question.answer`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingQuestion"
+          },
+          "default": []
+        },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
           "$ref": "#/$defs/EventCursor"
@@ -1877,6 +1910,105 @@
         "kind"
       ]
     },
+    "RunningProcess": {
+      "description": "A process of a session's that has not ended, as a client is shown it: which\nit is, the agent and the tool call that started it, how durable it is and\nwhen it started. Never its command line, its environment or its sandbox,\nwhich is why `process.started` and `process.ended` stay withheld from\nclients.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "The process.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "agent_id": {
+          "description": "The agent that started it.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "operation_id": {
+          "description": "The operation of the tool call that started it; absent for one no\ncall started, such as a Python kernel.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifecycle_class": {
+          "description": "How durable it is.",
+          "$ref": "#/$defs/ProcessLifecycle"
+        },
+        "started_at": {
+          "description": "When it started.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "process_id",
+        "agent_id",
+        "lifecycle_class",
+        "started_at"
+      ]
+    },
+    "ProcessId": {
+      "description": "Opaque durable identifier of the form `process_<uuid>`.",
+      "type": "string",
+      "pattern": "^process_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProcessLifecycle": {
+      "description": "How durable a process is, as the wire spells it. A deliberate copy: a\ndurable vocabulary crossing the boundary is converted, never passed through.",
+      "oneOf": [
+        {
+          "description": "It ends with the supervisor that holds it.",
+          "type": "string",
+          "const": "ATTACHED"
+        },
+        {
+          "description": "A supervisor may reattach to it across its own restart.",
+          "type": "string",
+          "const": "SUPERVISED_DURABLE"
+        }
+      ]
+    },
+    "PendingQuestion": {
+      "description": "A question a session's root agent put to its person, waiting for their\nanswer: the agent's words and the choices offered, which constrain nothing.\nA client answers it with `question.answer`.",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "What `question.answer` names.",
+          "$ref": "#/$defs/PersonQuestionId"
+        },
+        "agent_id": {
+          "description": "The root agent that asked.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "question": {
+          "description": "What it asked.",
+          "type": "string"
+        },
+        "choices": {
+          "description": "The answers it offered.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "asked_at": {
+          "description": "When it was asked.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "question_id",
+        "agent_id",
+        "question",
+        "asked_at"
+      ]
+    },
+    "PersonQuestionId": {
+      "description": "Opaque durable identifier of the form `question_<uuid>`.",
+      "type": "string",
+      "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
     "EventCursor": {
       "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
       "type": "string",
@@ -2597,6 +2729,19 @@
       "description": "Opaque durable identifier of the form `policy_<uuid>`.",
       "type": "string",
       "pattern": "^policy_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "QuestionAnswerResult": {
+      "description": "Result of [`Method::QuestionAnswer`]: the session whose turn goes on with\nthe answer, which the host resumes as it does after an answered approval,\nand a paused session's only once its person resumes it.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
     },
     "PolicyExplainResult": {
       "description": "Result of [`Method::PolicyExplain`].",

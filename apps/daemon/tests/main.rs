@@ -24,3 +24,4 @@ mod parity;
 mod remote_agents;
 mod route_pins;
 mod session_lifecycle;
+mod session_waits;

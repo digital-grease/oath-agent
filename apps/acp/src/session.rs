@@ -528,6 +528,61 @@ impl Session {
                     }
                 }
             }
+            // The root's question to the person, shown as what the agent says,
+            // and the prompt whose turn asked it ends, so the person's next
+            // prompt, which answers it, can be sent: the editor needs nothing
+            // new to answer.
+            PublicEvent::PersonQuestionAsked => {
+                if let (true, Some(body)) = (from_root, body::<bodies::QuestionAsked>(frame)) {
+                    if show {
+                        let mut text = body.question;
+                        if !body.choices.is_empty() {
+                            text.push_str(&format!(" ({})", body.choices.join(" / ")));
+                        }
+                        effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                            content: ContentBlock::text(text),
+                            message_id: frame.cursor.map(|cursor| cursor.to_string()),
+                        }));
+                    }
+                    if live
+                        && let Some(prompt) = self.prompt.as_ref()
+                        && prompt.turn.is_some()
+                        && prompt.turn == frame.turn_id
+                    {
+                        self.finish_prompt(Ok(StopReason::EndTurn));
+                    }
+                }
+            }
+            // The person's answer, which a prompt recorded in place of a
+            // message: that prompt goes on with the turn that asked, and
+            // ends when it does.
+            PublicEvent::PersonQuestionAnswered => {
+                let (Some(cursor), Some(body)) =
+                    (frame.cursor, body::<bodies::QuestionAnswered>(frame))
+                else {
+                    return effects;
+                };
+                if !from_root {
+                    return effects;
+                }
+                remember(&mut self.message_turns, (cursor, frame.turn_id));
+                let ours = self.prompt.as_mut().is_some_and(|prompt| {
+                    let ours = prompt.message == Some(cursor)
+                        || (live && prompt.message.is_none() && prompt.text.trim() == body.answer);
+                    if ours {
+                        prompt.message = Some(cursor);
+                        prompt.turn = frame.turn_id;
+                    }
+                    ours
+                });
+                if show && !ours {
+                    effects.push(Effect::Update(SessionUpdate::UserMessageChunk {
+                        content: ContentBlock::text(body.answer),
+                        message_id: Some(cursor.to_string()),
+                    }));
+                }
+                self.settle_prompt();
+            }
             PublicEvent::ToolCallRequested => {
                 if let Some(body) = body::<bodies::ToolRequested>(frame) {
                     let arguments = body
@@ -792,6 +847,18 @@ mod bodies {
     }
 
     #[derive(Debug, Deserialize)]
+    pub(super) struct QuestionAsked {
+        pub(super) question: String,
+        #[serde(default)]
+        pub(super) choices: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct QuestionAnswered {
+        pub(super) answer: String,
+    }
+
+    #[derive(Debug, Deserialize)]
     pub(super) struct TurnEnded {
         pub(super) turn_id: TurnId,
         pub(super) outcome: TurnOutcome,
@@ -903,6 +970,65 @@ mod tests {
         let mut session = Session::new(SessionId::generate(), PathBuf::from("/p"));
         session.root = Some(root);
         (session, root)
+    }
+
+    // The root's question is shown as the agent's words and ends the prompt
+    // whose turn asked it, so the person can answer; the prompt that answers
+    // follows the same turn, and ends when it does.
+    #[test]
+    fn a_question_ends_the_prompt_that_asked_and_the_answering_prompt_follows_the_turn() {
+        let (mut session, root) = session();
+        let (tx, mut rx) = oneshot::channel();
+        session.prompt = Some(Prompt::new("open it".into(), tx));
+        let turn = TurnId::generate();
+        let with_turn = |mut frame: EventFrame| {
+            frame.turn_id = Some(turn);
+            frame
+        };
+        session.observe(&frame(
+            PublicEvent::UserMessageReceived,
+            Some(1),
+            Some(root),
+            json!({ "content": { "text": "open it" } }),
+        ));
+        session.observe(&frame(
+            PublicEvent::TurnStarted,
+            Some(2),
+            Some(root),
+            json!({ "turn_id": turn }),
+        ));
+        let shown = session.observe(&with_turn(frame(
+            PublicEvent::PersonQuestionAsked,
+            Some(3),
+            Some(root),
+            json!({ "question": "Which branch?", "choices": ["main", "dev"] }),
+        )));
+        assert!(
+            matches!(
+                shown.as_slice(),
+                [Effect::Update(SessionUpdate::AgentMessageChunk { .. })]
+            ),
+            "{shown:?}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
+
+        let (tx, mut rx) = oneshot::channel();
+        session.prompt = Some(Prompt::new("dev".into(), tx));
+        let echoed = session.observe(&with_turn(frame(
+            PublicEvent::PersonQuestionAnswered,
+            Some(4),
+            Some(root),
+            json!({ "answer": "dev" }),
+        )));
+        assert!(echoed.is_empty(), "the editor's own answer is not echoed");
+        assert!(rx.try_recv().is_err(), "the turn has not ended yet");
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(5),
+            Some(root),
+            json!({ "turn_id": turn, "status": "COMPLETED", "outcome": "TURN_COMPLETE" }),
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
     }
 
     // A prompt ends when the turn its own message started ends, and a turn that

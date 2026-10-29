@@ -151,3 +151,145 @@ fn a_session_is_paused_resumed_archived_and_unarchived_from_the_command_line() {
     let listed = succeed(oath(dir, &["session", "list"]), "list again");
     assert!(listed.contains(&session), "{listed}");
 }
+
+// A turn that asks its person says what it asked and how to answer; `oath
+// session show` lists the question; `oath session answer` records the answer
+// and lets the same turn go on, with the answer as the call's result.
+#[test]
+fn a_question_is_shown_and_answered_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["run", "data", "repo", "state"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("ask.json"),
+        serde_json::json!({ "turns": [{
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "person.ask",
+                        "arguments": serde_json::json!({
+                            "question": "Which branch?", "choices": ["main", "dev"]
+                        }).to_string() }]
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("then.json"),
+        serde_json::json!({ "turns": [{
+            "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "basing it on dev" }]
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+    let dir = dir.path();
+    let repo = dir.join("repo").display().to_string();
+    let ask = dir.join("ask.json").display().to_string();
+    let then = dir.join("then.json").display().to_string();
+    let session = succeed(
+        oath(
+            dir,
+            &[
+                "session",
+                "new",
+                "--objective",
+                "open a pull request",
+                "--workspace",
+                &repo,
+            ],
+        ),
+        "new",
+    )
+    .trim()
+    .to_owned();
+
+    let asked = succeed(
+        oath(
+            dir,
+            &[
+                "session",
+                "prompt",
+                &session,
+                "open it",
+                "--workspace",
+                &repo,
+                "--model-script",
+                &ask,
+            ],
+        ),
+        "a prompt whose turn asks",
+    );
+    let question = asked
+        .lines()
+        .find_map(|line| line.strip_prefix("question  "))
+        .unwrap_or_else(|| panic!("no question named: {asked}"))
+        .trim()
+        .to_owned();
+    assert!(asked.contains("Which branch?"), "{asked}");
+    assert!(asked.contains("- dev"), "{asked}");
+    assert!(
+        asked.contains(&format!("oath session answer {session} {question}")),
+        "{asked}"
+    );
+    let shown = succeed(oath(dir, &["session", "show", &session]), "show");
+    assert!(
+        shown.contains(&format!("question  {question} Which branch?")),
+        "{shown}"
+    );
+
+    // Not this session's question: refused, and nothing recorded.
+    let other = succeed(
+        oath(
+            dir,
+            &[
+                "session",
+                "new",
+                "--objective",
+                "another",
+                "--workspace",
+                &repo,
+            ],
+        ),
+        "new",
+    )
+    .trim()
+    .to_owned();
+    fail(
+        oath(
+            dir,
+            &[
+                "session",
+                "answer",
+                &other,
+                &question,
+                "dev",
+                "--workspace",
+                &repo,
+                "--model-script",
+                &then,
+            ],
+        ),
+        "an answer through another session",
+    );
+
+    let answered = succeed(
+        oath(
+            dir,
+            &[
+                "session",
+                "answer",
+                &session,
+                &question,
+                "dev",
+                "--workspace",
+                &repo,
+                "--model-script",
+                &then,
+            ],
+        ),
+        "answer",
+    );
+    assert!(answered.contains("basing it on dev"), "{answered}");
+    let shown = succeed(oath(dir, &["session", "show", &session]), "show");
+    assert!(!shown.contains("question  "), "{shown}");
+}

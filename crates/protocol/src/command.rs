@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use oath_core::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ContextCheckpointId, ContextManifestId, EventId,
     ExtensionId, GrantId, MemoryCurationId, MemoryId, MemoryProposalId, MemoryScopeQuestionId,
-    OperationId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId, WorkspaceId,
-    WorkspaceTrustId,
+    OperationId, PersonQuestionId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
+    WorkspaceId, WorkspaceTrustId,
 };
 
 use oath_core::time::Timestamp;
@@ -116,8 +116,7 @@ pub enum Method {
     ApprovalResolve,
 
     /// Answer a question a session's root agent put to its person: the
-    /// session's own principal's act, which grants nothing. Declared ahead of
-    /// its shape.
+    /// session's own principal's act, which grants nothing.
     #[serde(rename = "question.answer")]
     QuestionAnswer,
 
@@ -368,6 +367,7 @@ impl Method {
                 | Self::ChangesetReject
                 | Self::ArtifactGet
                 | Self::ApprovalResolve
+                | Self::QuestionAnswer
                 | Self::PolicyExplain
                 | Self::WorkspaceTrust
                 | Self::WorkspaceUntrust
@@ -788,6 +788,30 @@ pub struct ApprovalResolveResult {
     pub grant_id: Option<GrantId>,
     /// The standing rule "allow from now on" created, if it did.
     pub policy_rule_id: Option<PolicyRuleId>,
+}
+
+/// Parameters for [`Method::QuestionAnswer`].
+///
+/// The session's own principal's act: who answers is the connection's
+/// identified principal, never a field here. The answer is the person's words,
+/// bounded, and grants nothing: an effect it agrees to still needs its grant
+/// and, where policy says so, an approval. A choice the question offered
+/// constrains nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QuestionAnswerParams {
+    /// Which question.
+    pub question_id: PersonQuestionId,
+    /// The person's words.
+    pub answer: String,
+}
+
+/// Result of [`Method::QuestionAnswer`]: the session whose turn goes on with
+/// the answer, which the host resumes as it does after an answered approval,
+/// and a paused session's only once its person resumes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QuestionAnswerResult {
+    /// The session.
+    pub session_id: SessionId,
 }
 
 /// Parameters for [`Method::PolicyExplain`].
@@ -1655,6 +1679,9 @@ pub enum Request {
     /// See [`ApprovalResolveParams`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveParams),
+    /// See [`QuestionAnswerParams`].
+    #[serde(rename = "question.answer")]
+    QuestionAnswer(QuestionAnswerParams),
     /// See [`PolicyExplainParams`].
     #[serde(rename = "policy.explain")]
     PolicyExplain(PolicyExplainParams),
@@ -1750,6 +1777,7 @@ impl Request {
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject(_) => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
+            Self::QuestionAnswer(_) => Method::QuestionAnswer,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
@@ -1787,6 +1815,9 @@ impl Request {
         matches!(
             self,
             Self::ApprovalResolve(_)
+                // Answering a question is the session's person's act, which
+                // grants nothing.
+                | Self::QuestionAnswer(_)
                 | Self::WorkspaceTrust(_)
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
@@ -1884,6 +1915,9 @@ pub enum Response {
     /// See [`ApprovalResolveResult`].
     #[serde(rename = "approval.resolve")]
     ApprovalResolve(ApprovalResolveResult),
+    /// See [`QuestionAnswerResult`].
+    #[serde(rename = "question.answer")]
+    QuestionAnswer(QuestionAnswerResult),
     /// See [`PolicyExplainResult`].
     #[serde(rename = "policy.explain")]
     PolicyExplain(PolicyExplainResult),
@@ -1979,6 +2013,7 @@ impl Response {
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
+            Self::QuestionAnswer(_) => Method::QuestionAnswer,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
@@ -2080,10 +2115,9 @@ mod tests {
         // The records unit declares these, and the units that build them give
         // them shapes. Until then a request for one is `NOT_IMPLEMENTED`, never
         // guessed at.
-        for method in [Method::SessionDelete, Method::QuestionAnswer] {
-            assert!(Method::all().contains(&method));
-            assert!(!method.has_typed_shape(), "{method:?}");
-        }
+        let method = Method::SessionDelete;
+        assert!(Method::all().contains(&method));
+        assert!(!method.has_typed_shape(), "{method:?}");
     }
 
     #[test]
@@ -2125,6 +2159,10 @@ mod tests {
             }),
             Request::SessionUnarchive(SessionUnarchiveParams {
                 session_id: SessionId::generate(),
+            }),
+            Request::QuestionAnswer(QuestionAnswerParams {
+                question_id: PersonQuestionId::generate(),
+                answer: "yes".into(),
             }),
             Request::TaskInspect(TaskInspectParams {
                 task_id: TaskId::generate(),

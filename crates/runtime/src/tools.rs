@@ -503,6 +503,26 @@ impl ToolCatalog {
         }
     }
 
+    /// Whether a prepared `process.wait` must wait: every process it names
+    /// is the caller's and none has ended. False for any other call, and for a
+    /// wait that cannot be answered, which then runs and says why: another
+    /// agent's process is not found.
+    #[must_use]
+    pub fn waits_for_processes(&self, prepared: &PreparedCall) -> bool {
+        prepared.waited_processes().is_some_and(|process_ids| {
+            self.process
+                .any_ended(&prepared.authorization, process_ids)
+                .is_ok_and(|ended| !ended)
+        })
+    }
+
+    /// Whether this catalogue is a child's, which is never offered
+    /// `person.ask`: a child asks its parent.
+    #[must_use]
+    pub const fn is_childs(&self) -> bool {
+        self.child.is_some()
+    }
+
     /// The host that admits and ends this agent's children, if it may have
     /// any.
     #[must_use]
@@ -1041,6 +1061,26 @@ impl ToolCatalog {
                 }),
             },
             ToolDescriptor {
+                name: "process.wait".into(),
+                description: "Wait for any of your started processes to end, and say how each \
+                              ended or that it still runs. If one has ended it answers at once; \
+                              otherwise your turn pauses, holding nothing, until one does."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["process_ids"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "process_ids": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": oath_execution::capability::process::MAX_WAITED,
+                            "items": { "type": "string" }
+                        }
+                    }
+                }),
+            },
+            ToolDescriptor {
                 name: "artifact.read".into(),
                 description: "Read lines of an artifact a result named, such as a command's full \
                               output."
@@ -1189,6 +1229,17 @@ impl ToolCatalog {
                 Ok((
                     self.process.authorize_start(context)?,
                     PreparedRequest::Start(request),
+                ))
+            }),
+            // Under the same grant as `process.status`, for the processes the
+            // caller started.
+            "process.wait" => parse::<WaitRequest>(&call.arguments).and_then(|request| {
+                let control = ProcessControl::Wait {
+                    process_ids: request.process_ids,
+                };
+                Ok((
+                    self.process.authorize_control(context, &control)?,
+                    PreparedRequest::Control(control),
                 ))
             }),
             "process.read" | "process.stdin" | "process.signal" | "process.stop"
@@ -2151,6 +2202,32 @@ fn render_control(outcome: ControlOutcome) -> Success {
             read_messages: Vec::new(),
             state: Vec::new(),
         },
+        // A wait's answer names each process and how it ended, or that it
+        // still runs.
+        ControlOutcome::Reports(reports) => {
+            let ended = reports.iter().filter(|r| r.status.is_terminal()).count();
+            let mut observation = format!(
+                "{ended} of the {} process(es) waited for ended",
+                reports.len()
+            );
+            for report in &reports {
+                observation.push('\n');
+                observation.push_str(&describe(report));
+            }
+            Success {
+                observation,
+                value: Some(serde_json::json!({
+                    "processes": reports.iter().map(report_value).collect::<Vec<_>>(),
+                })),
+                artifacts: reports
+                    .iter()
+                    .flat_map(|report| report.artifacts.iter().copied())
+                    .collect(),
+                sources: Vec::new(),
+                read_messages: Vec::new(),
+                state: Vec::new(),
+            }
+        }
     }
 }
 
@@ -2228,6 +2305,15 @@ impl PreparedCall {
         match &self.request {
             PreparedRequest::Join { wake, .. } => wake,
             _ => &[],
+        }
+    }
+
+    /// The processes a `process.wait` names.
+    #[must_use]
+    pub fn waited_processes(&self) -> Option<&[oath_core::ids::ProcessId]> {
+        match &self.request {
+            PreparedRequest::Control(ProcessControl::Wait { process_ids }) => Some(process_ids),
+            _ => None,
         }
     }
 
@@ -2354,6 +2440,13 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
 /// The call id of the host's own join at a turn's end, the only join that may
 /// say it is one.
 pub(crate) const HOST_JOIN: &str = "host-join";
+
+/// `process.wait`'s arguments.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitRequest {
+    process_ids: Vec<oath_core::ids::ProcessId>,
+}
 
 /// `changeset.publish`'s arguments.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -2496,6 +2589,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "agents.join"
         | "process.read"
         | "process.status"
+        | "process.wait"
         | "memory.search"
         | "memory.get"
         | "memory.related"
@@ -2614,6 +2708,7 @@ mod tests {
                 "process.signal",
                 "process.stop",
                 "process.status",
+                "process.wait",
                 "artifact.read",
                 "artifact.search",
                 "task.update"

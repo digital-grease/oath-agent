@@ -577,6 +577,15 @@ impl ProcessSupervisor {
         HeldHandle { supervisor: self }
     }
 
+    /// Hear of each held process's end from now on, each told once its
+    /// `process.ended` has committed: how the runtime learns that a turn
+    /// waiting on one may go on. An end is in the store whether or not anything
+    /// listens, and a listener that falls behind is told it lagged.
+    #[must_use]
+    pub fn endings(&self) -> tokio::sync::broadcast::Receiver<crate::background::ProcessEnding> {
+        self.held.endings()
+    }
+
     /// End every process this supervisor holds, recording each: its host is
     /// stopping. Returns once every end is recorded.
     pub async fn shutdown(&self) {

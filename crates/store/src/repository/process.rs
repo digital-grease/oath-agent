@@ -11,7 +11,9 @@
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
-use oath_core::ids::{AgentId, ArtifactId, OperationId, ProcessId, SandboxId, TaskId, WorkspaceId};
+use oath_core::ids::{
+    AgentId, ArtifactId, OperationId, ProcessId, SandboxId, SessionId, TaskId, WorkspaceId,
+};
 use oath_core::process::{Process, ProcessStatus, SupervisorIdentity};
 
 use super::{
@@ -198,6 +200,32 @@ pub fn list_unended(connection: &Connection) -> StoreResult<Vec<Process>> {
         "SELECT {COLUMNS} FROM processes WHERE ended_at IS NULL ORDER BY started_at, id"
     ))?;
     let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// A session's agents' processes not yet ended, oldest first, reached
+/// through their tasks, since a process names its task and not its session:
+/// what a client's snapshot lists. A plugin's run's process belongs to no
+/// session and is never among them.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_unended_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Vec<Process>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM processes
+         WHERE ended_at IS NULL
+           AND task_id IN (SELECT id FROM tasks WHERE session_id = ?1)
+         ORDER BY started_at, id"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(from_row(row)?);

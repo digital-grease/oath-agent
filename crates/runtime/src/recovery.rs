@@ -318,13 +318,34 @@ impl HostRecovery {
             if let Some(cause) = self.cause.id()? {
                 event = event.caused_by(cause);
             }
-            self.writer.commit(
+            let interrupted = self.writer.commit(
                 event.build(),
                 vec![StateMutation::CompleteTurn {
                     turn_id: turn.id,
                     status: TurnStatus::Failed,
                 }],
             )?;
+            // A root's turn that asked its person and stopped before it
+            // waited leaves its question with no turn to answer: it is
+            // withdrawn, as a cancelled turn's is. The task continues in a new
+            // turn, which may ask again.
+            if turn
+                .agent_id
+                .is_none_or(|agent| agent == turn.root_agent_id)
+            {
+                for question in oath_store::repository::person_question::list_pending_for_session(
+                    &self.db.reader()?,
+                    turn.session_id,
+                )? {
+                    crate::questions::withdraw(
+                        &self.writer,
+                        self.clock.as_ref(),
+                        session.principal_id,
+                        question.id,
+                        Some(interrupted.id),
+                    )?;
+                }
+            }
         }
         Ok(())
     }

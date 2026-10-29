@@ -160,7 +160,10 @@
 //! processes and kernel keep running; their `session.resume` continues it, and no
 //! host's own resume does. A person archives a session, which ends what it holds as
 //! a close does and hides it from the listing, and unarchives it to the status it
-//! was archived.
+//! was archived. A turn waits durably on a background process, `process.wait` held
+//! until any one it names ends, which the execution layer tells once recorded; and a
+//! root's turn on its person, `person.ask`'s question ([`questions`]) answered by
+//! `question.answer` or their next prompt, an answer that grants nothing.
 //!
 //! # What is deliberately absent
 //!
@@ -216,6 +219,7 @@ pub mod policy_files;
 pub mod probe;
 pub mod profiles;
 pub mod python;
+pub mod questions;
 pub mod recall;
 pub mod recovery;
 pub mod remote_agents;
@@ -250,8 +254,8 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
-    AgentCancellation, Archived, ChangesetPublication, InProcessSessionRuntime, InitialTask,
-    SessionHandle, SessionRecords, SessionRuntime,
+    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, InProcessSessionRuntime,
+    InitialTask, SessionHandle, SessionRecords, SessionRuntime,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

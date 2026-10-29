@@ -13,6 +13,11 @@
 //!
 //! Only the agent that started a process may act on it. Another agent's is
 //! not found, rather than refused, so its existence is not disclosed.
+//!
+//! Each end is told, once its `process.ended` has committed, to whoever
+//! listens ([`ProcessEnding`]): how the runtime learns that a turn waiting on
+//! the process may go on. The store holds the end whether or not anything
+//! listens.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -207,12 +212,48 @@ pub enum HeldError {
     Signal(String),
 }
 
+/// How many endings a listener that has fallen behind may miss before it
+/// is told it lagged.
+///
+/// **Provisional.** Eight sessions' worth of running processes; a listener
+/// told it lagged checks every waiting turn rather than the ones it missed,
+/// so a small bound loses nothing.
+const ENDINGS_HEARD: usize = 64;
+
+/// A held process's end, told once its `process.ended` has committed, so a
+/// listener reading the store finds it there: what wakes a turn that waits on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessEnding {
+    /// The process.
+    pub process_id: ProcessId,
+    /// The session whose agent started it.
+    pub session_id: SessionId,
+    /// The agent that started it.
+    pub agent_id: AgentId,
+    /// How it ended.
+    pub status: ProcessStatus,
+}
+
 /// The processes a supervisor holds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HeldProcesses {
     held: Mutex<HashMap<ProcessId, Arc<Held>>>,
     /// Ended processes, oldest first, so the oldest can be let go.
     ended_order: Mutex<VecDeque<ProcessId>>,
+    /// Told of each end after it is recorded. Nothing listening is not an
+    /// error: an end is in the store either way, and a host that starts reads
+    /// it there.
+    endings: tokio::sync::broadcast::Sender<ProcessEnding>,
+}
+
+impl Default for HeldProcesses {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            ended_order: Mutex::default(),
+            endings: tokio::sync::broadcast::Sender::new(ENDINGS_HEARD),
+        }
+    }
 }
 
 /// Whose a supervised process is, for the record of its end: an agent's,
@@ -244,6 +285,11 @@ pub(crate) struct Adoption {
 }
 
 impl HeldProcesses {
+    /// Hear of each held process's end from now on, once it is recorded.
+    pub(crate) fn endings(&self) -> tokio::sync::broadcast::Receiver<ProcessEnding> {
+        self.endings.subscribe()
+    }
+
     /// How many of `session`'s processes are running.
     pub(crate) fn running_in(&self, session: SessionId) -> usize {
         lock(&self.held)
@@ -288,6 +334,7 @@ impl HeldProcesses {
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
         let registry = Arc::clone(self);
+        let endings = self.endings.clone();
         let abandoned = Abandoned::new(
             &writer,
             &clock,
@@ -336,6 +383,14 @@ impl HeldProcesses {
                 stdout_artifact_id,
                 stderr_artifact_id,
             }));
+            // Told after the record commits, so a turn woken by it reads the
+            // end in the store. No listener is not a failure.
+            let _ = endings.send(ProcessEnding {
+                process_id,
+                session_id: context.session_id,
+                agent_id: context.agent_id,
+                status,
+            });
             registry.forget_oldest_ended(process_id);
         });
     }

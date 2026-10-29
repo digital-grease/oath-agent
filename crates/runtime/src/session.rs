@@ -52,6 +52,7 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 use crate::interruption::Interruption;
 
 mod lifecycle;
+mod waits;
 
 use crate::config::{ModelSource, RuntimeConfig};
 
@@ -389,6 +390,57 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Record `by`'s answer to a question a session's root put to its
+    /// person, with `session.question.answered`: only the session's own
+    /// principal answers, only a pending question, and the answer is bounded.
+    /// The caller then resumes the session's turn, as an answered approval's is
+    /// resumed; a paused session's goes on only once its person resumes it. The
+    /// answer grants nothing (invariant 10).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::NotFound`] for an unknown question,
+    /// [`RuntimeError::Refused`] for another principal's, one no longer
+    /// pending or an answer that is empty or too long, and for a runtime
+    /// that asks no questions.
+    fn answer_question(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+        answer: &str,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        let _ = (by, question_id, answer);
+        Err(RuntimeError::Refused(
+            "this runtime asks its person no questions".to_owned(),
+        ))
+    }
+
+    /// Hear of each background process's end, once it is recorded, if this
+    /// runtime holds processes: a host resumes the session whose turn waits on
+    /// one, as it does after an answered approval.
+    fn process_endings(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<oath_execution::background::ProcessEnding>> {
+        None
+    }
+
+    /// Whether `session_id`'s waiting root turn waits on `process_id`, so its
+    /// end lets the turn go on. Asked once the session's worker is free, so a
+    /// turn that was still running when the process ended has written its wait
+    /// by then.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    fn waits_on_process(
+        &self,
+        session_id: SessionId,
+        process_id: oath_core::ids::ProcessId,
+    ) -> RuntimeResult<bool> {
+        let _ = (session_id, process_id);
+        Ok(false)
+    }
+
     /// Read a session's current state.
     ///
     /// # Errors
@@ -546,6 +598,18 @@ pub struct Archived {
     pub consolidation: Option<crate::memory::Consolidation>,
 }
 
+/// A person's answer to a question a session's root put to them, recorded. It
+/// grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnsweredQuestion {
+    /// The session whose turn waits on it, to be resumed.
+    pub session_id: SessionId,
+    /// The question.
+    pub question_id: oath_core::ids::PersonQuestionId,
+    /// Its `session.question.answered`.
+    pub event_id: oath_core::ids::EventId,
+}
+
 /// What became of a person's publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesetPublication {
@@ -652,13 +716,42 @@ impl InProcessSessionRuntime {
         // Loaded from the store, never carried between calls. A restarted
         // process reaches exactly this code path.
         let identity = self.identity(session_id)?;
+        // A turn waiting on its person's answer takes their next prompt as
+        // the answer rather than starting a new turn, so a shell or an
+        // editor needs nothing new to answer it. Before the pause's refusal: a
+        // paused session's question may be answered, and its turn goes on once
+        // the session is resumed.
+        if let Some((turn, question)) = self.pending_question(session_id)? {
+            if !from_person {
+                return Err(RuntimeError::Refused(format!(
+                    "the session's turn waits on its person to answer question {}; only they \
+                     answer it",
+                    question.id
+                )));
+            }
+            if !attachments.is_empty() {
+                return Err(RuntimeError::Refused(format!(
+                    "the session's turn waits on its person to answer question {}, and an \
+                     answer is words alone; answer it, then attach what you want in the next \
+                     prompt",
+                    question.id
+                )));
+            }
+            self.answer_question(identity.principal_id, question.id, instruction)?;
+            if self.session_status(session_id)? == SessionStatus::Paused {
+                let task_status = task_repo::get_state(&self.db.reader()?, question.task_id)?
+                    .map_or(TaskStatus::Running, |state| state.status);
+                return Ok(paused_outcome(&turn, task_status));
+            }
+            return SessionRuntime::resume(self, session_id, cancellation).await;
+        }
         // A paused session takes no prompt, which would start a model call,
         // and an archived one none at all: said before anything about a turn it
         // may be waiting in.
         self.refuse_unless_scheduled(session_id, "takes no prompt")?;
         // One continuation at a time, and a waiting turn is one: its question
         // is answered, or withdrawn, before anything new starts.
-        if self.waiting_turn(session_id)?.is_some() {
+        if let Some(waiting) = self.waiting_turn(session_id)? {
             let pending: Vec<String> = oath_store::repository::approval::list_pending_for_session(
                 &self.db.reader()?,
                 session_id,
@@ -666,13 +759,24 @@ impl InProcessSessionRuntime {
             .iter()
             .map(|request| request.id.to_string())
             .collect();
-            return Err(RuntimeError::Refused(if pending.is_empty() {
-                "the session's turn is waiting to resume; resume it first".to_owned()
-            } else {
+            // A turn waiting on processes says which: it goes on once one ends.
+            let processes: Vec<String> = self
+                .last_wait(&waiting)?
+                .map(|wait| wait.process_ids.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            return Err(RuntimeError::Refused(if !pending.is_empty() {
                 format!(
                     "the session is waiting on approval {}; answer it first",
                     pending.join(", ")
                 )
+            } else if !processes.is_empty() {
+                format!(
+                    "the session's turn is waiting on process {} to end; it goes on once one \
+                     does, or cancel it",
+                    processes.join(", ")
+                )
+            } else {
+                "the session's turn is waiting to resume; resume it first".to_owned()
             }));
         }
         let snapshot = self.snapshot(session_id).await?;
@@ -1516,6 +1620,8 @@ impl InProcessSessionRuntime {
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
                 paused: false,
+                waiting_on_processes: Vec::new(),
+                waiting_on_question: None,
             });
         let ended = agent_repo::get_agent(&self.db.reader()?, child_id)?
             .is_none_or(|agent| agent.status.is_terminal());
@@ -1709,6 +1815,8 @@ impl InProcessSessionRuntime {
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
                 paused: false,
+                waiting_on_processes: Vec::new(),
+                waiting_on_question: None,
             });
         let host = self.agent_host().ok_or_else(|| {
             RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
@@ -1789,6 +1897,8 @@ impl InProcessSessionRuntime {
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
                 paused: false,
+                waiting_on_processes: Vec::new(),
+                waiting_on_question: None,
             });
         }
         Ok(last)
@@ -3584,6 +3694,34 @@ impl SessionRuntime for InProcessSessionRuntime {
         self.unarchive_session(by, session_id)
     }
 
+    fn answer_question(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+        answer: &str,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        Self::answer_question(self, by, question_id, answer)
+    }
+
+    fn process_endings(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<oath_execution::background::ProcessEnding>> {
+        Some(Self::process_endings(self))
+    }
+
+    fn waits_on_process(
+        &self,
+        session_id: SessionId,
+        process_id: oath_core::ids::ProcessId,
+    ) -> RuntimeResult<bool> {
+        let Some(turn) = self.waiting_turn(session_id)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .last_wait(&turn)?
+            .is_some_and(|wait| wait.process_ids.contains(&process_id)))
+    }
+
     async fn cancel_waiting(&self, session_id: SessionId) -> RuntimeResult<Option<TurnOutcome>> {
         let identity = self.identity(session_id)?;
         // Its children first, so the turn that waits on them ends last: each
@@ -3758,6 +3896,15 @@ impl SessionRuntime for InProcessSessionRuntime {
             {
                 continue;
             }
+            // Nor one whose root's turn waits for its person's answer or for
+            // processes none of which has ended: what it waits for has not
+            // come. One whose process ended, or was recorded `LOST` by this
+            // host's recovery, is resumed.
+            if let Some(root_turn) = self.waiting_turn(turn.session_id)?
+                && self.waits_for_what_has_not_come(&root_turn)?
+            {
+                continue;
+            }
             let waiting = oath_store::repository::approval::list_pending_for_session(
                 &reader,
                 turn.session_id,
@@ -3896,15 +4043,33 @@ impl InProcessSessionRuntime {
                 _ => None,
             })
             .collect();
-        let joins: Vec<OperationId> = events
+        // The joins and the waits for processes it held, each with why it
+        // ends.
+        let joins: Vec<(OperationId, &str)> = events
             .iter()
             .filter_map(|event| match &event.payload {
-                E::ToolCallRequested(requested) if requested.tool_name == "agents.join" => {
-                    Some(requested.operation_id)
-                }
+                E::ToolCallRequested(requested) if requested.tool_name == "agents.join" => Some((
+                    requested.operation_id,
+                    "the turn was cancelled while it waited for its children",
+                )),
+                E::ToolCallRequested(requested) if requested.tool_name == "process.wait" => Some((
+                    requested.operation_id,
+                    "the turn was cancelled while it waited for a process to end",
+                )),
                 _ => None,
             })
             .collect();
+        // The question it asked its person, if it waits on one.
+        let asked = self
+            .events
+            .read(&oath_store::EventQuery::for_session(identity.session_id))?
+            .into_iter()
+            .rev()
+            .find_map(|event| match event.payload {
+                E::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting.question_id),
+                _ => None,
+            })
+            .flatten();
         let model_calls = events
             .iter()
             .filter(|event| matches!(event.payload, E::InferenceInvocationStarted(_)))
@@ -4003,9 +4168,9 @@ impl InProcessSessionRuntime {
             .id;
         }
         // A join it held for children ends with it: the children were cancelled
-        // first, and their results wait unread.
-        let why = "the turn was cancelled while it waited for its children";
-        for operation_id in joins {
+        // first, and their results wait unread. A wait for processes ends with
+        // it too, the processes still running.
+        for (operation_id, why) in joins {
             let still_requested =
                 oath_store::repository::operation::get(&self.db.reader()?, operation_id)?
                     .is_some_and(|op| op.status == OperationStatus::Requested);
@@ -4057,6 +4222,21 @@ impl InProcessSessionRuntime {
             .id;
         }
 
+        // Its question to its person is withdrawn before the turn ends, so a
+        // crash between leaves a waiting turn whose question is gone, which a
+        // second cancellation ends, and never an ended turn with a question
+        // still pending.
+        if let Some(question_id) = asked
+            && let Some(withdrawn) = crate::questions::withdraw(
+                &self.writer,
+                self.clock.as_ref(),
+                identity.principal_id,
+                question_id,
+                Some(last),
+            )?
+        {
+            last = withdrawn;
+        }
         let mut event = NewEvent::builder(
             StreamRef::turn(turn.id),
             self.clock.now(),
@@ -4098,6 +4278,8 @@ impl InProcessSessionRuntime {
             waiting_on_agents: Vec::new(),
             waiting_on_remote: Vec::new(),
             paused: false,
+            waiting_on_processes: Vec::new(),
+            waiting_on_question: None,
         })
     }
 
@@ -4221,6 +4403,15 @@ impl InProcessSessionRuntime {
             E::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting.message_id),
             _ => None,
         });
+        // The question its last wait asked its person to answer.
+        let asked = all
+            .iter()
+            .rev()
+            .find_map(|event| match &event.payload {
+                E::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting.question_id),
+                _ => None,
+            })
+            .flatten();
         let reader = self.db.reader()?;
         let approvals = oath_store::repository::approval::list_for_task(&reader, task.id)?;
         // What ends a model's join early: its children's unread questions and
@@ -4231,6 +4422,7 @@ impl InProcessSessionRuntime {
         let mut names = std::collections::HashMap::new();
         let mut held = Vec::new();
         let mut held_joins = Vec::new();
+        let mut held_waits = Vec::new();
         let mut answers = Vec::new();
         for event in &events {
             match &event.payload {
@@ -4242,6 +4434,42 @@ impl InProcessSessionRuntime {
                     let still_requested = operation.is_some_and(|op| {
                         op.status == oath_core::operation::OperationStatus::Requested
                     });
+                    // A wait held for processes, and not for an approval:
+                    // resumable once any one of them has ended, by the store's
+                    // record, a host's recovery recording it `LOST` included.
+                    // One the store does not know is not waited for: the call
+                    // runs, and says it is not found.
+                    if requested.tool_name == "process.wait"
+                        && still_requested
+                        && !approvals
+                            .iter()
+                            .any(|a| a.operation_id == Some(requested.operation_id))
+                    {
+                        let arguments = self.content_text(&requested.arguments)?;
+                        let process_ids = waited_processes(&arguments);
+                        let mut ended = process_ids.is_empty();
+                        for process_id in &process_ids {
+                            ended |= oath_store::repository::process::get(&reader, *process_id)?
+                                .is_none_or(|process| process.status.is_terminal());
+                        }
+                        if !ended {
+                            let named: Vec<String> =
+                                process_ids.iter().map(ToString::to_string).collect();
+                            return Err(RuntimeError::Refused(format!(
+                                "the turn is still waiting on process {}",
+                                named.join(", ")
+                            )));
+                        }
+                        held_waits.push((
+                            requested.operation_id,
+                            oath_inference::contract::ToolCall {
+                                call_id: requested.operation_id.to_string(),
+                                name: requested.tool_name.clone(),
+                                arguments,
+                            },
+                        ));
+                        continue;
+                    }
                     // A join held for children: resumable once each has a
                     // recorded result, and run against exactly those.
                     if requested.tool_name == "agents.join" && still_requested {
@@ -4404,11 +4632,83 @@ impl InProcessSessionRuntime {
                 }
             }
         }
-        if held.is_empty() && held_joins.is_empty() && answer.is_none() && !paused_wait {
+        // A root's question to its person goes on once they answer it: their
+        // answer is the call's result. A paused session's question may be
+        // answered, and its turn does not go on until the session is resumed,
+        // which the gate above keeps.
+        let mut answered_now = false;
+        let mut person_answered_by = None;
+        if let Some(question_id) = asked {
+            let question = oath_store::repository::person_question::get(&reader, question_id)?;
+            match question {
+                Some(question)
+                    if question.status == oath_core::session::PersonQuestionStatus::Pending =>
+                {
+                    return Err(RuntimeError::Refused(format!(
+                        "the turn is still waiting for its person to answer question \
+                         {question_id}; answer it with `oath session answer`, or by prompting \
+                         the session"
+                    )));
+                }
+                Some(question)
+                    if question.status == oath_core::session::PersonQuestionStatus::Answered =>
+                {
+                    answered_now = true;
+                    person_answered_by = all
+                        .iter()
+                        .rev()
+                        .find(|e| {
+                            matches!(&e.payload,
+                                E::PersonQuestionAnswered(a) if a.question_id == question_id)
+                        })
+                        .map(|e| e.id);
+                }
+                _ => {}
+            }
+        }
+        // Every answer to a question this turn asked, in the order asked: a
+        // resumed turn is told each as the result of the call that asked it,
+        // since none is an operation whose result the turn's history holds.
+        let mut person_answers = Vec::new();
+        for event in &events {
+            if let E::PersonQuestionAsked(question) = &event.payload
+                && let Some(question) =
+                    oath_store::repository::person_question::get(&reader, question.question_id)?
+                && question.status == oath_core::session::PersonQuestionStatus::Answered
+            {
+                person_answers.push(crate::questions::answered(&question));
+            }
+        }
+        if held.is_empty()
+            && held_joins.is_empty()
+            && held_waits.is_empty()
+            && answer.is_none()
+            && !answered_now
+            && !paused_wait
+        {
             return Err(RuntimeError::Refused(
                 "the waiting turn holds no call to resume".to_owned(),
             ));
         }
+        // Woken by a process's end, it is caused by the last of the ends it
+        // waited for that the session's ledger names: an end a host's recovery
+        // recorded names no session, and the turn's own last event stands for
+        // it.
+        let process_ended_by = if held_waits.is_empty() {
+            None
+        } else {
+            let waited: Vec<oath_core::ids::ProcessId> = held_waits
+                .iter()
+                .flat_map(|(_, call)| waited_processes(&call.arguments))
+                .collect();
+            all.iter()
+                .filter(|e| {
+                    matches!(&e.payload,
+                        E::ProcessEnded(ended) if waited.contains(&ended.process_id))
+                })
+                .map(|e| e.id)
+                .next_back()
+        };
         // Resumed from a pause, it is caused by the person's resume.
         let resumed_by = all
             .iter()
@@ -4444,6 +4744,8 @@ impl InProcessSessionRuntime {
             .map(|event| event.id)
             .next_back()
             .or(answered_by)
+            .or(person_answered_by)
+            .or(process_ended_by)
             .or(woke_by)
             .or(resumed_by)
             // Or by the last awaited child's recorded result.
@@ -4490,6 +4792,8 @@ impl InProcessSessionRuntime {
             held,
             held_joins,
             answer,
+            held_waits,
+            person_answers,
             caused_by,
         })
     }
@@ -4808,6 +5112,36 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
 /// What a turn's last wait waited for: the children and remote tasks its
 /// `turn.waiting` named, read by the payload's turn, since `turn.waiting` is
 /// written on the turn's stream rather than tagged with it.
+/// What a prompt that answered a paused session's question returns: its turn
+/// still waits, on the pause now, until its person resumes the session.
+fn paused_outcome(turn: &oath_core::session::Turn, task_status: TaskStatus) -> TurnOutcome {
+    TurnOutcome {
+        turn_id: turn.id,
+        outcome: LoopOutcome::Waiting,
+        status: TurnStatus::Waiting,
+        assistant_message: None,
+        failure: None,
+        model_calls: 0,
+        tool_calls: 0,
+        task_status,
+        waiting_on: Vec::new(),
+        waiting_on_agents: Vec::new(),
+        waiting_on_remote: Vec::new(),
+        paused: true,
+        waiting_on_processes: Vec::new(),
+        waiting_on_question: None,
+    }
+}
+
+/// The processes a `process.wait` call's arguments name, none for
+/// arguments that do not parse.
+fn waited_processes(arguments: &str) -> Vec<oath_core::ids::ProcessId> {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| serde_json::from_value(value["process_ids"].clone()).ok())
+        .unwrap_or_default()
+}
+
 fn waited_for_of(
     all: &[oath_core::event::EventEnvelope],
     turn: oath_core::ids::TurnId,

@@ -602,6 +602,7 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown.clone());
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
         self.resume_what_waited();
+        self.resume_when_processes_end(shutdown.clone());
         self.start_plugins();
         self.watch_for_idle_sessions(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
@@ -1426,6 +1427,27 @@ impl Daemon {
                 ))
             }
 
+            Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
+                question_id,
+                answer,
+            }) => {
+                let by = identified(connection.principal)?;
+                // Recorded at once rather than through the session's worker,
+                // as a pause is, so a person answers whatever the session is
+                // doing; the turn that waits on it resumes behind that, as
+                // after an answered approval, and a paused session's only
+                // once its person resumes it. The answer grants nothing
+                // (invariant 10).
+                let answered = self.runtime.answer_question(by, question_id, &answer)?;
+                self.resume_in_background(answered.session_id);
+                Ok((
+                    Response::QuestionAnswer(oath_protocol::command::QuestionAnswerResult {
+                        session_id: answered.session_id,
+                    }),
+                    None,
+                ))
+            }
+
             Request::TaskInspect(TaskInspectParams { task_id }) => {
                 let Some(task) = snapshot::summarize_task(&self.db, task_id)? else {
                     return Err(DaemonError::Store(oath_store::StoreError::NotFound {
@@ -1943,6 +1965,76 @@ impl Daemon {
         self.resume_in_background(session_id);
     }
 
+    /// While serving, resume the turn a background process's end lets go on, as
+    /// an answered approval's is resumed: the execution layer tells of each end
+    /// once its `process.ended` has committed. A listener that fell behind
+    /// resumes every session whose wait is over instead, which is what it
+    /// missed.
+    fn resume_when_processes_end(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(mut endings) = self.runtime.process_endings() else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => break,
+                    heard = endings.recv() => match heard {
+                        Ok(ending) => {
+                            daemon.resume_after_process(ending.session_id, ending.process_id);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::debug!(missed, "missed process endings; resuming every wait that is over");
+                            match daemon.runtime.resumable_sessions() {
+                                Ok(sessions) => {
+                                    for session_id in sessions {
+                                        daemon.resume_in_background(session_id);
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not find waiting turns to resume");
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
+    }
+
+    /// Resume `session_id`'s waiting turn if it waits on `process_id`, which
+    /// has ended. Asked through the session's worker, behind anything the
+    /// session is doing, so a turn still running when the process ended has
+    /// written its wait by the time it is asked.
+    fn resume_after_process(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        process_id: oath_core::ids::ProcessId,
+    ) {
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            if daemon.stopping() {
+                return;
+            }
+            let worker = daemon.registry.worker_for(session_id);
+            let runtime = Arc::clone(&daemon.runtime);
+            let resumed = worker
+                .run_turn(Cancellation::new(), |cancellation| async move {
+                    if !runtime.waits_on_process(session_id, process_id)? {
+                        return Ok(None);
+                    }
+                    runtime.resume(session_id, cancellation).await.map(Some)
+                })
+                .await;
+            daemon.registry.release(session_id);
+            match resumed {
+                Ok(_) | Err(oath_runtime::RuntimeError::Refused(_)) => {}
+                Err(error) => tracing::warn!(%error, "a waiting turn could not be resumed"),
+            }
+        });
+    }
+
     /// Resume `session_id`'s waiting turn through its worker, in the
     /// background. A refusal means it still waits, or nothing does.
     fn resume_in_background(self: &Arc<Self>, session_id: SessionId) {
@@ -2024,7 +2116,14 @@ impl Daemon {
             .events
             .read(&query)?
             .into_iter()
-            .find(|event| matches!(event.payload, DomainEvent::UserMessageReceived(_)));
+            // A prompt that answered its session's question is recorded as
+            // the answer.
+            .find(|event| {
+                matches!(
+                    event.payload,
+                    DomainEvent::UserMessageReceived(_) | DomainEvent::PersonQuestionAnswered(_)
+                )
+            });
         Ok(recorded.map_or_else(
             || before.map_or(EventCursor::BEGINNING, EventCursor::from_global_seq),
             |event| EventCursor::from_global_seq(event.global_seq),
@@ -2400,7 +2499,12 @@ fn result_of(response: &Response) -> serde_json::Value {
 const fn starts_work(method: Method) -> bool {
     matches!(
         method,
-        Method::SessionCreate | Method::SessionPrompt | Method::SessionResume | Method::SessionFork
+        Method::SessionCreate
+            | Method::SessionPrompt
+            | Method::SessionResume
+            | Method::SessionFork
+            // An answer resumes the turn that waited on it.
+            | Method::QuestionAnswer
     )
 }
 

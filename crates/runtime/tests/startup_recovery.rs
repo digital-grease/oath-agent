@@ -953,6 +953,68 @@ fn a_held_call_is_left_while_its_turn_waits_and_withdrawn_when_its_turn_was_inte
     );
 }
 
+// A root's question to its person is left pending while its turn waits on it,
+// and withdrawn when its host stopped the turn while it ran, since no turn then
+// waits to be told the answer.
+#[test]
+fn a_question_is_left_while_its_turn_waits_and_withdrawn_when_its_turn_was_interrupted() {
+    let lab = Lab::new();
+    let runtime = lab.scripted(&[serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "person.ask",
+                    "arguments": serde_json::json!({ "question": "Which branch?" }).to_string() }]
+    })]);
+    let session_id = block_on(runtime.create_session("open the pull request")).unwrap();
+    let waited = block_on(runtime.prompt(session_id, "open it", Cancellation::new())).unwrap();
+    assert_eq!(waited.status, TurnStatus::Waiting);
+    let question_id = waited.waiting_on_question.unwrap();
+    let turn = waited.turn_id;
+    let status = |lab: &Lab| {
+        oath_store::repository::person_question::get(&lab.db.reader().unwrap(), question_id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    drop(runtime);
+
+    lab.start(HostKind::Embedded);
+    assert_eq!(lab.turn(turn).status, TurnStatus::Waiting);
+    assert_eq!(
+        status(&lab),
+        oath_core::session::PersonQuestionStatus::Pending
+    );
+
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn),
+                lab.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id: turn }),
+            )
+            .session(session_id)
+            .build(),
+            vec![StateMutation::ResumeTurn { turn_id: turn }],
+        )
+        .unwrap();
+    lab.start(HostKind::Embedded);
+    assert_eq!(lab.outcome(turn), LoopOutcome::Interrupted);
+    assert_eq!(
+        status(&lab),
+        oath_core::session::PersonQuestionStatus::Withdrawn,
+        "its question is withdrawn"
+    );
+    let events = lab.events(&EventQuery::for_session(session_id));
+    let interrupted = events
+        .iter()
+        .rfind(|e| matches!(e.payload, DomainEvent::TurnCompleted(_)))
+        .unwrap();
+    let withdrawn = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.question.withdrawn")
+        .unwrap();
+    assert_eq!(withdrawn.causation_id, Some(interrupted.id));
+}
+
 // An invocation its host stopped is `UNKNOWN`, and charges nothing, since what
 // it used is not known.
 #[test]

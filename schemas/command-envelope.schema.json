@@ -118,7 +118,7 @@
           "const": "approval.resolve"
         },
         {
-          "description": "Answer a question a session's root agent put to its person: the session's\nown principal's act, which grants nothing. Declared ahead of its shape.",
+          "description": "Answer a question a session's root agent put to its person: the session's\nown principal's act, which grants nothing.",
           "type": "string",
           "const": "question.answer"
         },

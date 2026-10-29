@@ -106,6 +106,11 @@ pub struct TurnOutcome {
     /// have started a model call: a person's `session.resume` continues it.
     /// False unless [`TurnOutcome::outcome`] is [`LoopOutcome::Waiting`].
     pub paused: bool,
+    /// The background processes it waits for, any one of whose ends lets it
+    /// go on. Empty unless it waits.
+    pub waiting_on_processes: Vec<oath_core::ids::ProcessId>,
+    /// The question it waits for its person to answer. `None` unless it waits.
+    pub waiting_on_question: Option<oath_core::ids::PersonQuestionId>,
 }
 
 /// A cooperative cancellation signal.
@@ -310,6 +315,13 @@ struct TurnProgress {
     /// Whether the loop stopped because its session is paused: what
     /// `turn.waiting` names.
     paused: bool,
+    /// `process.wait` calls held until one of their processes ends, with
+    /// the processes each names: what `turn.waiting` names, and what is
+    /// cancelled if the turn ends instead.
+    held_waits: Vec<(OperationId, Vec<oath_core::ids::ProcessId>)>,
+    /// The question this turn asked its person and waits to have answered: what
+    /// `turn.waiting` names, and what is withdrawn if the turn ends instead.
+    asked: Option<oath_core::ids::PersonQuestionId>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -483,6 +495,8 @@ impl TurnRunner<'_> {
             compacted: false,
             notice: None,
             paused: false,
+            held_waits: Vec::new(),
+            asked: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.interruption_notice(&progress.task)?;
@@ -542,6 +556,15 @@ impl TurnRunner<'_> {
             |all, (_, targets)| all.union(targets),
         );
         let waiting_on_agents = waited.agents.clone();
+        // Every process a held wait names, each once.
+        let mut waiting_on_processes: Vec<oath_core::ids::ProcessId> = Vec::new();
+        for (_, process_ids) in &progress.held_waits {
+            for process_id in process_ids {
+                if !waiting_on_processes.contains(process_id) {
+                    waiting_on_processes.push(*process_id);
+                }
+            }
+        }
         if outcome == LoopOutcome::Waiting {
             // Not an ending: `turn.waiting` names what the turn waits for, and
             // `turn.completed` waits for the real end.
@@ -551,8 +574,8 @@ impl TurnRunner<'_> {
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
                         paused: progress.paused,
-                        process_ids: Vec::new(),
-                        question_id: None,
+                        process_ids: waiting_on_processes.clone(),
+                        question_id: progress.asked,
                         message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
                         remote_task_ids: waited.remote.clone(),
@@ -661,6 +684,12 @@ impl TurnRunner<'_> {
                 Vec::new()
             },
             paused: outcome == LoopOutcome::Waiting && progress.paused,
+            waiting_on_processes: if outcome == LoopOutcome::Waiting {
+                waiting_on_processes
+            } else {
+                Vec::new()
+            },
+            waiting_on_question: progress.asked.filter(|_| outcome == LoopOutcome::Waiting),
         })
     }
 
@@ -1126,6 +1155,26 @@ impl TurnRunner<'_> {
                 "the turn ended before the children it waited for did".to_owned(),
             )?;
         }
+        // A wait held for processes ends with it; the processes keep running.
+        for (operation_id, _) in std::mem::take(&mut progress.held_waits) {
+            cancel(
+                progress,
+                operation_id,
+                "the turn ended before any process it waited for did".to_owned(),
+            )?;
+        }
+        // And the question it asked its person, unanswered.
+        if let Some(question_id) = progress.asked.take()
+            && let Some(withdrawn) = crate::questions::withdraw(
+                self.writer,
+                self.clock,
+                handle.principal_id,
+                question_id,
+                Some(progress.last_event),
+            )?
+        {
+            progress.last_event = withdrawn;
+        }
         for (approval_id, operation_id) in std::mem::take(&mut progress.held) {
             match self.approvals.cancel(approval_id) {
                 // Answered, expired or withdrawn by someone else meanwhile:
@@ -1178,6 +1227,8 @@ impl TurnRunner<'_> {
             held,
             held_joins,
             answer,
+            held_waits,
+            person_answers,
             caused_by,
         } = resumption;
         let resumed = self.commit(
@@ -1218,6 +1269,8 @@ impl TurnRunner<'_> {
             compacted: false,
             notice: None,
             paused: false,
+            held_waits: Vec::new(),
+            asked: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         for result in &history.observations {
@@ -1228,6 +1281,14 @@ impl TurnRunner<'_> {
         }
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
+        // The person's answers to its questions are the calls' results. They
+        // are their words, and authorize nothing (invariant 10).
+        for answer in person_answers {
+            progress.observations.push(situation::observation_fragment(
+                crate::questions::TOOL,
+                &answer,
+            ));
+        }
         // The answer it waited for, or why there is none, is what it goes on
         // with; an answer is read now, and not compiled again as unread.
         if let Some(answer) = answer {
@@ -1378,6 +1439,39 @@ impl TurnRunner<'_> {
                 }
             }
         }
+        // The waits it held for processes run now, each answering with how
+        // its processes did.
+        let mut waits = held_waits.into_iter();
+        if stop.is_none() {
+            for (operation_id, call) in waits.by_ref() {
+                if self.cancellation.is_cancelled() {
+                    progress.held_waits.push((operation_id, Vec::new()));
+                    stop = Some(Ok(LoopOutcome::Cancelled));
+                    break;
+                }
+                match self
+                    .authorize_and_run(
+                        handle,
+                        turn_id,
+                        &mut progress,
+                        &mut budget,
+                        operation_id,
+                        &call,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        stop = Some(Ok(LoopOutcome::Waiting));
+                        break;
+                    }
+                    Err(reason) => {
+                        stop = Some(Err(reason));
+                        break;
+                    }
+                }
+            }
+        }
         // Stopped short of a new wait: the calls not reached end with the
         // turn, recorded cancelled by `finish`. A new wait leaves them
         // requested, for the next resumption to decide.
@@ -1385,12 +1479,15 @@ impl TurnRunner<'_> {
             progress
                 .held
                 .extend(held.map(|call| (call.approval_id, call.operation_id)));
-            // And the joins not reached likewise.
+            // And the joins and waits not reached likewise.
             progress
                 .held_joins
                 .extend(joins.map(|(operation_id, _)| {
                     (operation_id, crate::agents::JoinTargets::default())
                 }));
+            progress
+                .held_waits
+                .extend(waits.map(|(operation_id, _)| (operation_id, Vec::new())));
         } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
             // A new wait carries the joins not reached, with the children
             // each waits for, so the next `turn.waiting` still names them and
@@ -1403,6 +1500,14 @@ impl TurnRunner<'_> {
                     })
                     .unwrap_or_default();
                 progress.held_joins.push((operation_id, targets));
+            }
+            // And the waits not reached, with the processes each names.
+            for (operation_id, call) in waits {
+                let process_ids = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["process_ids"].clone()).ok())
+                    .unwrap_or_default();
+                progress.held_waits.push((operation_id, process_ids));
             }
         }
         let stop = match stop {
@@ -2357,7 +2462,7 @@ impl TurnRunner<'_> {
             // A call waits on a principal's answer. The turn stops here holding
             // no model slot, and resumes the same call once every question it
             // raised is answered.
-            if acted.held || progress.awaiting.is_some() {
+            if acted.held || progress.awaiting.is_some() || progress.asked.is_some() {
                 return Ok(LoopOutcome::Waiting);
             }
 
@@ -2459,6 +2564,15 @@ impl TurnRunner<'_> {
                     let refused = self.apply_proposal(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;
                     summary.made_progress |= !refused;
+                }
+                // Carried out by the loop, as a task-state proposal is: it
+                // asks no capability and has no effect beyond the session's
+                // own records.
+                HarnessAction::DirectToolCall(call) if call.name == crate::questions::TOOL => {
+                    budget.charge_tool_call().map_err(StopReason::Budget)?;
+                    let asked = self.ask_person(handle, turn_id, progress, call)?;
+                    summary.every_action_refused = false;
+                    summary.made_progress |= asked;
                 }
                 HarnessAction::DirectToolCall(call)
                 | HarnessAction::PythonExecutionRequest(call)
@@ -2723,6 +2837,15 @@ impl TurnRunner<'_> {
                 return Ok(None);
             }
         }
+        // A wait whose processes all still run is held as a join is: the
+        // turn waits durably, holding nothing, and runs the wait once one
+        // of them has ended, when it answers with how each did. One with a
+        // process already ended answers at once.
+        if self.catalog.waits_for_processes(&prepared) {
+            let process_ids = prepared.waited_processes().unwrap_or_default().to_vec();
+            progress.held_waits.push((operation_id, process_ids));
+            return Ok(None);
+        }
 
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
@@ -2943,6 +3066,11 @@ impl TurnRunner<'_> {
             tools.extend(ToolCatalog::agent_descriptors_for(remote.is_some()));
         }
         tools.extend(remote);
+        // A session's root may ask its person, since its turn waits durably
+        // for the answer; a child asks its parent.
+        if !self.catalog.is_childs() {
+            tools.push(crate::questions::descriptor());
+        }
         if let Some(extensions) = self.catalog.extensions() {
             tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
             // The tools this agent selected for its task, by their local
@@ -4667,6 +4795,88 @@ impl TurnRunner<'_> {
     ) -> RuntimeResult<EventEnvelope> {
         Ok(self.writer.commit(builder.build(), mutations)?)
     }
+
+    /// Carry out a `person.ask`: the root's question recorded `PENDING` with
+    /// `session.question.asked`, after which the turn waits for its person's
+    /// answer once this response's other calls have run. A child's call, a
+    /// second question in one turn, and a question that is not well formed are
+    /// refused with an observation and record nothing, as an unavailable action
+    /// is. Returns whether it asked.
+    ///
+    /// The answer, when it comes, grants nothing (invariant 10): it is
+    /// shown to the model as the call's result, and authority is decided as
+    /// it always is.
+    fn ask_person(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<bool, StopReason> {
+        let refuse = |progress: &mut TurnProgress, why: &str| {
+            progress.observations.push(situation::observation_fragment(
+                format!("tool:{}", call.name),
+                &format!("`{}` was refused: {why}", call.name),
+            ));
+            Ok(false)
+        };
+        // A child asks its parent, and is never offered the tool: one that
+        // calls it anyway is refused.
+        if handle.agent_id != handle.root_agent_id {
+            return refuse(
+                progress,
+                "a delegated agent asks its parent, with agents.message, not the person",
+            );
+        }
+        if progress.asked.is_some() {
+            return refuse(
+                progress,
+                "this turn already waits on a question to the person; one is asked at a time",
+            );
+        }
+        let request = match crate::questions::AskRequest::parse(&call.arguments) {
+            Ok(request) => request,
+            Err(why) => return refuse(progress, &why),
+        };
+        let question = oath_core::session::PersonQuestion {
+            id: self.writer.ids().next(),
+            session_id: handle.session_id,
+            task_id: progress.task.id,
+            agent_id: handle.agent_id,
+            question: request.question,
+            choices: request.choices,
+            status: oath_core::session::PersonQuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            asked_at: self.clock.now(),
+            answered_at: None,
+        };
+        let asked = self.commit(
+            NewEvent::builder(
+                StreamRef::session(handle.session_id),
+                self.clock.now(),
+                DomainEvent::PersonQuestionAsked(oath_core::event::PersonQuestionAsked {
+                    question_id: question.id,
+                    task_id: question.task_id,
+                    agent_id: question.agent_id,
+                    question: question.question.clone(),
+                    choices: question.choices.clone(),
+                }),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .turn(turn_id)
+            .task(progress.task.id)
+            .agent(handle.agent_id)
+            .caused_by(progress.last_event),
+            vec![StateMutation::InsertPersonQuestion(Box::new(
+                question.clone(),
+            ))],
+        )?;
+        progress.last_event = asked.id;
+        progress.asked = Some(question.id);
+        Ok(true)
+    }
 }
 
 /// The event that ends an operation that did not complete, by how it ended:
@@ -5312,6 +5522,12 @@ pub(crate) struct Resumption {
     /// What became of the question it waited to have answered, when it
     /// waited for one.
     pub(crate) answer: Option<AwaitedAnswer>,
+    /// The `process.wait` calls it held, one of whose processes has ended
+    /// for each, which it now runs.
+    pub(crate) held_waits: Vec<(OperationId, oath_inference::contract::ToolCall)>,
+    /// The person's answers to the questions it asked, in order, as its
+    /// model is told them: each the result of the call that asked.
+    pub(crate) person_answers: Vec<String>,
     /// The event that let it resume: the last answer to its questions, or the
     /// last awaited child's recorded result.
     pub(crate) caused_by: EventId,

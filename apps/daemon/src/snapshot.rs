@@ -33,12 +33,14 @@ use crate::error::{DaemonError, DaemonResult};
 
 /// Build the attach projection for one session.
 ///
-/// List ten things a snapshot carries. This builds the nine that have something
-/// behind them: the session, its root task, the tasks in flight, its agents,
-/// usage, its pending approvals, the results of children no turn has joined
-/// yet, the current route with any pin, and the cursor. Processes wait for the
-/// process registry a client may see (they are withheld today), and the wait is
-/// recorded rather than assumed. Pending approvals waited for the approval
+/// List ten things a snapshot carries, and this builds each: the session, its
+/// root task, the tasks in flight, its agents, usage, its pending approvals,
+/// the results of children no turn has joined yet, the current route with any
+/// pin, its processes that have not ended and the questions its root put to its
+/// person, and the cursor. A process is shown by its identity, the agent and
+/// the call that started it, its lifecycle class and its start, never by its
+/// command line, environment or sandbox, which is why `process.started` and
+/// `process.ended` stay withheld. Pending approvals waited for the approval
 /// path, which built. The route is shown by its model's configured name and its
 /// provider, never by its deployment.
 ///
@@ -178,6 +180,16 @@ pub fn build(
             started_at: unknown.started_at,
             reason: unknown.reason,
         })
+        .collect(),
+        processes: oath_store::repository::process::list_unended_for_session(&reader, session_id)?
+            .iter()
+            .filter_map(oath_protocol::dto::RunningProcess::from_domain)
+            .collect(),
+        pending_questions: oath_store::repository::person_question::list_pending_for_session(
+            &reader, session_id,
+        )?
+        .iter()
+        .map(oath_protocol::dto::PendingQuestion::from_domain)
         .collect(),
         cursor,
     })

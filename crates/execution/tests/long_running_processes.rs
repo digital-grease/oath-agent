@@ -743,3 +743,78 @@ fn what_acts_on_a_process_is_marked_and_what_reads_it_is_not() {
         lab.supervisor.shutdown().await;
     });
 }
+
+#[test]
+fn a_held_processs_end_is_told_once_its_end_is_recorded() {
+    // The execution layer tells the runtime of an end, after `process.ended`
+    // commits, so a turn woken by it finds the end in the store.
+    let lab = Lab::with(EVERYTHING);
+    runtime().block_on(async {
+        let mut endings = lab.supervisor.endings();
+        let id = lab.start("exit 4").await.unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(20), endings.recv())
+            .await
+            .expect("an end is told")
+            .unwrap();
+        assert_eq!(told.process_id, id);
+        assert_eq!(told.session_id, lab.context.session_id);
+        assert_eq!(told.agent_id, lab.context.agent_id);
+        assert_eq!(told.status, ProcessStatus::Exited);
+        let recorded = lab.recorded(id);
+        assert_eq!(recorded.status, ProcessStatus::Exited, "recorded first");
+        assert_eq!(recorded.exit_code, Some(4));
+    });
+}
+
+#[test]
+fn a_wait_reports_each_process_it_names_and_whether_any_has_ended() {
+    // Under `process.status`'s grant, for the processes the caller started; it
+    // waits for nothing itself, and says whether any named has ended, which is
+    // when the runtime's turn stops waiting.
+    let lab = Lab::with(EVERYTHING);
+    runtime().block_on(async {
+        let running = lab.start("while true; do sleep 0.05; done").await.unwrap();
+        let ended = lab.start("exit 2").await.unwrap();
+        while !lab.recorded(ended).status.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let wait = |process_ids: Vec<ProcessId>| ProcessControl::Wait { process_ids };
+        let authorization = lab
+            .process
+            .authorize_control(&lab.context, &wait(vec![running]))
+            .unwrap();
+        assert!(!lab.process.any_ended(&authorization, &[running]).unwrap());
+        assert!(
+            lab.process
+                .any_ended(&authorization, &[running, ended, running])
+                .unwrap()
+        );
+        let ControlOutcome::Reports(reports) = lab
+            .control(&lab.context, wait(vec![running, ended, running]))
+            .await
+            .unwrap()
+        else {
+            panic!("a wait reports");
+        };
+        assert_eq!(reports.len(), 2, "each process once, in the order named");
+        assert_eq!(reports[0].status, ProcessStatus::Running);
+        assert_eq!(reports[1].status, ProcessStatus::Exited);
+        assert_eq!(reports[1].exit_code, Some(2));
+
+        // Another agent's is not found, as for a status; and a wait names at
+        // least one and at most a bound.
+        let stranger: oath_core::ids::AgentId = lab.world.ids.next_id();
+        assert!(lab.supervisor.held().report(running, stranger).is_err());
+        assert!(
+            lab.process
+                .any_ended(&authorization, &[lab.world.ids.next_id()])
+                .is_err()
+        );
+        assert!(lab.control(&lab.context, wait(Vec::new())).await.is_err());
+        let too_many = (0..=oath_execution::capability::process::MAX_WAITED)
+            .map(|_| lab.world.ids.next_id())
+            .collect();
+        assert!(lab.control(&lab.context, wait(too_many)).await.is_err());
+        lab.supervisor.shutdown().await;
+    });
+}
