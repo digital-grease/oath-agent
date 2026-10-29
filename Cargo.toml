@@ -60,6 +60,15 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # would open, with no `unsafe` code of the workspace's own.
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 schemars = "1"
+# Linux only, and only for the sandbox's syscall filter: seccompiler compiles
+# the filter's rules to a classic BPF program in pure Rust, with no C library at
+# build or run time, as libseccomp would need, under a licence `deny.toml`
+# allows (Apache-2.0 OR BSD-3-Clause). Its `json` feature, which reads filters
+# from files, stays off: the filter is code, not configuration. libc is for the
+# system call numbers and flags the rules name, already in the tree through
+# seccompiler and others.
+seccompiler = { version = "0.5", default-features = false }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"

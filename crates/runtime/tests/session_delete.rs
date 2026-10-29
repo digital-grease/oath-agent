@@ -1313,6 +1313,7 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
                 core_dump_bytes: 0,
             },
             environment: vec!["PATH".into()],
+            syscall_filter: None,
         },
         status: SandboxStatus::Active,
         created_at: now,

@@ -346,11 +346,24 @@ impl BubblewrapBackend {
         spec: &SandboxSpec,
         bindings: &HostBindings,
     ) -> Result<PreparedSandbox, SandboxRefusal> {
+        // The filter the spec names, built before anything else, so a spec
+        // naming none, or one this host has no program for, is refused
+        // before a trial runs. Built, and not yet passed to the launcher: that
+        // waits on.
+        #[cfg(target_os = "linux")]
+        let syscall_filter = super::syscall_filter::program_for_launch(spec)?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            "the syscall filter is built for Linux alone",
+        ));
+        #[cfg(target_os = "linux")]
         Ok(PreparedSandbox {
             spec: spec.clone(),
             launcher: self.launcher.clone(),
             options: Self::options(spec, bindings)?,
             wrapper: Self::wrapper(spec),
+            syscall_filter,
         })
     }
 

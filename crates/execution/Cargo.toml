@@ -37,7 +37,10 @@ tracing = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 rustix = { workspace = true }
+# The sandbox's syscall filter's program.
+seccompiler = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

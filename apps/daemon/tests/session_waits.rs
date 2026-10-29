@@ -266,6 +266,7 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
                 core_dump_bytes: 0,
             },
             environment: vec!["PATH".into()],
+            syscall_filter: None,
         },
         status: oath_core::sandbox::SandboxStatus::Active,
         created_at: now,

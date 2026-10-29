@@ -17,8 +17,15 @@
 //! *Enforcement* is a backend's ([`SandboxBackend`]). A backend either enforces
 //! a spec or refuses to launch; there is no third answer, and in particular no
 //! fallback to an unconfined process (invariant 7).
+//!
+//! One part of a spec is not yet enforced, and says so: its syscall filter.
+//! The program is built before every launch, and a spec whose filter cannot
+//! be built is refused, but how the program reaches bubblewrap waits on, so no
+//! process runs under it yet ([`syscall_filter`]).
 
 pub mod bubblewrap;
+#[cfg(target_os = "linux")]
+pub mod syscall_filter;
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +34,7 @@ use oath_core::capability::{Capability, ResourceScope};
 use oath_core::process::CommandLine;
 use oath_core::sandbox::{
     MountAccess, MountSource, NetworkPolicy, ResourceLimits, SandboxBackendKind,
-    SandboxDenialReason, SandboxMount, SandboxSpec,
+    SandboxDenialReason, SandboxMount, SandboxSpec, SyscallFilter, SyscallFilterName,
 };
 
 pub use bubblewrap::BubblewrapBackend;
@@ -72,6 +79,19 @@ pub const LIMITS: ResourceLimits = ResourceLimits {
     max_open_files: 1024,
     max_file_size_bytes: 1 << 30,
     core_dump_bytes: 0,
+};
+
+/// The syscall filter every spec names: `DEFAULT`, at version 1.
+///
+/// Named, and not yet applied: the program is built and checked before every
+/// launch, by `syscall_filter::program_for_launch`, and how it reaches
+/// bubblewrap waits on, so no process runs under it yet. A new version is a
+/// change to what `syscall_filter::DenyClass::ALL` denies, made with the
+/// version raised, so two specs naming the same version ask for the same
+/// program.
+pub const SYSCALL_FILTER: SyscallFilter = SyscallFilter {
+    name: SyscallFilterName::Default,
+    version: 1,
 };
 
 /// The directory inside a sandbox that `relative` names in the workspace.
@@ -390,6 +410,7 @@ pub fn derive_spec(
             .iter()
             .map(|(name, _)| (*name).to_owned())
             .collect(),
+        syscall_filter: Some(SYSCALL_FILTER),
     }
 }
 
@@ -453,6 +474,8 @@ pub struct PreparedSandbox {
     launcher: PathBuf,
     options: Vec<std::ffi::OsString>,
     wrapper: Vec<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    syscall_filter: syscall_filter::SyscallFilterProgram,
 }
 
 impl PreparedSandbox {
@@ -460,6 +483,16 @@ impl PreparedSandbox {
     #[must_use]
     pub const fn spec(&self) -> &SandboxSpec {
         &self.spec
+    }
+
+    /// The syscall filter's program its spec names, built for this host
+    /// before the sandbox was prepared, and not yet given to the launcher:
+    /// how it reaches bubblewrap is, so a process launched in this sandbox runs
+    /// with no syscall filter yet ([`syscall_filter::program_for_launch`]).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub const fn syscall_filter(&self) -> &syscall_filter::SyscallFilterProgram {
+        &self.syscall_filter
     }
 }
 

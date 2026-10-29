@@ -20,5 +20,7 @@ mod publish_rule;
 mod python_runtime;
 mod sandbox_adversarial;
 mod stored_credentials;
+#[cfg(target_os = "linux")]
+mod syscall_filter;
 mod view_scoped_authority;
 mod workspace_isolation;

@@ -66,6 +66,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
                 core_dump_bytes: 0,
             },
             environment: vec!["PATH".into()],
+            syscall_filter: None,
         },
         status: SandboxStatus::Active,
         created_at: h.now(),

@@ -113,6 +113,35 @@ pub enum NetworkPolicy {
     Off,
 }
 
+/// Which syscall filter a sandbox asks for, by name. Closed.
+///
+/// One member, the one filter every sandbox asks for. Another arrives with the
+/// program that defines it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SyscallFilterName {
+    /// The filter describes: the host's own architecture only, and the calls a
+    /// sandboxed process has no use for denied.
+    Default,
+}
+
+/// A syscall filter, named with its version.
+///
+/// A name and a version, never the program: the program is the execution
+/// crate's, built from them (`oath_execution::sandbox::syscall_filter`), so a
+/// spec says which filter was asked for without carrying bytes a reader would
+/// have to disassemble. A version is a change to what the filter denies; two
+/// specs that name the same version ask for the same program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SyscallFilter {
+    /// Which filter.
+    pub name: SyscallFilterName,
+    /// Which version of it.
+    pub version: u32,
+}
+
 /// The resource limits a sandbox applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -142,6 +171,20 @@ pub struct SandboxSpec {
     pub limits: ResourceLimits,
     /// The environment's variable names. Values are never recorded.
     pub environment: Vec<String>,
+    /// The syscall filter the sandbox is asked to apply.
+    ///
+    /// A spec built in this build names `DEFAULT` at version 1, but no
+    /// process is filtered yet. The filter's program is built and checked
+    /// before every launch, and a spec naming no filter, or one this host
+    /// cannot build, is refused; how the program then reaches bubblewrap
+    /// waits on, and until it is built a process runs with no syscall filter
+    /// whatever its spec names.
+    ///
+    /// Absent from a spec recorded, whose process ran with no filter. Left out
+    /// of the serialization when absent, so such a spec reads back with none
+    /// and its recorded digest is still the digest of the spec read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall_filter: Option<SyscallFilter>,
 }
 
 impl SandboxSpec {
@@ -251,6 +294,10 @@ mod tests {
                 core_dump_bytes: 0,
             },
             environment: vec!["PATH".into()],
+            syscall_filter: Some(SyscallFilter {
+                name: SyscallFilterName::Default,
+                version: 1,
+            }),
         }
     }
 
@@ -262,6 +309,56 @@ mod tests {
         let mut other = spec();
         other.mounts[0].access = MountAccess::ReadWrite;
         assert_ne!(spec().canonical_bytes(), other.canonical_bytes());
+    }
+
+    #[test]
+    fn the_spec_digest_covers_the_syscall_filter_its_name_and_its_version() {
+        // Two specs asking for different filters are different confinements, so
+        // they serialize differently.
+        let named = spec().canonical_bytes();
+        let mut later = spec();
+        later.syscall_filter = Some(SyscallFilter {
+            name: SyscallFilterName::Default,
+            version: 2,
+        });
+        assert_ne!(named, later.canonical_bytes());
+        let mut none = spec();
+        none.syscall_filter = None;
+        assert_ne!(named, none.canonical_bytes());
+        let text = String::from_utf8(named).unwrap();
+        assert!(
+            text.ends_with(r#""syscall_filter":{"name":"DEFAULT","version":1}}"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_spec_recorded_before_the_filter_was_named_reads_back_with_its_own_digest() {
+        // A spec recorded has no `syscall_filter`. It reads back with none,
+        // which is what its process ran with, and serializes to the bytes it
+        // was recorded as, so the digest recorded beside it is still its spec's
+        // digest.
+        let recorded = concat!(
+            r#"{"mounts":[{"target":"/workspace","source":"WORKSPACE","access":"READ_ONLY"}],"#,
+            r#""network":"OFF","#,
+            r#""limits":{"max_processes":1,"max_open_files":2,"max_file_size_bytes":3,"core_dump_bytes":0},"#,
+            r#""environment":["PATH"]}"#
+        );
+        let read: SandboxSpec = serde_json::from_str(recorded).unwrap();
+        assert_eq!(read.syscall_filter, None);
+        assert_eq!(read.canonical_bytes(), recorded.as_bytes());
+        let mut expected = spec();
+        expected.syscall_filter = None;
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn a_spec_naming_a_filter_outside_the_vocabulary_does_not_decode() {
+        // The name is closed. A row naming another filter is a corrupt row, not
+        // a sandbox asking for something unknown.
+        let mut value = serde_json::to_value(spec()).unwrap();
+        value["syscall_filter"]["name"] = "PERMISSIVE".into();
+        assert!(serde_json::from_value::<SandboxSpec>(value).is_err());
     }
 
     #[test]

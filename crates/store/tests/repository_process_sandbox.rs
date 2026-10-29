@@ -15,7 +15,7 @@ use oath_core::ids::{ProcessId, SandboxId, WorkspaceId};
 use oath_core::process::{CommandLine, Process, ProcessLifecycleClass, ProcessStatus};
 use oath_core::sandbox::{
     MountAccess, MountSource, NetworkPolicy, ResourceLimits, Sandbox, SandboxBackendKind,
-    SandboxMount, SandboxSpec, SandboxStatus,
+    SandboxMount, SandboxSpec, SandboxStatus, SyscallFilter, SyscallFilterName,
 };
 use oath_store::repository::process::{self as process_repo, ProcessEnd};
 use oath_store::repository::sandbox as sandbox_repo;
@@ -37,6 +37,10 @@ fn spec() -> SandboxSpec {
             core_dump_bytes: 0,
         },
         environment: vec!["PATH".into(), "LANG".into(), "HOME".into()],
+        syscall_filter: Some(SyscallFilter {
+            name: SyscallFilterName::Default,
+            version: 1,
+        }),
     }
 }
 
@@ -311,4 +315,89 @@ fn a_process_names_a_sandbox_that_exists() {
         "{refused:?}"
     );
     assert_eq!(event_count(&h), before);
+}
+
+/// Replace a stored sandbox's spec with `text`, as a row an older build
+/// wrote, or a damaged one, would hold.
+fn store_spec_text(h: &Harness, sandbox_id: SandboxId, text: &str) {
+    let raw = rusqlite::Connection::open(h.db.path()).unwrap();
+    assert_eq!(
+        raw.execute(
+            "UPDATE sandboxes SET spec = ?1 WHERE id = ?2",
+            rusqlite::params![text, sandbox_id.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_spec_recorded_before_the_syscall_filter_was_named_reads_back_with_its_own_digest() {
+    // A spec stored no filter. It still decodes, with none, which is what its
+    // process ran with, and it serializes to the bytes it was stored as, so the
+    // digest recorded beside it is still the digest of the spec read back: the
+    // field changes no recorded spec's digest.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let (mut sandbox, process) = registered(&h, &b);
+    let recorded = concat!(
+        r#"{"mounts":[{"target":"/workspace","source":"WORKSPACE","access":"READ_ONLY"}],"#,
+        r#""network":"OFF","#,
+        r#""limits":{"max_processes":256,"max_open_files":1024,"#,
+        r#""max_file_size_bytes":1073741824,"core_dump_bytes":0},"#,
+        r#""environment":["PATH","LANG","HOME"]}"#
+    );
+    sandbox.spec_digest = oath_store::artifact::content_digest(recorded.as_bytes());
+    start(&h, &b, &sandbox, &process).unwrap();
+    store_spec_text(&h, sandbox.id, recorded);
+
+    let read = sandbox_repo::get(&h.db.reader().unwrap(), sandbox.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.spec.syscall_filter, None);
+    assert_eq!(read.spec.canonical_bytes(), recorded.as_bytes());
+    assert_eq!(
+        oath_store::artifact::content_digest(&read.spec.canonical_bytes()),
+        read.spec_digest
+    );
+}
+
+#[test]
+fn a_spec_naming_a_syscall_filter_round_trips_and_its_digest_covers_it() {
+    // The digest is over the spec's canonical bytes, which now carry the
+    // filter's name and version.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let (mut sandbox, process) = registered(&h, &b);
+    sandbox.spec_digest = oath_store::artifact::content_digest(&sandbox.spec.canonical_bytes());
+    start(&h, &b, &sandbox, &process).unwrap();
+    let read = sandbox_repo::get(&h.db.reader().unwrap(), sandbox.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, sandbox);
+    let mut unnamed = sandbox.spec.clone();
+    unnamed.syscall_filter = None;
+    assert_ne!(
+        oath_store::artifact::content_digest(&unnamed.canonical_bytes()),
+        read.spec_digest
+    );
+}
+
+#[test]
+fn a_stored_spec_naming_a_syscall_filter_outside_the_vocabulary_is_a_corrupt_row() {
+    // The name is closed, so a row naming another filter is refused on read
+    // rather than read as a sandbox that asked for less.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let (sandbox, process) = registered(&h, &b);
+    start(&h, &b, &sandbox, &process).unwrap();
+    let mut value = serde_json::to_value(&sandbox.spec).unwrap();
+    value["syscall_filter"]["name"] = "PERMISSIVE".into();
+    store_spec_text(&h, sandbox.id, &value.to_string());
+
+    let read = sandbox_repo::get(&h.db.reader().unwrap(), sandbox.id);
+    assert!(
+        matches!(read, Err(StoreError::CorruptRow { .. })),
+        "{read:?}"
+    );
 }

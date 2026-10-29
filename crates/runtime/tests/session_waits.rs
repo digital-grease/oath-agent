@@ -234,6 +234,7 @@ impl Lab {
                     core_dump_bytes: 0,
                 },
                 environment: vec!["PATH".into()],
+                syscall_filter: None,
             },
             status: SandboxStatus::Active,
             created_at: now,
