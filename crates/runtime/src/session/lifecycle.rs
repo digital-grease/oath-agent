@@ -194,6 +194,10 @@ impl InProcessSessionRuntime {
                 archived_from,
             }],
         )?;
+        // Archived, and nothing it held yet ended: a host stopped here ends
+        // it as any stopped host's is ended, its grants swept and its leases
+        // ended at the next start.
+        oath_core::failpoint!("session.archived");
         // A closed session's work was consolidated by its close.
         let consolidation = self
             .end_held(

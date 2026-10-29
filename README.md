@@ -20,40 +20,44 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Of 15 complete.** An agent works one task in one workspace, end to end and
-durably, under capabilities and a Linux sandbox; a client reaches it over a
-socket without owning any of it; and a person answers its questions, trusts its
-workspaces and writes its policy, as the user the socket says they are. It
-keeps state in a persistent Python kernel, remembers what a person tells it and
-what it learns, within the scope each applies to, and works in a context
-compiled for each call: bounded, explained, and compacted as a session grows,
-with nothing lost that the ledger holds. It hands typed tasks to child agents,
-with less authority and a share of its budget, several at once: a child that
-writes does so in its own overlay, and what it changed reaches the workspace
-only as a change set a verifier child has passed and a person has approved
-publishing. It uses the skills and MCP servers a person has configured, shown a
-bounded catalog and selecting only what it needs, each server and executable
-skill in a sandbox of its own with no more authority than its caller's. It
-routes each call among the models and deployments a person has configured,
-local or in the cloud, under policy that can keep it on this host's network,
-and falls back when a route fails without losing the session. A host killed at
-any point starts again from what it recorded: it settles everything its
-predecessor left by what the store, the files and the journals show, never
-sending an effect twice, says plainly when an outcome cannot be known, and
-continues the interrupted task without asking a person again what they had
-already answered. A person runs plugins that export its trace without being
-able to stop or reach past the host, works with it from an editor that speaks
-ACP, and lets it hand a task to a remote agent over A2A, whose answer it keeps
-as that agent's claim and never as fact. Its harness is measured as well as
-built: a corpus of cases runs sealed or live in balanced pairs, each metric
-from what was recorded or said to be unknown; experiments switch a subsystem
-off or try one bounded change and are gated before a person promotes anything;
-an eval agent drafts cases from the failures that recur in a person's own
-sessions, reading only their metadata; and nothing it learns changes how it
-runs until that person adopts it. And a person who pays for ChatGPT signs in
-with that account and serves OpenAI deployments on their plan rather than per
-token, its tokens kept where only they can read them, and a plan's limit never
-quietly moving the work to a model billed per token.
+**Complete**, the first of four from what milestones carried forward. An agent
+works one task in one workspace, end to end and durably, under capabilities and
+a Linux sandbox; a client reaches it over a socket without owning any of it;
+and a person answers its questions, trusts its workspaces and writes its
+policy, as the user the socket says they are. It keeps state in a persistent
+Python kernel, remembers what a person tells it and what it learns, within the
+scope each applies to, and works in a context compiled for each call: bounded,
+explained, and compacted as a session grows, with nothing lost that the ledger
+holds. It hands typed tasks to child agents, with less authority and a share of
+its budget, several at once: a child that writes does so in its own overlay,
+and what it changed reaches the workspace only as a change set a verifier child
+has passed and a person has approved publishing. It uses the skills and MCP
+servers a person has configured, shown a bounded catalog and selecting only
+what it needs, each server and executable skill in a sandbox of its own with no
+more authority than its caller's. It routes each call among the models and
+deployments a person has configured, local or in the cloud, under policy that
+can keep it on this host's network, and falls back when a route fails without
+losing the session. A host killed at any point starts again from what it
+recorded: it settles everything its predecessor left by what the store, the
+files and the journals show, never sending an effect twice, says plainly when
+an outcome cannot be known, and continues the interrupted task without asking a
+person again what they had already answered. A person runs plugins that export
+its trace without being able to stop or reach past the host, works with it from
+an editor that speaks ACP, and lets it hand a task to a remote agent over A2A,
+whose answer it keeps as that agent's claim and never as fact. Its harness is
+measured as well as built: a corpus of cases runs sealed or live in balanced
+pairs, each metric from what was recorded or said to be unknown; experiments
+switch a subsystem off or try one bounded change and are gated before a person
+promotes anything; an eval agent drafts cases from the failures that recur in a
+person's own sessions, reading only their metadata; and nothing it learns
+changes how it runs until that person adopts it. And a person who pays for
+ChatGPT signs in with that account and serves OpenAI deployments on their plan
+rather than per token, its tokens kept where only they can read them, and a
+plan's limit never quietly moving the work to a model billed per token. A
+person pauses a session, which stops its spending and nothing else, archives
+it, forks it from its latest checkpoint into a session of its own with fresh
+authority, or deletes it and everything it held; and a turn waits, across a
+restart, on a background process or on the person's answer to its question.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -246,6 +250,23 @@ What works today:
   logout` ends the session at OpenAI, `accounts` lists what is kept,
   `catalog` names the models a plan offers, and `import` takes an account
   signed in on another machine;
+- the session lifecycle: `oath session pause` stops a session's model calls,
+  the call or tool in flight finishing and its processes and kernel running
+  on, durably until the person's `session resume`; `archive` ends what it
+  holds and hides it from the listing while it stays inspectable, and
+  `unarchive` restores what it was. A runtime checkpoint is written at each
+  quiescent point, naming the task's state, its context checkpoint and its
+  kernel's save at the cut, and a waiting turn resumes from it. `oath session
+  fork` makes a new session from the latest checkpoint, its task copied from
+  the cut, its history its parent's to the cut and none after, its grants
+  made anew and no approval carried. `oath session delete --yes` removes a
+  session's history, records, artifacts nothing else references, and its
+  evaluation copies, forgets the memories only it evidenced, and leaves a
+  tombstone `oath doctor` reads; `oath eval forget --session` forgets the
+  evaluation copies alone. A turn waits with `process.wait` on a background
+  process's end, and with `person.ask` on its person's answer, given with
+  `oath session answer`, `question.answer` or the next prompt; a client's
+  snapshot lists the session's running processes and pending questions;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -279,8 +300,10 @@ tools for child agents; MCP resources, prompts and OAuth; credential pools and
 quotas, providers beyond the three, a local inference server the harness
 manages, and learned routing; workers in processes of their own with
 heartbeats, processes that outlive their host, a tool a person declares safe
-to query or retry, resuming from a runtime checkpoint, pausing and archiving
-a session, and a file system shim for store faults; plugin interfaces other
+to query or retry, and a file system shim for store faults; rewinding a
+session to an earlier point, forking its workspace or its memory as of a cut,
+waits on a time or an outside event, a pause that stops processes, and
+deleting one turn or by age; plugin interfaces other
 than the telemetry exporter, push notifications from a remote agent, and the
 editor's own file and terminal methods; measured capability scores a person
 adopts into routing, graph retrieval, and resuming an interrupted experiment;

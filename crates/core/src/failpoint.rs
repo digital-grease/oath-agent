@@ -121,6 +121,26 @@ pub const POINTS: &[(&str, &str)] = &[
         "a session's deletion committed, its artifacts' content not yet removed",
     ),
     (
+        "deletion.content_removed",
+        "a session's deletion committed and its content removed, its evaluation copies not yet forgotten",
+    ),
+    (
+        "evaluation.files_forgotten",
+        "a deleted session's evaluation files removed or rewritten, its rows not yet removed",
+    ),
+    (
+        "session.forked",
+        "a fork's session committed, its root's grants not yet made",
+    ),
+    (
+        "session.archived",
+        "a session's archive committed, what it held not yet ended",
+    ),
+    (
+        "turn.paused",
+        "a turn that found its session paused, its wait not yet recorded",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),

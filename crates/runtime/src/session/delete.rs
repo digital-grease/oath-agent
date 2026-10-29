@@ -212,6 +212,9 @@ fn finish(
     }
     if let Some(deleted) = just {
         purge(&deleted.forgotten_proposals);
+        // The content is gone and the evaluation store's copies are not yet:
+        // another database, which no commit here can share.
+        oath_core::failpoint!("deletion.content_removed");
     }
     let pending = match db.reader().and_then(|r| deletion::pending_evaluations(&r)) {
         Ok(pending) => pending,

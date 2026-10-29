@@ -1579,6 +1579,10 @@ impl TurnRunner<'_> {
             // waits durably on the pause until a person resumes the session. A
             // child's turn too: it belongs to the paused session.
             if self.session_paused(handle)? {
+                // Seen, its wait not yet recorded: a host stopped here leaves
+                // the turn running, which recovery interrupts, and its task
+                // waits on the pause, continued by the person's resume.
+                oath_core::failpoint!("turn.paused");
                 progress.paused = true;
                 return Ok(LoopOutcome::Waiting);
             }

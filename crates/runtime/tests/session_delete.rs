@@ -583,7 +583,11 @@ async fn a_deleted_session_leaves_nothing_it_held_in_any_table_or_artifact() {
     let left: Vec<String> = lab
         .rows_holding(&needles)
         .into_iter()
-        .filter(|row| !row.starts_with("session_deletions: "))
+        // The tombstone and its ranges, which name the session and nothing
+        // it held.
+        .filter(|row| {
+            !row.starts_with("session_deletions: ") && !row.starts_with("session_deletion_ranges: ")
+        })
         .filter(|row| !(row.starts_with("events: ") && row.contains("session.deleted")))
         .collect();
     assert_eq!(left, Vec::<String>::new());
@@ -815,7 +819,8 @@ async fn the_tombstone_and_the_event_say_who_when_and_which_positions() {
         DomainEvent::SessionDeleted(d) => {
             assert_eq!(d.session_id, doomed);
             assert_eq!(d.deleted_by, person);
-            assert_eq!(d.removed, tombstone.removed);
+            assert_eq!(d.removed.as_ref(), Some(&tombstone.removed));
+            assert_eq!(d.range_count, tombstone.removed.len() as u64);
         }
         _ => unreachable!(),
     }

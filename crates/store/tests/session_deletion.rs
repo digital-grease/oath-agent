@@ -243,6 +243,141 @@ fn a_deletion_s_gaps_are_its_tombstone_s_and_no_defect() {
     assert!(after[0].global_seq.get() > removed[0]);
 }
 
+// As built: a long session interleaved with another's leaves more runs of
+// removed positions than one event can name. The deletion is not refused for
+// it: the tombstone keeps every run, one row each, which doctor reads and finds
+// no defect beside; `session.deleted` says how many and the span they lie in,
+// and leaves the runs to the tombstone.
+#[test]
+fn a_deletion_with_more_runs_than_an_event_holds_keeps_them_all_in_its_tombstone() {
+    use oath_core::event::DomainEvent;
+    let h = Harness::new();
+    let a = h.bootstrap();
+    let b = another(&h, &a);
+    // Every other position the deleted session's, a run per pair, in
+    // batches of one commit each, which is what makes this cheap. Three
+    // thousand runs at these positions' widths are more than one event's
+    // payload bound admits, checked below.
+    let pairs = 3_000;
+    for batch in 0..pairs / 500 {
+        // Identities the writer mints: the test world's repeat past four
+        // thousand.
+        let said = |session, text: String| {
+            let mut event = h.user_message(session, &text);
+            event.id = NewEvent::UNASSIGNED;
+            (event, Vec::new())
+        };
+        let events = (0..500)
+            .map(|i| batch * 500 + i)
+            .flat_map(|i| {
+                [
+                    said(a.session_id, format!("a{i}")),
+                    said(b.session_id, format!("b{i}")),
+                ]
+            })
+            .collect();
+        h.writer.commit_all(events).unwrap();
+    }
+    let store = SqliteEventStore::from_writer(&h.writer);
+    let removed: Vec<u64> = store
+        .read(&EventQuery::for_session(a.session_id))
+        .unwrap()
+        .iter()
+        .map(|e| e.global_seq.get())
+        .collect();
+
+    let deleted = h
+        .writer
+        .delete_session(a.session_id, a.principal_id, &unit)
+        .expect("not refused for its event's size");
+    let runs = deleted.tombstone.removed.len();
+    assert!(runs >= pairs, "a run per pair, and its start's: {runs}");
+    assert!(
+        serde_json::to_string(&deleted.tombstone.removed)
+            .unwrap()
+            .len()
+            > oath_store::event::MAX_EVENT_PAYLOAD_BYTES,
+        "more runs than one event could name"
+    );
+    let covered: Vec<u64> = deleted
+        .tombstone
+        .removed
+        .iter()
+        .flat_map(|r| r.first.get()..=r.last.get())
+        .collect();
+    assert_eq!(covered, removed, "every run is the tombstone's");
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        session_deletion::get(&reader, a.session_id).unwrap(),
+        Some(deleted.tombstone.clone()),
+        "and reads back whole"
+    );
+    assert_eq!(
+        session_deletion::range_count(&reader, a.session_id).unwrap(),
+        runs as u64
+    );
+
+    let event = store
+        .read(&EventQuery::for_stream(StreamRef::system()))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::SessionDeleted(d) => Some(d),
+            _ => None,
+        })
+        .expect("session.deleted is recorded");
+    assert_eq!(event.range_count, runs as u64);
+    assert_eq!(
+        event.span.map(|s| (s.first.get(), s.last.get())),
+        Some((removed[0], *removed.last().unwrap()))
+    );
+    assert_eq!(event.removed, None, "the runs are left to the tombstone");
+
+    assert_eq!(defects(&h), Vec::new());
+    assert_eq!(
+        store
+            .read(&EventQuery::for_session(b.session_id))
+            .unwrap()
+            .len(),
+        1 + pairs,
+        "the other session reads whole across every gap"
+    );
+}
+
+// As built: the most runs `session.deleted` carries, each at its widest, fit
+// within the ledger's payload bound, so a deletion that names them is never
+// refused for its size.
+#[test]
+fn the_most_runs_a_deletion_event_carries_fit_its_payload_bound() {
+    use oath_core::checkpoint::GlobalSeqRange;
+    use oath_core::event::{DomainEvent, SessionDeleted};
+    let widest = i64::MAX.unsigned_abs();
+    let runs: Vec<GlobalSeqRange> = (0..SessionDeleted::MAX_INLINE_RANGES as u64)
+        .map(|i| {
+            GlobalSeqRange::new(
+                GlobalSeq::new(widest - 2 * i),
+                GlobalSeq::new(widest - 2 * i),
+            )
+            .unwrap()
+        })
+        .rev()
+        .collect();
+    let event = SessionDeleted::new(
+        oath_core::ids::SessionId::generate(),
+        oath_core::principal::LOCAL_USER,
+        &runs,
+    );
+    assert!(event.removed.is_some());
+    let encoded = oath_core::event::UpcasterRegistry::encode(&DomainEvent::SessionDeleted(event))
+        .unwrap()
+        .to_string();
+    assert!(
+        encoded.len() < oath_store::event::MAX_EVENT_PAYLOAD_BYTES,
+        "{} bytes",
+        encoded.len()
+    );
+}
+
 // Still holds for what no deletion explains: a position missing beside a
 // deletion's is a gap.
 #[test]

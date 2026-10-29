@@ -124,6 +124,17 @@ impl GlobalSeqRange {
         self.first.get() <= seq.get() && seq.get() <= self.last.get()
     }
 
+    /// The range from the first of `ranges` to the last, which every one of
+    /// them lies within, or `None` when there are none. `ranges` are in
+    /// ascending order, as [`GlobalSeqRange::covering`] makes them.
+    #[must_use]
+    pub fn span(ranges: &[Self]) -> Option<Self> {
+        Some(Self {
+            first: ranges.first()?.first,
+            last: ranges.last()?.last,
+        })
+    }
+
     /// Ranges covering exactly `positions`, each run of consecutive positions
     /// one range, in ascending order. Duplicates are ignored.
     #[must_use]

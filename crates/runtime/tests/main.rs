@@ -53,6 +53,7 @@ mod root_grants;
 mod session_checkpoints;
 mod session_delete;
 mod session_fork;
+mod session_lifecycle_acceptance;
 mod session_pause_archive;
 mod session_waits;
 mod skill_invocations;

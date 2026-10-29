@@ -4,10 +4,10 @@
 -- unarchive restores; a forked task names the task it was copied from; a
 -- runtime checkpoint holds its root task's state as of its cut; a root agent's
 -- question to its person waits in `person_questions`; and a deleted session
--- leaves a tombstone in `session_deletions`, its identity, who deleted it,
--- when and the ledger ranges removed, so `oath doctor` can tell a deletion
--- from corruption. Every added column is nullable and null on every row
--- written before, so no table is rebuilt.
+-- leaves a tombstone in `session_deletions`, its identity, who deleted it and
+-- when, with the ledger ranges removed in `session_deletion_ranges`, so
+-- `oath doctor` can tell a deletion from corruption. Every added column is
+-- nullable and null on every row written before, so no table is rebuilt.
 --
 -- Conventions are 0001's: canonical textual identifiers, RFC 3339 UTC text,
 -- STRICT tables, no cascades.
@@ -59,16 +59,30 @@ CREATE INDEX person_questions_pending_idx ON person_questions(session_id, status
 -- A deleted session's tombstone
 -- ------------------------------------------------------------------------------
 
--- No foreign key: the session's row is gone, and the tombstone is all that
--- stands for it. `removed_ranges` is a JSON array of `{first, last}` ledger
--- positions, never what stood at them.
+-- No foreign key to `sessions`: the session's row is gone, and the
+-- tombstone is all that stands for it.
 CREATE TABLE session_deletions (
-    session_id      TEXT PRIMARY KEY,
-    deleted_by      TEXT NOT NULL REFERENCES principals(id),
-    deleted_at      TEXT NOT NULL,
-    removed_ranges  TEXT NOT NULL CHECK (
-                        json_valid(removed_ranges) AND json_type(removed_ranges) = 'array')
+    session_id  TEXT PRIMARY KEY,
+    deleted_by  TEXT NOT NULL REFERENCES principals(id),
+    deleted_at  TEXT NOT NULL
 ) STRICT;
+
+-- The runs of `global_seq` a deletion removed, `first_seq` through
+-- `last_seq` inclusive, one row each: positions only, never what stood at
+-- them. Every run is kept here, however many a long session interleaved
+-- with others' leaves; `session.deleted` carries their count and span, and
+-- the runs themselves only while they fit in one event (as built). What `oath
+-- doctor` reads to excuse a deletion's gaps.
+CREATE TABLE session_deletion_ranges (
+    session_id  TEXT NOT NULL REFERENCES session_deletions(session_id),
+    first_seq   INTEGER NOT NULL CHECK (first_seq >= 1),
+    last_seq    INTEGER NOT NULL,
+    CHECK (last_seq >= first_seq),
+    PRIMARY KEY (session_id, first_seq)
+) STRICT;
+
+-- The doctor's walk of every deletion's runs in ledger order.
+CREATE INDEX session_deletion_ranges_seq_idx ON session_deletion_ranges(first_seq);
 
 -- What a deletion leaves to finish after its commit: the content of each
 -- artifact it removed, unlinked once no available artifact shares the blob, and

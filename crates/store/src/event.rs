@@ -1013,9 +1013,11 @@ impl EventWriter {
     /// Returns [`StoreError::InvalidTransition`] for a session that may not
     /// be deleted now ([`crate::deletion::refusal`]), with a kernel still
     /// running among the refusals, [`StoreError::NotFound`] for one not
-    /// stored, [`StoreError::MissingReference`] for a deleter not stored, and
-    /// [`StoreError::PayloadTooLarge`] for a deletion whose ranges are more
-    /// than one event can name.
+    /// stored, and [`StoreError::MissingReference`] for a deleter not stored.
+    /// However many ranges it removes, a deletion is never refused for its
+    /// event's size: the tombstone holds them all, and `session.deleted` names
+    /// them only while they fit
+    /// ([`SessionDeleted::new`](oath_core::event::SessionDeleted::new)).
     pub fn delete_session(
         &self,
         session_id: SessionId,
@@ -1060,11 +1062,9 @@ impl EventWriter {
             NewEvent::builder(
                 StreamRef::system(),
                 now,
-                DomainEvent::SessionDeleted(SessionDeleted {
-                    session_id,
-                    deleted_by: by,
-                    removed: removal.ranges.clone(),
-                }),
+                // The ranges themselves only while they fit in one event;
+                // the tombstone holds them all (as built).
+                DomainEvent::SessionDeleted(SessionDeleted::new(session_id, by, &removal.ranges)),
             )
             .principal(by)
             .build(),

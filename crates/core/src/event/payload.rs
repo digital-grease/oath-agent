@@ -979,6 +979,12 @@ pub struct SessionUnarchived {
 /// removed. Says what the tombstone says and nothing more: the session's
 /// identity, who deleted it, and the ledger positions removed, never what
 /// stood at them.
+///
+/// The tombstone holds every run of positions removed, however many; this
+/// event carries their count and the span they lie in always, and the runs
+/// themselves only while they fit in one event: a long session interleaved with
+/// others' can leave more runs than an event's payload bound admits. Built with
+/// [`SessionDeleted::new`], which decides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SessionDeleted {
@@ -986,8 +992,50 @@ pub struct SessionDeleted {
     pub session_id: SessionId,
     /// Who deleted it.
     pub deleted_by: PrincipalId,
-    /// The ledger positions removed, in ascending order.
-    pub removed: Vec<crate::checkpoint::GlobalSeqRange>,
+    /// How many runs of ledger positions were removed, the tombstone's
+    /// count, whether or not they are carried here.
+    pub range_count: u64,
+    /// The first and last positions removed: every run lies within it.
+    /// Absent only for a deletion that removed no position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<crate::checkpoint::GlobalSeqRange>,
+    /// The runs removed, in ascending order, when there are at most
+    /// [`SessionDeleted::MAX_INLINE_RANGES`]; absent beyond that, the
+    /// tombstone holding them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<crate::checkpoint::GlobalSeqRange>>,
+}
+
+impl SessionDeleted {
+    /// How many runs the event carries inline at most.
+    ///
+    /// **Provisional.** A run is at most 58 bytes of JSON, two 19-digit
+    /// positions and their names (`global_seq` is a signed 64-bit integer in
+    /// the store), so a thousand of them, with their separators, fill under
+    /// 60 KB of the ledger's 64 KiB payload bound and leave room for the
+    /// rest of the event. A count rather than a measured encoding, so whether
+    /// the runs are carried depends on the deletion alone and never on how
+    /// wide its numbers happen to be.
+    pub const MAX_INLINE_RANGES: usize = 1_000;
+
+    /// The event for a deletion of `session_id` by `deleted_by` that removed
+    /// `removed`, which are in ascending order and do not overlap, as
+    /// [`GlobalSeqRange::covering`](crate::checkpoint::GlobalSeqRange::covering)
+    /// makes them.
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        deleted_by: PrincipalId,
+        removed: &[crate::checkpoint::GlobalSeqRange],
+    ) -> Self {
+        Self {
+            session_id,
+            deleted_by,
+            range_count: u64::try_from(removed.len()).unwrap_or(u64::MAX),
+            span: crate::checkpoint::GlobalSeqRange::span(removed),
+            removed: (removed.len() <= Self::MAX_INLINE_RANGES).then(|| removed.to_vec()),
+        }
+    }
 }
 
 /// A [`RuntimeCheckpoint`](crate::checkpoint::RuntimeCheckpoint) was written
@@ -3846,15 +3894,15 @@ mod tests {
                 restored: crate::session::SessionStatus::Completed,
                 unarchived_by: crate::principal::LOCAL_USER,
             }),
-            DomainEvent::SessionDeleted(SessionDeleted {
-                session_id: SessionId::generate(),
-                deleted_by: crate::principal::LOCAL_USER,
-                removed: crate::checkpoint::GlobalSeqRange::covering([
+            DomainEvent::SessionDeleted(SessionDeleted::new(
+                SessionId::generate(),
+                crate::principal::LOCAL_USER,
+                &crate::checkpoint::GlobalSeqRange::covering([
                     crate::event::GlobalSeq::new(3),
                     crate::event::GlobalSeq::new(4),
                     crate::event::GlobalSeq::new(9),
                 ]),
-            }),
+            )),
             DomainEvent::RuntimeCheckpointCreated(RuntimeCheckpointCreated {
                 checkpoint_id: crate::ids::CheckpointId::generate(),
                 session_id: SessionId::generate(),
@@ -4464,5 +4512,48 @@ mod tests {
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["data"]["status"], "UNKNOWN");
+    }
+
+    #[test]
+    fn a_deletion_names_its_runs_only_while_they_fit_and_always_counts_them() {
+        // As built: the tombstone holds every run; the event says how many and
+        // the span they lie in, and the runs themselves up to a bound, so a
+        // long session's deletion is never refused for its event's size.
+        use crate::checkpoint::GlobalSeqRange;
+        let seq = crate::event::GlobalSeq::new;
+        let runs = |n: u64| GlobalSeqRange::covering((0..n).map(|i| seq(2 * i + 1)));
+        let session = SessionId::generate();
+        let by = crate::principal::LOCAL_USER;
+
+        let few = runs(3);
+        let carried = SessionDeleted::new(session, by, &few);
+        assert_eq!(carried.range_count, 3);
+        assert_eq!(carried.span, GlobalSeqRange::new(seq(1), seq(5)));
+        assert_eq!(carried.removed.as_deref(), Some(few.as_slice()));
+
+        let at_bound = runs(SessionDeleted::MAX_INLINE_RANGES as u64);
+        assert!(
+            SessionDeleted::new(session, by, &at_bound)
+                .removed
+                .is_some()
+        );
+
+        let many = runs(SessionDeleted::MAX_INLINE_RANGES as u64 + 1);
+        let summarized = SessionDeleted::new(session, by, &many);
+        assert_eq!(summarized.range_count, many.len() as u64);
+        assert_eq!(
+            summarized.span,
+            GlobalSeqRange::new(seq(1), seq(2 * many.len() as u64 - 1))
+        );
+        assert_eq!(summarized.removed, None, "the tombstone holds them");
+        let wire = serde_json::to_value(&summarized).unwrap();
+        assert!(wire.get("removed").is_none(), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<SessionDeleted>(wire).unwrap(),
+            summarized
+        );
+
+        let nothing = SessionDeleted::new(session, by, &[]);
+        assert_eq!((nothing.range_count, nothing.span), (0, None));
     }
 }

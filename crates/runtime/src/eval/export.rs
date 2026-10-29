@@ -1284,6 +1284,9 @@ impl ExportDirectory {
             }
             self.save_draft(&body)?;
         }
+        // The files are done and the rows not yet: running this again
+        // finishes it, each file's change being already made.
+        oath_core::failpoint!("evaluation.files_forgotten");
         let mut forgotten = self.index.forget_session(&session)?;
         forgotten.labs_removed = labs;
         Ok(forgotten)

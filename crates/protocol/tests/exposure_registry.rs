@@ -281,13 +281,11 @@ fn samples() -> Vec<DomainEvent> {
             restored: oath_core::session::SessionStatus::Paused,
             unarchived_by: PrincipalId::generate(),
         }),
-        DomainEvent::SessionDeleted(oath_core::event::SessionDeleted {
-            session_id: SessionId::generate(),
-            deleted_by: PrincipalId::generate(),
-            removed: oath_core::checkpoint::GlobalSeqRange::covering([
-                oath_core::event::GlobalSeq::new(4),
-            ]),
-        }),
+        DomainEvent::SessionDeleted(oath_core::event::SessionDeleted::new(
+            SessionId::generate(),
+            PrincipalId::generate(),
+            &oath_core::checkpoint::GlobalSeqRange::covering([oath_core::event::GlobalSeq::new(4)]),
+        )),
         DomainEvent::PersonQuestionAsked(oath_core::event::PersonQuestionAsked {
             question_id: oath_core::ids::PersonQuestionId::generate(),
             task_id: TaskId::generate(),
@@ -471,14 +469,14 @@ fn a_deleted_session_s_frame_names_the_session_and_no_ledger_position() {
     // The ranges a deletion removed are `global_seq`, which is not a public
     // value, so the exposed body is the session's identity alone.
     let session_id = SessionId::generate();
-    let event = DomainEvent::SessionDeleted(oath_core::event::SessionDeleted {
+    let event = DomainEvent::SessionDeleted(oath_core::event::SessionDeleted::new(
         session_id,
-        deleted_by: PrincipalId::generate(),
-        removed: oath_core::checkpoint::GlobalSeqRange::covering([
+        PrincipalId::generate(),
+        &oath_core::checkpoint::GlobalSeqRange::covering([
             oath_core::event::GlobalSeq::new(4),
             oath_core::event::GlobalSeq::new(5),
         ]),
-    });
+    ));
     assert_eq!(
         oath_protocol::event_body(&event),
         Some(serde_json::json!({ "session_id": session_id }))

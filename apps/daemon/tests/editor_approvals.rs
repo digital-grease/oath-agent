@@ -273,6 +273,11 @@ async fn a_question_that_ends_without_a_yes_reaches_the_editor_too() {
     let denied = next(&mut events, refused, "approval.denied").await;
     assert_eq!(approval_of(&denied), approval_of(&asked));
     assert_eq!(denied.data["resolved_via"], EDITOR);
+    // The denied turn goes on in the background and takes the script's next
+    // answer; it ends before another session asks the same scripted model
+    // for one, or under load the second session could take it and never ask
+    // (found).
+    next(&mut events, refused, "turn.completed").await;
 
     let withdrawn = open_in(&client, &folder).await;
     prompt(&client, withdrawn, "read notes.txt").await;

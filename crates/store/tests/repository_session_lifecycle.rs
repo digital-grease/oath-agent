@@ -511,11 +511,11 @@ fn tombstone(h: &Harness, deletion: &SessionDeletion) -> Result<EventEnvelope, S
         NewEvent::builder(
             StreamRef::system(),
             h.now(),
-            DomainEvent::SessionDeleted(SessionDeleted {
-                session_id: deletion.session_id,
-                deleted_by: deletion.deleted_by,
-                removed: deletion.removed.clone(),
-            }),
+            DomainEvent::SessionDeleted(SessionDeleted::new(
+                deletion.session_id,
+                deletion.deleted_by,
+                &deletion.removed,
+            )),
         )
         .id(h.world.next_id())
         .principal(deletion.deleted_by)

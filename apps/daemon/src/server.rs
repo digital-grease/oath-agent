@@ -1304,8 +1304,26 @@ impl Daemon {
                 // Cancelling an idle session is not an error: the client asked
                 // for the session to stop working, and it is not working.
                 if let Some(worker) = self.registry.running(session_id) {
+                    // What the request means to end: the turns running or
+                    // waiting as it arrives, read before the signal, so a
+                    // turn a later prompt starts is never among them.
+                    let meant: Vec<oath_core::ids::TurnId> =
+                        session_repo::list_turns(&self.db.reader()?, session_id)?
+                            .into_iter()
+                            .filter(|turn| {
+                                matches!(
+                                    turn.status,
+                                    oath_core::session::TurnStatus::Running
+                                        | oath_core::session::TurnStatus::Waiting
+                                )
+                            })
+                            .map(|turn| turn.id)
+                            .collect();
                     let stopped = worker.cancel();
                     tracing::info!(%session_id, stopped, "cancelled at a client's request");
+                    if !meant.is_empty() {
+                        self.cancel_waiting_behind(session_id, meant);
+                    }
                 } else if session_repo::get(&self.db.reader()?, session_id)?.is_some() {
                     // A turn waiting on an approval runs on no worker, so a
                     // signal would reach nothing. It is ended here, its
@@ -2134,6 +2152,60 @@ impl Daemon {
             match resumed {
                 Ok(_) | Err(oath_runtime::RuntimeError::Refused(_)) => {}
                 Err(error) => tracing::warn!(%error, "a waiting turn could not be resumed"),
+            }
+        });
+    }
+
+    /// End the session's waiting turn behind whatever its worker is doing,
+    /// if it is one of `meant`, the turns a client's cancel found running or
+    /// waiting.
+    ///
+    /// A signal reaches only what checks it: a turn that began waiting after
+    /// its loop last looked, its continuation still finishing what follows a
+    /// turn (the curator's pass, its checkpoint), or one waiting while its
+    /// worker does something else, is ended by no signal, and the cancel
+    /// would be lost (found, the checkpoint at a turn's end having widened that
+    /// window). It is ended here as a waiting turn on an idle worker is, behind
+    /// the worker's lock so it cannot race a resumption; a turn begun since is
+    /// never `meant`, so a prompt sent after the cancel is not ended by it.
+    fn cancel_waiting_behind(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        meant: Vec<oath_core::ids::TurnId>,
+    ) {
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            // A host that is stopping changes nothing more: the waiting turn
+            // outlives it, as any waiting turn does, and the person cancels
+            // it again on the next host.
+            if daemon.stopping() {
+                return;
+            }
+            let worker = daemon.registry.worker_for(session_id);
+            let runtime = Arc::clone(&daemon.runtime);
+            let db = Arc::clone(&daemon.db);
+            let ended = worker
+                .run_turn(Cancellation::new(), |_| async move {
+                    let still_waits = session_repo::list_turns(&db.reader()?, session_id)?
+                        .iter()
+                        .any(|turn| {
+                            meant.contains(&turn.id)
+                                && turn.status == oath_core::session::TurnStatus::Waiting
+                        });
+                    if still_waits {
+                        runtime.cancel_waiting(session_id).await
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await;
+            daemon.registry.release(session_id);
+            match ended {
+                Ok(Some(_)) => tracing::info!(%session_id, "a waiting turn was cancelled"),
+                Ok(None) | Err(oath_runtime::RuntimeError::Refused(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "a waiting turn could not be cancelled");
+                }
             }
         });
     }

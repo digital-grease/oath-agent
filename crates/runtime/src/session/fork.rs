@@ -302,6 +302,10 @@ impl InProcessSessionRuntime {
             ));
         }
         self.writer.commit_all(batch)?;
+        // The fork is recorded; its root holds no grant yet. A host stopped
+        // here leaves a fork whose root's grants are made at its first turn,
+        // which brings them into line with configuration as every turn does.
+        oath_core::failpoint!("session.forked");
 
         // Its root's grants, made from this host's configuration as any new
         // session's are; nothing of the parent's grants or approvals is

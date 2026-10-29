@@ -1965,25 +1965,37 @@ impl Drop for Daemon {
 impl Lab {
     /// Start a daemon, as the next process, and wait until it serves.
     fn daemon(&self, turns: &[Value]) -> Daemon {
+        self.daemon_at(turns, None).0
+    }
+
+    /// Start a daemon with `failpoint` set, as the next process, and wait
+    /// until it serves; and where its standard error is written, which says
+    /// whether the point was reached.
+    fn daemon_at(&self, turns: &[Value], failpoint: Option<&str>) -> (Daemon, PathBuf) {
         let process = self.processes.get();
         self.processes.set(process + 1);
         let script = self.script(turns);
-        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let said = self.dir.path().join(format!("daemon-{process}.stderr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        command
             .arg("--data-dir")
             .arg(self.data())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .env("OATH_ID_SEED", format!("{SEED}:{}", process * PER_PROCESS))
             .env_remove("OATH_FAILPOINT")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
             .args(["daemon", "run", "--workspace"])
             .arg(self.repo())
             .arg("--model-script")
-            .arg(script)
-            .spawn()
-            .unwrap();
+            .arg(script);
+        if let Some(failpoint) = failpoint {
+            command.env("OATH_FAILPOINT", failpoint);
+        }
+        let child = command.spawn().unwrap();
         let daemon = Daemon(child);
         let socket = oath_store::paths::socket_path(&self.dir.path().join("run/oath"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1994,7 +2006,34 @@ impl Lab {
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        daemon
+        (daemon, said)
+    }
+}
+
+impl Daemon {
+    /// Wait for the daemon to end at `failpoint`, as a killed host does.
+    fn ended_at(&mut self, failpoint: &str, said: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon never reached {failpoint}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let stderr = std::fs::read_to_string(said).unwrap();
+        assert!(
+            stderr.contains(&format!("failpoint {failpoint} reached; aborting")),
+            "the point was never reached: {stderr}"
+        );
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "it ended by its abort: {status:?}"
+        );
     }
 }
 
@@ -3106,4 +3145,431 @@ fn killed_after_a_deletion_commits_its_artifacts_content_is_removed_at_the_next_
         assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
     }
     assert_eq!(findings(&report, "session_deleted").len(), 1, "{report}");
+}
+
+/// Three sessions that each read `src/lib.rs` seven times, mined, so the
+/// evaluation store holds a finding of each and one draft made from all
+/// three: what a deletion's evaluation copies are. Returns the sessions and the
+/// draft's file.
+fn mined(lab: &Lab) -> (Vec<SessionId>, PathBuf) {
+    let read = call("inspect.file", json!({ "path": "src/lib.rs" }));
+    let mut turns = vec![read; 7];
+    turns.push(answer("it subtracts"));
+    let sessions: Vec<SessionId> = (0..3)
+        .map(|_| {
+            let session = lab.session();
+            let ran = lab.prompt(session, &turns, None);
+            assert!(
+                ran.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            session
+        })
+        .collect();
+    let mined = lab.succeed(&["eval", "mine"]);
+    assert!(mined.contains("mined 3 session(s)"), "{mined}");
+    let drafts = lab.data().join("eval/drafts");
+    let draft = std::fs::read_dir(&drafts)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|body| sessions.iter().all(|s| body.contains(&s.to_string())))
+        })
+        .unwrap_or_else(|| panic!("no draft drawn from all three: {mined}"));
+    (sessions, draft)
+}
+
+/// The sessions the evaluation store holds findings of, each once.
+fn mined_sessions(lab: &Lab) -> std::collections::BTreeSet<String> {
+    oath_store::eval::EvalStore::open(&lab.data().join("eval"))
+        .unwrap()
+        .findings(None)
+        .unwrap()
+        .into_iter()
+        .map(|finding| finding.session_id)
+        .collect()
+}
+
+/// After the next start, a deletion of `gone` killed at a point after its
+/// commit is finished in the evaluation store: its findings removed, the
+/// others' kept, the draft drawn from them all rewritten without it, nothing
+/// left queued, and doctor finding no defect.
+fn evaluation_copies_finished(lab: &Lab, gone: SessionId, kept: &[SessionId], draft: &PathBuf) {
+    lab.start_a_host();
+    let left = mined_sessions(lab);
+    assert!(!left.contains(&gone.to_string()), "{left:?}");
+    for session in kept {
+        assert!(left.contains(&session.to_string()), "{left:?}");
+    }
+    let body = std::fs::read_to_string(draft).expect("a draft with other findings is kept");
+    assert!(!body.contains(&gone.to_string()), "{body}");
+    let db = lab.db();
+    assert!(
+        oath_store::deletion::pending_evaluations(&db.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let report = lab.doctor();
+    for kind in [
+        "ledger_gap",
+        "stream_gap",
+        "foreign_key",
+        "deletion_unfinished",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+}
+
+// Killed once a deletion's content is removed and before the evaluation store,
+// another database, forgets its copies, a host leaves the session's findings
+// and the draft drawn from them as they were, with the work queued; the next
+// start forgets them.
+#[test]
+fn killed_before_the_evaluation_store_forgets_a_deleted_session_the_next_start_does() {
+    let lab = Lab::new();
+    let (sessions, draft) = mined(&lab);
+    let gone = sessions[0];
+    let repo = lab.repo().display().to_string();
+    lab.crash(
+        "deletion.content_removed",
+        &[
+            "session",
+            "delete",
+            &gone.to_string(),
+            "--yes",
+            "--workspace",
+            &repo,
+        ],
+    );
+    let db = lab.db();
+    assert!(
+        session_repo::get(&db.reader().unwrap(), gone)
+            .unwrap()
+            .is_none(),
+        "the deletion committed"
+    );
+    assert!(
+        oath_store::deletion::pending_blobs(&db.reader().unwrap())
+            .unwrap()
+            .is_empty(),
+        "its content was removed"
+    );
+    assert_eq!(
+        oath_store::deletion::pending_evaluations(&db.reader().unwrap()).unwrap(),
+        vec![gone],
+        "its evaluation copies are queued"
+    );
+    assert!(mined_sessions(&lab).contains(&gone.to_string()));
+    assert!(
+        std::fs::read_to_string(&draft)
+            .unwrap()
+            .contains(&gone.to_string())
+    );
+    assert!(!findings(&lab.doctor(), "deletion_unfinished").is_empty());
+
+    evaluation_copies_finished(&lab, gone, &sessions[1..], &draft);
+}
+
+// The evaluation store forgets a session's files before its rows. Killed
+// between them, a host leaves the draft rewritten and the rows still naming the
+// session; the next start forgets it again, which finishes the rows and changes
+// no file twice.
+#[test]
+fn killed_between_an_evaluation_stores_files_and_rows_the_next_start_finishes_the_rows() {
+    let lab = Lab::new();
+    let (sessions, draft) = mined(&lab);
+    let gone = sessions[0];
+    let repo = lab.repo().display().to_string();
+    lab.crash(
+        "evaluation.files_forgotten",
+        &[
+            "session",
+            "delete",
+            &gone.to_string(),
+            "--yes",
+            "--workspace",
+            &repo,
+        ],
+    );
+    assert!(
+        !std::fs::read_to_string(&draft)
+            .unwrap()
+            .contains(&gone.to_string()),
+        "the files went first"
+    );
+    assert!(
+        mined_sessions(&lab).contains(&gone.to_string()),
+        "and the rows are still there"
+    );
+
+    evaluation_copies_finished(&lab, gone, &sessions[1..], &draft);
+}
+
+// ── The session lifecycle ────────────────────────────────────
+
+/// The root agent of `session`'s active grants.
+fn root_grants(lab: &Lab, session: SessionId) -> Vec<oath_core::capability::CapabilityGrant> {
+    oath_store::repository::grant::list_active_for_subject(
+        &lab.db().reader().unwrap(),
+        oath_core::capability::GrantSubject::Agent(root_of(lab, session)),
+    )
+    .unwrap()
+}
+
+/// The session forked from `parent`, if one was.
+fn fork_of(lab: &Lab, parent: SessionId) -> Option<SessionId> {
+    session_repo::list_where(&lab.db().reader().unwrap(), None, None, false, true, 100)
+        .unwrap()
+        .into_iter()
+        .find(|session| session.parent_session_id == Some(parent))
+        .map(|session| session.id)
+}
+
+// Killed after a fork's session was committed and before its root's grants were
+// made, a host leaves a fork whose root holds none. It is not a fork that
+// cannot act: its root's grants are made from the host's configuration at its
+// first turn, as every turn brings them into line, and that turn reads a file
+// under them.
+#[test]
+fn a_fork_killed_before_its_roots_grants_were_made_gets_them_at_its_first_turn() {
+    let lab = Lab::new();
+    let parent = lab.session();
+    let ran = lab.prompt(parent, &[answer("looked")], None);
+    assert!(ran.status.success());
+    let repo = lab.repo().display().to_string();
+    lab.crash(
+        "session.forked",
+        &["session", "fork", &parent.to_string(), "--workspace", &repo],
+    );
+    let fork = fork_of(&lab, parent).expect("the fork's commit stood");
+    assert!(
+        root_grants(&lab, fork).is_empty(),
+        "and its root holds none"
+    );
+
+    lab.start_a_host();
+    let read = lab.prompt(
+        fork,
+        &[
+            call("inspect.file", json!({ "path": "src/lib.rs" })),
+            answer("read it"),
+        ],
+        None,
+    );
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert!(
+        !root_grants(&lab, fork).is_empty(),
+        "its root holds its own"
+    );
+    let root = root_of(&lab, fork);
+    let reads: Vec<Operation> = lab
+        .operations("inspect.file")
+        .into_iter()
+        .filter(|operation| operation.agent_id == Some(root))
+        .collect();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!(reads[0].status, OperationStatus::Completed);
+    let report = lab.doctor();
+    for kind in ["ledger_gap", "stream_gap", "foreign_key"] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+}
+
+// Killed after `session.archived` and before what the session held was ended, a
+// host leaves it archived with its grants live; the next start ends them, as it
+// ends any archived session's, and an unarchive restores the session to work
+// under grants made anew.
+#[test]
+fn an_archive_killed_before_what_it_held_ended_is_finished_at_the_next_start() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let ran = lab.prompt(session, &[answer("looked")], None);
+    assert!(ran.status.success());
+    assert!(!root_grants(&lab, session).is_empty());
+    let repo = lab.repo().display().to_string();
+    let empty = lab.script(&[]);
+    lab.crash(
+        "session.archived",
+        &[
+            "session",
+            "archive",
+            &session.to_string(),
+            "--workspace",
+            &repo,
+            "--model-script",
+            &empty,
+        ],
+    );
+    let record = |lab: &Lab| {
+        session_repo::get(&lab.db().reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Archived
+    );
+    assert!(!root_grants(&lab, session).is_empty(), "nothing ended yet");
+
+    lab.start_a_host();
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Archived
+    );
+    assert!(
+        root_grants(&lab, session).is_empty(),
+        "an archived session's grants end at the start"
+    );
+    lab.succeed(&[
+        "session",
+        "unarchive",
+        &session.to_string(),
+        "--workspace",
+        &repo,
+        "--model-script",
+        &empty,
+    ]);
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Active
+    );
+    let again = lab.prompt(
+        session,
+        &[
+            call("inspect.file", json!({ "path": "src/lib.rs" })),
+            answer("read it again"),
+        ],
+        None,
+    );
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(
+        lab.operation("inspect.file").status,
+        OperationStatus::Completed
+    );
+}
+
+// A pause reaches a turn already running where it would start its next model
+// call. Killed there, after `session.paused` and before the turn recorded its
+// wait, a host leaves the session paused and the turn running, which the next
+// host interrupts; its task waits on the pause, continued by no host by itself,
+// and the person's resume continues it. The command the turn ran waits for a
+// file the test writes once the pause has committed, so the pause lands while
+// it runs, and it has ended before the host is killed.
+#[test]
+fn a_pause_that_reaches_a_running_turn_survives_its_host_killed_before_the_wait() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let waits_for_go = call(
+        "exec",
+        json!({ "argv": ["/bin/sh", "-c", "while [ ! -f go ]; do sleep 0.05; done; echo went"],
+                "timeout_ms": 60_000 }),
+    );
+    let (mut daemon, said) =
+        lab.daemon_at(&[waits_for_go, answer("never asked")], Some("turn.paused"));
+    // The prompt is answered once its turn stops, which is the daemon's
+    // abort here: it runs beside the test, which pauses the session meanwhile.
+    let mut prompting = Command::new(env!("CARGO_BIN_EXE_oath"))
+        .arg("--data-dir")
+        .arg(lab.data())
+        .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
+        .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
+        .env("XDG_STATE_HOME", lab.dir.path().join("state"))
+        .env_remove("OATH_FAILPOINT")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args([
+            "--daemon",
+            "session",
+            "prompt",
+            &session.to_string(),
+            "go on",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !lab
+        .operations("exec")
+        .iter()
+        .any(|operation| operation.status == OperationStatus::Started)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command never started: {:?} {:?} {}",
+            lab.operations("exec"),
+            lab.turns(session),
+            std::fs::read_to_string(&said).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    lab.succeed(&["--daemon", "session", "pause", &session.to_string()]);
+    std::fs::write(lab.repo().join("go"), "").unwrap();
+    daemon.ended_at("turn.paused", &said);
+    drop(daemon);
+    let prompted = prompting.wait().unwrap();
+    assert!(
+        !prompted.success(),
+        "its host was killed before it answered"
+    );
+
+    let record = |lab: &Lab| {
+        session_repo::get(&lab.db().reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Paused
+    );
+    let stopped = first_turn(&lab, session);
+    assert_eq!(
+        stopped.status,
+        TurnStatus::Running,
+        "its wait never recorded"
+    );
+    assert_eq!(
+        lab.operation("exec").status,
+        OperationStatus::Completed,
+        "what was in flight finished"
+    );
+    let calls = |lab: &Lab| {
+        lab.events()
+            .iter()
+            .filter(|e| matches!(e.payload, DomainEvent::InferenceInvocationStarted(_)))
+            .count()
+    };
+    let before = calls(&lab);
+
+    {
+        let _daemon = lab.daemon(&[answer("should not be asked")]);
+        // A daemon chooses what to continue before it serves; give one it
+        // had chosen the time to begin.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Paused
+    );
+    assert_eq!(lab.outcome(stopped.id), LoopOutcome::Interrupted);
+    assert_eq!(lab.turns(session).len(), 1, "no host continued it");
+    assert_eq!(calls(&lab), before, "and no model call started");
+
+    let resumed = lab.resume(session, &[answer("resumed by the person")]);
+    assert!(resumed.contains("resumed by the person"), "{resumed}");
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Active
+    );
+    assert_eq!(lab.turns(session).len(), 2);
 }
