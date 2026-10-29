@@ -197,6 +197,26 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
         reach: Reach,
     ) -> Result<HttpResponse, TransportError>;
 
+    /// GET `url` with `headers`, within `timeout`, connecting only where
+    /// `reach` permits: an issuer's published keys, or a list of models. The
+    /// default refuses, for a transport that only posts, as a test's may.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::post`].
+    async fn get(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = (url, headers, timeout, reach);
+        Err(TransportError::Refused(
+            "this transport does not fetch".to_owned(),
+        ))
+    }
+
     /// POST as [`Self::post`] does, and return as soon as the response's
     /// head arrives, its body read as it comes. `timeout` bounds the head;
     /// the caller bounds the body.
@@ -452,8 +472,50 @@ impl HttpTransport for HyperTransport {
         timeout: Duration,
         reach: Reach,
     ) -> Result<HttpResponse, TransportError> {
+        self.whole(hyper::Method::POST, url, headers, body, timeout, reach)
+            .await
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<HttpResponse, TransportError> {
+        self.whole(hyper::Method::GET, url, headers, Vec::new(), timeout, reach)
+            .await
+    }
+
+    async fn post_streaming(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<StreamingResponse, TransportError> {
+        let response = tokio::time::timeout(timeout, self.head(url, headers, body, reach))
+            .await
+            .map_err(|_| TransportError::Timeout(timeout))??;
+        Ok(streamed(response))
+    }
+}
+
+impl HyperTransport {
+    /// One request and its whole response, read within `timeout` and at
+    /// most [`MAX_RESPONSE_BYTES`].
+    async fn whole(
+        &self,
+        method: hyper::Method,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<HttpResponse, TransportError> {
         let uri = check_reach(url, reach)?;
-        let mut request = hyper::Request::post(uri);
+        let mut request = hyper::Request::builder().method(method).uri(uri);
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -499,22 +561,6 @@ impl HttpTransport for HyperTransport {
             .map_err(|_| TransportError::Timeout(timeout))?
     }
 
-    async fn post_streaming(
-        &self,
-        url: &str,
-        headers: Vec<(HeaderName, HeaderValue)>,
-        body: Vec<u8>,
-        timeout: Duration,
-        reach: Reach,
-    ) -> Result<StreamingResponse, TransportError> {
-        let response = tokio::time::timeout(timeout, self.head(url, headers, body, reach))
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))??;
-        Ok(streamed(response))
-    }
-}
-
-impl HyperTransport {
     async fn head(
         &self,
         url: &str,

@@ -65,12 +65,20 @@
 //! [`probe`] holds the provider contract suite's checks, written against
 //! [`contract::ProviderAdapter`] so that `tests/contracts/` and `oath model
 //! probe` run the same ones; recording what a probe found is the runtime's.
+//!
+//! # A ChatGPT plan
+//!
+//! [`chatgpt`] holds OpenAI's Sign in with ChatGPT protocol: an authorization
+//! attempt under PKCE, its callback checked, the code exchanged, access renewed
+//! and revoked, an ID token checked against the issuer's published keys, and an
+//! account's models. Keeping an account is the host's, not this crate's.
 
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
 pub mod catalog;
 pub mod chain;
+pub mod chatgpt;
 pub mod compatible;
 pub mod configuration;
 pub mod contract;

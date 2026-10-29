@@ -135,6 +135,11 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 # The digests the local model's files are checked against are the ones its
 # publisher states, SHA-256.
 sha2 = "0.10"
+# Sign in with ChatGPT: ID tokens verified over OpenAI's published keys with the
+# RSA rustls already brings, PKCE and the host's random values from the
+# operating system, and base64url for both.
+ring = "0.17"
+base64 = "0.22"
 
 # Host credential storage: the Secret Service keyring, over D-Bus in pure Rust,
 # and memory that is wiped when a credential is dropped.
