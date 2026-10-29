@@ -790,12 +790,51 @@ impl InProcessSessionRuntime {
                 )));
             }
             self.answer_question(identity.principal_id, question.id, instruction)?;
+            let task_status = || -> RuntimeResult<TaskStatus> {
+                Ok(task_repo::get_state(&self.db.reader()?, question.task_id)?
+                    .map_or(TaskStatus::Running, |state| state.status))
+            };
             if self.session_status(session_id)? == SessionStatus::Paused {
-                let task_status = task_repo::get_state(&self.db.reader()?, question.task_id)?
-                    .map_or(TaskStatus::Running, |state| state.status);
-                return Ok(paused_outcome(&turn, task_status));
+                return Ok(paused_outcome(&turn, task_status()?));
             }
-            return SessionRuntime::resume(self, session_id, cancellation).await;
+            // The answer is recorded; the turn goes on once everything it
+            // waits for has come. One that also waits on an approval, a
+            // process or a child, from the same response, is still waiting,
+            // which is what the prompt reports, not a refusal of an answer
+            // that was taken.
+            return match SessionRuntime::resume(self, session_id, cancellation).await {
+                Err(RuntimeError::Refused(why)) => match self.waiting_turn(session_id)? {
+                    Some(still) if still.id == turn.id => match self.last_wait(&still)? {
+                        Some(mut wait) => {
+                            // What it still waits for: the approvals still
+                            // pending, and the processes still running.
+                            let reader = self.db.reader()?;
+                            let pending: Vec<_> =
+                                oath_store::repository::approval::list_pending_for_session(
+                                    &reader, session_id,
+                                )?
+                                .into_iter()
+                                .map(|request| request.id)
+                                .collect();
+                            wait.approval_ids.retain(|id| pending.contains(id));
+                            let mut running = Vec::new();
+                            for process_id in wait.process_ids {
+                                if oath_store::repository::process::get(&reader, process_id)?
+                                    .is_some_and(|process| !process.status.is_terminal())
+                                {
+                                    running.push(process_id);
+                                }
+                            }
+                            wait.process_ids = running;
+                            drop(reader);
+                            Ok(still_waiting_outcome(&still, &wait, task_status()?))
+                        }
+                        None => Err(RuntimeError::Refused(why)),
+                    },
+                    _ => Err(RuntimeError::Refused(why)),
+                },
+                other => other,
+            };
         }
         // A paused session takes no prompt, which would start a model call,
         // and an archived one none at all: said before anything about a turn it
@@ -953,16 +992,23 @@ impl InProcessSessionRuntime {
             .run(&handle, task, state, instruction, trigger)
             .await?;
         // A turn that stopped to join its children: run them, then resume it.
-        // What the person sees is the root's last word.
-        let outcome =
-            if outcome.waiting_on_agents.is_empty() && outcome.waiting_on_remote.is_empty() {
-                outcome
-            } else {
-                self.advance(session_id, after.clone())
-                    .await?
-                    .0
-                    .unwrap_or(outcome)
-            };
+        // What the person sees is the root's last word. And one whose wait on
+        // processes was over before it was written: a process that ended
+        // between the wait's check and the turn's `turn.waiting` was told of to
+        // no one waiting yet, and a listener that missed the telling looked
+        // before the wait was written, so the turn is resumed now rather than
+        // left waiting on an end that has come (found by its sweep).
+        let outcome = if outcome.waiting_on_agents.is_empty()
+            && outcome.waiting_on_remote.is_empty()
+            && !self.process_wait_is_over(&outcome)?
+        {
+            outcome
+        } else {
+            self.advance(session_id, after.clone())
+                .await?
+                .0
+                .unwrap_or(outcome)
+        };
         // A turn that ended, rather than waiting, takes the remote tasks it
         // still followed with it.
         self.end_remote_of_ended_turns(session_id).await?;
@@ -971,6 +1017,30 @@ impl InProcessSessionRuntime {
         // nothing of the session runs.
         self.checkpoint_quiescent(session_id);
         Ok(outcome)
+    }
+
+    /// Whether `outcome` waits on processes alone, and one of them has
+    /// ended by now: a wait the turn wrote after the end it waits for, which
+    /// nothing else would resume. A turn paused, or waiting on an approval or
+    /// its person besides, is not resumed here.
+    fn process_wait_is_over(&self, outcome: &TurnOutcome) -> RuntimeResult<bool> {
+        if outcome.status != TurnStatus::Waiting
+            || outcome.waiting_on_processes.is_empty()
+            || outcome.paused
+            || !outcome.waiting_on.is_empty()
+            || outcome.waiting_on_question.is_some()
+        {
+            return Ok(false);
+        }
+        let reader = self.db.reader()?;
+        for process_id in &outcome.waiting_on_processes {
+            if oath_store::repository::process::get(&reader, *process_id)?
+                .is_none_or(|process| process.status.is_terminal())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The interruption a session's task waits to be continued from, if its
@@ -5207,6 +5277,24 @@ fn paused_outcome(turn: &oath_core::session::Turn, task_status: TaskStatus) -> T
         paused: true,
         waiting_on_processes: Vec::new(),
         waiting_on_question: None,
+    }
+}
+
+/// A waiting turn as a prompt that answered its question reports it while
+/// it still waits on something else its last wait names: the answered question
+/// no longer among it.
+fn still_waiting_outcome(
+    turn: &oath_core::session::Turn,
+    wait: &oath_core::event::TurnWaiting,
+    task_status: TaskStatus,
+) -> TurnOutcome {
+    TurnOutcome {
+        waiting_on: wait.approval_ids.clone(),
+        waiting_on_agents: wait.agent_ids.clone(),
+        waiting_on_remote: wait.remote_task_ids.clone(),
+        waiting_on_processes: wait.process_ids.clone(),
+        paused: false,
+        ..paused_outcome(turn, task_status)
     }
 }
 

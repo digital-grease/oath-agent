@@ -1039,3 +1039,213 @@ async fn only_the_sessions_person_answers_and_an_answer_is_bounded() {
     );
     host.cancel_waiting(session_id).await.unwrap();
 }
+
+/// One response that makes each of `calls` at once, in order.
+fn at_once(calls: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(n, (name, arguments))| {
+            serde_json::json!({ "kind": "TOOL_CALL", "call_id": (n + 1).to_string(),
+                                "name": name, "arguments": arguments.to_string() })
+        })
+        .collect();
+    serde_json::json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": items })
+}
+
+/// A sandbox backend that holds every launch at `prepare` until it is let
+/// go, then refuses it: a call in flight for exactly as long as a test
+/// needs.
+#[derive(Debug, Default)]
+struct HeldBackend {
+    entered: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl oath_execution::sandbox::SandboxBackend for HeldBackend {
+    fn kind(&self) -> SandboxBackendKind {
+        SandboxBackendKind::Bubblewrap
+    }
+
+    async fn probe(&self) -> Result<(), oath_execution::sandbox::SandboxRefusal> {
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        _spec: &SandboxSpec,
+        _bindings: &oath_execution::sandbox::HostBindings,
+    ) -> Result<oath_execution::sandbox::PreparedSandbox, oath_execution::sandbox::SandboxRefusal>
+    {
+        self.entered.notify_one();
+        self.released.notified().await;
+        Err(oath_execution::sandbox::SandboxRefusal {
+            reason: oath_core::sandbox::SandboxDenialReason::BackendUnavailable,
+            detail: "held for the test, then refused".to_owned(),
+        })
+    }
+
+    fn spawn(
+        &self,
+        _prepared: &oath_execution::sandbox::PreparedSandbox,
+        _cwd: &str,
+        _command: &CommandLine,
+        _stdin: bool,
+    ) -> std::io::Result<tokio::process::Child> {
+        Err(std::io::Error::other("this backend launches nothing"))
+    }
+
+    fn signal(
+        &self,
+        _launcher_pid: u32,
+        _signal: oath_execution::sandbox::ProcessSignal,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// (as built): a turn may wait on its person's answer and on an approval from
+// one response. The person's next prompt answers the question, and is reported
+// as the turn still waiting, on the approval alone, never as a refusal of an
+// answer that was taken; answering the approval then lets the turn go on, its
+// model shown the answer.
+#[tokio::test]
+async fn a_prompt_answering_a_question_beside_a_pending_approval_reports_the_turn_still_waiting() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let (host, session_id) = started(
+        &lab,
+        &[
+            at_once(&[
+                (
+                    "person.ask",
+                    serde_json::json!({ "question": "Which branch?", "choices": [] }),
+                ),
+                ("inspect.file", serde_json::json!({ "path": "src/lib.rs" })),
+            ]),
+            text("on dev, and it returns 42"),
+        ],
+    )
+    .await;
+    let waited = host
+        .prompt(
+            session_id,
+            "read it on the right branch",
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    let question_id = waited.waiting_on_question.expect("it asked");
+    assert_eq!(
+        waited.waiting_on.len(),
+        1,
+        "and it waits on the read's approval"
+    );
+
+    let answered = host
+        .prompt(session_id, "dev", Cancellation::new())
+        .await
+        .expect("an answer that was taken is not refused");
+    assert_eq!(answered.turn_id, waited.turn_id);
+    assert_eq!(answered.outcome, LoopOutcome::Waiting);
+    assert_eq!(answered.status, TurnStatus::Waiting);
+    assert_eq!(
+        answered.waiting_on, waited.waiting_on,
+        "on the approval alone"
+    );
+    assert!(answered.waiting_on_question.is_none());
+    assert!(!answered.paused);
+    let asked = lab.question(question_id);
+    assert_eq!(asked.status, PersonQuestionStatus::Answered);
+    assert_eq!(asked.answer.as_deref(), Some("dev"));
+
+    oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    )
+    .resolve(
+        waited.waiting_on[0],
+        oath_core::capability::ApprovalResolution::AllowedOnce,
+        lab.person(session_id),
+    )
+    .unwrap();
+    let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id, "the same turn goes on");
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete, "{resumed:?}");
+    let turn_resumed = lab
+        .events(session_id)
+        .into_iter()
+        .rev()
+        .find(|e| matches!(e.payload, DomainEvent::TurnResumed(_)))
+        .unwrap();
+    assert_eq!(
+        compiled_after(&lab, session_id, turn_resumed.global_seq, "person.ask"),
+        vec![true],
+        "the resumed turn's model is shown the answer"
+    );
+}
+
+// (as built): a process that ends after the turn's wait on it was checked and
+// before the turn wrote `turn.waiting` is told of to no one yet waiting, and a
+// listener that missed the telling has nothing to find while the turn still
+// runs. The turn resumes itself once its wait is written, rather than waiting
+// on an end that has come.
+#[tokio::test]
+async fn a_process_that_ends_before_its_wait_is_written_does_not_strand_the_turn() {
+    let lab = Lab::new();
+    let (setup, session_id) = started(&lab, &[text("ready")]).await;
+    setup
+        .prompt(session_id, "get ready", Cancellation::new())
+        .await
+        .unwrap();
+    drop(setup);
+    let process_id = lab.left_running(session_id, lab.root(session_id));
+    let backend = Arc::new(HeldBackend::default());
+    let host = lab
+        .host(&[
+            at_once(&[
+                (
+                    "process.wait",
+                    serde_json::json!({ "process_ids": [process_id] }),
+                ),
+                (
+                    "exec",
+                    serde_json::json!({ "argv": ["sh", "-c", "true"], "timeout_ms": 10000 }),
+                ),
+            ]),
+            text("the server stopped"),
+        ])
+        .with_sandbox_backend(
+            Arc::clone(&backend) as Arc<dyn oath_execution::sandbox::SandboxBackend>
+        );
+    let turn = host.prompt(session_id, "wait for the server", Cancellation::new());
+    let meanwhile = async {
+        // The wait was checked, its process running, and the response's
+        // next call is in flight: the process ends now.
+        backend.entered.notified().await;
+        assert!(
+            lab.calls(session_id, "process.wait")
+                .iter()
+                .all(|(_, status, _)| *status == OperationStatus::Requested),
+            "the wait is held"
+        );
+        lab.end(session_id, process_id, 0);
+        backend.released.notify_one();
+    };
+    let (outcome, ()) = tokio::join!(turn, meanwhile);
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("the server stopped")
+    );
+    assert_eq!(lab.count(session_id, "turn.waiting"), 1, "it did wait");
+    let (_, status, said) = &lab.calls(session_id, "process.wait")[0];
+    assert_eq!(*status, OperationStatus::Completed);
+    assert!(said.as_deref().unwrap().contains("Exited"), "{said:?}");
+    assert!(!host.resumable_sessions().unwrap().contains(&session_id));
+    host.shutdown().await;
+}

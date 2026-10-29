@@ -21,6 +21,16 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::{StoreError, StoreResult};
 use crate::migration;
 
+/// How long rewriting the file and cutting the write-ahead log after a
+/// deletion waits for another connection that holds either
+/// ([`Database::scrub`]).
+///
+/// **Provisional.** Long enough for a reader's query in flight to finish,
+/// short enough that a deletion holding the writer does not stall every
+/// other write behind it for the whole `busy_timeout`; what is not done is
+/// queued and done later, so waiting longer buys little.
+pub const SCRUB_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// SQLite's `synchronous` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SynchronousMode {
@@ -214,6 +224,36 @@ impl Database {
         migration::current_version(&self.writer())
     }
 
+    /// Rewrite the database file from what it holds now and cut its
+    /// write-ahead log to nothing (`VACUUM`, then
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`): what a deletion does once it
+    /// commits, so that neither a page of the file nor an older frame of the
+    /// log still holds what it removed (as built after the sweep).
+    /// `secure_delete` alone does not reach every copy: a page rebuilt before
+    /// the deletion keeps stale bytes of cells it no longer holds in its unused
+    /// space, and only a rewrite clears them.
+    ///
+    /// Best effort: a reader still reading an older snapshot holds the log,
+    /// and another process's write holds the file, and this waits for
+    /// either no longer than [`SCRUB_WAIT`]. Returns whether both were done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if either fails for another reason
+    /// than another connection holding the file or the log.
+    pub fn scrub(&self) -> StoreResult<bool> {
+        let connection = self.writer();
+        self.scrub_on(&connection)
+    }
+
+    /// [`Self::scrub`] on the writer connection the caller already holds.
+    pub(crate) fn scrub_on(&self, connection: &Connection) -> StoreResult<bool> {
+        connection.busy_timeout(SCRUB_WAIT)?;
+        let scrubbed = scrub(connection);
+        connection.busy_timeout(self.config.busy_timeout)?;
+        scrubbed
+    }
+
     /// Run SQLite's integrity check.
     ///
     /// # Errors
@@ -229,6 +269,36 @@ impl Database {
         } else {
             Err(StoreError::corrupt("database", "integrity_check", result))
         }
+    }
+}
+
+/// `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`, on `connection`:
+/// whether both were done, `false` when another connection held the file or
+/// the log.
+fn scrub(connection: &Connection) -> StoreResult<bool> {
+    let held = |error: &rusqlite::Error| {
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    };
+    match connection.execute_batch("VACUUM") {
+        Ok(()) => {}
+        Err(error) if held(&error) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        // The first column is 1 when another connection kept the checkpoint
+        // from completing.
+        Ok(blocked) => Ok(blocked == 0),
+        Err(error) if held(&error) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

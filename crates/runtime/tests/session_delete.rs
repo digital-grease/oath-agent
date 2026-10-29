@@ -592,6 +592,15 @@ async fn a_deleted_session_leaves_nothing_it_held_in_any_table_or_artifact() {
         .collect();
     assert_eq!(left, Vec::<String>::new());
     assert_eq!(lab.content_holding(PHRASE), Vec::<String>::new());
+    // Nor the disk under the tables: the file was rewritten and its log cut
+    // as the deletion committed (as built after the sweep).
+    for file in ["state.db", "state.db-wal"] {
+        let bytes = std::fs::read(lab.dir.path().join(file)).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(PHRASE),
+            "{file} still holds the session's words"
+        );
+    }
     assert!(lab.record(doomed).is_none());
     assert!(lab.record(survivor).is_some());
 }
@@ -916,6 +925,48 @@ async fn a_session_with_a_turn_waiting_is_not_deleted() {
         .await,
         "waiting",
     );
+    assert!(lab.record(session_id).is_some());
+}
+
+// (as built): a process the host ends itself before the commit, as it ends the
+// session's local servers and its kernel, is no refusal, and the preview, which
+// ends nothing, counts it removed and leaves it running. Any other process
+// still refuses, and the store's commit, made once the host has ended what it
+// holds, refuses every process still running.
+#[tokio::test]
+async fn a_process_the_host_ends_first_is_no_refusal_and_a_preview_leaves_it_running() {
+    use oath_store::deletion::{DeletionRefusal, preview, refusal};
+    let lab = Lab::new();
+    let session_id = an_unrelated_session(&lab).await;
+    let server = left_running(&lab, session_id, lab.root(session_id));
+    let reader = lab.db.reader().unwrap();
+    assert_eq!(
+        refusal(&reader, session_id, &[]).unwrap(),
+        Some(DeletionRefusal::ProcessRunning(vec![server.to_string()])),
+        "one the host does not end is the person's to stop"
+    );
+    assert_eq!(refusal(&reader, session_id, &[server]).unwrap(), None);
+    drop(reader);
+
+    let confidence =
+        |authority: EvidenceAuthority, evidence: &[MemoryEvidence], retracted: bool| {
+            oath_cognition::memory::confidence::from_evidence(authority, evidence, 0, retracted)
+        };
+    let report = preview(&lab.db, session_id, &[server], &confidence, lab.clock.now()).unwrap();
+    assert_eq!(report.removed.processes, 1, "{report:?}");
+    assert_eq!(
+        oath_store::repository::process::get(&lab.db.reader().unwrap(), server)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::process::ProcessStatus::Running,
+        "the preview ended nothing"
+    );
+    assert!(matches!(
+        lab.writer
+            .delete_session(session_id, lab.person(session_id), &confidence),
+        Err(oath_store::StoreError::InvalidTransition { .. })
+    ));
     assert!(lab.record(session_id).is_some());
 }
 

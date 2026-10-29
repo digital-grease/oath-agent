@@ -1003,16 +1003,22 @@ impl EventWriter {
     /// which names the session, who deleted it and the ledger positions
     /// removed, and nothing it held; then `memory.forgotten` on each
     /// forgotten memory's own stream, caused by the deletion and recorded
-    /// for no session, since the session's are gone. What is left to finish
-    /// after the commit, the removed artifacts' blobs and the evaluation
-    /// store's copies, is queued in the same commit, so a host that stops
-    /// before finishing it finishes it at its next start.
+    /// for no session, since the session's are gone. What it removes is
+    /// overwritten in the file: the transaction runs with `secure_delete`,
+    /// and once it commits the file is rewritten from what it still holds
+    /// and the write-ahead log cut, so neither a page of the file nor an
+    /// older frame of the log keeps what was removed. What is left to finish
+    /// after the commit, the removed artifacts' blobs, the evaluation
+    /// store's copies, and the rewrite where another connection held the
+    /// file, is queued in the same commit, so a host that stops before
+    /// finishing it finishes it at its next start.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::InvalidTransition`] for a session that may not
-    /// be deleted now ([`crate::deletion::refusal`]), with a kernel still
-    /// running among the refusals, [`StoreError::NotFound`] for one not
+    /// be deleted now ([`crate::deletion::refusal`]), with any process still
+    /// running among the refusals, its kernel's and its servers' included,
+    /// since the host ends those first, [`StoreError::NotFound`] for one not
     /// stored, and [`StoreError::MissingReference`] for a deleter not stored.
     /// However many ranges it removes, a deletion is never refused for its
     /// event's size: the tombstone holds them all, and `session.deleted` names
@@ -1026,12 +1032,22 @@ impl EventWriter {
     ) -> StoreResult<DeletedSession> {
         let now = self.clock.now();
         let mut connection = self.db.writer();
-        // What is deleted is overwritten where it stood in the file, not only
-        // unlinked from the tree, for this transaction alone.
+        // What is deleted is overwritten where it stood, not only unlinked
+        // from the tree, for this transaction alone: the pages it changes are
+        // written zeroed, as the log's new frames.
         connection.pragma_update(None, "secure_delete", "ON")?;
         let result = self.delete_session_in(&mut connection, session_id, by, confidence, now);
         connection.pragma_update(None, "secure_delete", "OFF")?;
         let (envelopes, outcome) = result?;
+        // Until a checkpoint copies those frames in, the file keeps the pages
+        // as they were, and the log's older frames keep the session's pages
+        // as they were written; and a page rebuilt before now keeps stale
+        // bytes of cells it no longer holds, which no `secure_delete`
+        // reaches. The file is rewritten and the log cut now, while the
+        // writer is held, so none of them does. Best effort: another connection
+        // holding either leaves the work queued, which finishing the deletions
+        // does later, and the deletion stands.
+        crate::deletion::scrub_on(&self.db, &connection);
         drop(connection);
         for envelope in &envelopes {
             let _ = self.bus.send(Arc::new(envelope.clone()));
@@ -1050,7 +1066,13 @@ impl EventWriter {
         use oath_core::event::{MemoryForgotten, SessionDeleted};
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::deletion::deleter_is_stored(&tx, by)?;
-        let removal = crate::deletion::remove(&tx, session_id, confidence, now, true)?;
+        let removal = crate::deletion::remove(
+            &tx,
+            session_id,
+            confidence,
+            now,
+            crate::deletion::Running::AfterEnding,
+        )?;
         let tombstone = oath_core::session::SessionDeletion {
             session_id,
             deleted_by: by,

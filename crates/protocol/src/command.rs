@@ -99,7 +99,8 @@ pub enum Method {
     #[serde(rename = "session.unarchive")]
     SessionUnarchive,
     /// Delete a session and everything it held, leaving a tombstone: the
-    /// person's act, irreversible. Declared ahead of its shape.
+    /// person's act, irreversible. Without `confirm` it is a preview, which
+    /// removes nothing.
     #[serde(rename = "session.delete")]
     SessionDelete,
     /// End a session `COMPLETED` and consolidate it.
@@ -2378,9 +2379,9 @@ mod tests {
 
     #[test]
     fn a_method_declared_ahead_of_its_shape_is_answered_not_implemented() {
-        // The records unit declares these, and the units that build them give
-        // them shapes. Until then a request for one is `NOT_IMPLEMENTED`, never
-        // guessed at.
+        // The module's rule (`has_typed_shape`): a method declared with no
+        // typed shape yet, `trace.inspect` among them, is answered
+        // `NOT_IMPLEMENTED`, never guessed at.
         let method = Method::TraceInspect;
         assert!(Method::all().contains(&method));
         assert!(!method.has_typed_shape(), "{method:?}");

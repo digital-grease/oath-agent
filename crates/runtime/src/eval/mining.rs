@@ -164,6 +164,26 @@ pub fn mine(
         findings: 0,
     };
     let added = exports.index().record_mining_run(&run, &findings)?;
+    // A session deleted while the pass read it was forgotten by its
+    // deletion before or after the findings above were written: before,
+    // they would stay, with nothing queued to remove them. Each found
+    // session deleted by now is forgotten again, so whichever finished first
+    // the evaluation store holds nothing of it (found by its sweep): a deletion
+    // that commits after this look forgets after the write, as it always does.
+    let forgotten = forget_deleted(
+        production,
+        exports,
+        findings.iter().map(|f| f.session_id.as_str()),
+    )?;
+    let added = added.saturating_sub(
+        u32::try_from(
+            findings
+                .iter()
+                .filter(|f| forgotten.contains(&f.session_id))
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+    );
     Ok(MiningPass {
         run: MiningRunEntry {
             findings: added,
@@ -655,7 +675,52 @@ pub async fn draft_recurring(
         exports.index().record_draft(&entry)?;
         out.push(entry);
     }
+    // As a pass does: a session deleted while its findings were drafted
+    // from is forgotten again, its drafts with it.
+    let forgotten = forget_deleted(
+        &production,
+        exports,
+        undrafted.iter().map(|f| f.session_id.as_str()),
+    )?;
+    if !forgotten.is_empty() {
+        let mut kept = Vec::with_capacity(out.len());
+        for entry in out {
+            if exports.index().draft(&entry.draft_id)?.is_some() {
+                kept.push(entry);
+            }
+        }
+        out = kept;
+    }
     Ok(out)
+}
+
+/// Forget, in `exports`, each of `sessions` that `production` holds a
+/// deletion's tombstone for: what a deletion does once it commits, done
+/// again by a mining pass or a drafting that read the session before it was
+/// deleted and wrote after its forgetting. Forgetting is idempotent, so doing
+/// it on both sides leaves the same end whichever finished first. Returns the
+/// sessions forgotten.
+fn forget_deleted<'a>(
+    production: &ReadOnlyStore,
+    exports: &ExportDirectory,
+    sessions: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, EvalError> {
+    let named: BTreeSet<&str> = sessions.into_iter().collect();
+    let mut forgotten = BTreeSet::new();
+    if named.is_empty() {
+        return Ok(forgotten);
+    }
+    let reader = production.database().reader()?;
+    for session in named {
+        let Ok(session_id) = session.parse::<SessionId>() else {
+            continue;
+        };
+        if oath_store::repository::session_deletion::get(&reader, session_id)?.is_some() {
+            exports.forget_session(session_id)?;
+            forgotten.insert(session.to_owned());
+        }
+    }
+    Ok(forgotten)
 }
 
 /// A draft from the query alone: its most telling finding, the one that

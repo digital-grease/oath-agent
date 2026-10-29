@@ -361,6 +361,19 @@ impl ExtensionHost {
         &self.tools
     }
 
+    /// The processes of `session`'s local servers still running, which
+    /// [`Self::close_session`] stops: what its deletion ends first.
+    #[must_use]
+    pub fn local_servers(
+        &self,
+        session: oath_core::ids::SessionId,
+    ) -> Vec<oath_core::ids::ProcessId> {
+        self.gateway
+            .as_ref()
+            .map(|gateway| gateway.local_servers(session))
+            .unwrap_or_default()
+    }
+
     /// End `session`'s connections to its servers, and forget what its
     /// editor offered.
     pub async fn close_session(&self, session: oath_core::ids::SessionId) {

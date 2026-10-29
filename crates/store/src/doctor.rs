@@ -117,8 +117,8 @@ pub enum FindingKind {
     /// deletion, not a defect.
     SessionDeleted,
     /// What a deletion left to finish after its commit, its artifacts'
-    /// content or the evaluation store's copies, which the next start
-    /// finishes.
+    /// content, the evaluation store's copies or the database file's
+    /// rewrite, which the next start finishes.
     DeletionUnfinished,
 }
 
@@ -414,10 +414,14 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
             findings.push(Finding::new(
                 FindingKind::DeletionUnfinished,
                 format!("session {session}"),
-                if kind == "BLOB" {
-                    format!("the content of {count} removed artifact blob(s) is still to remove")
-                } else {
-                    "its copies in the evaluation store are still to remove".to_owned()
+                match kind.as_str() {
+                    "BLOB" => format!(
+                        "the content of {count} removed artifact blob(s) is still to remove"
+                    ),
+                    "FILE" => {
+                        "the database file, still to rewrite, may hold what it removed".to_owned()
+                    }
+                    _ => "its copies in the evaluation store are still to remove".to_owned(),
                 },
                 Some(Repair::Recover),
             ));

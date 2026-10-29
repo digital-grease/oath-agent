@@ -98,6 +98,76 @@ fn python_data() -> PathBuf {
     data
 }
 
+/// An artifact store that refuses to keep a checkpoint's task state, as a
+/// full disk would, and keeps everything else in `inner`.
+#[derive(Debug)]
+struct RefusesDurableJson {
+    inner: Arc<dyn ArtifactStore>,
+}
+
+impl ArtifactStore for RefusesDurableJson {
+    fn put(
+        &self,
+        bytes: &[u8],
+        request: oath_store::artifact::PutRequest,
+    ) -> oath_store::StoreResult<oath_core::artifact::Artifact> {
+        if request.retention_class == oath_core::sensitivity::RetentionClass::Durable
+            && request.mime_type == "application/json"
+        {
+            return Err(oath_store::StoreError::Io {
+                path: "artifacts".to_owned(),
+                source: std::io::Error::other("no space left on device"),
+            });
+        }
+        self.inner.put(bytes, request)
+    }
+    fn get(&self, artifact_id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<Vec<u8>> {
+        self.inner.get(artifact_id)
+    }
+    fn range(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+        start: u64,
+        len: u64,
+    ) -> oath_store::StoreResult<Vec<u8>> {
+        self.inner.range(artifact_id, start, len)
+    }
+    fn lines(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+        first: u64,
+        last: u64,
+    ) -> oath_store::StoreResult<Vec<oath_store::artifact::SearchHit>> {
+        self.inner.lines(artifact_id, first, last)
+    }
+    fn search(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+        needle: &str,
+        limit: usize,
+    ) -> oath_store::StoreResult<Vec<oath_store::artifact::SearchHit>> {
+        self.inner.search(artifact_id, needle, limit)
+    }
+    fn exists(&self, artifact_id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<bool> {
+        self.inner.exists(artifact_id)
+    }
+    fn verify(&self, artifact_id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<()> {
+        self.inner.verify(artifact_id)
+    }
+    fn purge_content(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+    ) -> oath_store::StoreResult<oath_core::artifact::Artifact> {
+        self.inner.purge_content(artifact_id)
+    }
+    fn delete(&self, artifact_id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<()> {
+        self.inner.delete(artifact_id)
+    }
+    fn finish_deletions(&self) -> oath_store::StoreResult<usize> {
+        self.inner.finish_deletions()
+    }
+}
+
 struct Lab {
     dir: tempfile::TempDir,
     db: Arc<Database>,
@@ -154,10 +224,19 @@ impl Lab {
     }
 
     fn build(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
+        self.build_over(config, Arc::clone(&self.artifacts))
+    }
+
+    /// As [`Lab::build`], over `artifacts` rather than the lab's own store.
+    fn build_over(
+        &self,
+        config: RuntimeConfig,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> InProcessSessionRuntime {
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
-            Arc::clone(&self.artifacts),
+            artifacts,
             self.clock.clone(),
             config,
         )
@@ -1085,6 +1164,113 @@ async fn a_forks_first_turn_is_told_its_folder_is_as_it_is_now() {
     );
 }
 
+// (as built): the notice is in every compilation of the fork's first turn,
+// those after the turn waited and was resumed included: it was never an event,
+// so the resume computes it again rather than rebuilding it from the ledger.
+#[tokio::test]
+async fn a_forks_first_turn_keeps_its_notice_after_it_waits_and_resumes() {
+    let lab = Lab::new();
+    let parent = one_turn(&lab, "hello", "hi").await;
+    let forked = fork(&lab, parent);
+    lab.require_approval_to_read();
+    let notice = format!("session:{}/fork", forked.session_id);
+    let host = lab.host(&[read(), text("it returns 42")]);
+    let waited = host
+        .prompt(
+            forked.session_id,
+            "what does lib.rs return?",
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    lab.answer(forked.session_id, ApprovalResolution::AllowedOnce);
+    let resumed = host
+        .resume(forked.session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id, "the same first turn");
+    assert_eq!(
+        resumed.status,
+        TurnStatus::Completed,
+        "{:?}",
+        resumed.failure
+    );
+    let manifests =
+        inference::list_manifests_for_turn(&lab.db.reader().unwrap(), resumed.turn_id).unwrap();
+    assert!(manifests.len() >= 2, "compiled before the wait and after");
+    for manifest in &manifests {
+        assert!(
+            manifest
+                .selected_fragments
+                .iter()
+                .any(|f| f.source_ref == notice),
+            "a compilation without the notice: {:?}",
+            manifest.selected_fragments
+        );
+    }
+}
+
+// (as built): a fork starts from its parent's present, never an older cut. A
+// parent whose last turn ended without its checkpoint is checkpointed at its
+// present first, so the fork's cut follows that turn and its history holds it;
+// and when that checkpoint cannot be written, the fork is refused rather than
+// made from the older cut.
+#[tokio::test]
+async fn a_fork_of_a_parent_whose_last_turn_wrote_no_checkpoint_starts_from_its_present() {
+    let lab = Lab::new();
+    let parent = one_turn(&lab, "start the list", "started").await;
+    let older = lab.checkpoints(parent).pop().unwrap();
+    // A host whose artifact store refuses a checkpoint's task state ends
+    // its turn and writes none, as a host stopped before it would.
+    lab.build_over(
+        lab.config(Lab::scripted(&[text("carried on")])),
+        Arc::new(RefusesDurableJson {
+            inner: Arc::clone(&lab.artifacts),
+        }),
+    )
+    .prompt(parent, "carry on", Cancellation::new())
+    .await
+    .unwrap();
+    assert_eq!(lab.checkpoints(parent), vec![older.clone()], "none written");
+    let last = lab.events(parent).pop().unwrap();
+    assert!(last.global_seq > older.at_cursor.global_seq);
+
+    // Refused while the present cannot be checkpointed, recording nothing.
+    let before = lab.ledger().len();
+    refused(
+        lab.build_over(
+            lab.config(Lab::scripted(&[])),
+            Arc::new(RefusesDurableJson {
+                inner: Arc::clone(&lab.artifacts),
+            }),
+        )
+        .fork(lab.person(parent), parent),
+        "could not be checkpointed",
+    );
+    assert_eq!(lab.ledger().len(), before, "a refusal records nothing");
+
+    let forked = fork(&lab, parent);
+    assert_eq!(
+        forked.fork_cursor.event_id, last.id,
+        "the cut is the parent's present"
+    );
+    assert!(
+        said(&lab.history(forked.session_id)).contains(&"carried on".to_owned()),
+        "the fork's history holds the turn the older cut left out"
+    );
+    assert_eq!(
+        lab.checkpoints(parent).len(),
+        2,
+        "one written at its present"
+    );
+
+    // A parent checkpointed at its present already gains nothing.
+    let events = lab.events(parent);
+    fork(&lab, parent);
+    assert_eq!(lab.events(parent), events, "nothing more written to it");
+}
+
 // The parent's working memory ends with its task and is not carried, nor its
 // children; the fork's only agent is its new root, holding no notes, and its
 // first turn is shown none.
@@ -1229,11 +1415,19 @@ async fn a_forks_kernel_starts_from_the_parents_save_at_the_cut() {
         parent
     })
     .await;
-    let at_cut = lab.checkpoints(parent).pop().unwrap();
+    let forked = fork(&lab, parent);
+    // The cut is the parent's present: its host's stop saved its kernel
+    // after the turn's checkpoint, so the fork checkpointed it anew there,
+    // naming that save (as built after the sweep).
+    let at_cut = lab
+        .checkpoints(parent)
+        .into_iter()
+        .find(|c| c.id == forked.checkpoint_id)
+        .unwrap();
+    assert_eq!(forked.fork_cursor, at_cut.at_cursor);
     let save = at_cut
         .kernel_snapshot_artifact
         .expect("the checkpoint names the kernel's save");
-    let forked = fork(&lab, parent);
 
     let later = lab.python_host(&[python("x = 99"), text("set again")]);
     hosted(&later, async {

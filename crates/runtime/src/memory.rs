@@ -1338,8 +1338,12 @@ impl MemoryHost {
 
     /// The active sessions whose last work is older than `idle`: what a
     /// daemon consolidates. A session whose work was already consolidated is
-    /// among them, and consolidating it again does nothing. A paused or
-    /// archived session is not.
+    /// among them, and consolidating it again does nothing. A paused session is
+    /// not, nor an archived one, which its archive consolidated; except an
+    /// archived session whose archive never finished that consolidation, its
+    /// host stopped between the archive's commit and it, which is among them
+    /// whatever its age: its work ended with its archive, and nothing else will
+    /// consolidate it (as built after the sweep).
     ///
     /// # Errors
     ///
@@ -1355,7 +1359,8 @@ impl MemoryHost {
             }
             // A paused session is not idle but held, and consolidating it
             // would start the curator's model call, which a pause stops; an
-            // archived one was consolidated when it was archived.
+            // archived one was consolidated when it was archived, or is owed
+            // it, which is read below.
             let held = oath_store::repository::session::get(&reader, session)?.is_some_and(|s| {
                 matches!(
                     s.status,
@@ -1365,6 +1370,11 @@ impl MemoryHost {
             });
             if !held {
                 idle.push(session);
+            }
+        }
+        for owed in memory_repo::archived_owing_consolidation(&reader)? {
+            if !idle.contains(&owed) {
+                idle.push(owed);
             }
         }
         Ok(idle)

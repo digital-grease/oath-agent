@@ -42,7 +42,7 @@ use oath_core::Timestamp;
 use oath_core::authority::EvidenceAuthority;
 use oath_core::checkpoint::GlobalSeqRange;
 use oath_core::event::GlobalSeq;
-use oath_core::ids::{MemoryId, MemoryProposalId, PrincipalId, SessionId};
+use oath_core::ids::{MemoryId, MemoryProposalId, PrincipalId, ProcessId, SessionId};
 use oath_core::memory::{MemoryEvidence, UnitInterval, Veracity};
 use oath_core::session::{BeyondRecall, DeletedRecords, SessionDeletionReport};
 
@@ -104,9 +104,26 @@ impl DeletionRefusal {
     }
 }
 
-/// Why `session_id` may not be deleted now, if it may not. Its kernel's
-/// process is no refusal, since a deletion ends the kernel first, as an
-/// archive does; any other process is the person's to stop.
+/// Which of a session's running processes a deletion is refused for.
+#[derive(Debug, Clone, Copy)]
+pub enum Running<'a> {
+    /// Before the host ends what the session holds: its kernel's process,
+    /// and the processes `ended_first` names, the session's local MCP
+    /// servers among them, are no refusal, since the host ends them itself
+    /// before the commit, as an archive does (as built after the sweep). Any
+    /// other process is the person's to stop.
+    BeforeEnding {
+        /// The processes the host ends itself, beside the kernel's.
+        ended_first: &'a [ProcessId],
+    },
+    /// Once the host has ended what the session holds: every process still
+    /// running is a refusal.
+    AfterEnding,
+}
+
+/// Why `session_id` may not be deleted now, if it may not, as asked before
+/// the host ends what the session holds ([`Running::BeforeEnding`]): its
+/// kernel's process and those in `ended_first` are no refusal.
 ///
 /// # Errors
 ///
@@ -114,14 +131,19 @@ impl DeletionRefusal {
 pub fn refusal(
     connection: &Connection,
     session_id: SessionId,
+    ended_first: &[ProcessId],
 ) -> StoreResult<Option<DeletionRefusal>> {
-    refusal_counting(connection, session_id, false)
+    refusal_counting(
+        connection,
+        session_id,
+        Running::BeforeEnding { ended_first },
+    )
 }
 
 fn refusal_counting(
     connection: &Connection,
     session_id: SessionId,
-    kernels_too: bool,
+    running: Running<'_>,
 ) -> StoreResult<Option<DeletionRefusal>> {
     let session = session_id.to_string();
     let stored: Option<String> = connection
@@ -148,7 +170,7 @@ fn refusal_counting(
             waiting: status == "WAITING",
         }));
     }
-    let processes = strings(
+    let mut processes = strings(
         connection,
         &format!(
             "SELECT id FROM processes
@@ -157,14 +179,18 @@ fn refusal_counting(
                     OR owner_agent_id IN (SELECT id FROM agents WHERE session_id = ?1))
                {}
              ORDER BY started_at, id",
-            if kernels_too {
-                ""
-            } else {
-                "AND id NOT IN (SELECT process_id FROM python_kernels WHERE session_id = ?1)"
+            match running {
+                Running::AfterEnding => "",
+                Running::BeforeEnding { .. } => {
+                    "AND id NOT IN (SELECT process_id FROM python_kernels WHERE session_id = ?1)"
+                }
             }
         ),
         &session,
     )?;
+    if let Running::BeforeEnding { ended_first } = running {
+        processes.retain(|id| !ended_first.iter().any(|ended| ended.to_string() == *id));
+    }
     if !processes.is_empty() {
         return Ok(Some(DeletionRefusal::ProcessRunning(processes)));
     }
@@ -253,8 +279,9 @@ struct Plan {
 
 /// Remove `session_id` and everything it holds inside `tx`, as the module
 /// says, leaving the session's tombstone and events to the writer. Refused
-/// as [`refusal`] refuses and, once `kernels_ended`, for a kernel still
-/// running too: a host ends the kernel before it deletes.
+/// as [`refusal`] refuses and, [`Running::AfterEnding`], for every process
+/// still running too: a host ends its kernel and servers before it
+/// deletes.
 ///
 /// # Errors
 ///
@@ -265,9 +292,9 @@ pub(crate) fn remove(
     session_id: SessionId,
     confidence: Confidence<'_>,
     now: Timestamp,
-    kernels_ended: bool,
+    running: Running<'_>,
 ) -> StoreResult<Removal> {
-    if let Some(refused) = refusal_counting(tx, session_id, kernels_ended)? {
+    if let Some(refused) = refusal_counting(tx, session_id, running)? {
         return Err(StoreError::InvalidTransition {
             entity: "session",
             id: session_id.to_string(),
@@ -471,7 +498,8 @@ pub(crate) fn remove(
 /// The deletion's preview: what [`crate::EventWriter::delete_session`] would
 /// remove and keep, counted in a transaction that is rolled back, so it
 /// removes nothing and agrees with the deletion exactly. A kernel still
-/// running is no refusal here: the deletion ends it first.
+/// running, and the processes in `ended_first`, are no refusal here: the
+/// deletion ends them first. The preview ends nothing.
 ///
 /// # Errors
 ///
@@ -479,12 +507,19 @@ pub(crate) fn remove(
 pub fn preview(
     db: &Database,
     session_id: SessionId,
+    ended_first: &[ProcessId],
     confidence: Confidence<'_>,
     now: Timestamp,
 ) -> StoreResult<SessionDeletionReport> {
     let mut connection = db.writer();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let removal = remove(&tx, session_id, confidence, now, false)?;
+    let removal = remove(
+        &tx,
+        session_id,
+        confidence,
+        now,
+        Running::BeforeEnding { ended_first },
+    )?;
     tx.rollback()?;
     Ok(removal.report)
 }
@@ -1257,8 +1292,54 @@ pub fn evaluation_forgotten(db: &Database, session_id: SessionId) -> StoreResult
     Ok(())
 }
 
+/// Rewrite this database's file and cut its write-ahead log on
+/// `connection`, the writer the caller holds ([`Database::scrub`]), and
+/// record the queued `FILE` work done if both were (as built after the sweep).
+/// Best effort: what another connection holds is left queued, and `false`
+/// returned; nothing here fails a deletion.
+pub(crate) fn scrub_on(db: &Database, connection: &Connection) -> bool {
+    match db.scrub_on(connection) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!("another connection held the database; rewriting it is left queued");
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the database could not be rewritten; it is left queued");
+            return false;
+        }
+    }
+    // The file is rewritten and the log cut, every deletion's removal gone
+    // from both; this write starts a new log, holding none of it.
+    match connection.execute("DELETE FROM session_deletion_work WHERE kind = 'FILE'", []) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "the database was rewritten and not recorded so; rewriting it again is harmless");
+            false
+        }
+    }
+}
+
+/// Rewrite this database's file and cut its log if a deletion's rewrite is
+/// still queued: what finishing the deletions does after each one and at a
+/// host's start. Returns whether nothing is left queued.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] if the queued work cannot be read.
+pub fn finish_file(db: &Database) -> StoreResult<bool> {
+    let connection = db.writer();
+    let queued: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_deletion_work WHERE kind = 'FILE')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!queued || scrub_on(db, &connection))
+}
+
 /// Queue what the deletion of `session_id` leaves to finish after its
-/// commit: the blobs, and the evaluation store's copies.
+/// commit: the blobs, the evaluation store's copies, and the rewrite of
+/// this database's file with its write-ahead log cut.
 pub(crate) fn queue_work(
     tx: &Transaction<'_>,
     session_id: SessionId,
@@ -1275,6 +1356,11 @@ pub(crate) fn queue_work(
     tx.execute(
         "INSERT OR IGNORE INTO session_deletion_work (session_id, kind, subject)
          VALUES (?1, 'EVALUATION', '')",
+        [&session],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO session_deletion_work (session_id, kind, subject)
+         VALUES (?1, 'FILE', '')",
         [&session],
     )?;
     Ok(())

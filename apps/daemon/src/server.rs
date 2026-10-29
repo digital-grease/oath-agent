@@ -2090,7 +2090,11 @@ impl Daemon {
     /// an answered approval's is resumed: the execution layer tells of each end
     /// once its `process.ended` has committed. A listener that fell behind
     /// resumes every session whose wait is over instead, which is what it
-    /// missed.
+    /// missed: a wait written before the end it missed is among them, since the
+    /// end committed before it was told, and one written after it is not left
+    /// for this to find, its turn's own continuation resuming it once the wait
+    /// is written (the runtime's recheck). Each resume goes through the
+    /// session's worker.
     fn resume_when_processes_end(self: &Arc<Self>, shutdown: Shutdown) {
         let Some(mut endings) = self.runtime.process_endings() else {
             return;

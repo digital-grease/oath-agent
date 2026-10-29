@@ -70,15 +70,21 @@ impl InProcessSessionRuntime {
     /// present. An archived parent may be forked: an archive keeps a session
     /// inspectable and checkpoints it once what it held has ended, forking
     /// reads it and schedules nothing of it, and the fork is a session of its
-    /// own. A closed one may be too, for the same reason. The parent is only
-    /// read.
+    /// own. A closed one may be too, for the same reason.
+    ///
+    /// The fork starts from the parent's present, never from an older cut,
+    /// which would be rewind. A parent whose last turn ended without its
+    /// checkpoint, a host stopped between the two or a write that failed, is
+    /// checkpointed at its present first, the checkpoint its quiescent point
+    /// would have written; and if that cannot be written, the fork is refused.
+    /// Beside that one checkpoint, the parent is only read.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
     /// [`RuntimeError::Refused`] for one that is not `by`'s, has a turn
-    /// running or waiting, has no checkpoint, or whose checkpoint's task
-    /// state cannot be read.
+    /// running or waiting, has no checkpoint, whose present cannot be
+    /// checkpointed, or whose checkpoint's task state cannot be read.
     pub fn fork_session(&self, by: PrincipalId, parent_id: SessionId) -> RuntimeResult<Forked> {
         let reader = self.db.reader()?;
         let parent = session_repo::get(&reader, parent_id)?
@@ -98,15 +104,41 @@ impl InProcessSessionRuntime {
                     .to_owned(),
             ));
         }
+        if oath_store::repository::runtime_checkpoint::latest_for_session(&reader, parent_id)?
+            .is_none()
+        {
+            return Err(RuntimeError::Refused(
+                "the session has no checkpoint to fork from; it is checkpointed when a turn of \
+                 it ends, and when it is paused or archived"
+                    .to_owned(),
+            ));
+        }
+        drop(reader);
+        // Its latest checkpoint may be older than its present, when its last
+        // turn ended and its checkpoint was never written: a host stopped
+        // between them, or the write failed. A fork from that cut would
+        // silently leave out what came after it, which is rewind, so the
+        // present is checkpointed now, as its quiescent point would have been,
+        // or the fork is refused. Nothing is written when the latest is at its
+        // present already.
+        self.write_checkpoint(parent_id).map_err(|error| {
+            RuntimeError::Refused(format!(
+                "the session's present could not be checkpointed to fork from: {error}"
+            ))
+        })?;
+        let reader = self.db.reader()?;
         let checkpoint =
             oath_store::repository::runtime_checkpoint::latest_for_session(&reader, parent_id)?
-                .ok_or_else(|| {
-                    RuntimeError::Refused(
-                        "the session has no checkpoint to fork from; it is checkpointed when a \
-                         turn of it ends, and when it is paused or archived"
-                            .to_owned(),
-                    )
-                })?;
+                .ok_or(RuntimeError::SessionNotFound(parent_id))?;
+        // A turn that began meanwhile moved its present on again.
+        if oath_store::repository::runtime_checkpoint::session_cut(&reader, parent_id)?
+            .is_some_and(|present| present.global_seq > checkpoint.at_cursor.global_seq)
+        {
+            return Err(RuntimeError::Refused(
+                "the session moved on while it was being forked; fork it once its turn has ended"
+                    .to_owned(),
+            ));
+        }
         let cut_state = super::checkpoint_task_state(self.artifacts.as_ref(), &checkpoint)
             .map_err(|error| {
                 RuntimeError::Refused(format!(

@@ -10,21 +10,24 @@
 //! In order:
 //!
 //! 1. **Refusals**, said before anything ends: a turn running or waiting, a
-//!    process running that is not its kernel, a fork of it, or an effect in
-//!    flight holding what its host holds for it (a publish's lock on its
-//!    target).
+//!    process running that is not its kernel or one of its local servers,
+//!    which the next step ends, a fork of it, or an effect in flight holding
+//!    what its host holds for it (a publish's lock on its target).
 //! 2. **What it holds ends**, as an archive ends it (`end_held`): its remote
 //!    tasks asked to cancel, servers, unrun children, questions, kernel and
 //!    leases; its children's live views are discarded. Nothing is
 //!    consolidated: what consolidation would learn is what is being
 //!    deleted.
-//! 3. **The commit.**
+//! 3. **The commit**, what it removes overwritten, then the file rewritten
+//!    and its write-ahead log cut, so neither keeps the session's words.
 //! 4. **What the commit left to finish**: the removed artifacts' content,
-//!    the words of the proposals forgotten with a memory, and the
-//!    evaluation store's copies, which is another database and cannot share
-//!    the commit. Each is queued in the commit and done now; a host that
-//!    stops first finishes it at its next start ([`finish_deletions`]), as a
-//!    memory's purge is finished.
+//!    the words of the proposals forgotten with a memory, the evaluation
+//!    store's copies, which is another database and cannot share the
+//!    commit, with that store's file rewritten, and this store's file where
+//!    another connection held it at the commit. Each is queued in the
+//!    commit and done now; a host that stops first, or whose file was held,
+//!    finishes it later, at the next deletion or its next start
+//!    ([`finish_deletions`]), as a memory's purge is finished.
 //!
 //! The person's folder and any change already published to it are never
 //! touched. Deletion does not first need a close or an archive: nothing for
@@ -90,13 +93,29 @@ impl InProcessSessionRuntime {
         cancellation: &Cancellation,
     ) -> RuntimeResult<Deleted> {
         let session = self.persons_session(by, session_id, "delete")?;
-        if let Some(refused) = deletion::refusal(&self.db.reader()?, session_id)? {
+        // The session's local servers are ended first, as an archive ends
+        // them, so they are no refusal, as its kernel is not (as built after
+        // the sweep): no person-facing act stops one.
+        let ended_first = self
+            .extensions
+            .as_ref()
+            .map(|extensions| extensions.local_servers(session_id))
+            .unwrap_or_default();
+        if let Some(refused) = deletion::refusal(&self.db.reader()?, session_id, &ended_first)? {
             return Err(RuntimeError::Refused(refused.describe()));
         }
         let evaluation_dir = self.evaluation_dir();
         if !confirmed {
-            let report = deletion::preview(&self.db, session_id, &confidence, self.clock.now())
-                .map_err(refused_by_store)?;
+            // Counted as if they had ended, and none is ended: a preview
+            // changes nothing.
+            let report = deletion::preview(
+                &self.db,
+                session_id,
+                &ended_first,
+                &confidence,
+                self.clock.now(),
+            )
+            .map_err(refused_by_store)?;
             let evaluation = match &evaluation_dir {
                 Some(dir) => match crate::eval::ExportDirectory::existing(dir) {
                     Ok(Some(exports)) => {
@@ -195,8 +214,10 @@ impl InProcessSessionRuntime {
 
 /// Finish what deletions left to do after their commits: the blobs of the
 /// artifacts they removed, unlinked once nothing shares them; the bodies of
-/// the proposals `just` forgot with a memory; and the evaluation store's
-/// copies of each deleted session whose removal is not yet recorded done.
+/// the proposals `just` forgot with a memory; the evaluation store's copies
+/// of each deleted session whose removal is not yet recorded done, with that
+/// store's file rewritten; and this store's file, rewritten and its log cut
+/// where another connection held it when the deletion committed.
 /// What a deletion does once it commits and what a host's recovery does at
 /// start. A failure is logged and left for the next start. Returns what the
 /// evaluation store removed of `just`'s session, if that was reached.
@@ -232,7 +253,19 @@ fn finish(
             Some(dir) => match crate::eval::ExportDirectory::existing(dir) {
                 Ok(None) => Some(None),
                 Ok(Some(exports)) => match exports.forget_session(session_id) {
-                    Ok(forgotten) => Some(Some(forgotten)),
+                    // Done once its file is rewritten too, so nothing it
+                    // removed is left on the disk; a file another connection
+                    // holds leaves the work queued, its copies gone.
+                    Ok(forgotten) => match exports.index().scrub() {
+                        Ok(true) => Some(Some(forgotten)),
+                        Ok(false) | Err(_) => {
+                            tracing::debug!(%session_id, "the evaluation store's file is rewritten later");
+                            if just.is_some_and(|d| d.tombstone.session_id == session_id) {
+                                out = Some(forgotten);
+                            }
+                            None
+                        }
+                    },
                     Err(error) => {
                         tracing::warn!(%error, %session_id, "a deleted session's evaluation copies are left for the next start");
                         None
@@ -254,6 +287,11 @@ fn finish(
         if just.is_some_and(|d| d.tombstone.session_id == session_id) {
             out = forgotten;
         }
+    }
+    // The operational store's file, which the deletion rewrote as it
+    // committed unless another connection held it then.
+    if let Err(error) = deletion::finish_file(db) {
+        tracing::warn!(%error, "a deleted session's database rewrite is left for the next start");
     }
     out
 }

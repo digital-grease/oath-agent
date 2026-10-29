@@ -599,10 +599,12 @@ fn ledger(lab: &Lab, session_id: SessionId) -> Vec<serde_json::Value> {
 
 // Resuming a waiting turn from the latest checkpoint before it began gives what
 // resuming it from the whole ledger gives. Two stores are driven alike; in the
-// second, that checkpoint's task state is purged, so its resumption passes it
-// by and reads every event of the session. The turns resume to the same
-// outcome, and the two record the same ledger, the same task state, and the
-// same context for the resumed turn's model.
+// second, that checkpoint's task state is purged, so its resumption passes it by and
+// reads every event of the session. The turns resume to the same outcome, and the two
+// record the same ledger, the same task state, and the same context for the resumed
+// turn's model. That each read is the one said is observed by
+// `a_resumption_reads_after_its_checkpoint_and_the_whole_ledger_without_a_whole_one`,
+// beside the read.
 #[tokio::test]
 async fn resuming_from_the_latest_checkpoint_rebuilds_what_the_whole_ledger_does() {
     let from_checkpoint = Lab::new();
@@ -632,15 +634,10 @@ async fn resuming_from_the_latest_checkpoint_rebuilds_what_the_whole_ledger_does
         checkpoint_task_state(from_checkpoint.artifacts.as_ref(), &kept).is_ok(),
         "whole, so read after"
     );
-    assert!(
-        from_checkpoint.events(session_a).len()
-            > from_checkpoint
-                .events(session_a)
-                .iter()
-                .filter(|e| e.global_seq > kept.at_cursor.global_seq)
-                .count(),
-        "the checkpoint bounds the read"
-    );
+    // That the first store's resumption reads only what follows this cut,
+    // and the second's every event, is observed at the read itself, by the
+    // unit test beside it (`session::checkpoints`): what each rebuilds is
+    // the same, and the two stores cannot show which read was made.
 
     let resumed_a = host_a.resume(session_a, Cancellation::new()).await.unwrap();
     let resumed_b = host_b.resume(session_b, Cancellation::new()).await.unwrap();

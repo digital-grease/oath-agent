@@ -93,7 +93,7 @@
           "const": "session.unarchive"
         },
         {
-          "description": "Delete a session and everything it held, leaving a tombstone: the person's\nact, irreversible. Declared ahead of its shape.",
+          "description": "Delete a session and everything it held, leaving a tombstone: the person's\nact, irreversible. Without `confirm` it is a preview, which removes nothing.",
           "type": "string",
           "const": "session.delete"
         },

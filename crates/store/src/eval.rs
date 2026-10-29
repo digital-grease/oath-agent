@@ -1649,6 +1649,12 @@ impl EvalStore {
     /// has nothing left to remove. The draft's files are the caller's, removed
     /// first.
     ///
+    /// What it removes is gone from the disk too, as a session's deletion
+    /// leaves it in the operational store: the transaction runs with
+    /// `secure_delete`, and once it commits the file is rewritten and its
+    /// write-ahead log cut, best effort; [`Self::scrub`] says whether that
+    /// has been done.
+    ///
     /// # Errors
     ///
     /// Returns the store's error; then nothing is removed.
@@ -1656,9 +1662,37 @@ impl EvalStore {
         &self,
         session_id: &str,
     ) -> StoreResult<oath_core::mining::EvaluationForgotten> {
+        let mut writer = self.db.writer();
+        writer.pragma_update(None, "secure_delete", "ON")?;
+        let forgotten = self.forget_session_in(&mut writer, session_id);
+        writer.pragma_update(None, "secure_delete", "OFF")?;
+        let forgotten = forgotten?;
+        if !self.db.scrub_on(&writer).unwrap_or(false) {
+            tracing::debug!("the evaluation store's file was not rewritten; it is rewritten later");
+        }
+        Ok(forgotten)
+    }
+
+    /// Rewrite the evaluation store's file and cut its write-ahead log, as
+    /// a session's forgetting does once it commits
+    /// ([`Database::scrub`]): whether the forgetting is finished, nothing of
+    /// what it removed left in a page of the file or an older frame of the
+    /// log.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::scrub`].
+    pub fn scrub(&self) -> StoreResult<bool> {
+        self.db.scrub()
+    }
+
+    fn forget_session_in(
+        &self,
+        writer: &mut Connection,
+        session_id: &str,
+    ) -> StoreResult<oath_core::mining::EvaluationForgotten> {
         let drawing = self.drafts_drawing_on(session_id)?;
         let mut out = oath_core::mining::EvaluationForgotten::default();
-        let mut writer = self.db.writer();
         let tx = writer.transaction()?;
         // A draft goes before its decision, which may go only once the draft
         // has; the reference between them is checked at the commit.

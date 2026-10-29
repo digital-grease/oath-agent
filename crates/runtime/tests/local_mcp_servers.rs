@@ -759,3 +759,63 @@ async fn closing_a_session_stops_its_servers_and_keeps_what_they_said() {
     let said = String::from_utf8(lab.artifacts.get(stderr).unwrap()).unwrap();
     assert!(said.contains("probe server starting"), "{said}");
 }
+
+// (as built): a session whose turn started a local server is deleted without
+// being closed or archived first. The server runs on after its turn, and no
+// person-facing act stops one, so it is no refusal: the deletion ends it first,
+// as an archive would. The preview ends nothing and leaves it running; the
+// deletion's commit, which refuses any process still running, is made once it
+// has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_local_server_runs_is_previewed_and_deleted_without_closing() {
+    let lab = Lab::new(&[("probe", "none")]);
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "probe"})),
+            text("done"),
+        ],
+        &["integration.catalog.read"],
+    );
+    let session_id = rt.create_session("probe").await.unwrap();
+    rt.prompt(session_id, "find", Cancellation::new())
+        .await
+        .unwrap();
+    let server = lab.servers(session_id).remove(0);
+    assert_eq!(server.status, ProcessStatus::Running);
+
+    let previewed = rt
+        .delete(LOCAL_USER, session_id, false, Cancellation::new())
+        .await
+        .expect("a running server is no refusal");
+    assert!(!previewed.deleted);
+    assert_eq!(
+        process::get(&lab.db.reader().unwrap(), server.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ProcessStatus::Running,
+        "the preview ended nothing"
+    );
+
+    let deleted = rt
+        .delete(LOCAL_USER, session_id, true, Cancellation::new())
+        .await
+        .expect("deleted without a close or an archive");
+    assert!(deleted.deleted);
+    assert_eq!(
+        deleted.report.removed.processes,
+        previewed.report.removed.processes
+    );
+    assert!(
+        session::get(&lab.db.reader().unwrap(), session_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        process::get(&lab.db.reader().unwrap(), server.id)
+            .unwrap()
+            .is_none(),
+        "its record went with the session, once it had ended"
+    );
+    rt.shutdown().await;
+}

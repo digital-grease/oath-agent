@@ -302,10 +302,10 @@ manages, and learned routing; workers in processes of their own with
 heartbeats, processes that outlive their host, a tool a person declares safe
 to query or retry, and a file system shim for store faults; rewinding a
 session to an earlier point, forking its workspace or its memory as of a cut,
-waits on a time or an outside event, a pause that stops processes, and
-deleting one turn or by age; plugin interfaces other
-than the telemetry exporter, push notifications from a remote agent, and the
-editor's own file and terminal methods; measured capability scores a person
+or with another model to compare, waits on a time or an outside event, a pause
+that stops processes, and deleting one turn, one event or by age; plugin
+interfaces other than the telemetry exporter, push notifications from a
+remote agent, and the editor's own file and terminal methods; measured capability scores a person
 adopts into routing, graph retrieval, and resuming an interrupted experiment;
 learned retrieval, learned routing and automatic profile refinement, which
 places after the evaluation loop; and subscription accounts for Anthropic,
@@ -354,6 +354,9 @@ $ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix -
 
 ## Milestone records
 
+- The session lifecycle: pause and archive, the waits on a process and on the
+  person, runtime checkpoints, forks and their lineage, deletion and its
+  tombstone, the sandbox dropped while it is built, and what its sweep found.
 - ChatGPT plan accounts: the sign-in client, the account store, renewal, the
   plan route and its errors, routing's plan rules, the `oath model` account
   commands, and what its sweep found.

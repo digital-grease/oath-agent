@@ -531,3 +531,128 @@ fn a_draft_the_budget_has_no_room_for_is_a_skeleton_and_costs_nothing() {
         0
     );
 }
+
+/// A clock that does `then`, once, the `nth` time it is read: a person's
+/// act landing at a known point of a pass. A pass reads its clock when it
+/// begins and again once it has read every session, just before it writes
+/// what it found.
+struct Interleaved {
+    inner: Arc<dyn Clock>,
+    reads: std::sync::atomic::AtomicUsize,
+    nth: usize,
+    then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for Interleaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interleaved").finish_non_exhaustive()
+    }
+}
+
+impl Clock for Interleaved {
+    fn now(&self) -> Timestamp {
+        let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if read == self.nth
+            && let Some(then) = self.then.lock().unwrap().take()
+        {
+            then();
+        }
+        self.inner.now()
+    }
+}
+
+// (found by its sweep): a session deleted while a pass is reading it, its
+// deletion committed and its evaluation copies forgotten after the pass read it
+// and before the pass wrote what it found, leaves no finding behind, though
+// nothing is left queued for a later start to remove; the other session's
+// findings are kept.
+#[test]
+fn a_session_deleted_while_a_pass_reads_it_leaves_no_finding_of_it() {
+    let prod = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let production = production(prod.path(), 2);
+    let eval_dir = state.path().join(mining::EVAL_DIR);
+    let exports = exports(&eval_dir);
+    let mut sessions: Vec<oath_core::ids::SessionId> = production
+        .events()
+        .read(&oath_store::EventQuery::default())
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::SessionCreated(created) => Some(created.session_id),
+            _ => None,
+        })
+        .collect();
+    sessions.dedup();
+    assert_eq!(sessions.len(), 2);
+    let (doomed, survivor) = (sessions[0], sessions[1]);
+
+    // The person's host, deleting the session as `oath session delete`
+    // does: the commit, then what it left to finish, the evaluation
+    // store's copies among it.
+    let db = Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            prod.path().join(oath_store::paths::DATABASE_FILE),
+        ))
+        .unwrap(),
+    );
+    let writer = oath_store::EventWriter::new(Arc::clone(&db), clock(), 64);
+    let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
+        prod.path().join(oath_store::paths::ARTIFACT_DIR),
+        Arc::clone(&db),
+        clock(),
+    )
+    .unwrap();
+    let person = oath_store::repository::session::get(&db.reader().unwrap(), doomed)
+        .unwrap()
+        .unwrap()
+        .principal_id;
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delete = {
+        let (deleted, state_dir) = (Arc::clone(&deleted), state.path().to_owned());
+        move || {
+            writer
+                .delete_session(doomed, person, &|authority, evidence, retracted| {
+                    oath_cognition::memory::confidence::from_evidence(
+                        authority, evidence, 0, retracted,
+                    )
+                })
+                .unwrap();
+            oath_runtime::session::finish_deletions(&db, &artifacts, &state_dir);
+            assert!(
+                oath_store::deletion::pending_evaluations(&db.reader().unwrap())
+                    .unwrap()
+                    .is_empty(),
+                "the deletion's forgetting is done, and nothing is left queued"
+            );
+            deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let interleaved = Interleaved {
+        inner: clock(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        nth: 2,
+        then: std::sync::Mutex::new(Some(Box::new(delete))),
+    };
+
+    let pass = mining::mine(&production, &exports, &interleaved).unwrap();
+    assert!(
+        deleted.load(std::sync::atomic::Ordering::SeqCst),
+        "the deletion landed after the pass read both sessions"
+    );
+    assert_eq!(pass.run.sessions, 2, "the pass read the deleted session");
+    let findings = exports.index().findings(None).unwrap();
+    assert!(
+        findings.iter().all(|f| f.session_id != doomed.to_string()),
+        "{findings:?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.session_id == survivor.to_string())
+            .count(),
+        2,
+        "the other session's findings are kept"
+    );
+    assert_eq!(pass.added, 2, "and only they are counted");
+}

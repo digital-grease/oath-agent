@@ -311,7 +311,7 @@ struct TurnProgress {
     /// The host's notices: for a turn that continues a task its host's
     /// death interrupted, what stopped and what each call came; and for a
     /// fork's first turn, that its folder is as it is now, not as it was at the
-    /// cut. In every compilation of the turn.
+    /// cut. In every compilation of the turn, those after a resume included.
     notice: Vec<FragmentSource>,
     /// Whether the loop stopped because its session is paused: what
     /// `turn.waiting` names.
@@ -500,10 +500,7 @@ impl TurnRunner<'_> {
             asked: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
-        progress
-            .notice
-            .extend(self.interruption_notice(&progress.task)?);
-        progress.notice.extend(self.fork_notice(handle, turn_id)?);
+        progress.notice = self.notices(handle, turn_id, &progress.task)?;
 
         // "The runtime should prefer deterministic updates where semantics are
         // obvious." A turn beginning work on a task is that case, and leaving the
@@ -1277,6 +1274,11 @@ impl TurnRunner<'_> {
             asked: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
+        // The host's notices hold for the whole turn, a resumed one's too:
+        // neither was ever an event, so the rebuild from the ledger cannot
+        // bring them back, and each is computed again as the turn began
+        // with it.
+        progress.notice = self.notices(handle, turn_id, &progress.task)?;
         for result in &history.observations {
             progress
                 .seen_observations
@@ -4358,7 +4360,25 @@ impl TurnRunner<'_> {
 
     /// The notice a turn begins with when its task's turns before it ended
     /// `INTERRUPTED`, whether the turn continues them by itself or a person
-    /// prompted it first.
+    /// prompted it first. The host's notices for `turn_id`, in every
+    /// compilation of it: for a turn continuing a task its host's death
+    /// interrupted, what stopped, and for a fork's first turn, what its history
+    /// and folder are. The same whether the turn is beginning or resuming after
+    /// a wait: the interrupted run is still the task's last ended one, since a
+    /// wait ends no turn, and the fork's first turn is still its only one.
+    fn notices(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        task: &Task,
+    ) -> RuntimeResult<Vec<FragmentSource>> {
+        Ok(self
+            .interruption_notice(task)?
+            .into_iter()
+            .chain(self.fork_notice(handle, turn_id)?)
+            .collect())
+    }
+
     fn interruption_notice(&self, task: &Task) -> RuntimeResult<Option<FragmentSource>> {
         let events = self
             .events

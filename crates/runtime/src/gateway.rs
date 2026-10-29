@@ -104,6 +104,9 @@ impl LocalLauncher {
 /// A local server the gateway started for a session.
 #[derive(Debug)]
 struct Local {
+    /// Its process, which the session's deletion ends first rather than
+    /// being refused for.
+    process_id: oath_core::ids::ProcessId,
     control: Arc<ChannelControl>,
     /// The workspace view it was started with, fixed for its life: a sandbox
     /// is not changed in place.
@@ -493,6 +496,7 @@ impl McpGateway {
             })
             .await?;
         let control = Arc::clone(&channelled.control);
+        let process_id = channelled.process_id;
         let transport: Arc<dyn Transport> =
             Arc::new(StdioTransport::new(channelled.stdout, channelled.stdin));
         let connected = async {
@@ -507,6 +511,7 @@ impl McpGateway {
             Ok(client) => Ok(Entry {
                 client: Arc::new(client),
                 local: Some(Local {
+                    process_id,
                     control,
                     access: plan.access,
                     grants,
@@ -1102,6 +1107,30 @@ impl McpGateway {
                 PutRequest::new(oath_core::artifact::ArtifactKind::Blob, mime),
             )?
             .id)
+    }
+
+    /// The processes of the session's local servers still running: what
+    /// [`Self::close_session`] stops, and so what the session's deletion
+    /// ends first rather than refusing for (as built after the sweep). A server
+    /// still starting is not among them, its slot being held: the deletion is
+    /// refused for it, as for any process it cannot account for.
+    pub fn local_servers(&self, session_id: SessionId) -> Vec<oath_core::ids::ProcessId> {
+        let slots: Vec<Slot> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((session, _), _)| *session == session_id)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        slots
+            .iter()
+            .filter_map(|slot| {
+                let entry = slot.try_lock().ok()?;
+                let local = entry.as_ref()?.local.as_ref()?;
+                local.control.ending().is_none().then_some(local.process_id)
+            })
+            .collect()
     }
 
     /// End the session's connections and stop its local servers, as the

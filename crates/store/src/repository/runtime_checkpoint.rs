@@ -181,8 +181,13 @@ pub fn at_or_before(
         .transpose()
 }
 
-/// The session's last event: the cut a checkpoint taken now is taken at. `None`
-/// for a session with no events.
+/// The session's last event other than a checkpoint's own
+/// `runtime.checkpoint.created`: the cut a checkpoint taken now is taken at.
+/// `None` for a session with no events.
+///
+/// A checkpoint's own event is passed by, since it records the cut and adds
+/// nothing a checkpoint would hold: a second checkpoint with nothing
+/// recorded since the first is at the same cut, and is not written.
 ///
 /// # Errors
 ///
@@ -193,7 +198,8 @@ pub fn session_cut(
 ) -> StoreResult<Option<LedgerCursor>> {
     connection
         .query_row(
-            "SELECT id, global_seq FROM events WHERE session_id = ?1
+            "SELECT id, global_seq FROM events
+             WHERE session_id = ?1 AND type <> 'runtime.checkpoint.created'
              ORDER BY global_seq DESC LIMIT 1",
             [session_id.to_string()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),

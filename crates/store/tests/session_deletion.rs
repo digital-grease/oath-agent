@@ -451,7 +451,7 @@ fn a_session_forked_from_or_running_a_process_is_refused_and_left_whole() {
         )
         .unwrap();
     assert_eq!(
-        refusal(&h.db.reader().unwrap(), a.session_id).unwrap(),
+        refusal(&h.db.reader().unwrap(), a.session_id, &[]).unwrap(),
         Some(DeletionRefusal::Forked(vec![fork]))
     );
     let before = SqliteEventStore::from_writer(&h.writer)
@@ -476,7 +476,7 @@ fn a_session_forked_from_or_running_a_process_is_refused_and_left_whole() {
         .delete_session(fork, a.principal_id, &unit)
         .unwrap();
     assert_eq!(
-        refusal(&h.db.reader().unwrap(), a.session_id).unwrap(),
+        refusal(&h.db.reader().unwrap(), a.session_id, &[]).unwrap(),
         None
     );
     h.writer
@@ -658,4 +658,154 @@ fn the_evaluation_store_forgets_a_session_and_stays_otherwise_immutable() {
         .is_err(),
         "a decision whose draft's findings remain is made once"
     );
+}
+
+/// How often `needle` occurs in the file at `path`: none for a file that is
+/// not there, as a write-ahead log cut and removed is not.
+fn occurrences(path: &std::path::Path, needle: &str) -> usize {
+    std::fs::read(path).map_or(0, |bytes| {
+        bytes
+            .windows(needle.len())
+            .filter(|window| *window == needle.as_bytes())
+            .count()
+    })
+}
+
+/// Write `marker` into `b`'s session many times over, and copy the log into
+/// the file without cutting it, so the words stand both in the database
+/// file and in the log's older frames, as a long-lived host leaves them.
+fn written_into_file_and_log(h: &Harness, b: &Bootstrap, marker: &str) {
+    for n in 0..20 {
+        message(h, b, &format!("{marker} said {n}"));
+    }
+    let raw = rusqlite::Connection::open(h.dir.path().join("state.db")).unwrap();
+    raw.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .unwrap();
+    drop(raw);
+    assert!(occurrences(&h.dir.path().join("state.db"), marker) > 0);
+    assert!(occurrences(&h.dir.path().join("state.db-wal"), marker) > 0);
+}
+
+fn file_work_queued(h: &Harness) -> bool {
+    h.db.reader()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_deletion_work WHERE kind = 'FILE')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+// (as built): what a deletion removes is gone from the disk, not only from the
+// tables. The pages it changes are written zeroed, and once it commits the file
+// is rewritten and the write-ahead log cut, so neither a page of the database
+// file, a stale copy in one's unused space included, nor an older frame of the
+// log still holds the session's words.
+#[test]
+fn a_deletions_words_are_in_neither_the_database_file_nor_its_write_ahead_log() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let marker = "heliotrope-ledger-marker-7731";
+    written_into_file_and_log(&h, &b, marker);
+
+    h.writer
+        .delete_session(b.session_id, b.principal_id, &unit)
+        .unwrap();
+    assert_eq!(occurrences(&h.dir.path().join("state.db"), marker), 0);
+    assert_eq!(occurrences(&h.dir.path().join("state.db-wal"), marker), 0);
+    assert!(
+        !file_work_queued(&h),
+        "the rewrite is done, not left queued"
+    );
+}
+
+// (as built): a reader still reading an older snapshot holds the log, and it is
+// not waited for past a moment: the deletion stands, the file's rewrite queued
+// and reported, and finishing the deletions does it once the reader is done.
+#[test]
+fn a_file_a_reader_holds_is_rewritten_later_and_the_deletion_stands() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let marker = "heliotrope-held-marker-4410";
+    written_into_file_and_log(&h, &b, marker);
+    let reading = h.db.reader().unwrap();
+    reading.execute_batch("BEGIN").unwrap();
+    let _: i64 = reading
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+
+    h.writer
+        .delete_session(b.session_id, b.principal_id, &unit)
+        .expect("a held log fails no deletion");
+    assert!(
+        session_deletion::get(&h.db.reader().unwrap(), b.session_id)
+            .unwrap()
+            .is_some(),
+        "the deletion stands"
+    );
+    assert!(file_work_queued(&h), "the cut is queued");
+    assert!(
+        findings(&h)
+            .iter()
+            .any(|f| f.kind == FindingKind::DeletionUnfinished),
+        "and reported"
+    );
+
+    reading.execute_batch("COMMIT").unwrap();
+    drop(reading);
+    assert!(oath_store::deletion::finish_file(&h.db).unwrap());
+    assert!(!file_work_queued(&h));
+    assert_eq!(occurrences(&h.dir.path().join("state.db"), marker), 0);
+    assert_eq!(occurrences(&h.dir.path().join("state.db-wal"), marker), 0);
+}
+
+// (as built): the evaluation store's forgetting overwrites what it removes too,
+// then rewrites its file and cuts its log, so a finding's words are in neither
+// `eval.db` nor its write-ahead log once it is forgotten.
+#[test]
+fn the_evaluation_stores_forgetting_leaves_nothing_in_its_file_or_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EvalStore::open(dir.path()).unwrap();
+    let now = oath_core::time::Timestamp::UNIX_EPOCH;
+    let marker = "session_heliotrope-eval-marker-5521";
+    let threshold = MiningQuery::RepeatedFileRead.threshold();
+    let findings: Vec<MiningFindingEntry> = (0..20_u32)
+        .map(|i| MiningFindingEntry {
+            finding_id: format!("mining-finding_{i:064x}"),
+            mining_run_id: "mining-run_1".to_owned(),
+            query: MiningQuery::RepeatedFileRead,
+            session_id: marker.to_owned(),
+            count: threshold,
+            threshold,
+            day: "1970-01-01".to_owned(),
+            event_ids: Vec::new(),
+            recorded_at: now,
+        })
+        .collect();
+    store
+        .record_mining_run(
+            &MiningRunEntry {
+                mining_run_id: "mining-run_1".to_owned(),
+                started_at: now,
+                completed_at: now,
+                watermark: 0,
+                sessions: 1,
+                findings: 0,
+            },
+            &findings,
+        )
+        .unwrap();
+    let (file, log) = (dir.path().join("eval.db"), dir.path().join("eval.db-wal"));
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    raw.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .unwrap();
+    drop(raw);
+    assert!(occurrences(&file, marker) > 0);
+    assert!(occurrences(&log, marker) > 0);
+
+    assert_eq!(store.forget_session(marker).unwrap().findings, 20);
+    assert!(store.scrub().unwrap(), "nothing holds its file");
+    assert_eq!(occurrences(&file, marker), 0);
+    assert_eq!(occurrences(&log, marker), 0);
 }

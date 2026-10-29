@@ -72,7 +72,14 @@ impl InProcessSessionRuntime {
         }
     }
 
-    fn write_checkpoint(&self, session_id: SessionId) -> RuntimeResult<Option<RuntimeCheckpoint>> {
+    /// Write a checkpoint of `session_id` now, as [`Self::checkpoint_quiescent`]
+    /// does, saying why one could not be written: what a fork, which must
+    /// start from its parent's present, needs. `None` when no checkpoint is due:
+    /// a turn of it runs, or its latest is at its present.
+    pub(super) fn write_checkpoint(
+        &self,
+        session_id: SessionId,
+    ) -> RuntimeResult<Option<RuntimeCheckpoint>> {
         let Some(taken) = self.take(session_id)? else {
             return Ok(None);
         };
@@ -163,7 +170,8 @@ impl InProcessSessionRuntime {
             return Ok(None);
         };
         // One per point: a second quiescent point with nothing recorded
-        // between them is the same point.
+        // between them is the same point, the cut passing by the first's own
+        // event.
         if checkpoint_repo::latest_for_session(&snapshot, session_id)?
             .is_some_and(|latest| latest.at_cursor.global_seq >= cut.global_seq)
         {
@@ -292,4 +300,142 @@ pub fn checkpoint_task_state(
         )));
     }
     Ok(Some(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use oath_core::event::EventEnvelope;
+    use oath_core::ids::{EventId, SeededIds};
+    use oath_core::time::{FixedClock, Timestamp};
+    use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+    use oath_store::repository::{runtime_checkpoint as checkpoint_repo, session as session_repo};
+    use oath_store::{
+        Database, DatabaseConfig, EventQuery, EventStore as _, EventWriter, SqliteEventStore,
+    };
+
+    use super::InProcessSessionRuntime;
+    use crate::{Cancellation, ModelSource, RuntimeConfig, SessionRuntime as _, tool_capabilities};
+
+    fn text(message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
+        })
+    }
+
+    fn ids(events: &[EventEnvelope]) -> Vec<EventId> {
+        events.iter().map(|e| e.id).collect()
+    }
+
+    // What a resumption reads is bounded by the latest checkpoint at or before
+    // its turn's trigger, and starts just after that cut; with no such
+    // checkpoint, or one whose task state is damaged, it reads the session's
+    // whole ledger, from its first event. Observed at the read itself, which
+    // two stores resuming alike cannot tell apart (the two-store test in
+    // `tests/session_checkpoints.rs` shows what each read rebuilds is the
+    // same).
+    #[tokio::test]
+    async fn a_resumption_reads_after_its_checkpoint_and_the_whole_ledger_without_a_whole_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(
+            EventWriter::new(Arc::clone(&db), clock.clone(), 64)
+                .with_ids(Arc::new(SeededIds::new(0x16_45))),
+        );
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                dir.path().join("artifacts"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap()
+            .with_ids(Arc::new(SeededIds::new(0x16_46))),
+        );
+        let config = RuntimeConfig::new(
+            dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({
+                    "turns": [text("one"), text("two")], "structured_output": true
+                })
+                .to_string(),
+            },
+        )
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(dir.path().join("state"));
+        let host = InProcessSessionRuntime::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            Arc::clone(&artifacts),
+            clock,
+            config,
+        )
+        .unwrap();
+        let session_id = host.create_session("count").await.unwrap();
+        let first = host
+            .prompt(session_id, "one", Cancellation::new())
+            .await
+            .unwrap();
+        let second = host
+            .prompt(session_id, "two", Cancellation::new())
+            .await
+            .unwrap();
+        let reader = db.reader().unwrap();
+        let turn = |id| {
+            session_repo::list_turns(&reader, session_id)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap()
+        };
+        let (first, second) = (turn(first.turn_id), turn(second.turn_id));
+        let checkpoint = checkpoint_repo::list_for_session(&reader, session_id)
+            .unwrap()
+            .remove(0);
+        drop(reader);
+        let everything = SqliteEventStore::from_writer(&writer)
+            .read(&EventQuery::for_session(session_id))
+            .unwrap();
+        assert_eq!(everything[0].event_type.as_str(), "session.created");
+        let cut = checkpoint.at_cursor.global_seq;
+
+        // The second turn began after the first's checkpoint: its read
+        // starts just after that cut, and holds every later event.
+        assert_eq!(host.resumes_after(&second).unwrap(), Some(cut));
+        let bounded = host.events_for_turn(&second).unwrap();
+        let after: Vec<EventEnvelope> = everything
+            .iter()
+            .filter(|e| e.global_seq > cut)
+            .cloned()
+            .collect();
+        assert_eq!(ids(&bounded), ids(&after), "exactly what follows the cut");
+        assert!(bounded.len() < everything.len(), "the cut bounds the read");
+        assert!(
+            bounded.iter().all(|e| e.id != everything[0].id),
+            "the session's first event is not read again"
+        );
+
+        // The first turn began before any checkpoint: the whole ledger.
+        assert_eq!(host.resumes_after(&first).unwrap(), None);
+        assert_eq!(
+            ids(&host.events_for_turn(&first).unwrap()),
+            ids(&everything)
+        );
+
+        // A checkpoint whose task state is gone is passed by, cut and all.
+        artifacts
+            .purge_content(checkpoint.task_state_artifact.unwrap())
+            .unwrap();
+        assert_eq!(host.resumes_after(&second).unwrap(), None);
+        assert_eq!(
+            ids(&host.events_for_turn(&second).unwrap()),
+            ids(&everything),
+            "from the session's first event"
+        );
+    }
 }

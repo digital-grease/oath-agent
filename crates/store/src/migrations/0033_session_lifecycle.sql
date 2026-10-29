@@ -85,15 +85,18 @@ CREATE TABLE session_deletion_ranges (
 CREATE INDEX session_deletion_ranges_seq_idx ON session_deletion_ranges(first_seq);
 
 -- What a deletion leaves to finish after its commit: the content of each
--- artifact it removed, unlinked once no available artifact shares the blob, and
--- the evaluation store's copies of the session, which is another database and
--- cannot share the commit. Written in the deletion's commit, done at once, and
--- done at the next start by a host that stopped first; a row goes when its work
--- is done, so a finished deletion leaves none. `subject` is a blob's storage
--- key, and empty for the evaluation store's work.
+-- artifact it removed, unlinked once no available artifact shares the blob; the
+-- evaluation store's copies of the session, which is another database and
+-- cannot share the commit, that store's file rewritten once they are gone; and
+-- this database's file rewritten and its write-ahead log cut (`FILE`), so no
+-- page of the file and no older frame of the log still holds what the deletion
+-- removed. Written in the deletion's commit, done at once, and done later for a
+-- host that stopped first or a file another connection held; a row goes when
+-- its work is done, so a finished deletion leaves none. `subject` is a blob's
+-- storage key, and empty for the other work.
 CREATE TABLE session_deletion_work (
     session_id  TEXT NOT NULL REFERENCES session_deletions(session_id),
-    kind        TEXT NOT NULL CHECK (kind IN ('BLOB', 'EVALUATION')),
+    kind        TEXT NOT NULL CHECK (kind IN ('BLOB', 'EVALUATION', 'FILE')),
     subject     TEXT NOT NULL DEFAULT '',
     CHECK ((kind = 'BLOB') = (subject <> '')),
     PRIMARY KEY (session_id, kind, subject)

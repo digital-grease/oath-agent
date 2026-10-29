@@ -1972,6 +1972,24 @@ impl Lab {
     /// until it serves; and where its standard error is written, which says
     /// whether the point was reached.
     fn daemon_at(&self, turns: &[Value], failpoint: Option<&str>) -> (Daemon, PathBuf) {
+        self.daemon_with(turns, failpoint, &[])
+    }
+
+    /// Start a daemon, as the next process, that consolidates a session
+    /// after `minutes` without work, and wait until it serves.
+    fn consolidating_daemon(&self, turns: &[Value], minutes: u64) -> Daemon {
+        let minutes = minutes.to_string();
+        self.daemon_with(turns, None, &["--idle-consolidation-minutes", &minutes])
+            .0
+    }
+
+    /// As [`Lab::daemon_at`], with `extra` after its other arguments.
+    fn daemon_with(
+        &self,
+        turns: &[Value],
+        failpoint: Option<&str>,
+        extra: &[&str],
+    ) -> (Daemon, PathBuf) {
         let process = self.processes.get();
         self.processes.set(process + 1);
         let script = self.script(turns);
@@ -1991,7 +2009,8 @@ impl Lab {
             .args(["daemon", "run", "--workspace"])
             .arg(self.repo())
             .arg("--model-script")
-            .arg(script);
+            .arg(script)
+            .args(extra);
         if let Some(failpoint) = failpoint {
             command.env("OATH_FAILPOINT", failpoint);
         }
@@ -3383,9 +3402,11 @@ fn a_fork_killed_before_its_roots_grants_were_made_gets_them_at_its_first_turn()
 }
 
 // Killed after `session.archived` and before what the session held was ended, a
-// host leaves it archived with its grants live; the next start ends them, as it
-// ends any archived session's, and an unarchive restores the session to work
-// under grants made anew.
+// host leaves it archived with its grants live and its consolidation undone;
+// the next start ends its grants, as it ends any archived session's, and a
+// daemon's idle consolidation consolidates it as its archive would have, though
+// idle consolidation passes other archived sessions by (as built after the
+// sweep). An unarchive restores the session to work under grants made anew.
 #[test]
 fn an_archive_killed_before_what_it_held_ended_is_finished_at_the_next_start() {
     let lab = Lab::new();
@@ -3418,6 +3439,25 @@ fn an_archive_killed_before_what_it_held_ended_is_finished_at_the_next_start() {
     );
     assert!(!root_grants(&lab, session).is_empty(), "nothing ended yet");
 
+    // What an archive owes, recorded after its `session.archived`.
+    let consolidated_since_the_archive = |lab: &Lab| {
+        let events = lab.events();
+        let archived = events
+            .iter()
+            .rposition(|e| {
+                e.session_id == Some(session) && e.event_type.as_str() == "session.archived"
+            })
+            .expect("archived");
+        events[archived..].iter().any(|e| {
+            e.session_id == Some(session)
+                && e.event_type.as_str() == "memory.consolidation.completed"
+        })
+    };
+    assert!(
+        !consolidated_since_the_archive(&lab),
+        "its consolidation undone"
+    );
+
     lab.start_a_host();
     assert_eq!(
         record(&lab).status,
@@ -3426,6 +3466,23 @@ fn an_archive_killed_before_what_it_held_ended_is_finished_at_the_next_start() {
     assert!(
         root_grants(&lab, session).is_empty(),
         "an archived session's grants end at the start"
+    );
+    {
+        // Looked for at a tenth of the minute: well within the deadline.
+        let _daemon = lab.consolidating_daemon(&[], 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !consolidated_since_the_archive(&lab) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon never consolidated the archived session"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    assert_eq!(
+        record(&lab).status,
+        oath_core::session::SessionStatus::Archived,
+        "consolidated, and still archived"
     );
     lab.succeed(&[
         "session",

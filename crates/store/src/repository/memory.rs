@@ -1852,6 +1852,39 @@ pub fn last_work(connection: &Connection) -> StoreResult<Vec<(SessionId, Timesta
     Ok(out)
 }
 
+/// The archived sessions whose archive never finished the consolidation it
+/// owed: archived from anything but `COMPLETED`, a close having consolidated
+/// that one, and with no `memory.consolidation.completed` after their latest
+/// `session.archived`. Read from the ledger, so a host stopped between the
+/// archive's commit and its consolidation leaves the debt durable, and idle
+/// consolidation pays it (as built after the sweep). An archive that
+/// consolidated records its completion after its `session.archived`, since that
+/// event is work the consolidation covers.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn archived_owing_consolidation(connection: &Connection) -> StoreResult<Vec<SessionId>> {
+    let mut statement = connection.prepare(
+        "SELECT s.id FROM sessions s
+         WHERE s.status = 'ARCHIVED' AND s.archived_from IS NOT NULL
+           AND s.archived_from <> 'COMPLETED'
+           AND NOT EXISTS (
+               SELECT 1 FROM events c
+               WHERE c.session_id = s.id AND c.type = 'memory.consolidation.completed'
+                 AND c.global_seq > (SELECT MAX(a.global_seq) FROM events a
+                                     WHERE a.session_id = s.id AND a.type = 'session.archived'))
+         ORDER BY s.id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = column(row, 0)?;
+        out.push(id_from_sql("sessions", "id", &session)?);
+    }
+    Ok(out)
+}
+
 /// The tasks a proposal's evidence came from: where proactive recall may
 /// show it as a shadow item.
 ///
