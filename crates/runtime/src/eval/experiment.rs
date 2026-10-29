@@ -390,7 +390,10 @@ impl Experiments {
             EvalError::Case("a live experiment names the most it may spend".to_owned())
         })?;
         let declarations = crate::models::read_declarations(&models.directories)?;
-        let prices = super::cost::Prices::of(&declarations);
+        let prices = super::cost::Prices::of(
+            &declarations,
+            &crate::models::plan_deployments(&models.directories),
+        );
         let held = prices.deployment(&models.deployment)?;
         let price_of = |variant: &HarnessVariant| {
             if variant
@@ -685,7 +688,10 @@ impl Experiments {
             .exports
             .open_case(access, &record.case_id, record.case_version)?;
         let declarations = crate::models::read_declarations(&models.directories)?;
-        let prices = super::cost::Prices::of(&declarations);
+        let prices = super::cost::Prices::of(
+            &declarations,
+            &crate::models::plan_deployments(&models.directories),
+        );
         let per_call = self.judge.as_ref().map_or(0, |j| j.call_bound());
         let mut bound = 0u64;
         for alternative in &alternatives {

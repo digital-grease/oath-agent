@@ -214,7 +214,9 @@ pub mod workspaces;
 
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
-pub use config::{DeclaredModels, EmbeddingConfig, ModelSource, RuntimeConfig, tool_capabilities};
+pub use config::{
+    DeclaredModels, EmbeddingConfig, ModelSource, PlanIssuer, RuntimeConfig, tool_capabilities,
+};
 /// What a host needs to configure a live deployment, re-exported so a host
 /// application configures one without depending on the inference crate.
 pub mod live {

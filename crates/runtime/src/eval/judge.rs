@@ -101,7 +101,10 @@ impl LiveJudge {
         use oath_store::{Database, DatabaseConfig, EventWriter, SqliteEventStore};
 
         let declarations = crate::models::read_declarations(&models.directories)?;
-        let prices = super::cost::Prices::of(&declarations);
+        let prices = super::cost::Prices::of(
+            &declarations,
+            &crate::models::plan_deployments(&models.directories),
+        );
         let price = prices.deployment(&models.deployment)?;
         let scripted = declarations.deployments.iter().any(|d| {
             d.name == models.deployment

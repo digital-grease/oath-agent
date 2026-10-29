@@ -96,13 +96,18 @@ pub(crate) struct Prices {
 }
 
 impl Prices {
-    /// The prices `declarations` give.
-    pub(crate) fn of(declarations: &Declarations) -> Self {
+    /// The prices `declarations` give, the deployments in `plans` served on
+    /// a ChatGPT plan and so costing nothing per token.
+    pub(crate) fn of(
+        declarations: &Declarations,
+        plans: &std::collections::BTreeSet<String>,
+    ) -> Self {
         let by_name = declarations
             .deployments
             .iter()
             .map(|d| {
                 let price = match &d.pricing {
+                    _ if plans.contains(&d.name) => Ok(Price::Free),
                     Some(p) => Ok(Price::PerMillion {
                         input: p.input_micros_per_mtok,
                         output: p.output_micros_per_mtok,

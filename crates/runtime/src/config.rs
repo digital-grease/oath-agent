@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use oath_core::capability::Capability;
 use oath_core::eval::Subsystem;
@@ -95,6 +96,43 @@ pub struct DeclaredModels {
     pub only: Option<String>,
 }
 
+/// Where a ChatGPT plan's accounts are renewed.
+#[derive(Clone)]
+pub struct PlanIssuer {
+    /// The issuer's endpoints and the API's base.
+    pub issuer: oath_inference::chatgpt::Issuer,
+    /// How the issuer is reached; the host's HTTPS transport when `None`.
+    pub transport: Option<Arc<dyn oath_inference::http::HttpTransport>>,
+    /// The clock renewal reads; the host's when `None`.
+    pub clock: Option<Arc<dyn oath_core::time::Clock>>,
+}
+
+impl Default for PlanIssuer {
+    fn default() -> Self {
+        Self {
+            issuer: oath_inference::chatgpt::Issuer::openai(),
+            transport: None,
+            clock: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for PlanIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanIssuer")
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlanIssuer {
+    /// The one endpoint a deployment on a plan may name.
+    #[must_use]
+    pub fn responses_endpoint(&self) -> String {
+        format!("{}/responses", self.issuer.api)
+    }
+}
+
 /// Everything a session runtime needs to be built.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -136,6 +174,10 @@ pub struct RuntimeConfig {
     /// plan is served. `None` for a runtime given none: such a deployment then
     /// refuses the runtime, naming its account.
     pub accounts: Option<oath_execution::account::AccountStore>,
+    /// Where a ChatGPT plan's accounts are renewed, and the one endpoint
+    /// a plan deployment may name: OpenAI's, unless a test points it at a
+    /// fake.
+    pub plan_issuer: PlanIssuer,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -218,6 +260,7 @@ impl RuntimeConfig {
             state_dir: None,
             reserved_paths: Vec::new(),
             accounts: None,
+            plan_issuer: PlanIssuer::default(),
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -319,6 +362,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn runs(&self, subsystem: Subsystem) -> bool {
         !self.ablation.contains(&subsystem)
+    }
+
+    /// Renew a plan's accounts at `issuer`, which also fixes the one
+    /// endpoint a plan deployment may name: OpenAI's unless a test's.
+    #[must_use]
+    pub fn with_plan_issuer(mut self, issuer: PlanIssuer) -> Self {
+        self.plan_issuer = issuer;
+        self
     }
 
     /// Serve deployments on a plan with the accounts in `store`, and keep

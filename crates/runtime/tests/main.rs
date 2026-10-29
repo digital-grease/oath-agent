@@ -44,6 +44,7 @@ mod memory_acceptance;
 mod context_compiler_acceptance;
 mod child_agents_acceptance;
 mod write_isolation_acceptance;
+mod plan_deployments;
 mod plugin_host;
 mod policy_files;
 mod python_execution;

@@ -84,6 +84,17 @@ pub const TRIAL_HOLD: Duration = Duration::from_secs(600);
 /// **Provisional**.
 pub const COOLDOWN_MAX: Duration = Duration::from_secs(600);
 
+/// How long a ChatGPT plan that reached its usage limit is paused, every
+/// deployment on its account with it. **Provisional**: OpenAI gives no reset
+/// time and asks that none be inferred, so the longest wait the host already
+/// uses.
+pub const PLAN_PAUSE: Duration = Duration::from_secs(600);
+
+/// How long a deployment on a plan whose credential was refused is held
+/// before one trial. **Provisional**, and the same: a person who signs in
+/// again is served within it, with no restart.
+pub const PLAN_CREDENTIAL_HOLD: Duration = Duration::from_secs(600);
+
 /// What one call told the host about its deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observed {
@@ -223,6 +234,10 @@ struct Book {
     /// The largest ratio of a provider's count to the host's estimate an
     /// overflow showed, per deployment, as the count over the estimate.
     estimate_scale: BTreeMap<DeploymentId, (u64, u64)>,
+    /// The account each deployment served on a ChatGPT plan is on.
+    plans: BTreeMap<DeploymentId, String>,
+    /// Accounts whose plan reached its usage limit, until when.
+    paused: BTreeMap<String, Timestamp>,
 }
 
 /// One host's observations of its deployments. Shared by every router the
@@ -287,6 +302,14 @@ impl Health {
     /// than [`TRIAL_HOLD`] lapses.
     pub fn admit(&self, deployment: DeploymentId, now: Timestamp) -> Admission {
         let mut book = self.book();
+        if let Some(account) = book.plans.get(&deployment)
+            && book.paused.get(account).is_some_and(|until| now < *until)
+        {
+            return Admission::Refused(format!(
+                "PLAN_LIMIT: the ChatGPT plan of account {account} reached its usage limit; \
+                 manage usage at https://chatgpt.com/settings/usage"
+            ));
+        }
         if book.credential_failed.contains(&deployment) {
             return Admission::Refused(
                 "CREDENTIAL_FAILED: its provider rejected its credential, and it is not routed \
@@ -322,6 +345,22 @@ impl Health {
             HealthState::Cooldown => Admission::Admitted(track.by_window()),
             state => Admission::Admitted(state),
         }
+    }
+
+    /// Note that `deployment` is served on `account`'s ChatGPT plan, so its
+    /// limit pauses the account's every deployment and a refused credential
+    /// holds it for a while rather than for good.
+    pub fn mark_plan(&self, deployment: DeploymentId, account: &str) {
+        self.book().plans.insert(deployment, account.to_owned());
+    }
+
+    /// Whether `account`'s plan is paused for its usage limit at `now`.
+    #[must_use]
+    pub fn plan_paused(&self, account: &str, now: Timestamp) -> bool {
+        self.book()
+            .paused
+            .get(account)
+            .is_some_and(|until| now < *until)
     }
 
     /// Give back an open circuit's trial claimed by a decision that chose
@@ -378,7 +417,47 @@ impl Health {
         observed: Observed,
         now: Timestamp,
     ) -> Option<Transition> {
+        let plan = book.plans.get(&deployment).cloned();
         match observed {
+            // A plan's limit pauses its account, every deployment on it with
+            // this one.
+            Observed::Failed {
+                class: ErrorClass::UsageLimit,
+                ..
+            } => {
+                if let Some(account) = plan {
+                    book.paused.insert(account, now.saturating_add(PLAN_PAUSE));
+                }
+                let track = book.tracks.entry(deployment).or_default();
+                let from = track.state;
+                track.trial = None;
+                track.until = Some(now.saturating_add(PLAN_PAUSE));
+                track.state = HealthState::Cooldown;
+                return (from != HealthState::Cooldown).then_some(Transition {
+                    deployment_id: deployment,
+                    from,
+                    to: HealthState::Cooldown,
+                    error_class: Some(ErrorClass::UsageLimit),
+                });
+            }
+            // On a plan, a refused credential is held, then tried once: a
+            // person who signs in again is served without a restart.
+            Observed::Failed {
+                class: class @ (ErrorClass::Authentication | ErrorClass::Authorization),
+                ..
+            } if plan.is_some() => {
+                let track = book.tracks.entry(deployment).or_default();
+                let from = track.state;
+                track.trial = None;
+                track.until = Some(now.saturating_add(PLAN_CREDENTIAL_HOLD));
+                track.state = HealthState::OpenCircuit;
+                return (from != HealthState::OpenCircuit).then_some(Transition {
+                    deployment_id: deployment,
+                    from,
+                    to: HealthState::OpenCircuit,
+                    error_class: Some(class),
+                });
+            }
             Observed::Failed {
                 class: ErrorClass::Authentication | ErrorClass::Authorization,
                 ..

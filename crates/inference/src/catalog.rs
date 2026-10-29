@@ -143,6 +143,10 @@ pub struct RegisteredDeployment {
     /// deployment on this host's network, which is commonly one server serving
     /// one call at a time; none for any other.
     pub slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// The signed-in account whose ChatGPT plan serves it, if it is served
+    /// on a plan rather than per token: the host's own knowledge, from its
+    /// binding, and not a field of its record.
+    pub plan_account: Option<String>,
 }
 
 /// How many calls a deployment on this host's network serves at once when it
@@ -179,6 +183,37 @@ impl RegisteredDeployment {
             quality: 100,
             credential_binding_id: None,
             slots,
+            plan_account: None,
+        }
+    }
+
+    /// Mark it served on `account`'s ChatGPT plan.
+    #[must_use]
+    pub fn on_plan(mut self, account: impl Into<String>) -> Self {
+        self.plan_account = Some(account.into());
+        self
+    }
+
+    /// Whether a call to it is billed per token: neither on a plan, nor
+    /// free, a free one being scripted, unpriced on this host's network
+    /// (`local`), or priced at nothing. One with no price beyond this host's
+    /// network is billed, at a price unknown.
+    #[must_use]
+    pub fn billed_per_token(&self, local: bool) -> bool {
+        if self.plan_account.is_some() {
+            return false;
+        }
+        match &self.deployment.pricing {
+            Some(p) => {
+                p.input_micros_per_mtok > 0
+                    || p.output_micros_per_mtok > 0
+                    || p.cached_input_micros_per_mtok.is_some_and(|m| m > 0)
+                    || p.cache_write_micros_per_mtok.is_some_and(|m| m > 0)
+                    || p.reasoning_micros_per_mtok.is_some_and(|m| m > 0)
+            }
+            None => {
+                self.deployment.provider != oath_core::inference::ProviderKind::Scripted && !local
+            }
         }
     }
 

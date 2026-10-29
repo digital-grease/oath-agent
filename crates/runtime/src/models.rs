@@ -31,9 +31,9 @@ use oath_core::event::{
     InferenceModelRecorded, NewEvent, StreamRef,
 };
 use oath_core::inference::{
-    CapabilityClaim, CapabilityClaimSource, ClaimSubject, CredentialStatus, DeploymentDescriptor,
-    DeploymentStatus, ModelConstraints, ModelDescriptor, ModelLifecycle, Pricing, ProviderKind,
-    WorkloadClass, deployment_binding_target,
+    CapabilityClaim, CapabilityClaimSource, ClaimSubject, CredentialSource, CredentialStatus,
+    CredentialType, DeploymentDescriptor, DeploymentStatus, ModelConstraints, ModelDescriptor,
+    ModelLifecycle, Pricing, ProviderKind, WorkloadClass, deployment_binding_target,
 };
 use oath_core::time::{Clock, Timestamp};
 use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
@@ -135,6 +135,48 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
         .map_err(|_| "it is not UTF-8".to_owned())
 }
 
+/// The deployments `directories`' `credentials.toml` binds to a ChatGPT
+/// plan, by name.
+#[must_use]
+pub(crate) fn plan_deployments(
+    directories: &oath_extensions::ExtensionDirectories,
+) -> std::collections::BTreeSet<String> {
+    oath_extensions::discover_credentials(directories)
+        .credentials
+        .bindings
+        .into_iter()
+        .filter(|b| b.credential_type == CredentialType::Subscription)
+        .filter_map(|b| match b.target {
+            oath_extensions::credentials::BindingTarget::Deployment(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `config`, given the host's accounts where it routes to a deployment on a
+/// plan and was given none: as the host's keyring is read for a key, the
+/// host's state directory is for an account.
+pub(crate) fn with_host_accounts(config: RuntimeConfig) -> RuntimeConfig {
+    if config.accounts.is_some() {
+        return config;
+    }
+    let directories = match &config.model {
+        ModelSource::Declared(declared) => &declared.directories,
+        ModelSource::Configured => &config.extension_directories,
+        _ => return config,
+    };
+    if plan_deployments(directories).is_empty() {
+        return config;
+    }
+    match oath_execution::account::AccountStore::host() {
+        Ok(store) => config.with_accounts(store),
+        Err(error) => {
+            tracing::warn!(%error, "no account a plan deployment names can be read");
+            config
+        }
+    }
+}
+
 /// What a configuration's `models.toml` files declare: the host's own
 /// directories', or another's for [`ModelSource::Declared`], held to its one
 /// deployment when it names one.
@@ -226,6 +268,8 @@ struct Built {
     /// shorthand's, minted by the flags as it was before bindings were
     /// stored and named by no record, so its deployment names none.
     decision_binding: Option<oath_core::ids::CredentialBindingId>,
+    /// The account whose ChatGPT plan serves it, if one does.
+    plan_account: Option<String>,
 }
 
 /// Record what `config` declares and build the registry over it.
@@ -286,6 +330,7 @@ pub(crate) fn load(
             db,
             writer,
             clock,
+            config,
             planned,
             resolver,
             &mut transport,
@@ -293,7 +338,9 @@ pub(crate) fn load(
     }
     let built_curator = curator
         .as_ref()
-        .map(|planned| record_and_build(db, writer, clock, planned, resolver, &mut transport))
+        .map(|planned| {
+            record_and_build(db, writer, clock, config, planned, resolver, &mut transport)
+        })
         .transpose()?;
     if from_files {
         mark_undeclared(db, writer, clock, &agent)?;
@@ -311,6 +358,9 @@ pub(crate) fn load(
                     );
                     if let Some(binding) = b.decision_binding {
                         entry = entry.with_credential_binding(binding);
+                    }
+                    if let Some(account) = &b.plan_account {
+                        entry = entry.on_plan(account.clone());
                     }
                     entry
                 })
@@ -508,6 +558,7 @@ fn record_and_build(
     db: &Database,
     writer: &EventWriter,
     clock: &dyn Clock,
+    config: &RuntimeConfig,
     planned: &Planned,
     resolver: &Arc<dyn CredentialResolver>,
     transport: &mut Option<Arc<oath_inference::http::HyperTransport>>,
@@ -516,6 +567,7 @@ fn record_and_build(
         Some(name) => Some(stored_binding(db, &planned.deployment.name, name)?),
         None => None,
     };
+    let plan_account = plan_account(planned, binding.as_ref(), config)?;
     let model = record_model(db, writer, clock, planned)?;
     let deployment = record_deployment(
         db,
@@ -542,6 +594,7 @@ fn record_and_build(
         constraints,
         binding,
         resolver,
+        config,
         transport,
     )?;
     Ok(Built {
@@ -549,7 +602,56 @@ fn record_and_build(
         deployment,
         adapter,
         decision_binding,
+        plan_account,
     })
+}
+
+/// The account whose ChatGPT plan serves `planned`, if its binding is a
+/// subscription, once every rule a plan deployment keeps holds: it is OpenAI's,
+/// at the plan's one endpoint, with no price, and the host was given its
+/// accounts.
+fn plan_account(
+    planned: &Planned,
+    binding: Option<&oath_core::inference::CredentialBinding>,
+    config: &RuntimeConfig,
+) -> RuntimeResult<Option<String>> {
+    let Some(binding) = binding.filter(|b| b.credential_type == CredentialType::Subscription)
+    else {
+        return Ok(None);
+    };
+    let name = &planned.deployment.name;
+    let refuse = |why: String| {
+        Err(RuntimeError::Configuration(format!(
+            "deployment `{name}` {why}"
+        )))
+    };
+    let [CredentialSource::Account { account }] = binding.storage_ref.as_slice() else {
+        return refuse("names a subscription that is not read from one account".to_owned());
+    };
+    if planned.deployment.provider != ProviderKind::Openai {
+        return refuse(format!(
+            "is of {}, and a ChatGPT plan serves an `openai` deployment only",
+            planned.deployment.provider.config_name()
+        ));
+    }
+    let endpoint = config.plan_issuer.responses_endpoint();
+    if planned.deployment.endpoint != endpoint {
+        return refuse(format!(
+            "is on a ChatGPT plan, which is served at {endpoint} alone: its access is never sent \
+             anywhere else"
+        ));
+    }
+    if planned.deployment.pricing.is_some() {
+        return refuse(
+            "is on a ChatGPT plan and declares a price; a plan is not billed per token".to_owned(),
+        );
+    }
+    if config.accounts.is_none() {
+        return refuse(format!(
+            "is on the ChatGPT plan of account `{account}`, and this host keeps no accounts"
+        ));
+    }
+    Ok(Some(account.clone()))
 }
 
 /// The stored binding a deployment's `credential` names, which must be one
@@ -597,6 +699,7 @@ pub(crate) fn probe_target(
         Some(credential) => Some(stored_binding(db, &planned.deployment.name, credential)?),
         None => None,
     };
+    plan_account(&planned, binding.as_ref(), config)?;
     let model = record_model(db, writer, clock, &planned)?;
     let deployment = record_deployment(
         db,
@@ -622,6 +725,7 @@ pub(crate) fn probe_target(
         constraints,
         binding,
         resolver,
+        config,
         &mut None,
     )?;
     Ok(ProbeTarget {
@@ -889,8 +993,20 @@ fn adapter(
     constraints: ModelConstraints,
     binding: Option<oath_core::inference::CredentialBinding>,
     resolver: &Arc<dyn CredentialResolver>,
+    config: &RuntimeConfig,
     transport: &mut Option<Arc<oath_inference::http::HyperTransport>>,
 ) -> RuntimeResult<Arc<dyn ProviderAdapter>> {
+    // A subscription serves an `openai` deployment alone; `plan_account`
+    // refused any other before its record.
+    if let Some(binding) = &binding
+        && binding.credential_type == CredentialType::Subscription
+        && deployment.provider != ProviderKind::Openai
+    {
+        return Err(RuntimeError::Configuration(format!(
+            "deployment `{}` is not OpenAI's, and a ChatGPT plan serves OpenAI's alone",
+            deployment.name
+        )));
+    }
     let mut https = || -> RuntimeResult<Arc<oath_inference::http::HyperTransport>> {
         if let Some(transport) = transport {
             return Ok(Arc::clone(transport));
@@ -968,6 +1084,59 @@ fn adapter(
             }
             ProviderKind::Openai => {
                 let binding = binding.expect("a live deployment of OpenAI names its binding");
+                if binding.credential_type == CredentialType::Subscription {
+                    let [CredentialSource::Account { account }] = binding.storage_ref.as_slice()
+                    else {
+                        return Err(RuntimeError::Configuration(format!(
+                            "deployment `{}` names a subscription that is not read from one \
+                             account",
+                            deployment.name
+                        )));
+                    };
+                    let store = config.accounts.clone().ok_or_else(|| {
+                        RuntimeError::Configuration(format!(
+                            "deployment `{}` is on a ChatGPT plan, and this host keeps no \
+                             accounts",
+                            deployment.name
+                        ))
+                    })?;
+                    let plan = &config.plan_issuer;
+                    let issuer_transport: Arc<dyn oath_inference::http::HttpTransport> =
+                        match &plan.transport {
+                            Some(transport) => Arc::clone(transport),
+                            None => https()?,
+                        };
+                    let clock: Arc<dyn Clock> = plan
+                        .clock
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(oath_core::time::SystemClock));
+                    return Ok(Arc::new(OpenaiAdapter::on_plan(
+                        OpenaiDeployment {
+                            model: deployment.provider_model.clone(),
+                            endpoint: deployment.endpoint.clone(),
+                            constraints,
+                            binding: CredentialBinding {
+                                id: binding.id,
+                                name: binding.name,
+                                kind: CredentialKind::Subscription,
+                                provider: ProviderKind::Openai.config_name().to_owned(),
+                                sources: binding.storage_ref.clone(),
+                            },
+                            timeout: planned
+                                .deployment
+                                .timeout
+                                .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
+                        },
+                        Arc::new(crate::accounts::PlanAccount::new(
+                            store,
+                            account.clone(),
+                            plan.issuer.clone(),
+                            issuer_transport,
+                            clock,
+                        )),
+                        https()?,
+                    )));
+                }
                 Ok(Arc::new(OpenaiAdapter::new(
                     OpenaiDeployment {
                         model: deployment.provider_model.clone(),

@@ -267,7 +267,10 @@ impl Lab {
         };
         let declarations = crate::models::read_declarations(&live.directories)?;
         super::cost::requirements_met(case, &declarations, &live.deployment)?;
-        let prices = super::cost::Prices::of(&declarations);
+        let prices = super::cost::Prices::of(
+            &declarations,
+            &crate::models::plan_deployments(&live.directories),
+        );
         let price = if variant.disabled.contains(&Subsystem::DynamicRouting) {
             prices.deployment(&live.deployment)?
         } else {

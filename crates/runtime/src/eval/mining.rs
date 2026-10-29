@@ -1067,13 +1067,17 @@ impl EvalBudget {
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
         directories: &oath_extensions::ExtensionDirectories,
     ) -> Result<EvalAgent, String> {
-        let prices = super::cost::Prices::of(declarations);
+        let plans = crate::models::plan_deployments(directories);
+        let prices = super::cost::Prices::of(declarations, &plans);
         let mut candidates: Vec<&str> = match &self.deployment {
             Some(name) => vec![name.as_str()],
+            // Owner: a deployment on the person's ChatGPT plan serves
+            // background work only when named for it, never chosen as free.
             None => declarations
                 .deployments
                 .iter()
                 .filter(|d| d.provider != oath_core::inference::ProviderKind::Scripted)
+                .filter(|d| !plans.contains(&d.name))
                 .map(|d| d.name.as_str())
                 .collect(),
         };
