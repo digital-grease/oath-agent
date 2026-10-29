@@ -132,14 +132,16 @@ async fn a_declared_but_unserved_method_is_not_implemented_rather_than_unknown()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_kernel_restart_is_declared_and_not_served_until_its_unit() {
-    // The method's name is settled in the milestone's, so a client probing for
-    // it is told it exists and is not yet served, rather than that it is
-    // unknown; a shape.
+async fn a_kernel_restart_is_served_and_names_the_session_it_restarts() {
+    // Declared in the milestone's and served from its fourth, so a request
+    // without the session it restarts is an invalid one, no longer a method
+    // this build has not implemented.
     let harness = Harness::start().await;
     let response = harness.raw_call("kernel.restart", 1).await;
-    let error = response.error.expect("an unserved method is an error");
-    assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
+    let error = response
+        .error
+        .expect("a restart naming no session is refused");
+    assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
     assert!(
         error.message.contains("kernel.restart"),
         "{}",

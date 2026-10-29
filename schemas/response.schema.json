@@ -735,6 +735,23 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`KernelRestartResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "kernel.restart"
+        },
+        "result": {
+          "$ref": "#/$defs/KernelRestartResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -5532,6 +5549,86 @@
         "name",
         "description"
       ]
+    },
+    "KernelRestartResult": {
+      "description": "Result of [`Method::KernelRestart`]: what the restart did.",
+      "type": "object",
+      "properties": {
+        "kernel_id": {
+          "description": "The kernel it ended, absent when none was running for the session,\nwhich a plain restart then has nothing to do about.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KernelId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "saved": {
+          "description": "Whether the namespace was saved before the kernel ended.",
+          "type": "boolean"
+        },
+        "kept": {
+          "description": "How many names that save kept; zero when nothing was saved.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "skipped": {
+          "description": "How many names it skipped; zero when nothing was saved.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stopped": {
+          "description": "Whether the kernel did not finish the execution it was interrupted in\ntime and was stopped without a save, the latest save standing.",
+          "type": "boolean"
+        },
+        "discarded": {
+          "description": "Whether the saved namespace was set aside. `false` for a plain\nrestart, for a session that has saved nothing, and for a clean\nrestart of a running kernel whose namespace was set aside already\nwith nothing saved since.",
+          "type": "boolean"
+        },
+        "discarded_snapshot_id": {
+          "description": "The save set aside, with every save before it, when one was.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KernelSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interrupted_operation_id": {
+          "description": "The execution the restart interrupted, by its operation, if one was\nrunning; it ends `UNKNOWN`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "saved",
+        "kept",
+        "skipped",
+        "stopped",
+        "discarded"
+      ]
+    },
+    "KernelId": {
+      "description": "Opaque durable identifier of the form `kernel_<uuid>`.",
+      "type": "string",
+      "pattern": "^kernel_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "KernelSnapshotId": {
+      "description": "Opaque durable identifier of the form `ksnapshot_<uuid>`.",
+      "type": "string",
+      "pattern": "^ksnapshot_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     }
   }
 }

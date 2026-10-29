@@ -358,7 +358,14 @@ pub fn snapshot_for_artifact(
 /// The save a kernel of `session_id` starting now is restored from: the
 /// session's own latest, or, for a fork that has made none, the save its
 /// parent's checkpoint at the fork's cut names, which a fork of a fork
-/// names in turn. `None` when neither holds one: the kernel starts empty.
+/// names in turn; and never one a person's clean restart set aside, nor any
+/// saved before it. `None` when none holds: the kernel starts empty.
+///
+/// The latest-save rule, read wherever a save is chosen to start from: a
+/// kernel's restore, a runtime checkpoint's `kernel_snapshot_artifact`, and
+/// so a fork's start, which inherits a discard as it inherits the save. A
+/// discard deletes nothing: the saves it set aside stay as the session's
+/// artifacts, and a save made after it is restored again.
 ///
 /// The parent's save is read, never changed: the parent's kernel and its
 /// saves are its own.
@@ -370,10 +377,73 @@ pub fn starting_snapshot_for_session(
     connection: &Connection,
     session_id: SessionId,
 ) -> StoreResult<Option<KernelSnapshot>> {
+    let Some(latest) = last_save_for_session(connection, session_id)? else {
+        return Ok(None);
+    };
+    if set_aside(connection, session_id, &latest)? {
+        return Ok(None);
+    }
+    Ok(Some(latest))
+}
+
+/// The session's latest save, its own or, for a fork that has made none,
+/// the one it started from, whether or not a discard set it aside: the save
+/// a clean restart names. [`starting_snapshot_for_session`] is the one a kernel
+/// restores.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn last_save_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<KernelSnapshot>> {
     if let Some(own) = latest_snapshot_for_session(connection, session_id)? {
         return Ok(Some(own));
     }
     inherited_snapshot_for_session(connection, session_id)
+}
+
+/// Whether `save`, `session_id`'s latest, is set aside: saved at or
+/// before a save one of the session's discards names.
+///
+/// A discard names the session's latest save when it is made, its own or
+/// the one its fork started from, so a save of the session's own made after
+/// a discard of the inherited one is after it. Every discard counts, not
+/// only the latest, so a discard naming an older save, which the store
+/// admits, undoes none before it. An inherited save under any discard of
+/// the session is set aside, failing closed: it is the latest only while the
+/// session has saved nothing of its own. Two saves of one session are
+/// ordered as the latest is found, by when each was made and then by
+/// insertion.
+fn set_aside(
+    connection: &Connection,
+    session_id: SessionId,
+    save: &KernelSnapshot,
+) -> StoreResult<bool> {
+    if save.session_id != session_id {
+        let any: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM kernel_namespace_discards WHERE session_id = ?1)",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        return Ok(any);
+    }
+    let at_or_before: bool = connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM kernel_namespace_discards d
+             JOIN kernel_snapshots named ON named.id = d.snapshot_id
+             JOIN kernel_snapshots save ON save.id = ?2
+             WHERE d.session_id = ?1
+               AND (named.id = save.id
+                    OR (named.session_id = save.session_id
+                        AND (save.created_at < named.created_at
+                             OR (save.created_at = named.created_at
+                                 AND save.rowid <= named.rowid)))))",
+        params![session_id.to_string(), save.id.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok(at_or_before)
 }
 
 /// The save a fork started from: the one its parent's checkpoint at the

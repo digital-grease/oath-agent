@@ -495,3 +495,75 @@ fn a_kernel_ends_requested_and_a_discard_sets_saves_aside_keeping_them() {
     );
     assert!(matches!(foreign.unwrap_err(), StoreError::Domain(_)));
 }
+
+#[test]
+fn the_latest_save_rule_restores_nothing_set_aside_and_a_later_save_again() {
+    // The next kernel restores nothing saved at or before a discard; the saves
+    // stay; a save made after the discard is restored again; and what a clean
+    // restart names is the latest save whether or not it was set aside, so a
+    // second discard with nothing saved since is refused as one already made.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let k = kernel_for(&h, &b);
+    start(&h, &b, &k).unwrap();
+    let discard = |snapshot_id| {
+        commit(
+            &h,
+            &b,
+            DomainEvent::KernelNamespaceDiscarded(KernelNamespaceDiscarded {
+                session_id: b.session_id,
+                snapshot_id,
+                discarded_by: b.principal_id,
+            }),
+            vec![StateMutation::DiscardKernelNamespace {
+                session_id: b.session_id,
+                snapshot_id,
+                discarded_by: b.principal_id,
+            }],
+        )
+    };
+    let starting = || kernel::starting_snapshot_for_session(&h.db.reader().unwrap(), b.session_id);
+    let last = || kernel::last_save_for_session(&h.db.reader().unwrap(), b.session_id);
+
+    let first = snapshot(&h, &b, &k, &["a"]);
+    save(&h, &b, &first).unwrap();
+    let second = snapshot(&h, &b, &k, &["a", "b"]);
+    save(&h, &b, &second).unwrap();
+    assert_eq!(starting().unwrap(), Some(second.clone()));
+
+    discard(second.id).unwrap();
+    assert_eq!(starting().unwrap(), None, "the latest save is set aside");
+    assert_eq!(
+        last().unwrap(),
+        Some(second.clone()),
+        "and stays the latest save a clean restart would name"
+    );
+    for kept in [&first, &second] {
+        assert_eq!(
+            kernel::get_snapshot(&h.db.reader().unwrap(), kept.id).unwrap(),
+            Some(kept.clone()),
+            "nothing is deleted"
+        );
+    }
+    assert!(matches!(
+        discard(last().unwrap().unwrap().id).unwrap_err(),
+        StoreError::AlreadyExists { .. }
+    ));
+
+    let third = snapshot(&h, &b, &k, &["c"]);
+    save(&h, &b, &third).unwrap();
+    assert_eq!(
+        starting().unwrap(),
+        Some(third.clone()),
+        "a save after the discard is restored again"
+    );
+    discard(third.id).unwrap();
+    assert_eq!(starting().unwrap(), None);
+    // A discard naming an older save, which the store admits, undoes none
+    // made before it, and sets nothing saved after it aside.
+    discard(first.id).unwrap();
+    assert_eq!(starting().unwrap(), None, "the third stays set aside");
+    let fourth = snapshot(&h, &b, &k, &["d"]);
+    save(&h, &b, &fourth).unwrap();
+    assert_eq!(starting().unwrap(), Some(fourth));
+}

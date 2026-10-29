@@ -12,6 +12,7 @@ mod doctor;
 mod eval_commands;
 mod harness_commands;
 mod inherited_descriptors;
+mod kernel_restart_commands;
 mod memory_commands;
 mod plugins_and_interop_acceptance;
 mod mining_commands;

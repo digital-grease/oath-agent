@@ -654,6 +654,9 @@ impl From<TraceVisibilityArg> for oath_protocol::dto::TraceExport {
     }
 }
 
+// Parsed once per process, as `SessionCommand` is: `restart` carries
+// `RunArgs` for the command-line host it builds.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum PythonCommand {
     /// Install this build's Python runtime with uv, if it is not installed.
@@ -664,6 +667,28 @@ enum PythonCommand {
     Install,
     /// Say whether this build's runtime is installed, and where.
     Status,
+    /// Restart a session's Python kernel.
+    ///
+    /// An execution running is interrupted and ends unknown. The namespace
+    /// is saved and the kernel ended; the next kernel starts at the
+    /// session's next execution, restored from the save. With --clean the
+    /// saved namespace is set aside instead, and the next kernel starts
+    /// empty; the saves themselves stay. Background processes the kernel's
+    /// code started keep running. Through a daemon (--daemon or --socket)
+    /// this reaches the kernel the daemon runs; without one no kernel is
+    /// running, since each command's kernel ends with it, and only --clean
+    /// has anything to do.
+    Restart {
+        /// The session.
+        session: SessionId,
+
+        /// Set the saved namespace aside, so the next kernel starts empty.
+        #[arg(long)]
+        clean: bool,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
 }
 
 /// An answer to an approval request.
@@ -2281,6 +2306,44 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             };
             print_extension_response(&response);
+            Ok(())
+        }
+
+        Command::Python(PythonCommand::Restart { session, clean, .. }) if remote.is_some() => {
+            // The person's act on their own session's kernel, through the
+            // daemon that runs it, answered at once.
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            let clean = *clean;
+            let response = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::KernelRestart(
+                        oath_protocol::command::KernelRestartParams { session_id, clean },
+                    ))
+                    .await
+            })?;
+            if let Response::KernelRestart(result) = response {
+                print_kernel_restart(&result, clean);
+            }
+            Ok(())
+        }
+
+        Command::Python(PythonCommand::Restart {
+            session,
+            clean,
+            run,
+        }) => {
+            // In process, as the local user, by the runtime's one function.
+            // No kernel runs here, since each command's ends with it, so a
+            // clean restart is what does something: it sets the saved
+            // namespace aside for the next command's kernel.
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let restarted = run_then_shut_down(
+                &runtime,
+                runtime.restart_kernel(oath_core::principal::LOCAL_USER, *session, *clean),
+            )?;
+            print_kernel_restart(&oath_daemon::restart_result(&restarted), *clean);
             Ok(())
         }
 
@@ -4265,6 +4328,43 @@ fn ask_scope(content: &str) -> Result<oath_protocol::dto::ScopeAnswer, CliError>
             "e" | "everywhere" => return Ok(oath_protocol::dto::ScopeAnswer::Everywhere),
             _ => {}
         }
+    }
+}
+
+/// What a person's kernel restart did: the kernel ended, whether its namespace
+/// was saved and how much of it, what was set aside, and the execution
+/// interrupted.
+fn print_kernel_restart(result: &oath_protocol::command::KernelRestartResult, clean: bool) {
+    match result.kernel_id {
+        Some(kernel) => println!("restarted kernel {kernel}"),
+        None => println!("no kernel is running for the session"),
+    }
+    if let Some(operation) = result.interrupted_operation_id {
+        println!("interrupted {operation}: its outcome is unknown");
+    }
+    if result.saved {
+        println!(
+            "saved     {} name(s) kept, {} skipped",
+            result.kept, result.skipped
+        );
+    } else if result.stopped {
+        println!(
+            "stopped   it did not finish the interrupted execution in time; nothing was saved, \
+             and the latest save stands"
+        );
+    } else if result.kernel_id.is_some() && !clean {
+        println!("not saved; the latest save stands");
+    }
+    match result.discarded_snapshot_id {
+        Some(save) => println!(
+            "set aside {save} and every save before it; the next kernel starts empty, and the \
+             saves are kept"
+        ),
+        None if clean => println!("nothing saved to set aside; the next kernel starts empty"),
+        None => {}
+    }
+    if result.kernel_id.is_some() || result.discarded {
+        println!("the next Python execution starts a new kernel");
     }
 }
 

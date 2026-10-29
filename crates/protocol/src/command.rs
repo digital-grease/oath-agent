@@ -231,8 +231,7 @@ pub enum Method {
 
     /// Restart a session's Python kernel, saving its namespace first, or
     /// setting it aside when the person asks for a clean one: the session's
-    /// person's act. Declared and answered `NOT_IMPLEMENTED` until its fourth
-    /// gives it a shape.
+    /// person's act. Declared, and served from its fourth.
     #[serde(rename = "kernel.restart")]
     KernelRestart,
 }
@@ -404,6 +403,7 @@ impl Method {
                 | Self::ExtensionEnable
                 | Self::ExtensionDisable
                 | Self::ExtensionFetchCard
+                | Self::KernelRestart
         )
     }
 }
@@ -1871,6 +1871,55 @@ pub struct MemoryCurationView {
     pub decided_at: Timestamp,
 }
 
+/// Parameters for [`Method::KernelRestart`].
+///
+/// The session's person's act, answered at once rather than behind the
+/// session's work: an execution running is interrupted, ending `UNKNOWN`, the
+/// namespace is saved unless `clean`, and the kernel ends `REQUESTED`, naming
+/// who asked; the next kernel starts at the session's next execution, restored
+/// from the latest save. With `clean` the saved namespace is set aside,
+/// `kernel.namespace.discarded`, and the next kernel restores none of it;
+/// nothing is deleted, and it needs no running kernel. The processes the
+/// kernel's code started go on. Refused for an archived or deleted session,
+/// which has no kernel, and for a second clean restart with no kernel running
+/// and nothing saved since the first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct KernelRestartParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Set the saved namespace aside, so the next kernel starts empty:
+    /// absent or `false` saves it and restores it into the next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
+}
+
+/// Result of [`Method::KernelRestart`]: what the restart did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct KernelRestartResult {
+    /// The kernel it ended, absent when none was running for the session,
+    /// which a plain restart then has nothing to do about.
+    pub kernel_id: Option<oath_core::ids::KernelId>,
+    /// Whether the namespace was saved before the kernel ended.
+    pub saved: bool,
+    /// How many names that save kept; zero when nothing was saved.
+    pub kept: u64,
+    /// How many names it skipped; zero when nothing was saved.
+    pub skipped: u64,
+    /// Whether the kernel did not finish the execution it was interrupted in
+    /// time and was stopped without a save, the latest save standing.
+    pub stopped: bool,
+    /// Whether the saved namespace was set aside. `false` for a plain
+    /// restart, for a session that has saved nothing, and for a clean
+    /// restart of a running kernel whose namespace was set aside already
+    /// with nothing saved since.
+    pub discarded: bool,
+    /// The save set aside, with every save before it, when one was.
+    pub discarded_snapshot_id: Option<oath_core::ids::KernelSnapshotId>,
+    /// The execution the restart interrupted, by its operation, if one was
+    /// running; it ends `UNKNOWN`.
+    pub interrupted_operation_id: Option<OperationId>,
+}
+
 /// A typed request, for the methods that have a shape at this milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "method", content = "params")]
@@ -2011,6 +2060,9 @@ pub enum Request {
     /// See [`ExtensionFetchCardParams`].
     #[serde(rename = "extension.fetch_card")]
     ExtensionFetchCard(ExtensionFetchCardParams),
+    /// See [`KernelRestartParams`].
+    #[serde(rename = "kernel.restart")]
+    KernelRestart(KernelRestartParams),
 }
 
 impl Request {
@@ -2063,6 +2115,7 @@ impl Request {
             Self::ExtensionEnable(_) => Method::ExtensionEnable,
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
             Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
+            Self::KernelRestart(_) => Method::KernelRestart,
         }
     }
 
@@ -2115,6 +2168,9 @@ impl Request {
                 // Reading a remote agent's card again can undo a person's
                 // enable of the last.
                 | Self::ExtensionFetchCard(_)
+                // Restarting a kernel is the session's person's act, recorded
+                // with who asked.
+                | Self::KernelRestart(_)
         )
     }
 }
@@ -2261,6 +2317,9 @@ pub enum Response {
     /// See [`ExtensionFetchCardResult`].
     #[serde(rename = "extension.fetch_card")]
     ExtensionFetchCard(Box<ExtensionFetchCardResult>),
+    /// See [`KernelRestartResult`].
+    #[serde(rename = "kernel.restart")]
+    KernelRestart(KernelRestartResult),
 }
 
 impl Response {
@@ -2313,6 +2372,7 @@ impl Response {
             Self::ExtensionEnable(_) => Method::ExtensionEnable,
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
             Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
+            Self::KernelRestart(_) => Method::KernelRestart,
         }
     }
 }
@@ -2462,6 +2522,10 @@ mod tests {
                 artifact_id: ArtifactId::generate(),
                 line_range: Some((1, 20)),
             }),
+            Request::KernelRestart(KernelRestartParams {
+                session_id: SessionId::generate(),
+                clean: true,
+            }),
         ] {
             assert!(
                 request.method().has_typed_shape(),
@@ -2492,6 +2556,32 @@ mod tests {
                 .get("archived")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_kernel_restart_is_plain_unless_it_asks_to_be_clean() {
+        // `clean` is optional, absent meaning a plain restart, whose namespace
+        // is saved and restored; and the restart is the person's act.
+        let params: KernelRestartParams =
+            serde_json::from_value(serde_json::json!({ "session_id": SessionId::generate() }))
+                .unwrap();
+        assert!(!params.clean);
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("clean")
+                .is_none()
+        );
+        let request = Request::KernelRestart(KernelRestartParams {
+            clean: true,
+            ..params
+        });
+        assert_eq!(request.method(), Method::KernelRestart);
+        assert!(request.acts_on_authority());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "kernel.restart");
+        assert_eq!(json["params"]["clean"], true);
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
     }
 
     #[test]

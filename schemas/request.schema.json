@@ -767,6 +767,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`KernelRestartParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "kernel.restart"
+        },
+        "params": {
+          "$ref": "#/$defs/KernelRestartParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2196,6 +2213,23 @@
       },
       "required": [
         "extension_id"
+      ]
+    },
+    "KernelRestartParams": {
+      "description": "Parameters for [`Method::KernelRestart`].\n\nThe session's person's act, answered at once rather than behind the\nsession's work: an execution running is interrupted, ending `UNKNOWN`, the\nnamespace is saved unless `clean`, and the kernel ends `REQUESTED`, naming\nwho asked; the next kernel starts at the session's next execution, restored\nfrom the latest save. With `clean` the saved namespace is set aside,\n`kernel.namespace.discarded`, and the next kernel restores none of it;\nnothing is deleted, and it needs no running kernel. The processes the\nkernel's code started go on. Refused for an archived or deleted session,\nwhich has no kernel, and for a second clean restart with no kernel running\nand nothing saved since the first.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "clean": {
+          "description": "Set the saved namespace aside, so the next kernel starts empty:\nabsent or `false` saves it and restores it into the next.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "session_id"
       ]
     }
   }

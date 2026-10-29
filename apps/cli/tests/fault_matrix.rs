@@ -3630,3 +3630,143 @@ fn a_pause_that_reaches_a_running_turn_survives_its_host_killed_before_the_wait(
     );
     assert_eq!(lab.turns(session).len(), 2);
 }
+
+// A person's kernel restart while an execution runs, its host killed between
+// the interrupt and the kernel's end. The execution had ended, answering the
+// interrupt, and its outcome was not recorded; the namespace was neither saved
+// nor the kernel ended. The next start settles it as any host's death is
+// settled: the execution `UNKNOWN`, never run again, the kernel `HOST_LOST`,
+// the turn interrupted and its task continued; and the latest-save rule holds,
+// so the continuation's kernel is restored from the save before the interrupted
+// execution, which saved nothing of its own.
+#[test]
+fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_at_start() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    let runs = "import pathlib, time\nkept = 8\n\
+                with open('ran', 'a') as ran:\n    ran.write('ran\\n')\n\
+                pathlib.Path('started').write_text('')\n\
+                while True:\n    time.sleep(0.05)";
+    let (mut daemon, said) = lab.daemon_at(
+        &[python("kept = 7"), python(runs), answer("never asked")],
+        Some("kernel.restart_interrupted"),
+    );
+    // The prompt is answered once its turn stops, which is the daemon's
+    // abort here: it runs beside the test, which restarts the kernel.
+    let mut prompting = Command::new(env!("CARGO_BIN_EXE_oath"))
+        .arg("--data-dir")
+        .arg(lab.data())
+        .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
+        .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
+        .env("XDG_STATE_HOME", lab.dir.path().join("state"))
+        .env_remove("OATH_FAILPOINT")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args([
+            "--daemon",
+            "session",
+            "prompt",
+            &session.to_string(),
+            "go on",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !lab.repo().join("started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the execution never started: {}",
+            std::fs::read_to_string(&said).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let restart = lab.oath(
+        &["--daemon", "python", "restart", &session.to_string()],
+        None,
+    );
+    assert!(
+        !restart.status.success(),
+        "its host was killed before it answered"
+    );
+    daemon.ended_at("kernel.restart_interrupted", &said);
+    drop(daemon);
+    assert!(!prompting.wait().unwrap().success());
+
+    let saves = |lab: &Lab| {
+        lab.events()
+            .iter()
+            .filter(|e| e.event_type.as_str() == "kernel.snapshot.created")
+            .count()
+    };
+    let ends = |lab: &Lab| -> Vec<oath_core::kernel::KernelEndReason> {
+        lab.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::KernelEnded(ended) => Some(ended.reason),
+                _ => None,
+            })
+            .collect()
+    };
+    let executions = lab.operations("python.execute");
+    assert_eq!(executions.len(), 2, "{executions:?}");
+    assert_eq!(executions[0].status, OperationStatus::Completed);
+    assert!(
+        !matches!(
+            executions[1].status,
+            OperationStatus::Completed | OperationStatus::Unknown
+        ),
+        "its outcome was never recorded: {:?}",
+        executions[1]
+    );
+    assert_eq!(saves(&lab), 1, "the restart saved nothing");
+    assert!(ends(&lab).is_empty(), "nor ended the kernel");
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Running);
+
+    lab.start_a_host();
+    let executions = lab.operations("python.execute");
+    assert_eq!(executions[1].status, OperationStatus::Unknown);
+    assert_eq!(
+        ends(&lab),
+        vec![oath_core::kernel::KernelEndReason::HostLost],
+        "lost with its host, which asked for no end"
+    );
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "kernel.namespace.discarded")
+    );
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+
+    let resumed = lab.resume(
+        session,
+        &[python("kept * 6"), answer("picked up where it stopped")],
+    );
+    assert!(resumed.contains("picked up where it stopped"), "{resumed}");
+    let executions = lab.operations("python.execute");
+    assert_eq!(executions.len(), 3, "the interrupted one never run again");
+    assert_eq!(executions[2].status, OperationStatus::Completed);
+    let observed = lab
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(completed)
+                if completed.operation_id == executions[2].id =>
+            {
+                Some(format!("{:?}", completed.observation))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        observed.contains("result: 42") && observed.contains("restored from the last save"),
+        "the save before the interrupted execution: {observed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("ran")).unwrap(),
+        "ran\n",
+        "its effect, once"
+    );
+}

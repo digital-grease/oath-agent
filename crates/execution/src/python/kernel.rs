@@ -8,10 +8,11 @@
 //!
 //! # Interrupts
 //!
-//! A timeout or a cancellation sends `interrupt`, which the kernel raises in
-//! the executing code as `KeyboardInterrupt`. A kernel that has not finished
-//! the execution [`INTERRUPT_GRACE`] later is unresponsive: the caller stops it
-//! and starts another.
+//! A timeout, a cancellation or a person's restart of the kernel sends
+//! `interrupt`, which the kernel raises in the executing code as
+//! `KeyboardInterrupt`. A kernel that has not finished the execution
+//! [`INTERRUPT_GRACE`] later is unresponsive: the caller stops it and starts
+//! another.
 
 use std::time::Duration;
 
@@ -97,6 +98,9 @@ pub enum Interrupted {
     Timeout,
     /// The turn it served was cancelled.
     Cancelled,
+    /// A person asked for its kernel to be restarted
+    /// ([`Kernel::interrupt_for_restart`]).
+    Restarted,
 }
 
 /// How an execution went.
@@ -175,6 +179,10 @@ pub struct Kernel {
     pub(super) reader: tokio::sync::Mutex<FrameReader>,
     writer: tokio::sync::Mutex<FrameWriter>,
     hello: Hello,
+    /// Raised once a person asks for the kernel to be restarted: the
+    /// execution running, and any begun after, is interrupted as a
+    /// cancellation's is, and says why.
+    restart: tokio::sync::watch::Sender<bool>,
 }
 
 impl Kernel {
@@ -238,6 +246,7 @@ impl Kernel {
             reader: tokio::sync::Mutex::new(reader),
             writer: tokio::sync::Mutex::new(FrameWriter::new(stdin)),
             hello,
+            restart: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -259,12 +268,22 @@ impl Kernel {
         self.control.ending().is_some()
     }
 
+    /// Interrupt the execution running, if one is, because a person asked
+    /// for the kernel to be restarted: `KeyboardInterrupt` in the code, then
+    /// [`INTERRUPT_GRACE`] for it to finish, as a cancellation's interrupt; a host
+    /// call it is making is told to stop. It stays raised: an execution begun after
+    /// it is interrupted at once, since the kernel is being ended.
+    pub fn interrupt_for_restart(&self) {
+        self.restart.send_replace(true);
+    }
+
     pub(super) async fn send(&self, frame: &ToKernel) -> Result<(), KernelError> {
         Ok(self.writer.lock().await.write(frame).await?)
     }
 
     /// Run `code`, answering its host calls through `handler`, interrupting
-    /// it past `timeout` or when `cancel` is raised.
+    /// it past `timeout`, when `cancel` is raised, or when a person asks for
+    /// the kernel to be restarted ([`Self::interrupt_for_restart`]).
     ///
     /// # Errors
     ///
@@ -299,6 +318,7 @@ impl Kernel {
         };
         let deadline = tokio::time::Instant::now() + timeout;
         let mut grace_until: Option<tokio::time::Instant> = None;
+        let mut restart = self.restart.subscribe();
         loop {
             let limit = grace_until.unwrap_or(deadline);
             let cancelled = async {
@@ -309,6 +329,11 @@ impl Kernel {
                         }
                     }
                     _ => std::future::pending::<()>().await,
+                }
+            };
+            let restarting = async {
+                if grace_until.is_some() || restart.wait_for(|raised| *raised).await.is_err() {
+                    std::future::pending::<()>().await;
                 }
             };
             let frame = tokio::select! {
@@ -324,6 +349,12 @@ impl Kernel {
                 }
                 () = cancelled => {
                     execution.interrupted = Some(Interrupted::Cancelled);
+                    grace_until = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                    self.send(&ToKernel::Interrupt { execution_id: execution_id.to_owned() }).await?;
+                    continue;
+                }
+                () = restarting => {
+                    execution.interrupted = Some(Interrupted::Restarted);
                     grace_until = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                     self.send(&ToKernel::Interrupt { execution_id: execution_id.to_owned() }).await?;
                     continue;
@@ -398,8 +429,9 @@ impl Kernel {
                         let call = handler.call(&service, &method, arguments, stop_rx);
                         tokio::pin!(call);
                         // The call runs inside the execution's time: past it,
-                        // or on a cancellation, it is told to stop, and still
-                        // awaited, so its operation is recorded whole.
+                        // on a cancellation, or on a person's restart, it is
+                        // told to stop, and still awaited, so its operation is
+                        // recorded whole.
                         loop {
                             let cancelled = async {
                                 match cancel.as_mut() {
@@ -412,6 +444,11 @@ impl Kernel {
                                 }
                             };
                             let stopping = *stop_tx.borrow();
+                            let restarting = async {
+                                if restart.wait_for(|raised| *raised).await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            };
                             tokio::select! {
                                 answer = &mut call => break answer,
                                 () = tokio::time::sleep_until(deadline), if !stopping => {
@@ -422,11 +459,16 @@ impl Kernel {
                                     execution.interrupted = Some(Interrupted::Cancelled);
                                     let _ = stop_tx.send(true);
                                 }
+                                () = restarting, if !stopping => {
+                                    execution.interrupted = Some(Interrupted::Restarted);
+                                    let _ = stop_tx.send(true);
+                                }
                             }
                         }
                     };
                     self.reply(call_id, answer).await?;
-                    // Time ran out while the call ran: interrupt the code.
+                    // Time ran out, or the turn or the kernel was ended, while
+                    // the call ran: interrupt the code.
                     if execution.interrupted.is_some() && grace_until.is_none() {
                         grace_until = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                         self.send(&ToKernel::Interrupt {

@@ -141,6 +141,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a turn that found its session paused, its wait not yet recorded",
     ),
     (
+        "kernel.restart_interrupted",
+        "an execution a person's kernel restart interrupted has ended, its outcome not recorded, the kernel neither saved nor ended",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),

@@ -100,7 +100,11 @@ What works today:
   arguments and answering a typed record, a selected MCP tool called by a
   proxy, a group of children, proposals from code that cite what the code read
   and stay proposals, and handles to memories, children, tasks and change sets
-  that survive a kernel's restart where the host validates them;
+  that survive a kernel's restart where the host validates them; and `oath
+  python restart` restarts a session's kernel at its person's asking,
+  interrupting what runs in it and saving its namespace for the next, or with
+  `--clean` setting the namespace aside so the next kernel starts empty, the
+  processes its code started going on;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item

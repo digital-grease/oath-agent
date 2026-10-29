@@ -50,4 +50,5 @@ pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
     Daemon, MiningSchedule, SHUTDOWN_EVENT, Shutdown, answer_authority_request,
     answer_extension_fetch, answer_extension_request, answer_memory_request, hold_host_lock,
+    restart_result,
 };

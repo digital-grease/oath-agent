@@ -54,6 +54,7 @@ use crate::interruption::Interruption;
 mod checkpoints;
 mod delete;
 mod fork;
+mod kernel_restart;
 mod lifecycle;
 mod waits;
 
@@ -358,6 +359,30 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         let _ = (by, session_id);
         Err(RuntimeError::Refused(
             "this runtime does not pause sessions".to_owned(),
+        ))
+    }
+
+    /// Restart a session's Python kernel as `by`, its person, clean or not: an
+    /// execution running is interrupted and ends `UNKNOWN`; the namespace is
+    /// saved, or with `clean` set aside, and the kernel ends `REQUESTED`. The
+    /// next kernel starts at the next execution. Answered at once, not behind
+    /// the session's work, and never offered to the model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for one that is not `by`'s, is archived or
+    /// was deleted, a second clean restart with nothing saved since and no
+    /// kernel running, or a runtime that runs no kernels.
+    async fn restart_kernel(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        clean: bool,
+    ) -> RuntimeResult<crate::kernels::KernelRestarted> {
+        let _ = (by, session_id, clean);
+        Err(RuntimeError::Refused(
+            "this runtime runs no Python kernels".to_owned(),
         ))
     }
 
@@ -3811,6 +3836,15 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn pause(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<()> {
         self.pause_session(by, session_id)
+    }
+
+    async fn restart_kernel(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        clean: bool,
+    ) -> RuntimeResult<crate::kernels::KernelRestarted> {
+        Self::restart_kernel(self, by, session_id, clean).await
     }
 
     async fn archive(

@@ -1391,6 +1391,20 @@ impl Daemon {
                 ))
             }
 
+            Request::KernelRestart(oath_protocol::command::KernelRestartParams {
+                session_id,
+                clean,
+            }) => {
+                let by = identified(connection.principal)?;
+                // Not through the session's worker, which a running turn
+                // holds: a hung execution is when a person needs it, so the
+                // restart reaches the kernel at once, interrupting what runs
+                // in it, as a pause reaches a running turn. The runtime refuses
+                // another person's session, an archived one and a deleted one.
+                let restarted = self.runtime.restart_kernel(by, session_id, clean).await?;
+                Ok((Response::KernelRestart(restart_result(&restarted)), None))
+            }
+
             Request::SessionArchive(SessionArchiveParams { session_id }) => {
                 let by = identified(connection.principal)?;
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
@@ -3318,6 +3332,26 @@ fn shown_pin(
             message: "a provider pin names no provider kind".to_owned(),
         })
     })
+}
+
+/// What a person's kernel restart did, as `kernel.restart` answers it, the one
+/// projection both hosts give: the daemon over its socket, and a command-line
+/// host at its terminal.
+#[must_use]
+pub fn restart_result(
+    restarted: &oath_runtime::KernelRestarted,
+) -> oath_protocol::command::KernelRestartResult {
+    let saved = restarted.saved;
+    oath_protocol::command::KernelRestartResult {
+        kernel_id: restarted.kernel_id,
+        saved: saved.is_some(),
+        kept: saved.map_or(0, |saved| saved.kept),
+        skipped: saved.map_or(0, |saved| saved.skipped),
+        stopped: restarted.stopped,
+        discarded: restarted.discarded.is_some(),
+        discarded_snapshot_id: restarted.discarded,
+        interrupted_operation_id: restarted.interrupted,
+    }
 }
 
 fn identified(principal: Option<PrincipalId>) -> DaemonResult<PrincipalId> {

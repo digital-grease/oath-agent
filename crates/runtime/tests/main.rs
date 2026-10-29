@@ -28,6 +28,7 @@ mod extension_tools;
 mod harness_experiments;
 mod harness_policy;
 mod history_tools;
+mod kernel_restart;
 mod live_provider;
 mod local_mcp_servers;
 mod mcp_calls;

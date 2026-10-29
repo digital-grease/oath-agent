@@ -9,6 +9,12 @@
 //!
 //! A kernel holds working state only. Losing one costs a restore: the next
 //! execution starts another and gives it the latest save back.
+//!
+//! A person may restart a session's kernel, answered with a [`KernelRestarted`]:
+//! the execution running is interrupted, the namespace saved, and the kernel ended
+//! `REQUESTED`; or, asked for a clean one, the saved namespace is set aside
+//! (`kernel.namespace.discarded`) and the next kernel restores none of it. The next
+//! kernel starts at the next execution, as a replaced kernel's does.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,17 +24,20 @@ use std::time::Duration;
 use oath_core::artifact::ArtifactKind;
 use oath_core::capability::PolicySetting;
 use oath_core::event::{
-    DomainEvent, KernelEnded, KernelRestored, KernelSnapshotCreated, KernelStarted, NewEvent,
-    StreamRef,
+    DomainEvent, KernelEnded, KernelNamespaceDiscarded, KernelRestored, KernelSnapshotCreated,
+    KernelStarted, NewEvent, StreamRef,
 };
-use oath_core::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, WorkspaceId};
+use oath_core::ids::{
+    AgentId, EventId, KernelId, KernelSnapshotId, OperationId, PrincipalId, SessionId, TaskId,
+    WorkspaceId,
+};
 use oath_core::kernel::{
     KernelEndReason, KernelSnapshot, KernelStatus, PythonKernel, SkipReason, SkippedVariable,
 };
 use oath_core::process::CommandLine;
 use oath_core::sensitivity::RetentionClass;
 use oath_core::time::Clock;
-use oath_execution::python::kernel::{Kernel, KernelError, Restored};
+use oath_execution::python::kernel::{INTERRUPT_GRACE, Kernel, KernelError, Restored};
 use oath_execution::python::provision::{ManagedPython, Runtime};
 use oath_execution::supervisor::Launch;
 use oath_execution::{CapabilityContext, ProcessSupervisor, WorkspaceAccess};
@@ -47,6 +56,17 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How long a kernel asked to end has before it is ended. **Provisional.**
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a person's restart waits, past the interrupt's own grace
+/// ([`INTERRUPT_GRACE`]), for the execution it interrupted to be given up by
+/// the turn running it.
+///
+/// **Provisional.** The turn hears the kernel's last frame, or gives the
+/// kernel up as unresponsive when the grace ends, and steps aside at once;
+/// one second more covers a host call told to stop that is still recording
+/// its outcome. Past it the kernel is stopped without a save, and the latest
+/// save stands.
+const RESTART_SLACK: Duration = Duration::from_secs(1);
 
 /// Whose kernel, and against what.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +104,124 @@ pub(crate) struct SessionKernel {
     /// A note for the next result: what the restore brought back, or why it
     /// could not.
     pub restore_note: std::sync::Mutex<Option<String>>,
+    /// The execution running in it, and whether a person asked for it to be
+    /// restarted: what a restart reads and waits on.
+    in_use: tokio::sync::watch::Sender<KernelUse>,
+}
+
+/// What a session's kernel is doing, as a restart sees it.
+#[derive(Debug, Clone, Copy, Default)]
+struct KernelUse {
+    /// The execution running in it, by its operation.
+    running: Option<OperationId>,
+    /// A person's restart, once asked for: no execution begins in it then,
+    /// since the restart holds its slot, and the one running is told.
+    restart: Option<RestartAsked>,
+    /// Whether the last execution to end left the kernel answering on its
+    /// channel, so that it can be saved and asked to end.
+    answered: bool,
+}
+
+/// A person's restart, as the execution it interrupts is told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestartAsked {
+    /// Whether they asked for a clean kernel, whose saved namespace is set
+    /// aside.
+    pub clean: bool,
+}
+
+impl SessionKernel {
+    /// The person's restart, if one was asked for while this kernel served.
+    pub(crate) fn restart_asked(&self) -> Option<RestartAsked> {
+        self.in_use.borrow().restart
+    }
+
+    /// Mark a restart asked for, and return the execution running, if one
+    /// is.
+    fn begin_restart(&self, clean: bool) -> Option<OperationId> {
+        let mut running = None;
+        self.in_use.send_modify(|kernel_use| {
+            kernel_use.restart = Some(RestartAsked { clean });
+            running = kernel_use.running;
+        });
+        running
+    }
+
+    /// Wait up to `limit` for the execution running to end, returning
+    /// whether it ended with the kernel still answering; `false` when it
+    /// did not end in time.
+    async fn ended_answering_within(&self, limit: Duration) -> bool {
+        let mut watching = self.in_use.subscribe();
+        match tokio::time::timeout(
+            limit,
+            watching.wait_for(|kernel_use| kernel_use.running.is_none()),
+        )
+        .await
+        {
+            Ok(Ok(kernel_use)) => kernel_use.answered,
+            _ => false,
+        }
+    }
+}
+
+/// An execution running in a session's kernel, from the moment it was given
+/// the kernel to the moment its turn is done with it: what a person's
+/// restart waits on. Dropped, the kernel is free; [`Self::ended`] says
+/// whether the kernel answered to the end, which a drop without it does not
+/// assume.
+#[derive(Debug)]
+pub(crate) struct InUse {
+    session: Arc<SessionKernel>,
+    answered: bool,
+}
+
+impl InUse {
+    /// Say how the execution ended: with the kernel still answering on its
+    /// channel, or not.
+    pub(crate) fn ended(&mut self, answered: bool) {
+        self.answered = answered;
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let answered = self.answered;
+        self.session.in_use.send_modify(|kernel_use| {
+            kernel_use.running = None;
+            kernel_use.answered = answered;
+        });
+    }
+}
+
+/// What a person's restart of a session's kernel did: its answer, which
+/// `kernel.restart` carries to the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelRestarted {
+    /// The kernel it ended, `None` when this host ran none for the session.
+    pub kernel_id: Option<KernelId>,
+    /// The save it made before ending the kernel, if it made one.
+    pub saved: Option<KernelSaved>,
+    /// Whether the kernel did not finish the execution it interrupted in
+    /// time and was stopped without a save, the latest save standing.
+    pub stopped: bool,
+    /// The save a clean restart set aside, with every save before it, if it
+    /// set one aside. `None` for a plain restart, for a session that has
+    /// saved nothing, and for one whose namespace was set aside already with
+    /// nothing saved since, when a running kernel was still ended.
+    pub discarded: Option<KernelSnapshotId>,
+    /// The execution it interrupted, by its operation, if one was running.
+    pub interrupted: Option<OperationId>,
+}
+
+/// A restart's save of the namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSaved {
+    /// The save.
+    pub snapshot_id: KernelSnapshotId,
+    /// How many names it kept.
+    pub kept: u64,
+    /// How many it skipped, each with why in its record.
+    pub skipped: u64,
 }
 
 /// A session's place in the host's kernels: empty, or holding its kernel.
@@ -97,6 +235,10 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<SessionKernel>>>>;
 /// could not be saved is always reported).
 #[derive(Debug, Default)]
 pub(crate) struct SaveReport {
+    /// The save, when one was recorded.
+    pub snapshot_id: Option<KernelSnapshotId>,
+    /// How many names it kept.
+    pub kept: u64,
     /// Names not saved, with why.
     pub skipped: Vec<SkippedVariable>,
     /// How many more names were not saved than are listed.
@@ -160,12 +302,18 @@ impl PythonHost {
     /// grants no longer give is replaced, its namespace saved first and
     /// restored into the new one, and ended `RESTARTED`. `caused_by` is the
     /// event that needed the kernel.
+    ///
+    /// The kernel is given to `execution` for as long as the returned
+    /// [`InUse`] is held, marked while the session's slot is locked, so a
+    /// person's restart either finds the execution running and interrupts
+    /// it, or ends the kernel before the execution is given one.
     pub(crate) async fn kernel_for(
         &self,
         owner: KernelOwner,
         access: WorkspaceAccess,
         caused_by: EventId,
-    ) -> RuntimeResult<Arc<SessionKernel>> {
+        execution: OperationId,
+    ) -> RuntimeResult<(Arc<SessionKernel>, InUse)> {
         let slot = self.slot(owner.session_id);
         let mut held = slot.lock().await;
         if let Some(existing) = held.as_ref() {
@@ -174,7 +322,7 @@ impl PythonHost {
                 self.record_end(existing, KernelEndReason::Crashed);
                 *held = None;
             } else if existing.access == access {
-                return Ok(Arc::clone(existing));
+                return Ok(Self::give(existing, execution));
             } else {
                 let replaced = held.take().expect("present just above");
                 let report = self.save_held(&replaced).await;
@@ -194,7 +342,21 @@ impl PythonHost {
         }
         let started = Arc::new(self.start(owner, access, caused_by).await?);
         *held = Some(Arc::clone(&started));
-        Ok(started)
+        Ok(Self::give(&started, execution))
+    }
+
+    /// Mark `session` as running `execution`, under its slot's lock.
+    fn give(session: &Arc<SessionKernel>, execution: OperationId) -> (Arc<SessionKernel>, InUse) {
+        session.in_use.send_modify(|kernel_use| {
+            kernel_use.running = Some(execution);
+        });
+        (
+            Arc::clone(session),
+            InUse {
+                session: Arc::clone(session),
+                answered: false,
+            },
+        )
     }
 
     async fn start(
@@ -270,6 +432,7 @@ impl PythonHost {
             owner,
             access,
             restore_note: std::sync::Mutex::new(None),
+            in_use: tokio::sync::watch::channel(KernelUse::default()).0,
         };
         // A kernel whose restore broke its channel is ended, and nothing runs
         // in it: started empty instead, its first save would replace the
@@ -530,14 +693,16 @@ impl PythonHost {
             Err(error) => return failed(error.to_string(), None),
         };
         let unlisted = saved.unlisted;
+        let kept = saved.variables.len() as u64;
         let skipped: Vec<SkippedVariable> = saved
             .skipped
             .into_iter()
             .take(MAX_LISTED_NAMES)
             .map(Into::into)
             .collect();
+        let snapshot_id: KernelSnapshotId = self.writer.ids().next();
         let snapshot = KernelSnapshot {
-            id: self.writer.ids().next(),
+            id: snapshot_id,
             kernel_id: session.record.id,
             session_id: session.owner.session_id,
             artifact_id: artifact.id,
@@ -559,6 +724,8 @@ impl PythonHost {
             return failed(error.to_string(), None);
         }
         SaveReport {
+            snapshot_id: Some(snapshot_id),
+            kept,
             skipped,
             unlisted,
             failure: None,
@@ -623,21 +790,258 @@ impl PythonHost {
     }
 
     fn record_end(&self, session: &SessionKernel, reason: KernelEndReason) {
-        let record = &session.record;
+        self.record_ending(session, KernelEnded::new(session.record.id, reason));
+    }
+
+    fn record_ending(&self, session: &SessionKernel, ended: KernelEnded) {
+        let reason = ended.reason;
         if let Err(error) = self.writer.commit(
             event_for(
                 &session.owner,
                 self.clock.now(),
-                DomainEvent::KernelEnded(KernelEnded::new(record.id, reason)),
+                DomainEvent::KernelEnded(ended),
                 None,
             ),
             vec![StateMutation::EndKernel {
-                kernel_id: record.id,
+                kernel_id: session.record.id,
                 reason,
             }],
         ) {
             tracing::warn!(%error, "could not record kernel.ended");
         }
+    }
+
+    /// Restart `session_id`'s kernel as `by`, its person, asked for a clean
+    /// one or not. The caller has checked the session is `by`'s and has a
+    /// kernel to restart: not archived, not deleted.
+    ///
+    /// An execution running is interrupted (`KeyboardInterrupt`, then
+    /// [`INTERRUPT_GRACE`]); the turn running it records it `UNKNOWN`, saying
+    /// the person restarted the kernel. If it ended with the kernel answering,
+    /// the namespace is saved, unless `clean`, and the kernel is asked to end;
+    /// one that did not end in time is stopped without a save, and the latest
+    /// save stands. Either way it is ended `REQUESTED`, naming `by`. With
+    /// `clean` the latest save is set aside first ([`discard_namespace`]),
+    /// which needs no running kernel. The next kernel starts at the session's
+    /// next execution, restored by the latest-save rule. A restart starts
+    /// nothing itself, and what the kernel's code started with `proc.start`
+    /// goes on: those processes are the host's, not the kernel's sandbox's.
+    ///
+    /// The session's slot is held throughout, so no execution is given a
+    /// kernel while this one ends, and the session never runs two.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a clean restart with no kernel
+    /// running whose namespace was set aside already, nothing saved since,
+    /// and the store's error if the discard cannot be recorded; a kernel
+    /// running is ended before that error is returned.
+    pub(crate) async fn restart(
+        &self,
+        session_id: SessionId,
+        by: PrincipalId,
+        clean: bool,
+    ) -> RuntimeResult<KernelRestarted> {
+        let slot = self.slot(session_id);
+        let mut held = slot.lock().await;
+        let Some(session) = held.take() else {
+            return none_running(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                session_id,
+                by,
+                clean,
+            );
+        };
+        let interrupted = session.begin_restart(clean);
+        let answered = match interrupted {
+            Some(_) => {
+                session.kernel.interrupt_for_restart();
+                session
+                    .ended_answering_within(INTERRUPT_GRACE + RESTART_SLACK)
+                    .await
+            }
+            None => true,
+        };
+        if session.kernel.has_ended() {
+            // Its process ended without being asked, the interrupt's doing
+            // or not: nothing to save or ask, and the latest save stands.
+            self.record_end(&session, KernelEndReason::Crashed);
+            let discarded = if clean {
+                self.discard_for_restart(session_id, by)?
+            } else {
+                None
+            };
+            return Ok(KernelRestarted {
+                kernel_id: Some(session.record.id),
+                saved: None,
+                stopped: false,
+                discarded,
+                interrupted,
+            });
+        }
+        let report = if answered && !clean {
+            Some(self.save_held(&session).await)
+        } else {
+            None
+        };
+        // Set aside before the kernel ends, so a host killed between the two
+        // leaves the person's discard standing and the kernel recorded lost.
+        let discarded = if clean {
+            match self.discard_for_restart(session_id, by) {
+                Ok(discarded) => discarded,
+                Err(error) => {
+                    session.kernel.stop().await;
+                    self.record_ending(&session, KernelEnded::requested(session.record.id, by));
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let saved_whole = report.as_ref().is_none_or(|report| report.ended.is_none());
+        if answered && saved_whole {
+            session.kernel.shutdown(SHUTDOWN_GRACE).await;
+        } else {
+            session.kernel.stop().await;
+        }
+        self.record_ending(&session, KernelEnded::requested(session.record.id, by));
+        drop(held);
+        Ok(KernelRestarted {
+            kernel_id: Some(session.record.id),
+            saved: report.and_then(|report| {
+                report.snapshot_id.map(|snapshot_id| KernelSaved {
+                    snapshot_id,
+                    kept: report.kept,
+                    skipped: report.skipped.len() as u64 + report.unlisted,
+                })
+            }),
+            stopped: !answered,
+            discarded,
+            interrupted,
+        })
+    }
+
+    /// A clean restart's discard with a kernel running: set aside already,
+    /// with nothing saved since, is no error, since the kernel is still
+    /// ended and the next starts as clean as asked.
+    fn discard_for_restart(
+        &self,
+        session_id: SessionId,
+        by: PrincipalId,
+    ) -> RuntimeResult<Option<KernelSnapshotId>> {
+        Ok(
+            match discard_namespace(&self.db, &self.writer, self.clock.as_ref(), session_id, by)? {
+                Discard::Recorded(snapshot_id) => Some(snapshot_id),
+                Discard::NothingSaved | Discard::Already(_) => None,
+            },
+        )
+    }
+}
+
+/// A restart where no kernel of the session runs on this host: a plain one
+/// has nothing to do, and a clean one sets the namespace aside all the same,
+/// so it works on a host whose kernels end with each command, and on one
+/// that runs no Python.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for a clean restart whose namespace was
+/// set aside already with nothing saved since, and the store's error.
+pub(crate) fn none_running(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    session_id: SessionId,
+    by: PrincipalId,
+    clean: bool,
+) -> RuntimeResult<KernelRestarted> {
+    let discarded = if clean {
+        match discard_namespace(db, writer, clock, session_id, by)? {
+            Discard::Recorded(snapshot_id) => Some(snapshot_id),
+            Discard::NothingSaved => None,
+            Discard::Already(_) => return Err(already_discarded()),
+        }
+    } else {
+        None
+    };
+    Ok(KernelRestarted {
+        kernel_id: None,
+        saved: None,
+        stopped: false,
+        discarded,
+        interrupted: None,
+    })
+}
+
+/// What setting a session's namespace aside did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discard {
+    /// The latest save, and every one before it, is set aside.
+    Recorded(KernelSnapshotId),
+    /// The session has saved nothing, its own or inherited: there is
+    /// nothing to set aside, and the next kernel starts empty as it is.
+    NothingSaved,
+    /// The latest save was set aside already, and nothing saved since.
+    Already(KernelSnapshotId),
+}
+
+/// The refusal of a second discard with nothing saved since: one already
+/// made (`kernel_namespace_discards`' key).
+fn already_discarded() -> RuntimeError {
+    RuntimeError::Refused(
+        "the session's saved namespace was set aside already, and nothing has been saved since; \
+         the next kernel starts empty"
+            .to_owned(),
+    )
+}
+
+/// Set `session_id`'s saved namespace aside as `by` asked, a clean restart:
+/// record `kernel.namespace.discarded` naming its latest save, its own or the
+/// one its fork started from, so that the next kernel restores nothing saved at
+/// or before it ([`kernel_repo::starting_snapshot_for_session`]). Nothing is
+/// deleted: the saves stay as the session's artifacts. It needs no running
+/// kernel, and a runtime checkpoint written after it names no save it set
+/// aside.
+///
+/// # Errors
+///
+/// Returns the store's error; a save set aside already is
+/// [`Discard::Already`], not an error, the store's key refusing it.
+pub(crate) fn discard_namespace(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    session_id: SessionId,
+    by: PrincipalId,
+) -> RuntimeResult<Discard> {
+    let Some(latest) = kernel_repo::last_save_for_session(&db.reader()?, session_id)? else {
+        return Ok(Discard::NothingSaved);
+    };
+    let committed = writer.commit(
+        NewEvent::builder(
+            StreamRef::session(session_id),
+            clock.now(),
+            DomainEvent::KernelNamespaceDiscarded(KernelNamespaceDiscarded {
+                session_id,
+                snapshot_id: latest.id,
+                discarded_by: by,
+            }),
+        )
+        .principal(by)
+        .session(session_id)
+        .build(),
+        vec![StateMutation::DiscardKernelNamespace {
+            session_id,
+            snapshot_id: latest.id,
+            discarded_by: by,
+        }],
+    );
+    match committed {
+        Ok(_) => Ok(Discard::Recorded(latest.id)),
+        Err(oath_store::StoreError::AlreadyExists { .. }) => Ok(Discard::Already(latest.id)),
+        Err(error) => Err(error.into()),
     }
 }
 

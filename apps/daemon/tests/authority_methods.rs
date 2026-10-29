@@ -503,6 +503,13 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
             "session.unpin_route",
             serde_json::json!({ "session_id": SessionId::generate() }),
         ),
+        // Restarting a session's kernel is its person's act, recorded with who
+        // asked.
+        (
+            "restart",
+            "kernel.restart",
+            serde_json::json!({ "session_id": SessionId::generate(), "clean": true }),
+        ),
         // Both inspections disclose a person's memory, and need a person too.
         (
             "context",

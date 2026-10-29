@@ -271,6 +271,7 @@ pub mod embedding {
     };
 }
 pub use error::{RuntimeError, RuntimeResult};
+pub use kernels::{KernelRestarted, KernelSaved};
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Deleted, Forked,
     InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,

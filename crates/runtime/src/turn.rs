@@ -3200,8 +3200,11 @@ impl TurnRunner<'_> {
             task_id: progress.task.id,
             workspace_id: handle.workspace_id,
         };
-        let session = match python.kernel_for(owner, access, progress.last_event).await {
-            Ok(session) => session,
+        let (session, mut in_use) = match python
+            .kernel_for(owner, access, progress.last_event, operation_id)
+            .await
+        {
+            Ok(given) => given,
             // No code ran: a definite failure, said plainly.
             Err(error) => {
                 return Ok(ToolCatalog::failed(
@@ -3229,6 +3232,16 @@ impl TurnRunner<'_> {
                 &mut calls,
             )
             .await;
+        in_use.ended(ran.is_ok());
+        // A person's restart of the kernel, asked for while this ran: the
+        // restart saves the namespace, or sets it aside, and ends the kernel
+        // once this is done with it, so nothing here saves or ends it.
+        let restart = session.restart_asked();
+        if restart.is_some() {
+            // The restart's interrupt answered or given up, the execution's
+            // outcome not recorded, the kernel neither saved nor ended.
+            oath_core::failpoint!("kernel.restart_interrupted");
+        }
         // The ledger refused a host call's record: the turn cannot go on
         // recording, whatever the code did next.
         if let Some(stop) = calls.failure.take() {
@@ -3242,7 +3255,10 @@ impl TurnRunner<'_> {
         let joined = calls.joined();
         let outcome = match ran {
             Ok(execution) => {
-                let saved = python.save(&session).await;
+                let saved = match restart {
+                    Some(_) => crate::kernels::SaveReport::default(),
+                    None => python.save(&session).await,
+                };
                 let mut notes: Vec<String> = session
                     .restore_note
                     .lock()
@@ -3251,8 +3267,16 @@ impl TurnRunner<'_> {
                     .into_iter()
                     .collect();
                 notes.extend(joined);
+                if let Some(restart) = restart {
+                    notes.push(restart_note(
+                        restart,
+                        execution.interrupted == Some(Interrupted::Restarted),
+                    ));
+                }
                 // What could not be saved is said, every time.
-                if let Some(why) = &saved.failure {
+                if restart.is_some() {
+                    // Saved, or not, by the restart, which says so.
+                } else if let Some(why) = &saved.failure {
                     notes.push(if saved.ended.is_some() {
                         format!(
                             "the namespace could not be saved ({why}); the kernel was ended, \
@@ -3298,7 +3322,10 @@ impl TurnRunner<'_> {
                 .map_err(StopReason::Host)
             }
             Err(error) => {
-                if let Some(reason) = crate::kernels::ends_the_kernel(&error) {
+                // A restart ends the kernel it interrupted itself.
+                if restart.is_none()
+                    && let Some(reason) = crate::kernels::ends_the_kernel(&error)
+                {
                     python.discard(&owner, reason).await;
                 }
                 // The code may have done anything before the kernel was lost:
@@ -3322,13 +3349,25 @@ impl TurnRunner<'_> {
                     .map(|line| format!("\n{}", bounded(line, 300)))
                     .collect();
                 lost.observation = bounded(
-                    &format!(
-                        "the kernel was lost while running this ({error}); what the code did \
-                         before then is not known. The next python.execute starts a new \
-                         kernel, restored from the last save{restored}{joined}"
-                    ),
+                    &match restart {
+                        Some(restart) => format!(
+                            "the person restarted the kernel while this ran, and it did not \
+                             finish in time ({error}); what the code did before then is not \
+                             known. The next python.execute starts a new kernel, {}{restored}\
+                             {joined}",
+                            next_kernel(restart)
+                        ),
+                        None => format!(
+                            "the kernel was lost while running this ({error}); what the code \
+                             did before then is not known. The next python.execute starts a \
+                             new kernel, restored from the last save{restored}{joined}"
+                        ),
+                    },
                     crate::tools::MAX_OBSERVATION_BYTES,
                 );
+                if restart.is_some() {
+                    lost.error = Some("interrupted: the person restarted the kernel".to_owned());
+                }
                 Ok(lost)
             }
         };
@@ -5589,6 +5628,31 @@ impl HostCallHandler for SdkCalls<'_, '_> {
     }
 }
 
+/// The line an execution's observation gains when a person restarted its
+/// kernel while it ran, or as it ended: the turn is told why, and what the next
+/// kernel holds.
+fn restart_note(restart: crate::kernels::RestartAsked, interrupted: bool) -> String {
+    format!(
+        "the person restarted the kernel{}; the next python.execute starts a new kernel, {}",
+        if interrupted {
+            " while this ran"
+        } else {
+            " as this ended"
+        },
+        next_kernel(restart)
+    )
+}
+
+/// What the next kernel holds after a person's restart, for the execution
+/// it interrupted.
+fn next_kernel(restart: crate::kernels::RestartAsked) -> &'static str {
+    if restart.clean {
+        "with nothing restored, since they asked for a clean one"
+    } else {
+        "restored from the latest save"
+    }
+}
+
 /// How much of each part of an execution's result reaches the model.
 /// **Provisional**, inside [`crate::tools::MAX_OBSERVATION_BYTES`]: the error
 /// first, because it is what the next step depends on; then the value, the
@@ -5626,6 +5690,7 @@ fn python_outcome(
     let interrupted = match execution.interrupted {
         Some(Interrupted::Timeout) => Some("it ran past its timeout"),
         Some(Interrupted::Cancelled) => Some("the turn was cancelled"),
+        Some(Interrupted::Restarted) => Some("the person restarted the kernel"),
         None => None,
     };
     let mut said = format!(
@@ -6168,6 +6233,79 @@ mod tests {
         assert!(ContentRef::artifact(oath_core::ids::ArtifactId::generate(), &digest).is_ok());
         assert!(digest.contains("4000 characters"));
         assert!(digest.is_char_boundary(digest.len()));
+    }
+
+    #[test]
+    fn an_execution_a_persons_restart_interrupted_is_unknown_and_says_why() {
+        // An execution the restart interrupted ends `UNKNOWN`, as an
+        // interrupted one does, and its observation says the person restarted
+        // the kernel and what the next kernel holds.
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                dir.path().join("state.db"),
+            ))
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(dir.path().join("a"), db, clock)
+                .unwrap(),
+        );
+        let execution = Execution {
+            status: "error".into(),
+            interrupted: Some(Interrupted::Restarted),
+            stdout: String::new(),
+            stdout_total: 0,
+            stderr: String::new(),
+            stderr_total: 0,
+            result: None,
+            error: Some(("KeyboardInterrupt".into(), String::new(), String::new())),
+            catalog: Default::default(),
+            host_calls: 0,
+        };
+        let call = oath_inference::contract::ToolCall {
+            call_id: "1".into(),
+            name: "python.execute".into(),
+            arguments: "{}".into(),
+        };
+        for clean in [false, true] {
+            let note = restart_note(crate::kernels::RestartAsked { clean }, true);
+            let outcome = python_outcome(
+                &artifacts,
+                OperationId::generate(),
+                &call,
+                oath_core::ids::KernelId::generate(),
+                &execution,
+                std::slice::from_ref(&note),
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(outcome.status, OperationStatus::Unknown);
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some("interrupted: the person restarted the kernel")
+            );
+            assert!(
+                outcome
+                    .observation
+                    .contains("the person restarted the kernel while this ran"),
+                "{}",
+                outcome.observation
+            );
+            assert!(
+                outcome.observation.contains(if clean {
+                    "with nothing restored"
+                } else {
+                    "restored from the latest save"
+                }),
+                "{}",
+                outcome.observation
+            );
+        }
     }
 
     #[test]
