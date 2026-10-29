@@ -135,7 +135,8 @@ pub enum DenyClass {
     TerminalInjection,
     /// `personality` other than the query and `PER_LINUX`.
     Personality,
-    /// `socket` for any family but Unix, IPv4, IPv6 and netlink.
+    /// `socket` for any family but Unix, IPv4, IPv6 and netlink, and
+    /// `socketpair` for any but Unix.
     SocketFamilies,
 }
 
@@ -246,7 +247,11 @@ impl DenyClass {
                  sandbox's network namespace already leaves the last three nothing to \
                  reach but its own loopback. Every other family is kernel code a \
                  sandboxed process has no use for, and the families nobody uses are \
-                 where kernel flaws have been found."
+                 where kernel flaws have been found. `socketpair` creates both its \
+                 sockets of the family it is given, loading that family's module as \
+                 `socket` would, so it is held to the families too: Unix alone, the \
+                 one of the four that makes pairs. The family is compared on its low \
+                 32 bits, as the kernel reads it, so higher bits set cannot slip past."
             }
         }
     }
@@ -337,15 +342,21 @@ impl DenyClass {
                     word(0, SeccompCmpOp::Ne, PER_LINUX)?,
                 ])?],
             )],
-            Self::SocketFamilies => vec![(
-                libc::SYS_socket,
-                vec![SeccompRule::new(
-                    ALLOWED_SOCKET_FAMILIES
-                        .iter()
-                        .map(|&family| word(0, SeccompCmpOp::Ne, family))
-                        .collect::<Result<Vec<_>, _>>()?,
-                )?],
-            )],
+            Self::SocketFamilies => {
+                // One rule a call: a family unlike every allowed one denies.
+                let outside = |allowed: &[u64]| -> Result<Vec<SeccompRule>, _> {
+                    Ok(vec![SeccompRule::new(
+                        allowed
+                            .iter()
+                            .map(|&family| word(0, SeccompCmpOp::Ne, family))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )?])
+                };
+                vec![
+                    (libc::SYS_socket, outside(ALLOWED_SOCKET_FAMILIES)?),
+                    (libc::SYS_socketpair, outside(ALLOWED_SOCKETPAIR_FAMILIES)?),
+                ]
+            }
         })
     }
 }
@@ -368,6 +379,17 @@ const ALLOWED_SOCKET_FAMILIES: &[u64] = &[
     libc::AF_INET6 as u64,
     libc::AF_NETLINK as u64,
 ];
+
+/// The families a sandboxed process may make a pair of sockets in.
+///
+/// Unix alone. The kernel's `socketpair` creates both sockets, autoloading
+/// the family's module and running its create function, before it asks the
+/// family whether it makes pairs, so a family left to it reaches as much
+/// kernel code as `socket` would; under no filter, `socketpair` of `AF_TIPC`
+/// succeeds on a host with the module. Of the families `socket` allows, IPv4,
+/// IPv6 and netlink make no pairs and answer `EOPNOTSUPP`, so refusing them
+/// here takes nothing a program could have had.
+const ALLOWED_SOCKETPAIR_FAMILIES: &[u64] = &[libc::AF_UNIX as u64];
 
 /// Why a filter's program could not be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

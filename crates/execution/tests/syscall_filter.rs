@@ -99,10 +99,18 @@ const SIGCHLD: i64 = libc::SIGCHLD as i64;
 
 /// Every class's calls, each class with at least one, and the argument forms
 /// the rules turn on: each namespace flag, each terminal command with high
-/// bits set as well as without, a personality and a socket family outside
-/// the allowed ones.
+/// bits set as well as without, a personality, and socket families outside
+/// the allowed ones for `socket` and for `socketpair`.
 fn denied_probes() -> Vec<Probe> {
     use DenyClass as C;
+    let pair = |name, family: i64, kind: i32| {
+        probe(
+            C::SocketFamilies,
+            name,
+            libc::SYS_socketpair,
+            [family, i64::from(kind), 0, 0, 0, 0],
+        )
+    };
     let ns = |name, flag: i32| {
         probe(
             C::Namespaces,
@@ -359,6 +367,34 @@ fn denied_probes() -> Vec<Probe> {
                 0,
             ],
         ),
+        // `socketpair`, with no vector for the pair: the kernel, given the
+        // call, fails it with `EFAULT` before it creates either socket, so in
+        // the runs with no filter or with this class removed no family's
+        // module is loaded (each family here is built in or already loaded by
+        // the `socket` probes above). Under the filter the vector is never
+        // read: the family alone refuses it.
+        pair(
+            "socketpair_packet",
+            i64::from(libc::AF_PACKET),
+            libc::SOCK_DGRAM,
+        ),
+        pair(
+            "socketpair_alg",
+            i64::from(libc::AF_ALG),
+            libc::SOCK_SEQPACKET,
+        ),
+        pair(
+            "socketpair_packet_high_bits",
+            i64::from(libc::AF_PACKET) | (1 << 32),
+            libc::SOCK_DGRAM,
+        ),
+        // Unix's number with the word's top bit set is another family to the
+        // kernel, and not one the filter allows.
+        pair(
+            "socketpair_unix_bit_31",
+            i64::from(libc::AF_UNIX) | (1 << 31),
+            libc::SOCK_STREAM,
+        ),
         // Last: were it let through, it would move the probe into a namespace
         // of its own for the calls after it.
         probe(
@@ -384,6 +420,33 @@ fn allowed_probes() -> Vec<Probe> {
         socket("socket_inet", libc::AF_INET, libc::SOCK_STREAM),
         socket("socket_inet6", libc::AF_INET6, libc::SOCK_DGRAM),
         socket("socket_netlink", libc::AF_NETLINK, libc::SOCK_RAW),
+        // No vector for the pair, so `EFAULT` either way; a pair is made for
+        // real in the baseline's script.
+        allowed(
+            "socketpair_unix",
+            libc::SYS_socketpair,
+            [
+                i64::from(libc::AF_UNIX),
+                i64::from(libc::SOCK_STREAM),
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        // Bits above the 32 the kernel reads, which the filter ignores too.
+        allowed(
+            "socketpair_unix_high_bits",
+            libc::SYS_socketpair,
+            [
+                i64::from(libc::AF_UNIX) | (1 << 32),
+                i64::from(libc::SOCK_STREAM),
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
         // A terminal's ordinary query, on a closed descriptor: `EBADF`.
         allowed(
             "ioctl_tcgets",
@@ -515,6 +578,30 @@ fn the_program_is_a_sock_filter_array_that_checks_the_architecture_first() {
         program(SYSCALL_FILTER).unwrap(),
         built,
         "the same every time"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn default_version_1_is_one_program_byte_for_byte() {
+    // A recorded spec names its filter by name and version alone, (DEFAULT, 1),
+    // so one version must always mean one program. Any change to the program's
+    // bytes, whether a class, a call, an argument rule, the header, or a
+    // `seccompiler` upgrade that compiles the same rules differently, needs a
+    // new version and a pin of its own. The pin was taken after the socketpair
+    // fix, which stays within version 1 only because the program had never been
+    // released.
+    //
+    // BLAKE3, the digest this crate already uses, of `to_bytes()`. x86_64
+    // alone: the program is compiled for the host's own architecture and
+    // its system call numbers, and the pin was taken on a host that could
+    // neither build nor run aarch64's. An aarch64 host runs every other test
+    // here, and not this one, until a pin is taken on one.
+    const PINNED: &str = "8cdfcfbc6dbe03f22212025f115a576739982335bbccc2e165f124b2ae49e50c";
+    assert_eq!(
+        blake3::hash(&default_bytes()).to_hex().as_str(),
+        PINNED,
+        "DEFAULT version 1's program changed: a changed program needs a new version"
     );
 }
 
@@ -795,9 +882,10 @@ print("ok", ran)
 
 #[test]
 fn the_allowed_baseline_answers_as_it_would_with_no_filter() {
-    // The filter allows by default. Files, the four socket families, a terminal
-    // query, the personality query and PER_LINUX, and ptrace on the probe's own
-    // child answer under the filter exactly as they do without it.
+    // The filter allows by default. Files, the four socket families, a Unix
+    // socket pair, a terminal query, the personality query and PER_LINUX, and
+    // ptrace on the probe's own child answer under the filter exactly as they
+    // do without it.
     let built = program(SYSCALL_FILTER).unwrap();
     let probes = allowed_probes();
     let with = errnos(Some(&built), &probes);
@@ -816,11 +904,22 @@ fn the_allowed_baseline_answers_as_it_would_with_no_filter() {
     ] {
         assert_eq!(with[name], 0, "{name}");
     }
+    for name in ["socketpair_unix", "socketpair_unix_high_bits"] {
+        assert_eq!(
+            with[name],
+            libc::EFAULT.unsigned_abs(),
+            "{name}: allowed, and refused for its missing vector"
+        );
+    }
 
     let script = r#"
-import ctypes, os, signal, tempfile, time
+import ctypes, os, signal, socket, tempfile, time
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.restype = ctypes.c_long
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.sendall(b"paired")
+assert b.recv(6) == b"paired"
+a.close(); b.close()
 with tempfile.TemporaryDirectory() as d:
     path = os.path.join(d, "f")
     with open(path, "w") as f:
