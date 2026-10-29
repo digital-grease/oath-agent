@@ -18,6 +18,9 @@ pub(crate) struct Reply {
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) body: Value,
     pub(crate) delay: Duration,
+    /// A body sent as it is, with its content type, in place of `body`:
+    /// a stream of server-sent events.
+    pub(crate) raw: Option<(&'static str, String)>,
 }
 
 impl Reply {
@@ -29,6 +32,27 @@ impl Reply {
             headers: vec![(id_header, request_id.to_owned())],
             body,
             delay: Duration::ZERO,
+            raw: None,
+        }
+    }
+
+    /// A `200` streaming `events`, each a server-sent event's JSON data.
+    pub(crate) fn events(events: &[Value]) -> Self {
+        let stream: String = events
+            .iter()
+            .map(|e| {
+                format!(
+                    "event: {}\ndata: {e}\n\n",
+                    e["type"].as_str().unwrap_or("message")
+                )
+            })
+            .collect();
+        Self {
+            status: 200,
+            headers: Vec::new(),
+            body: Value::Null,
+            delay: Duration::ZERO,
+            raw: Some(("text/event-stream", stream)),
         }
     }
 }
@@ -94,9 +118,12 @@ impl Server {
                     log.lock().unwrap().push(Received { headers, body });
 
                     tokio::time::sleep(reply.delay).await;
-                    let payload = reply.body.to_string();
+                    let (content_type, payload) = reply
+                        .raw
+                        .clone()
+                        .unwrap_or_else(|| ("application/json", reply.body.to_string()));
                     let mut response = format!(
-                        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        "HTTP/1.1 {} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
                         reply.status,
                         payload.len()
                     );

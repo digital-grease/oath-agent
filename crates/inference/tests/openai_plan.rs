@@ -1,0 +1,353 @@
+//! The Responses adapter on a person's ChatGPT plan, against a loopback server:
+//! what the plan route takes, and what its errors become.
+
+use crate::support;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
+use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
+use oath_core::inference::{CostSource, Modality, ModelConstraints, ReasoningIntensity};
+use oath_inference::contract::{
+    InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
+};
+use oath_inference::credential::{CredentialBinding, Secret, TokenError, TokenSource};
+use oath_inference::error::ErrorClass;
+use oath_inference::http::HyperTransport;
+use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment, PLAN_NAMESPACE};
+use serde_json::{Value, json};
+
+/// An account's access, as a token source gives it: one token, or a
+/// failure, and how often it was asked.
+#[derive(Debug)]
+struct Plan {
+    answer: Result<&'static str, TokenError>,
+    asked: Mutex<u32>,
+}
+
+impl Plan {
+    fn giving(token: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Ok(token),
+            asked: Mutex::new(0),
+        })
+    }
+
+    fn failing(error: TokenError) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Err(error),
+            asked: Mutex::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TokenSource for Plan {
+    fn account(&self) -> &str {
+        "chatgpt"
+    }
+
+    async fn access(&self) -> Result<Secret, TokenError> {
+        *self.asked.lock().unwrap() += 1;
+        match &self.answer {
+            Ok(token) => Ok(Secret::new((*token).to_owned())),
+            Err(TokenError::SignedOut(why)) => Err(TokenError::SignedOut(why.clone())),
+            Err(TokenError::Unavailable(why)) => Err(TokenError::Unavailable(why.clone())),
+        }
+    }
+}
+
+fn adapter(url: &str, plan: Arc<Plan>) -> OpenaiAdapter {
+    OpenaiAdapter::on_plan(
+        OpenaiDeployment {
+            model: "model-plan".into(),
+            endpoint: url.into(),
+            constraints: ModelConstraints {
+                context_limit: 200_000,
+                output_limit: 8_192,
+                supported_modalities: vec![Modality::Text],
+                supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
+                supports_tools: true,
+                supports_structured_output: true,
+            },
+            binding: CredentialBinding {
+                id: CredentialBindingId::generate(),
+                name: "gpt-plan".into(),
+                kind: oath_inference::credential::CredentialKind::Subscription,
+                provider: "openai".into(),
+                sources: Vec::new(),
+            },
+            timeout: Duration::from_secs(10),
+        },
+        plan,
+        Arc::new(HyperTransport::new().unwrap()),
+    )
+}
+
+fn request() -> InferenceRequest {
+    let mut request = InferenceRequest::new(
+        InvocationId::generate(),
+        SemanticContext::new(
+            ContextManifestId::generate(),
+            vec![
+                SemanticMessage::text(
+                    SemanticRole::SystemPolicy,
+                    ContextAuthority::ActiveTaskState,
+                    "POLICY",
+                ),
+                SemanticMessage::text(
+                    SemanticRole::CurrentUser,
+                    ContextAuthority::ActiveTaskState,
+                    "count the files",
+                ),
+            ],
+        ),
+        ReasoningIntensity::Medium,
+    )
+    .with_tools(vec![ToolDescriptor {
+        name: "inspect.file".into(),
+        description: "read a file".into(),
+        input_schema: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+    }]);
+    // A turn's output ceiling, which the plan route cannot carry.
+    request.max_output_tokens = Some(500);
+    request
+}
+
+fn completed(output: Value) -> Value {
+    json!({
+        "id": "resp_plan",
+        "object": "response",
+        "status": "completed",
+        "output": output,
+        "incomplete_details": null,
+        "usage": { "input_tokens": 120, "output_tokens": 30 }
+    })
+}
+
+fn call_in(namespace: &str) -> Value {
+    json!({
+        "type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "inspect_file", "namespace": namespace,
+        "arguments": "{\"path\":\"src/lib.rs\"}"
+    })
+}
+
+async fn server(reply: support::Reply) -> support::Server {
+    support::Server::start(reply, "/v1/responses").await
+}
+
+// OpenAI's preview limitations: the plan route is streamed and stored nowhere,
+// takes no output limit, offers its tools in one namespace, and carries the
+// account's access as its bearer; a call costs nothing per token and says so.
+#[tokio::test]
+async fn the_plan_route_is_streamed_unlimited_and_offers_its_tools_in_a_namespace() {
+    let server = server(support::Reply::new(
+        200,
+        completed(json!([call_in(PLAN_NAMESPACE)])),
+        "x-request-id",
+        "req_plan",
+    ))
+    .await;
+    let plan = Plan::giving("access-plan");
+    let answer = adapter(&server.url, Arc::clone(&plan))
+        .invoke(request())
+        .await
+        .unwrap();
+    let InferenceOutputItem::ToolCall(call) = &answer.items[0] else {
+        panic!("{:?}", answer.items);
+    };
+    assert_eq!(call.name, "inspect.file");
+    assert_eq!(answer.usage.cost_micros, Some(0));
+    assert_eq!(answer.usage.cost_source, Some(CostSource::Plan));
+    assert_eq!(*plan.asked.lock().unwrap(), 1);
+
+    let sent = &server.requests()[0];
+    assert_eq!(sent.headers["authorization"], "Bearer access-plan");
+    let body = &sent.body;
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["store"], false);
+    for absent in [
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "metadata",
+        "user",
+        "truncation",
+        "previous_response_id",
+    ] {
+        assert!(body.get(absent).is_none(), "{absent} is not sent: {body}");
+    }
+    assert_eq!(body["instructions"], "POLICY");
+    assert!(
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["role"] != "system"),
+        "no system message: {body}"
+    );
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["type"], "namespace");
+    assert_eq!(tools[0]["name"], PLAN_NAMESPACE);
+    assert_eq!(tools[0]["tools"][0]["name"], "inspect_file");
+}
+
+// A streamed plan answer is read as any stream is, its usage the plan's; a call
+// in a namespace that was not offered is not one.
+#[tokio::test]
+async fn a_streamed_plan_answer_is_read_and_a_foreign_namespace_refused() {
+    let answer = completed(json!([{
+        "type": "message", "id": "m", "role": "assistant", "status": "completed",
+        "content": [{ "type": "output_text", "text": "three", "annotations": [] }]
+    }]));
+    let server = server(support::Reply::events(&[
+        json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "three" }),
+        json!({ "type": "response.completed", "response": answer }),
+    ]))
+    .await;
+    let result = adapter(&server.url, Plan::giving("access-plan"))
+        .invoke(request())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&result.items[0], InferenceOutputItem::AssistantText { text } if text == "three")
+    );
+    assert_eq!(result.usage.cost_source, Some(CostSource::Plan));
+
+    let foreign = server_with_call("elsewhere").await;
+    let refused = adapter(&foreign.url, Plan::giving("access-plan"))
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.class, ErrorClass::Unknown);
+}
+
+async fn server_with_call(namespace: &str) -> support::Server {
+    server(support::Reply::new(
+        200,
+        completed(json!([call_in(namespace)])),
+        "x-request-id",
+        "req",
+    ))
+    .await
+}
+
+// OpenAI's errors page: a plan's limit is its own class and tells the person
+// where to manage usage; a capability the plan lacks names its parameter;
+// admission refusals are classified by their status.
+#[tokio::test]
+async fn a_plans_errors_are_classified_and_say_what_to_do() {
+    let limit = |status: u16, code: &str, param: Value| {
+        support::Reply::new(
+            status,
+            json!({ "error": { "type": "invalid_request_error", "code": code, "message": "m", "param": param } }),
+            "x-request-id",
+            "req_limit",
+        )
+    };
+    for (reply, class, says) in [
+        (
+            limit(
+                429,
+                "subscription_sharing_usage_limit_exceeded",
+                Value::Null,
+            ),
+            ErrorClass::UsageLimit,
+            "https://chatgpt.com/settings/usage",
+        ),
+        (
+            limit(
+                400,
+                "subscription_sharing_unsupported_capability",
+                json!("tools[0]"),
+            ),
+            ErrorClass::UnsupportedParameter,
+            "tools[0]",
+        ),
+        (
+            limit(403, "subscription_sharing_user_not_eligible", Value::Null),
+            ErrorClass::Authorization,
+            "not available",
+        ),
+        (
+            limit(401, "subscription_sharing_invalid_user", Value::Null),
+            ErrorClass::Authentication,
+            "oath model login",
+        ),
+        (
+            limit(503, "subscription_sharing_usage_unavailable", Value::Null),
+            ErrorClass::Overloaded,
+            "could not be checked",
+        ),
+        (
+            support::Reply::new(
+                401,
+                json!({ "detail": "direct permission not accepted" }),
+                "x-request-id",
+                "r",
+            ),
+            ErrorClass::Authentication,
+            "direct permission not accepted",
+        ),
+    ] {
+        let server = server(reply).await;
+        let error = adapter(&server.url, Plan::giving("access-plan"))
+            .invoke(request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, class, "{error}");
+        assert!(error.to_string().contains(says), "{error}");
+    }
+
+    // The same limit arriving in a stream after it began.
+    let server = server(support::Reply::events(&[
+        json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "par" }),
+        json!({ "type": "response.failed", "response": {
+            "id": "resp", "status": "failed", "output": [],
+            "error": { "code": "subscription_sharing_usage_limit_exceeded", "message": "limit" },
+            "usage": { "input_tokens": 10, "output_tokens": 1 }
+        }}),
+    ]))
+    .await;
+    let error = adapter(&server.url, Plan::giving("access-plan"))
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::UsageLimit);
+}
+
+// An account signed out is a credential refused, the person told to sign in,
+// and nothing is sent; an issuer that could not renew it now is an outage.
+#[tokio::test]
+async fn an_account_without_access_sends_nothing() {
+    let server = server(support::Reply::new(
+        200,
+        completed(json!([])),
+        "x-request-id",
+        "r",
+    ))
+    .await;
+    let signed_out = adapter(
+        &server.url,
+        Plan::failing(TokenError::SignedOut(
+            "sign in again with `oath model login --account chatgpt`".into(),
+        )),
+    )
+    .invoke(request())
+    .await
+    .unwrap_err();
+    assert_eq!(signed_out.class, ErrorClass::Authentication);
+    assert!(signed_out.to_string().contains("oath model login"));
+    let outage = adapter(
+        &server.url,
+        Plan::failing(TokenError::Unavailable("the issuer is down".into())),
+    )
+    .invoke(request())
+    .await
+    .unwrap_err();
+    assert_eq!(outage.class, ErrorClass::Network);
+    assert!(server.requests().is_empty(), "nothing was sent");
+}

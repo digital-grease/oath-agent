@@ -295,7 +295,7 @@ async fn a_context_is_handed_whole_from_one_wire_to_another() {
         }
         let system = match wire {
             Wire::Messages => sent["system"].to_string(),
-            Wire::Responses => sent["instructions"].to_string(),
+            Wire::Responses | Wire::ResponsesPlan => sent["instructions"].to_string(),
             Wire::ChatCompletions => sent["messages"]
                 .as_array()
                 .unwrap()
@@ -322,7 +322,7 @@ async fn a_refusal_stays_a_refusal_on_every_wire() {
                 "content": [], "stop_reason": "refusal",
                 "usage": { "input_tokens": 1, "output_tokens": 1 }
             }),
-            Wire::Responses => json!({
+            Wire::Responses | Wire::ResponsesPlan => json!({
                 "id": "resp_r", "object": "response", "status": "completed", "model": "m",
                 "incomplete_details": null,
                 "output": [{

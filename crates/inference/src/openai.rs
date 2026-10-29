@@ -58,7 +58,7 @@ use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
     StreamEvent, ToolCall,
 };
-use crate::credential::{CredentialBinding, CredentialResolver};
+use crate::credential::{CredentialBinding, CredentialResolver, TokenError, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
@@ -76,6 +76,18 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// The name a structured output's schema is sent under. The API asks for
 /// one; nothing reads it back.
 const SCHEMA_NAME: &str = "result";
+
+/// The namespace a plan's request offers its tools in, the form OpenAI's
+/// plan route takes them.
+pub const PLAN_NAMESPACE: &str = "host";
+
+/// How a call is paid for, and so what is sent with it.
+enum Access {
+    /// An API key, resolved at each call.
+    Key(Arc<dyn CredentialResolver>),
+    /// A person's ChatGPT plan, its access renewed by the host.
+    Plan(Arc<dyn TokenSource>),
+}
 
 /// One configured Responses deployment, as the operator declared it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +112,7 @@ pub struct OpenaiDeployment {
 /// about the adapter (invariant 5).
 pub struct OpenaiAdapter {
     deployment: OpenaiDeployment,
-    resolver: Arc<dyn CredentialResolver>,
+    access: Access,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
 }
@@ -124,10 +136,33 @@ impl OpenaiAdapter {
     ) -> Self {
         Self {
             deployment,
-            resolver,
+            access: Access::Key(resolver),
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// An adapter for `deployment` served on a person's ChatGPT plan, its
+    /// access from `plan`. The request is the plan route's: streamed, with no
+    /// output limit or sampling parameter, its tools in one namespace.
+    #[must_use]
+    pub fn on_plan(
+        deployment: OpenaiDeployment,
+        plan: Arc<dyn TokenSource>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            deployment,
+            access: Access::Plan(plan),
+            transport,
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Whether it is served on a person's plan.
+    #[must_use]
+    pub const fn on_a_plan(&self) -> bool {
+        matches!(self.access, Access::Plan(_))
     }
 
     /// The deployment it serves.
@@ -156,6 +191,7 @@ impl OpenaiAdapter {
             .max_output_tokens
             .unwrap_or(constraints.output_limit)
             .min(constraints.output_limit);
+        let plan = self.on_a_plan();
 
         let mut body = json!({
             "model": self.deployment.model,
@@ -164,32 +200,47 @@ impl OpenaiAdapter {
                 "role": "user",
                 "content": [{ "type": "input_text", "text": user }],
             }],
-            "max_output_tokens": max_output_tokens,
             // Nothing of a call is kept at the provider, so a later call never
             // depends on it.
             "store": false,
         });
+        if plan {
+            // The plan route takes no output limit and is always streamed: a
+            // turn's output ceiling holds it only once the call reports what it
+            // used.
+            body["stream"] = Value::Bool(true);
+        } else {
+            body["max_output_tokens"] = json!(max_output_tokens);
+        }
         if !system.is_empty() {
             body["instructions"] = Value::String(system.join("\n\n"));
         }
         if !tools.is_empty() {
-            body["tools"] = Value::Array(
-                tools
-                    .into_iter()
-                    .map(|(rendered, tool)| {
-                        json!({
-                            "type": "function",
-                            "name": rendered,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                            // A catalogue's tool schemas are not written to
-                            // strict mode's rules, and the host validates a
-                            // call's arguments whichever way they came.
-                            "strict": false,
-                        })
+            let functions: Vec<Value> = tools
+                .into_iter()
+                .map(|(rendered, tool)| {
+                    json!({
+                        "type": "function",
+                        "name": rendered,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                        // A catalogue's tool schemas are not written to
+                        // strict mode's rules, and the host validates a
+                        // call's arguments whichever way they came.
+                        "strict": false,
                     })
-                    .collect(),
-            );
+                })
+                .collect();
+            body["tools"] = if plan {
+                json!([{
+                    "type": "namespace",
+                    "name": PLAN_NAMESPACE,
+                    "description": "The host's tools.",
+                    "tools": functions,
+                }])
+            } else {
+                Value::Array(functions)
+            };
         }
         // A provider-native control, never an instruction.
         let effort = match request.reasoning {
@@ -229,12 +280,20 @@ impl OpenaiAdapter {
         Ok((body, names))
     }
 
-    fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let secret = self
-            .deployment
-            .binding
-            .resolve(self.resolver.as_ref())
-            .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?;
+    async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
+        let secret = match &self.access {
+            Access::Key(resolver) => self
+                .deployment
+                .binding
+                .resolve(resolver.as_ref())
+                .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?,
+            Access::Plan(plan) => plan.access().await.map_err(|e| match e {
+                // The person signs in again; never retried into.
+                TokenError::SignedOut(why) => ProviderError::new(ErrorClass::Authentication, why),
+                // The issuer could not renew it now: as an outage.
+                TokenError::Unavailable(why) => ProviderError::new(ErrorClass::Network, why),
+            })?,
+        };
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
             .map_err(|_| {
                 ProviderError::new(
@@ -261,7 +320,7 @@ impl OpenaiAdapter {
         let (body, names) = self.render(request)?;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
-        let headers = self.headers()?;
+        let headers = self.headers().await?;
         let body = serde_json::to_vec(&body)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
         let response = self
@@ -277,9 +336,52 @@ impl OpenaiAdapter {
             .map_err(transport_error)?;
         reached_through(
             &response,
-            normalize(request, &response, &names, request.output_schema.is_some()),
+            normalize(
+                request,
+                &response,
+                &names,
+                request.output_schema.is_some(),
+                false,
+            ),
         )
     }
+}
+
+/// A plan route's code, normalized, and what a person is told of it; `None` for
+/// a code that is not the plan route's.
+fn plan_error(code: &str) -> Option<(ErrorClass, &'static str)> {
+    Some(match code {
+        "subscription_sharing_usage_limit_exceeded" => (
+            ErrorClass::UsageLimit,
+            "the ChatGPT plan's usage limit was reached; manage usage at \
+             https://chatgpt.com/settings/usage",
+        ),
+        "subscription_sharing_user_not_eligible" => (
+            ErrorClass::Authorization,
+            "ChatGPT plan use is not available to this account or workspace",
+        ),
+        "subscription_sharing_route_not_supported" => (
+            ErrorClass::Authorization,
+            "the ChatGPT plan does not serve this request's route",
+        ),
+        "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => (
+            ErrorClass::Authorization,
+            "the account's grant does not allow this; sign in again with `oath model login`",
+        ),
+        "subscription_sharing_invalid_user" => (
+            ErrorClass::Authentication,
+            "the ChatGPT account could not be validated; sign in again with `oath model login`",
+        ),
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => (
+            ErrorClass::Overloaded,
+            "the ChatGPT plan's usage could not be checked now",
+        ),
+        "subscription_sharing_unsupported_capability" => (
+            ErrorClass::UnsupportedParameter,
+            "the ChatGPT plan does not support part of this request",
+        ),
+        _ => return None,
+    })
 }
 
 /// Whether `schema` is one strict mode can constrain output to.
@@ -377,6 +479,7 @@ fn normalize(
     response: &HttpResponse,
     names: &HashMap<String, String>,
     schema_requested: bool,
+    plan: bool,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("x-request-id").map(str::to_owned);
     if response.status != 200 {
@@ -391,7 +494,7 @@ fn normalize(
 
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost.
-    let usage = usage_of(&body["usage"]);
+    let usage = usage_of(&body["usage"], plan);
     normalize_answer(request, &body, names, schema_requested, request_id, usage)
         .map_err(|error| error.with_usage(usage))
 }
@@ -399,7 +502,10 @@ fn normalize(
 /// The provider's usage, in [`Usage`]'s terms: cached input apart from the
 /// rest of the input, which the provider counts within it, and reasoning
 /// within output, as the provider bills it.
-fn usage_of(usage: &Value) -> Usage {
+///
+/// On a plan, the call costs nothing per token and says so: zero, told, its
+/// source the plan.
+fn usage_of(usage: &Value, plan: bool) -> Usage {
     let input = usage["input_tokens"].as_u64().unwrap_or(0);
     let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
     Usage {
@@ -408,9 +514,9 @@ fn usage_of(usage: &Value) -> Usage {
         reasoning_tokens: None,
         cached_input_tokens: cached,
         cache_write_tokens: None,
-        cost_micros: None,
+        cost_micros: plan.then_some(0),
         provider_reported: true,
-        cost_source: None,
+        cost_source: plan.then_some(oath_core::inference::CostSource::Plan),
     }
 }
 
@@ -467,6 +573,20 @@ fn normalize_answer(
             }
             "function_call" => {
                 let rendered = item["name"].as_str().unwrap_or_default();
+                // A plan's tools are offered in one namespace; a call in any
+                // other was not offered.
+                if item
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n != PLAN_NAMESPACE)
+                {
+                    return Err(ProviderError::new(
+                        ErrorClass::Unknown,
+                        format!(
+                            "the model called {rendered:?} in a namespace that was not offered"
+                        ),
+                    ));
+                }
                 let Some(name) = names.get(rendered) else {
                     return Err(ProviderError::new(
                         ErrorClass::Unknown,
@@ -542,6 +662,9 @@ fn normalize_answer(
 /// A response that failed with this `error`, normalized by its code.
 fn failed(error: &Value) -> ProviderError {
     let code = error["code"].as_str().unwrap_or_default().to_owned();
+    if let Some((class, said)) = plan_error(&code) {
+        return ProviderError::new(class, with_param(said, error)).with_provider_code(code);
+    }
     let class = match code.as_str() {
         "rate_limit_exceeded" => ErrorClass::RateLimit,
         "server_error" => ErrorClass::ProviderInternal,
@@ -557,6 +680,15 @@ fn failed(error: &Value) -> ProviderError {
     normalized
 }
 
+/// What a person is told of a plan error, naming the parameter the plan
+/// does not support when the error names one.
+fn with_param(said: &str, error: &Value) -> String {
+    match error["param"].as_str().filter(|p| !p.is_empty()) {
+        Some(param) => format!("{said} ({})", bounded(param)),
+        None => said.to_owned(),
+    }
+}
+
 /// The Responses API's stream, read into its response (module docs).
 #[derive(Debug)]
 struct ResponsesStream {
@@ -568,6 +700,8 @@ struct ResponsesStream {
     /// deltas name it by.
     calls: HashMap<u64, String>,
     usage: Usage,
+    /// Whether the call is on a plan, so its usage costs nothing per token.
+    plan: bool,
 }
 
 impl crate::sse::Assembler for ResponsesStream {
@@ -610,7 +744,15 @@ impl crate::sse::Assembler for ResponsesStream {
             }
             "response.output_item.done" if data["item"]["type"] == "function_call" => {
                 let item = &data["item"];
-                if let Some(name) = self.names.get(item["name"].as_str().unwrap_or_default()) {
+                let offered = item
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .is_none_or(|n| n == PLAN_NAMESPACE);
+                if let Some(name) = self
+                    .names
+                    .get(item["name"].as_str().unwrap_or_default())
+                    .filter(|_| offered)
+                {
                     out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
                         call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
                         name: name.clone(),
@@ -620,7 +762,7 @@ impl crate::sse::Assembler for ResponsesStream {
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let response = &data["response"];
-                let usage = usage_of(&response["usage"]);
+                let usage = usage_of(&response["usage"], self.plan);
                 self.usage = usage;
                 out.events.push(StreamEvent::UsageUpdate(usage));
                 out.done = Some(
@@ -666,7 +808,28 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     let error = &body["error"];
     let code = error["code"].as_str().unwrap_or_default().to_owned();
     let kind = error["type"].as_str().unwrap_or_default();
-    let message = bounded(error["message"].as_str().unwrap_or_default());
+    // A plan route refusing admission answers `{"detail": ...}`, diagnostic
+    // text rather than a code (OpenAI's errors page).
+    let message = bounded(
+        error["message"]
+            .as_str()
+            .or_else(|| body["detail"].as_str())
+            .unwrap_or_default(),
+    );
+    if let Some((class, said)) = plan_error(&code) {
+        return ProviderError::new(
+            class,
+            format!(
+                "{} ({}){}",
+                with_param(said, error),
+                response.status,
+                request_id
+                    .map(|id| format!(", request {id}"))
+                    .unwrap_or_default()
+            ),
+        )
+        .with_provider_code(code);
+    }
     let class = match (response.status, code.as_str()) {
         // The window is said by the error's code, not its words.
         (400, "context_length_exceeded") => ErrorClass::ContextOverflow,
@@ -753,6 +916,19 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
+        if self.on_a_plan() {
+            // The plan route is always streamed: the stream is read whole.
+            // Its cancellation is the stream's own.
+            use futures_util::StreamExt as _;
+            let mut stream = self.stream(request).await?;
+            let mut answer = None;
+            while let Some(event) = stream.next().await {
+                if let StreamEvent::Completed(result) = event? {
+                    answer = Some(*result);
+                }
+            }
+            return answer.ok_or_else(crate::sse::cut_short);
+        }
         let invocation_id = request.invocation_id;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         self.inflight
@@ -773,7 +949,8 @@ impl ProviderAdapter for OpenaiAdapter {
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         let (mut body, names) = self.render(&request)?;
         body["stream"] = Value::Bool(true);
-        let headers = self.headers()?;
+        let headers = self.headers().await?;
+        let plan = self.on_a_plan();
         let body = serde_json::to_vec(&body)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
         let response = self
@@ -798,7 +975,7 @@ impl ProviderAdapter for OpenaiAdapter {
             let schema_requested = request.output_schema.is_some();
             return reached_through(
                 &whole,
-                normalize(&request, &whole, &names, schema_requested),
+                normalize(&request, &whole, &names, schema_requested, plan),
             )
             .map(crate::sse::answered);
         }
@@ -819,6 +996,7 @@ impl ProviderAdapter for OpenaiAdapter {
                 request_id,
                 calls: HashMap::new(),
                 usage: Usage::default(),
+                plan,
             },
             self.deployment.timeout,
             stopped,
@@ -896,12 +1074,15 @@ mod tests {
 
     #[test]
     fn usage_keeps_cached_input_apart_and_reasoning_within_output() {
-        let usage = usage_of(&json!({
-            "input_tokens": 1_000,
-            "input_tokens_details": { "cached_tokens": 600 },
-            "output_tokens": 300,
-            "output_tokens_details": { "reasoning_tokens": 200 }
-        }));
+        let usage = usage_of(
+            &json!({
+                "input_tokens": 1_000,
+                "input_tokens_details": { "cached_tokens": 600 },
+                "output_tokens": 300,
+                "output_tokens_details": { "reasoning_tokens": 200 }
+            }),
+            false,
+        );
         assert_eq!(usage.input_tokens, 400);
         assert_eq!(usage.cached_input_tokens, Some(600));
         assert_eq!(usage.output_tokens, 300);

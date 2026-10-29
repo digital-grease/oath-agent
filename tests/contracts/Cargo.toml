@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 oath-core = { workspace = true }
 oath-inference = { workspace = true }
 

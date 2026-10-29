@@ -38,20 +38,29 @@ pub enum Wire {
     Messages,
     /// OpenAI's Responses API.
     Responses,
+    /// OpenAI's Responses API on a person's ChatGPT plan: streamed, with no
+    /// output limit or sampling parameter, its tools in a namespace. Its server
+    /// refuses what the plan route refuses.
+    ResponsesPlan,
     /// The Chat Completions wire format a compatible server speaks.
     ChatCompletions,
 }
 
 impl Wire {
     /// Every wire format.
-    pub const ALL: [Self; 3] = [Self::Messages, Self::Responses, Self::ChatCompletions];
+    pub const ALL: [Self; 4] = [
+        Self::Messages,
+        Self::Responses,
+        Self::ResponsesPlan,
+        Self::ChatCompletions,
+    ];
 
     /// The provider kind whose adapter speaks it.
     #[must_use]
     pub const fn provider(self) -> ProviderKind {
         match self {
             Self::Messages => ProviderKind::Anthropic,
-            Self::Responses => ProviderKind::Openai,
+            Self::Responses | Self::ResponsesPlan => ProviderKind::Openai,
             Self::ChatCompletions => ProviderKind::OpenaiCompatible,
         }
     }
@@ -59,10 +68,68 @@ impl Wire {
     const fn path(self) -> &'static str {
         match self {
             Self::Messages => "/v1/messages",
-            Self::Responses => "/v1/responses",
+            Self::Responses | Self::ResponsesPlan => "/v1/responses",
             Self::ChatCompletions => "/v1/chat/completions",
         }
     }
+
+    /// The wire format its answers are written in: a plan's is the
+    /// Responses API's.
+    const fn format(self) -> Self {
+        match self {
+            Self::ResponsesPlan => Self::Responses,
+            other => other,
+        }
+    }
+}
+
+/// The namespace a plan's server expects its tools in.
+const PLAN_NAMESPACE: &str = "host";
+
+/// What the plan route refuses in `body`, as OpenAI's preview limitations
+/// list it, if anything: the parameter it would name.
+fn plan_refuses(body: &Value) -> Option<String> {
+    const UNSUPPORTED: [&str; 15] = [
+        "background",
+        "conversation",
+        "max_output_tokens",
+        "max_tool_calls",
+        "metadata",
+        "moderation",
+        "multi_agent",
+        "prompt",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "temperature",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+        "user",
+    ];
+    if body["stream"] != true {
+        return Some("stream".to_owned());
+    }
+    if body["store"] != false {
+        return Some("store".to_owned());
+    }
+    if let Some(field) = UNSUPPORTED.iter().find(|f| body.get(**f).is_some()) {
+        return Some((*field).to_owned());
+    }
+    if body.get("previous_response_id").is_some() {
+        return Some("previous_response_id".to_owned());
+    }
+    if body["input"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|i| i["role"] == "system"))
+    {
+        return Some("input".to_owned());
+    }
+    if let Some(tools) = body["tools"].as_array()
+        && tools.iter().any(|t| t["type"] != "namespace")
+    {
+        return Some("tools".to_owned());
+    }
+    None
 }
 
 /// How a loopback deployment answers.
@@ -148,7 +215,19 @@ impl Server {
                     log.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(Received { body: body.clone() });
+                    let refused = (wire == Wire::ResponsesPlan)
+                        .then(|| plan_refuses(&body))
+                        .flatten();
                     let (status, reply) = match behaviour {
+                        _ if refused.is_some() => (
+                            400,
+                            json!({ "error": {
+                                "type": "invalid_request_error",
+                                "code": "subscription_sharing_unsupported_capability",
+                                "message": "unsupported on this route",
+                                "param": refused,
+                            }}),
+                        ),
                         _ if fixed.is_some() => (200, fixed.unwrap_or_default()),
                         Behaviour::Hanging => return,
                         Behaviour::Slow(delay) => {
@@ -175,10 +254,10 @@ impl Server {
                         && body["stream"] == true
                         && behaviour != Behaviour::Unstreamed;
                     let (kind, payload) = if streaming {
-                        let whole = streamed(wire, &reply);
+                        let whole = streamed(wire.format(), &reply);
                         let payload = match behaviour {
-                            Behaviour::StreamCut => cut(wire, &whole),
-                            Behaviour::StreamError => broken(wire, &whole),
+                            Behaviour::StreamCut => cut(wire.format(), &whole),
+                            Behaviour::StreamError => broken(wire.format(), &whole),
                             _ => whole,
                         };
                         ("text/event-stream", payload)
@@ -247,7 +326,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Value> {
 /// The parameter a text-only server does not know, if `body` sends one.
 fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
     let has = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
-    match wire {
+    match wire.format() {
         Wire::Messages => {
             if has("tools") {
                 Some("tools")
@@ -273,15 +352,16 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
         Wire::ChatCompletions => ["tools", "response_format", "reasoning_effort"]
             .into_iter()
             .find(|key| has(key)),
+        Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
     }
 }
 
 /// What a capable deployment answers `body` with, in `wire`'s format.
 fn answer(wire: Wire, body: &Value) -> Value {
     let text = body.to_string();
-    let schema = match wire {
+    let schema = match wire.format() {
         Wire::Messages => body.pointer("/output_config/format").is_some(),
-        Wire::Responses => body.pointer("/text/format").is_some(),
+        Wire::Responses | Wire::ResponsesPlan => body.pointer("/text/format").is_some(),
         Wire::ChatCompletions => body.get("response_format").is_some(),
     };
     let tools = body.get("tools").is_some_and(|t| !t.is_null());
@@ -296,7 +376,16 @@ fn answer(wire: Wire, body: &Value) -> Value {
     } else {
         Reply::Text("READY".to_owned())
     };
-    reply.in_wire(wire)
+    let mut reply = reply.in_wire(wire.format());
+    // A plan's calls come back in the namespace its tools were offered in.
+    if wire == Wire::ResponsesPlan
+        && let Some(output) = reply["output"].as_array_mut()
+    {
+        for item in output.iter_mut().filter(|i| i["type"] == "function_call") {
+            item["namespace"] = json!(PLAN_NAMESPACE);
+        }
+    }
+    reply
 }
 
 enum Reply {
@@ -325,6 +414,7 @@ impl Reply {
             (Wire::ChatCompletions, Self::Text(text)) => {
                 completion(json!({ "role": "assistant", "content": text }), "stop")
             }
+            (Wire::ResponsesPlan, _) => unreachable!("a plan's format is the Responses API's"),
             (Wire::ChatCompletions, Self::Call(name, input)) => completion(
                 json!({
                     "role": "assistant", "content": null,
@@ -356,7 +446,8 @@ fn streamed(wire: Wire, reply: &Value) -> String {
         }
         out.push_str(&format!("data: {data}\n\n"));
     };
-    match wire {
+    match wire.format() {
+        Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => {
             event(
                 Some("message_start"),
@@ -527,7 +618,8 @@ fn streamed(wire: Wire, reply: &Value) -> String {
 
 /// `whole` without the event that ends it, and what follows it.
 fn cut(wire: Wire, whole: &str) -> String {
-    let marker = match wire {
+    let marker = match wire.format() {
+        Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => "event: message_stop",
         Wire::Responses => "event: response.completed",
         // A finish reason ends a Chat Completions answer even without
@@ -541,14 +633,16 @@ fn cut(wire: Wire, whole: &str) -> String {
 
 /// `whole` up to its first text, then the wire's error event.
 fn broken(wire: Wire, whole: &str) -> String {
-    let marker = match wire {
+    let marker = match wire.format() {
+        Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => "text_delta",
         Wire::Responses => "response.output_text.delta",
         Wire::ChatCompletions => "\"content\":",
     };
     let at = whole.find(marker).expect("the stream has text");
     let end = at + whole[at..].find("\n\n").expect("an event ends") + 2;
-    let error = match wire {
+    let error = match wire.format() {
+        Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => {
             "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
         }
@@ -594,6 +688,21 @@ pub struct FixedKey;
 
 impl CredentialResolver for FixedKey {
     fn resolve(&self, _: &str, _: &[CredentialSource]) -> Result<Secret, CredentialError> {
+        Ok(Secret::new(KEY.to_owned()))
+    }
+}
+
+/// The one account every loopback plan deployment's access is.
+#[derive(Debug, Clone, Copy)]
+pub struct FixedPlan;
+
+#[async_trait::async_trait]
+impl oath_inference::credential::TokenSource for FixedPlan {
+    fn account(&self) -> &str {
+        "contract"
+    }
+
+    async fn access(&self) -> Result<Secret, oath_inference::credential::TokenError> {
         Ok(Secret::new(KEY.to_owned()))
     }
 }
@@ -650,6 +759,23 @@ pub fn adapter(
                 timeout,
             },
             Arc::new(FixedKey),
+            transport,
+        )),
+        Wire::ResponsesPlan => Arc::new(OpenaiAdapter::on_plan(
+            OpenaiDeployment {
+                model: "contract-model".into(),
+                endpoint: url.into(),
+                constraints,
+                binding: CredentialBinding {
+                    id: CredentialBindingId::generate(),
+                    name: "contract-plan".into(),
+                    kind: oath_inference::credential::CredentialKind::Subscription,
+                    provider: "openai".into(),
+                    sources: Vec::new(),
+                },
+                timeout,
+            },
+            Arc::new(FixedPlan),
             transport,
         )),
         Wire::ChatCompletions => Arc::new(CompatibleAdapter::new(

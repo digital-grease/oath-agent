@@ -1919,6 +1919,7 @@ dependencies = [
 name = "oath-contracts"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "futures-util",
  "oath-core",
  "oath-inference",
