@@ -26,18 +26,19 @@ lint:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p oath-cli --all-targets --features fault-injection -- -D warnings
 
-# Run every test.
+# Run every test, as CI does: nextest for the test binaries, and cargo test
+# for the doctests nextest does not run.
 test:
-    cargo test --workspace
-    cargo test -p oath-cli --features fault-injection --test fault_matrix
-    cargo test -p oath-cli --features test-issuer --test plan_accounts
+    cargo nextest run --workspace --profile ci
+    cargo test --workspace --doc
+    cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
 
 # The deterministic subset: no network, no live model, no wall clock.
 #
 # Every test in this workspace is deterministic today; the recipe exists so the
 # distinction stays visible once live-provider tests land.
 test-deterministic:
-    cargo test --workspace
+    cargo nextest run --workspace --profile ci
 
 # Enforce the dependency graph.
 deps:

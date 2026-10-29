@@ -305,32 +305,26 @@ nothing more. Recall by meaning is optional: an OpenAI-compatible embedding
 endpoint, or a local model that `oath memory install-embedder` fetches once and
 checks against pinned digests.
 
+The tests run under [cargo-nextest](https://nexte.st), as CI runs them: every
+test binary at once, each test in a process of its own. It runs no doctests,
+which `cargo test` does:
+
 ```console
 $ cargo build --workspace
-$ cargo test --workspace
+$ cargo nextest run --workspace
+$ cargo test --workspace --doc
 $ cargo run -p oath-cli -- version
 ```
 
-[cargo-nextest](https://nexte.st) runs the same tests faster, every test
-binary at once, though not the doctests:
+`cargo test --workspace` runs the same tests, one binary at a time.
+
+The fault injection matrix needs the named failpoints compiled in, and
+signing in to a ChatGPT account a fake issuer the binary can be pointed at,
+which only a test build asks for, so neither runs without its feature
+(`fault-injection` implies `test-issuer`):
 
 ```console
-$ cargo nextest run --workspace
-$ cargo test --workspace --doc
-```
-
-The fault injection matrix needs the named failpoints compiled in, which only
-a test build asks for, so `cargo test --workspace` skips it:
-
-```console
-$ cargo test -p oath-cli --features fault-injection --test fault_matrix
-```
-
-Signing in to a ChatGPT account is tested against a fake issuer that only a
-test build can point the binary at:
-
-```console
-$ cargo test -p oath-cli --features test-issuer --test plan_accounts
+$ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts
 ```
 
 `just check` runs everything CI runs.

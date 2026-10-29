@@ -2,9 +2,9 @@
 # of its own, as many at once as there are processors, across every test
 # binary rather than one binary after another as `cargo test` does.
 #
-# `cargo test --workspace` stays what CI runs and what `just test` runs;
-# nextest is the faster way to run the same tests, and runs no doctests,
-# so the gate runs those apart.
+# CI and `just test` run the tests with nextest, under the `ci` profile, and
+# the doctests, which nextest does not run, with `cargo test --doc`.
+# `cargo test --workspace` still runs the same tests, one binary at a time.
 
 [profile.default]
 # A test past a minute is reported slow, and one past fifteen is ended as
@@ -13,3 +13,11 @@
 # from the network on a first run, take several minutes.
 slow-timeout = { period = "60s", terminate-after = 15 }
 fail-fast = false
+
+# What CI and `just test` run: the default's timeouts, every failure listed
+# again at the end of the run so a long log need not be searched, and no
+# retries, since a test that passes only on a second try is a defect here
+# (tests are deterministic).
+[profile.ci]
+failure-output = "immediate-final"
+retries = 0

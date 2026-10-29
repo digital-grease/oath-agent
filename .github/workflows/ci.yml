@@ -34,6 +34,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The test runner (`.config/nextest.toml`), at the version the tests
+      # were last run with locally.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.150
+
       # The Linux sandbox. Its adversarial tests fail rather than skip without
       # it, so a runner that cannot build a sandbox cannot report that the
       # sandbox works. Ubuntu restricts unprivileged user namespaces through
@@ -84,16 +90,20 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
+      # Every test binary at once, each test in a process of its own; a hung
+      # test is ended and fails the run rather than stalling it.
       - name: Test
-        run: cargo test --workspace
+        run: cargo nextest run --workspace --profile ci
 
-      - name: Fault injection matrix
-        run: cargo test -p oath-cli --features fault-injection --test fault_matrix
+      # nextest runs no doctests.
+      - name: Doctests
+        run: cargo test --workspace --doc
 
-      # The binary signed in to a fake ChatGPT issuer, which only a build with
-      # the test-issuer feature can be pointed at.
-      - name: ChatGPT accounts
-        run: cargo test -p oath-cli --features test-issuer --test plan_accounts
+      # The failpoints and their matrix exist only under the fault-injection
+      # feature; the binary is pointed at a fake ChatGPT issuer only under
+      # test-issuer, which fault-injection implies.
+      - name: Fault injection matrix and ChatGPT accounts
+        run: cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
 
       # Repository layout: generated artifacts are deterministic and CI checks
       # that the checked-in copies match.
