@@ -183,15 +183,135 @@ pub struct Sent {
     pub authorization: Option<String>,
 }
 
-/// The fake issuer, as a transport.
-#[derive(Debug, Default)]
+/// How the fake answers a call to the Responses API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// A completed answer of this text.
+    Text(String),
+    /// The plan's usage limit.
+    UsageLimit,
+}
+
+/// The fake issuer, as a transport, and as a server with [`FakeIssuer::serve`].
+#[derive(Debug)]
 pub struct FakeIssuer {
     /// What it holds; a test changes it between steps.
     pub state: Mutex<IssuerState>,
+    /// How it answers a call to the Responses API.
+    pub answer: Mutex<Answer>,
     sent: Mutex<Vec<Sent>>,
+    at: Mutex<Issuer>,
+}
+
+impl Default for FakeIssuer {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            answer: Mutex::new(Answer::Text("ready".to_owned())),
+            sent: Mutex::default(),
+            at: Mutex::new(issuer()),
+        }
+    }
 }
 
 impl FakeIssuer {
+    /// Its endpoints: [`issuer`]'s, or the loopback ones [`FakeIssuer::serve`]
+    /// gave it.
+    #[must_use]
+    pub fn issuer(&self) -> Issuer {
+        self.at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Serve it over HTTP on `127.0.0.1`, its endpoints from then on the
+    /// loopback ones, its API's Responses endpoint among them. Returns its
+    /// base, `http://127.0.0.1:<port>`.
+    ///
+    /// # Panics
+    ///
+    /// If no loopback port can be bound.
+    pub async fn serve(self: &std::sync::Arc<Self>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let base = format!("http://{}", listener.local_addr().expect("an address"));
+        *self
+            .at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Issuer {
+            issuer: base.clone(),
+            authorization: format!("{base}/authorize"),
+            token: format!("{base}/token"),
+            revocation: format!("{base}/revoke"),
+            jwks: format!("{base}/jwks"),
+            api: format!("{base}/v1"),
+        };
+        let fake = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let fake = std::sync::Arc::clone(&fake);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let (head, body) = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+                        let length = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::to_owned)
+                            })
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length {
+                            break (head, raw[end + 4..end + 4 + length].to_vec());
+                        }
+                    };
+                    let mut lines = head.lines();
+                    let mut first = lines.next().unwrap_or_default().split(' ');
+                    let method = if first.next() == Some("GET") {
+                        "GET"
+                    } else {
+                        "POST"
+                    };
+                    let path = first.next().unwrap_or("/").to_owned();
+                    let headers: Vec<(HeaderName, HeaderValue)> = lines
+                        .filter_map(|l| l.split_once(':'))
+                        .filter_map(|(k, v)| {
+                            Some((
+                                HeaderName::from_bytes(k.trim().as_bytes()).ok()?,
+                                HeaderValue::from_str(v.trim()).ok()?,
+                            ))
+                        })
+                        .collect();
+                    let base = fake.issuer().issuer;
+                    let reply = fake.answer(method, &format!("{base}{path}"), &headers, &body);
+                    let response = format!(
+                        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.status,
+                        reply.body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&reply.body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        base
+    }
+
     /// Every request it was sent.
     #[must_use]
     pub fn sent(&self) -> Vec<Sent> {
@@ -247,9 +367,9 @@ impl FakeIssuer {
         target
     }
 
-    fn id_token(state: &IssuerState, client: &str, nonce: Option<&str>) -> String {
+    fn id_token(issuer: &Issuer, state: &IssuerState, client: &str, nonce: Option<&str>) -> String {
         let mut claims = serde_json::json!({
-            "iss": issuer().issuer,
+            "iss": issuer.issuer,
             "sub": state.subject,
             "aud": client,
             "email": state.email,
@@ -263,6 +383,7 @@ impl FakeIssuer {
     }
 
     fn tokens(
+        issuer: &Issuer,
         state: &mut IssuerState,
         client: &str,
         nonce: Option<&str>,
@@ -285,7 +406,7 @@ impl FakeIssuer {
             "scope": scope,
         });
         if with_id {
-            body["id_token"] = Self::id_token(state, client, nonce).into();
+            body["id_token"] = Self::id_token(issuer, state, client, nonce).into();
         }
         body
     }
@@ -316,7 +437,7 @@ impl FakeIssuer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fake = issuer();
+        let fake = self.issuer();
         let reply = |status: u16, value: serde_json::Value| HttpResponse {
             status,
             headers: Vec::new(),
@@ -358,7 +479,7 @@ impl FakeIssuer {
                     let nonce = pending.nonce.clone();
                     reply(
                         200,
-                        Self::tokens(&mut state, &pending.client, Some(&nonce), true),
+                        Self::tokens(&fake, &mut state, &pending.client, Some(&nonce), true),
                     )
                 }
                 Some("refresh_token") => match state.renewal.clone() {
@@ -377,7 +498,7 @@ impl FakeIssuer {
                         }
                         let with_id = state.id_token_on_renewal;
                         let client = form["client_id"].clone();
-                        reply(200, Self::tokens(&mut state, &client, None, with_id))
+                        reply(200, Self::tokens(&fake, &mut state, &client, None, with_id))
                     }
                 },
                 _ => reply(
@@ -385,6 +506,38 @@ impl FakeIssuer {
                     serde_json::json!({ "error": "unsupported_grant_type" }),
                 ),
             },
+            ("POST", u) if u == format!("{}/responses", fake.api) => {
+                if authorization
+                    .as_deref()
+                    .is_none_or(|a| !a.starts_with("Bearer access-"))
+                {
+                    return reply(401, serde_json::json!({ "detail": "unauthorized" }));
+                }
+                let answer = self
+                    .answer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                match answer {
+                    Answer::Text(text) => reply(
+                        200,
+                        serde_json::json!({
+                            "id": "resp_fake", "object": "response", "status": "completed",
+                            "output": [{ "type": "message", "role": "assistant",
+                                         "content": [{ "type": "output_text", "text": text }] }],
+                            "usage": { "input_tokens": 10, "output_tokens": 1 }
+                        }),
+                    ),
+                    Answer::UsageLimit => reply(
+                        429,
+                        serde_json::json!({ "error": {
+                            "type": "invalid_request_error",
+                            "code": "subscription_sharing_usage_limit_exceeded",
+                            "message": "limit", "param": null
+                        }}),
+                    ),
+                }
+            }
             ("POST", u) if u == fake.revocation => {
                 if let Some(token) = form.get("token") {
                     state.revoked.push(token.clone());

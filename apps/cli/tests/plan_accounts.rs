@@ -1,0 +1,301 @@
+//! A person's ChatGPT accounts through the installed binary: signed in at a
+//! fake issuer the binary is pointed at only in a build with the `test-issuer`
+//! feature, the browser played by the test; listed, its models named, a turn
+//! answered on its plan, signed out; and a moved record imported.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+
+use oath_runtime::accounts::testing::{Answer, FakeIssuer};
+
+struct Env {
+    dir: tempfile::TempDir,
+    base: String,
+    fake: Arc<FakeIssuer>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Env {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fake = Arc::new(FakeIssuer::default());
+        let base = runtime.block_on(fake.serve());
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["config/oath", "state", "run", "workspace"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        Self {
+            dir,
+            base,
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        command
+            .arg("--data-dir")
+            .arg(self.dir.path().join("data"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("OATH_TEST_ISSUER", &self.base);
+        command
+    }
+
+    fn oath(&self, arguments: &[&str]) -> Output {
+        self.command().args(arguments).output().expect("run oath")
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.dir.path().join("workspace")
+    }
+
+    fn accounts_dir(&self) -> PathBuf {
+        self.dir.path().join("state/oath/accounts")
+    }
+
+    /// Sign `account` in, playing the browser.
+    fn login(&self, account: &str) -> String {
+        let mut child = self
+            .command()
+            .args([
+                "model",
+                "login",
+                "--account",
+                account,
+                "--no-browser",
+                "--store",
+                "file",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut shown = String::new();
+        let url = loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "no address was shown: {shown}"
+            );
+            shown.push_str(&line);
+            if line.starts_with("http") {
+                break line.trim().to_owned();
+            }
+        };
+        assert!(!url.contains("id_token_hint") && !url.contains("login_hint"));
+        let target = self.fake.authorize(&url);
+        let port: u16 = url
+            .split("redirect_uri=http%3A%2F%2F127.0.0.1%3A")
+            .nth(1)
+            .and_then(|r| r.split("%2F").next())
+            .and_then(|p| p.parse().ok())
+            .expect("the redirect names a loopback port");
+        let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(browser, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut page = String::new();
+        browser.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert!(status.success(), "{shown}{rest}\n{err}");
+        format!("{shown}{rest}")
+    }
+}
+
+fn ok(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().mode() & 0o777
+}
+
+// A person signs in, is told their plan is in use, and the account is kept
+// where only they can read it, its record holding no token; listed, its models
+// named, and shown by `oath status`.
+#[test]
+fn a_person_signs_in_and_the_account_is_kept_for_them_alone() {
+    let env = Env::new();
+    let said = env.login("chatgpt");
+    assert!(
+        said.contains("Signed in to ChatGPT as person@example.com"),
+        "{said}"
+    );
+    assert!(said.contains("chatgpt.com/settings/usage"), "{said}");
+    assert!(
+        !said.contains("access-") && !said.contains("refresh-"),
+        "{said}"
+    );
+
+    let record = env.accounts_dir().join("chatgpt.json");
+    let tokens = env.accounts_dir().join("chatgpt.tokens.json");
+    assert_eq!(mode(&record), 0o600);
+    assert_eq!(mode(&tokens), 0o600);
+    assert_eq!(mode(&env.accounts_dir()), 0o700);
+    assert!(
+        !std::fs::read_to_string(&record)
+            .unwrap()
+            .contains("access-")
+    );
+
+    let listed = ok(&env.oath(&["model", "accounts"]));
+    assert!(
+        listed.contains("chatgpt  person@example.com  plan allowed  signed in"),
+        "{listed}"
+    );
+    let models = ok(&env.oath(&["model", "catalog", "chatgpt"]));
+    assert!(models.contains("model-plan  Model on a plan"), "{models}");
+    let status = ok(&env.oath(&["status"]));
+    assert!(
+        status.contains("accounts  chatgpt (person@example.com), using its ChatGPT plan"),
+        "{status}"
+    );
+}
+
+// A deployment bound to the account answers a session's turn on its plan; a
+// plan's limit then stops the next with where to manage usage.
+#[test]
+fn a_turn_through_the_binary_is_answered_on_the_plan() {
+    let env = Env::new();
+    env.login("chatgpt");
+    let config = env.dir.path().join("config/oath");
+    std::fs::write(
+        config.join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"1\"\n\
+             context_limit = 128000\noutput_limit = 4096\ntools = true\n\
+             [deployments.gpt-plan]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+             provider_model = \"model-plan\"\nendpoint = \"{}/v1/responses\"\n\
+             credential = \"gpt-plan\"\n",
+            env.base
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("credentials.toml"),
+        "schema_version = 1\n[credentials.gpt-plan]\ndeployment = \"gpt-plan\"\n\
+         type = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n",
+    )
+    .unwrap();
+    let workspace = env.workspace();
+    let workspace = workspace.to_str().unwrap();
+    let session = ok(&env.oath(&[
+        "session",
+        "new",
+        "--objective",
+        "say hello",
+        "--workspace",
+        workspace,
+    ]))
+    .trim()
+    .to_owned();
+    *env.fake.answer.lock().unwrap() = Answer::Text("hello from the plan".into());
+    let ran = ok(&env.oath(&[
+        "session",
+        "prompt",
+        &session,
+        "say hello",
+        "--workspace",
+        workspace,
+    ]));
+    assert!(ran.contains("hello from the plan"), "{ran}");
+    assert!(
+        env.fake
+            .sent()
+            .iter()
+            .any(|s| s.url.ends_with("/v1/responses")
+                && s.authorization
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("Bearer access-"))),
+        "the plan route was asked with the account's access"
+    );
+
+    *env.fake.answer.lock().unwrap() = Answer::UsageLimit;
+    let limited = env.oath(&[
+        "session",
+        "prompt",
+        &session,
+        "again",
+        "--workspace",
+        workspace,
+    ]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&limited.stdout),
+        String::from_utf8_lossy(&limited.stderr)
+    );
+    assert!(said.contains("chatgpt.com/settings/usage"), "{said}");
+}
+
+// Signing out ends the session at the issuer and forgets it here; the account
+// stays listed, signed out.
+#[test]
+fn signing_out_ends_the_session_and_keeps_the_registration() {
+    let env = Env::new();
+    env.login("chatgpt");
+    let out = ok(&env.oath(&["model", "logout", "chatgpt"]));
+    assert!(out.contains("the session was ended"), "{out}");
+    assert_eq!(env.fake.state.lock().unwrap().revoked.len(), 1);
+    assert!(!env.accounts_dir().join("chatgpt.tokens.json").exists());
+    let listed = ok(&env.oath(&["model", "accounts"]));
+    assert!(listed.contains("signed out"), "{listed}");
+    let again = ok(&env.oath(&["model", "logout", "chatgpt"]));
+    assert!(again.contains("already signed out"), "{again}");
+}
+
+// OpenAI's self-hosted VM procedure: a moved credential record is kept with
+// this host's identity, and the person is told to delete the copy.
+#[test]
+fn a_moved_record_is_imported_with_this_hosts_identity() {
+    let env = Env::new();
+    let moved = env.dir.path().join("moved.json");
+    std::fs::write(
+        &moved,
+        serde_json::json!({
+            "email": "person@example.com", "issuer": env.base, "subject": "user-test",
+            "client_id": "oaiapp_test", "ext_agent_host_id": "urn:uuid:the-laptops",
+            "id_token": "id", "access_token": "access-moved", "refresh_token": "refresh-moved",
+            "token_type": "Bearer", "expires_in": 3600,
+            "scopes": ["chatgpt.tokens.use.direct", "offline_access", "openid"],
+            "saved_at": "2027-01-15T08:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let said = ok(&env.oath(&[
+        "model",
+        "import",
+        moved.to_str().unwrap(),
+        "--account",
+        "moved",
+        "--store",
+        "file",
+    ]));
+    assert!(said.contains("Delete"), "{said}");
+    let record = std::fs::read_to_string(env.accounts_dir().join("moved.json")).unwrap();
+    assert!(!record.contains("the-laptops"), "{record}");
+    assert!(!record.contains("access-moved"), "{record}");
+    let host = std::fs::read_to_string(env.dir.path().join("state/oath/host-id")).unwrap();
+    assert!(record.contains(host.trim()), "{record}");
+}

@@ -22,9 +22,30 @@ use oath_core::time::{Clock, Timestamp};
 use oath_execution::account::{
     AccountError, AccountRecord, AccountStore, AccountTokens, LOCK_WAIT, RECORD_VERSION, TokenPlace,
 };
-use oath_inference::chatgpt::{self, Attempt, Callback, ClientChoice, Issuer, SignInError};
+use oath_inference::chatgpt::{self, Attempt, Callback, ClientChoice, SignInError};
 use oath_inference::credential::{TokenError, TokenSource};
-use oath_inference::http::HttpTransport;
+pub use oath_inference::http::HttpTransport;
+
+/// What a command that keeps accounts needs of the crates beneath this one,
+/// which the command line does not depend on.
+pub use oath_execution::account::{
+    AccountRecord as Record, AccountStore as Store, MAX_FILE_BYTES, StateDirectory,
+    TokenPlace as Place,
+};
+pub use oath_inference::chatgpt::{Issuer, PLAN_SCOPE, PlanModel, USAGE_PAGE, new_host_id};
+
+/// The fake issuer, for the command line's tests alone.
+#[cfg(feature = "test-issuer")]
+pub use oath_inference::chatgpt::testing;
+
+/// The host's HTTPS transport, for a sign-in, a sign-out or a catalog.
+///
+/// # Errors
+///
+/// Returns the transport's error when the certificate store cannot be read.
+pub fn host_transport() -> Result<Arc<dyn HttpTransport>, oath_inference::http::TransportError> {
+    Ok(Arc::new(oath_inference::http::HyperTransport::new()?))
+}
 
 /// How long before its access expires an account is renewed. **Provisional**:
 /// longer than any call's wait for its first byte, a small part of the

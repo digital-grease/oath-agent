@@ -57,6 +57,7 @@
 // force every line through a wrapper that did the same thing.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod accounts;
 mod acp;
 mod descriptors;
 mod doctor;
@@ -1041,6 +1042,7 @@ enum SessionCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ModelCommand {
     /// Run the provider contract suite against a deployment, and record
     /// what it found on it.
@@ -1057,6 +1059,54 @@ enum ModelCommand {
 
         #[command(flatten)]
         run: RunArgs,
+    },
+    /// Sign in to ChatGPT, so deployments bound to the account use your
+    /// ChatGPT plan rather than an API key.
+    ///
+    /// The host listens on 127.0.0.1, you sign in in your browser and allow
+    /// the plan's use, and the account is kept in the host's state
+    /// directory: its tokens in your keyring, or in a protected file where
+    /// no keyring can be reached. Signing in again renews a signed-out
+    /// account under the same registration.
+    Login {
+        /// The account's name, as `credentials.toml` names it.
+        #[arg(long, default_value = accounts::DEFAULT_ACCOUNT)]
+        account: String,
+        /// Print the address to open, and open no browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Where its tokens are kept.
+        #[arg(long, value_enum, default_value = "keyring")]
+        store: accounts::Store,
+    },
+    /// Sign out: end the account's session at ChatGPT and forget its tokens
+    /// here, keeping its registration for a later sign-in.
+    Logout {
+        /// The account.
+        #[arg(default_value = accounts::DEFAULT_ACCOUNT)]
+        account: String,
+    },
+    /// The ChatGPT accounts kept here: who, whether the plan's use is
+    /// allowed, and until when access lasts. Never a token.
+    Accounts,
+    /// The models an account's plan may use, by the name `models.toml`'s
+    /// `provider_model` takes.
+    Catalog {
+        /// The account.
+        #[arg(default_value = accounts::DEFAULT_ACCOUNT)]
+        account: String,
+    },
+    /// Keep an account signed in on another machine: the credential record
+    /// its sign-in wrote, kept with this host's own identity.
+    Import {
+        /// The record.
+        file: PathBuf,
+        /// The account's name here.
+        #[arg(long, default_value = accounts::DEFAULT_ACCOUNT)]
+        account: String,
+        /// Where its tokens are kept.
+        #[arg(long, value_enum, default_value = "keyring")]
+        store: accounts::Store,
     },
 }
 
@@ -1184,6 +1234,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             } else {
                 println!("mining    no pass yet");
+            }
+            for line in accounts::status_lines() {
+                println!("{line}");
             }
             Ok(())
         }
@@ -1963,6 +2016,19 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Command::Model(ModelCommand::Login {
+            account,
+            no_browser,
+            store,
+        }) => accounts::login(account, *no_browser, *store),
+        Command::Model(ModelCommand::Logout { account }) => accounts::logout(account),
+        Command::Model(ModelCommand::Accounts) => accounts::list(),
+        Command::Model(ModelCommand::Catalog { account }) => accounts::catalog(account),
+        Command::Model(ModelCommand::Import {
+            file,
+            account,
+            store,
+        }) => accounts::import(file, account, *store),
         Command::Model(ModelCommand::Probe { deployment, run }) => {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
@@ -2587,13 +2653,18 @@ fn runtime_config(
     // A host that serves a person reads the policy files a person or an
     // administrator wrote, the skills and integrations they installed, the
     // profiles they adopted, and the harness policy they promoted.
-    RuntimeConfig::new(workspace, model)
+    let mut config = RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .with_harness(harness_in_effect())
-        .granting(allow)
-        .map_err(CliError::Runtime)
+        .with_plan_issuer(accounts::plan_issuer());
+    // The accounts a plan is used through are the host's, and no session
+    // works where they are kept.
+    if let Some(state) = accounts::state_root() {
+        config = config.reserving(state);
+    }
+    config.granting(allow).map_err(CliError::Runtime)
 }
 
 /// The harness policy the person's and the system's `harness.toml` give,
@@ -3937,6 +4008,10 @@ enum CliError {
 
     #[error(transparent)]
     Runtime(#[from] oath_runtime::RuntimeError),
+
+    /// A ChatGPT account could not be signed in, kept or read.
+    #[error("{0}")]
+    Account(String),
 
     #[error("no {entity} with id {id}")]
     NotFound { entity: &'static str, id: String },

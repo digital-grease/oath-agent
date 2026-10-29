@@ -90,6 +90,11 @@ jobs:
       - name: Fault injection matrix
         run: cargo test -p oath-cli --features fault-injection --test fault_matrix
 
+      # The binary signed in to a fake ChatGPT issuer, which only a build with
+      # the test-issuer feature can be pointed at.
+      - name: ChatGPT accounts
+        run: cargo test -p oath-cli --features test-issuer --test plan_accounts
+
       # Repository layout: generated artifacts are deterministic and CI checks
       # that the checked-in copies match.
       - name: Protocol schema drift

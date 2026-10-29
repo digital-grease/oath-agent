@@ -478,9 +478,13 @@ impl AccountStore {
         let Some(mut record) = self.read(account)? else {
             return Err(AccountError::Unknown(account.to_owned()));
         };
-        self.keyring
-            .delete(KEYRING_SERVICE, &keyring_account(account))
-            .map_err(AccountError::Keyring)?;
+        // Only where its record says its tokens are: an account kept in a
+        // file never touches a keyring.
+        if record.tokens == Some(TokenPlace::Keyring) {
+            self.keyring
+                .delete(KEYRING_SERVICE, &keyring_account(account))
+                .map_err(AccountError::Keyring)?;
+        }
         remove_if_present(&self.tokens_path(account))?;
         record.tokens = None;
         record.access_expires_at = None;

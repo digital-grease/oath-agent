@@ -24,7 +24,14 @@ workspace = true
 [features]
 # Named failpoints for the fault injection matrix, for tests only
 # (item 19).
-fault-injection = ["oath-daemon/fault-injection", "oath-runtime/fault-injection"]
+fault-injection = [
+    "oath-daemon/fault-injection",
+    "oath-runtime/fault-injection",
+    "test-issuer",
+]
+# A build that renews ChatGPT accounts at the fake issuer `OATH_TEST_ISSUER`
+# names, for tests alone; never a build that serves a person.
+test-issuer = ["oath-runtime/test-issuer"]
 
 [dependencies]
 oath-acp = { workspace = true }
@@ -51,6 +58,8 @@ tracing = { workspace = true }
 # repositories, which write only as this build does.
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+# The fake ChatGPT issuer the account commands sign in against.
+oath-runtime = { workspace = true, features = ["test-issuer"] }
 
 # The fault injection matrix: the real binary, killed at named failpoints,
 # needs them compiled in (item 19), so a plain `cargo test --workspace` skips
@@ -63,3 +72,10 @@ required-features = ["fault-injection"]
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# A person's ChatGPT accounts through the real binary, against a fake issuer
+# the binary is pointed at only in a build with the feature.
+[[test]]
+name = "plan_accounts"
+path = "tests/plan_accounts.rs"
+required-features = ["test-issuer"]

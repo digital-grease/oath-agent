@@ -30,6 +30,7 @@ lint:
 test:
     cargo test --workspace
     cargo test -p oath-cli --features fault-injection --test fault_matrix
+    cargo test -p oath-cli --features test-issuer --test plan_accounts
 
 # The deterministic subset: no network, no live model, no wall clock.
 #
